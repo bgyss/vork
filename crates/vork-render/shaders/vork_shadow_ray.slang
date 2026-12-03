@@ -1,3 +1,10 @@
+import curve_candidate;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#ifdef VORK_METAL_CURVES
+import curve_query;
+#endif
+#endif
 import vork_visibility;
 import hit_geometry;
 import vork_constants;
@@ -46,18 +53,26 @@ public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene
         return fields*select(blocker>=0.,0.,1.);
     }
     var result=ConnectionVisibility(fields,0u);
-    RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene,ray_flags,policy.ray_mask,ray);
-    while (query.Proceed()) {
-        let hit=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
-        if (!all_casters && !links_intersect(shadow_ray_groups(hit.instance_custom_data),policy.groups)) {continue;}
-#ifdef VORK_PROGRAM_COVERAGE
-        let transmission=shadow_ray_candidate(scene,geometry,hit,query.CandidateWorldToObject3x4(),ray,query.CandidateTriangleRayT(),sample_index,budget);
+#ifdef VORK_METAL_CURVES
+    MetalCurveQuery query;
 #else
-        let transmission=float3(1.-ray_candidate_opacity(geometry.words,hit,shadow_ray_material(hit.instance_custom_data)));
+    RayQuery<RAY_FLAG_NONE> query;
+#endif
+    query.TraceRayInline(scene,ray_flags,policy.ray_mask,ray);
+    let g = geometry;
+    float2 pending=float2(ray.TMax,0.);
+    RayIntersection candidate;
+    while (pending.x<ray.TMax || query.Proceed()) {
+        float candidate_distance;
+        if (!next_surface_crossing(g,scene,query,policy.ray_mask,ray,pending,candidate,candidate_distance)) continue;
+        if (!all_casters && !links_intersect(shadow_ray_groups(candidate.instance_custom_data),policy.groups)) {continue;}
+#ifdef VORK_PROGRAM_COVERAGE
+        let transmission=shadow_ray_candidate(scene,geometry,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,sample_index,budget);
+#else
+        let transmission=float3(1.-ray_candidate_opacity<RayGeometry>(geometry,geometry.words,candidate,shadow_ray_material(candidate.instance_custom_data)));
 #endif
         if(any(transmission<float3(1.))) {
-            let t=query.CandidateTriangleRayT();
+            let t=candidate_distance;
             blocker=blocker<0. ? t : min(blocker,t);
         }
         result.transmittance*=transmission;

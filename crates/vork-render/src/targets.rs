@@ -9,9 +9,9 @@ pub(crate) struct Plan {
     parents: Vec<Option<usize>>,
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Aim { Node(usize), Point(Vec3) }
+pub(crate) enum Aim { Node(usize), Point }
 impl Aim {
-    pub(crate) fn node(self) -> Option<usize> { match self { Self::Node(index)=>Some(index),Self::Point(_)=>None } }
+    pub(crate) fn node(self) -> Option<usize> { match self { Self::Node(index)=>Some(index),Self::Point=>None } }
 }
 impl Plan {
     pub fn compile(nodes: &mut [EvalNode]) -> Result<Self> {
@@ -30,7 +30,7 @@ impl Plan {
             }
             if let Some(target) = &node.node.target { aims[i] = Some(match target {
                 vork_scene::AimTarget::Node(name)=>Aim::Node(resolve(name,node,"target")?),
-                vork_scene::AimTarget::Point(point)=>Aim::Point(Vec3::from_array(*point)),
+                vork_scene::AimTarget::Point(_)=>Aim::Point,
             }); }
         }
         let mut order = Vec::new();
@@ -68,7 +68,12 @@ impl Plan {
                 ensure!(!absent(index), "node {:?}: target {name:?} is absent (active); aim at a node that exists", node.name);
                 worlds[index].w_axis.truncate()
             }
-            Aim::Point(point) => point,
+            Aim::Point => {
+                let Some(vork_scene::AimTarget::Point(point)) = &node.target else {
+                    unreachable!("a point aim retains its target form throughout the installation");
+                };
+                Vec3::from_array(*point)
+            }
         };
         let direction = target - eye;
         ensure!(direction.length_squared() > super::constants::ORIENTATION_EPSILON,

@@ -182,7 +182,7 @@ impl Marker {
             source: wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage,read_write> marker:u32; @compute @workgroup_size(1) fn main() {marker=0u;}".into()),
         });
         // Through the shared compiler, like every other pipeline: counted, timed and announced there.
-        let pipeline = r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = r.compiler.compute_cached(&wgpu::ComputePipelineDescriptor {
             label: Some("timestamp boundary marker"),
             layout: None,
             module: &shader,
@@ -273,6 +273,7 @@ pub(crate) fn shader_module(device: &wgpu::Device, descriptor: wgpu::ShaderModul
 }
 
 pub(crate) fn forget(device: &wgpu::Device) {
+    crate::setup_audit::forget(device);
     let id=device_id(device);
     CREATIONS.lock().unwrap().retain(|c|c.device!=id);
     cache_saves().retain(|s|s.device!=id);
@@ -386,6 +387,21 @@ fn coverage(mut intervals: Vec<(std::time::Instant, std::time::Instant)>, start:
     serde_json::json!({"wall_ms": wall * 1000., "busy_ms": busy * 1000., "count": intervals.len()})
 }
 
+pub(crate) fn session_compiler(start: std::time::Instant, end: std::time::Instant) -> serde_json::Value {
+    use vork_slang::progress::{Pass, request_passes};
+    let (passes, truncated) = request_passes(start, end);
+    let work = |kind| {
+        let intervals = passes.iter().filter(|p| p.0 == kind).map(|&(_, s, e)| (s, e)).collect();
+        coverage(intervals, start, end)
+    };
+    serde_json::json!({
+        "slang_front_end": work(Pass::FrontEnd),
+        "slang_code_generation": work(Pass::CodeGeneration),
+        "artifact_cache_hits": passes.iter().filter(|p| p.0 == Pass::ArtifactCacheHit).count(),
+        "truncated": truncated,
+    })
+}
+
 /// Per-render host and GPU totals the stage breakdown cannot read from the timelines.
 pub(crate) struct StageTotals {
     pub(crate) setup_ms: f64,
@@ -474,15 +490,65 @@ mod stage_tests {
     }
 }
 
+fn trace_open_enabled() -> bool {
+    std::env::var_os("VORK_TRACE_OPEN").is_some()
+}
+
+fn trace_open_phase(name: &str, duration: std::time::Duration) {
+    eprintln!("open phase {name}: {:.6}s", duration.as_secs_f64());
+}
+
 /// Consecutive wall intervals within one host operation, including time waiting
 /// for workers it joins. Nested scopes report their own intervals.
 pub(crate) fn open_phases() -> impl FnMut(&str) {
-    let mut start = std::env::var_os("VORK_TRACE_OPEN").map(|_| std::time::Instant::now());
+    let mut start = trace_open_enabled().then(std::time::Instant::now);
     move |name| {
         if let Some(last) = &mut start {
             let now = std::time::Instant::now();
-            eprintln!("open phase {name}: {:.6}s", (now - *last).as_secs_f64());
+            trace_open_phase(name, now - *last);
             *last = now;
         }
+    }
+}
+
+/// Consecutive wall-clock intervals on the scene installation thread. Worker
+/// jobs that run concurrently are charged to the interval in which we wait.
+pub(crate) struct InstallStages {
+    current: &'static str,
+    enclosing: Option<&'static str>,
+    since: std::time::Instant,
+    trace: bool,
+    entries: Vec<(&'static str, f64)>,
+}
+
+impl InstallStages {
+    pub fn new(start: std::time::Instant, current: &'static str) -> Self {
+        let enclosing = vork_slang::progress::install_stage(Some(current));
+        Self { current, enclosing, since: start, trace: trace_open_enabled(), entries: Vec::new() }
+    }
+    fn record(&mut self, now: std::time::Instant) -> f64 {
+        let duration = now - self.since;
+        if self.trace { trace_open_phase(self.current, duration); }
+        let elapsed_ms = duration.as_secs_f64() * 1000.;
+        self.entries.push((self.current, elapsed_ms));
+        self.since = now;
+        elapsed_ms
+    }
+    /// Start the next stage and return the duration of the previous one in milliseconds.
+    pub fn begin(&mut self, next: &'static str) -> f64 {
+        let elapsed_ms = self.record(std::time::Instant::now());
+        self.current = next;
+        vork_slang::progress::install_stage(Some(next));
+        elapsed_ms
+    }
+    pub fn finish(mut self, end: std::time::Instant) -> Vec<(&'static str, f64)> {
+        self.record(end);
+        std::mem::take(&mut self.entries)
+    }
+}
+
+impl Drop for InstallStages {
+    fn drop(&mut self) {
+        vork_slang::progress::install_stage(self.enclosing);
     }
 }

@@ -85,20 +85,6 @@ impl Images {
         }
         words
     }
-    pub(super) fn shader(&self)->String {
-        use std::fmt::Write;
-        let mut shader=String::from("@group(0) @binding(3) var<storage,read> environment_images:array<u32>;\n");let mut loads=String::new();let mut sizes=String::new();let mut modes=String::new();
-        let wrap=|w|match w {v2::Wrap::Repeat=>0,v2::Wrap::ClampToEdge=>1,v2::Wrap::MirroredRepeat=>2};
-        for (k,source) in self.sources.iter().enumerate() {
-            // An image's extent is read from its descriptor (words 0 and 1), not spelled here,
-            // so images of another size use the same text.
-            write!(loads,"case {k}u: {{let base=environment_images[{k}u];let pixel=u32(p.y)*environment_images[base]+u32(p.x);var bits:vec4<u32>;for(var c=0u;c<4u;c++) {{let descriptor=environment_images[base+6u+c];if (environment_images[base+5u]&(1u<<c))!=0u {{bits[c]=descriptor;}} else {{bits[c]=environment_images[base+descriptor+pixel];}}}}return bitcast<vec4<f32>>(bits);}}").unwrap();
-            write!(sizes,"case {k}u: {{let base=environment_images[{k}u];return vec2<i32>(i32(environment_images[base]),i32(environment_images[base+1u]));}}").unwrap();
-            write!(modes,"case {k}u: {{return vec3<u32>({}u,{}u,{}u);}}",wrap(source.definition.wrap_s.unwrap_or_default()),wrap(source.definition.wrap_t.unwrap_or_default()),u32::from(matches!(source.definition.mag_filter,v2::MagFilter::Nearest))).unwrap();
-        }
-        writeln!(shader,"fn environment_image_extent(slot:u32)->vec2<i32> {{switch slot {{{sizes} default: {{return vec2(1);}}}}}}\nfn environment_image_modes(slot:u32)->vec3<u32> {{switch slot {{{modes} default: {{return vec3(0u);}}}}}}\nfn environment_image_texel(slot:u32,p:vec2<i32>)->vec4<f32> {{switch slot {{{loads} default: {{return vec4(1.);}}}}}}").unwrap();
-        shader.push_str(&sampling_shader());shader
-    }
     pub(super) fn identity(&self)->blake3::Hash {let mut hash=blake3::Hasher::new();for source in &self.sources {hash.update(source.identity.as_bytes());hash.update(&serde_json::to_vec(&source.definition.time).expect("serializable image clock"));}hash.update(self.animation.input_identity().as_bytes());hash.finalize()}
     pub(super) fn size(&self,words:&[u32])->Option<[u32;2]> {
         (!self.sources.is_empty()).then(||self.sources.iter().enumerate().fold([1,1],|size,(k,_)| {let at=words[k] as usize;[size[0].max(words[at]),size[1].max(words[at+1])]}))
@@ -230,8 +216,28 @@ fn missing_environment_image_is_magenta_and_warned() -> Result<()> {
     assert_eq!(collector.snapshot()[0].code, "missing_image");
     Ok(())
 }
-fn sampling_shader()->String {
+pub(super) fn sampling_shader()->String {
     format!(r#"
+@group(0) @binding(3) var<storage,read> environment_images:array<u32>;
+fn environment_image_extent(slot:u32)->vec2<i32> {{
+    let base=environment_images[slot];
+    return vec2<i32>(i32(environment_images[base]),i32(environment_images[base+1u]));
+}}
+fn environment_image_modes(slot:u32)->vec3<u32> {{
+    let base=environment_images[slot];
+    return vec3(environment_images[base+2u],environment_images[base+3u],environment_images[base+4u]);
+}}
+fn environment_image_texel(slot:u32,p:vec2<i32>)->vec4<f32> {{
+    let base=environment_images[slot];
+    let pixel=u32(p.y)*environment_images[base]+u32(p.x);
+    var bits:vec4<u32>;
+    for(var c=0u;c<4u;c++) {{
+        let descriptor=environment_images[base+6u+c];
+        if (environment_images[base+5u]&(1u<<c))!=0u {{bits[c]=descriptor;}}
+        else {{bits[c]=environment_images[base+descriptor+pixel];}}
+    }}
+    return bitcast<vec4<f32>>(bits);
+}}
 fn environment_address(p:i32,n:i32,mode:u32)->i32 {{
     if mode==1u {{return clamp(p,0,n-1);}}
     if mode==2u {{let q=((p%(2*n))+2*n)%(2*n);return min(q,2*n-1-q);}}
@@ -243,7 +249,8 @@ fn environment_image_load(slot:u32,p:vec2<i32>)->vec4<f32> {{
     return environment_image_texel(slot,q);
 }}
 fn {sample}(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32> {{
-    if slot==4294967295u {{return vec4(1.);}}
+    // The first descriptor offset is also the slot count (zero for an empty table).
+    if slot>=environment_images[0] {{return vec4(1.);}}
     let base=environment_images[slot];
     if environment_images[base+5u]==15u {{return environment_image_texel(slot,vec2(0));}}
     let size=vec2<f32>(environment_image_extent(slot));

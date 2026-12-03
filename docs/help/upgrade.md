@@ -1,6 +1,48 @@
 UPGRADE
-Breaking changes, newest first. Rewrite scenes and scripts for the current API.
-Use matching SDK and executable versions; regenerate SDK-written scenes after upgrading.
+Use matching SDK and executable versions. Regenerate SDK-written scenes after upgrading.
+For breaking changes by version and how to rewrite older scenes, use vork help upgrade --all.
+<!-- all -->
+Breaking changes, newest first.
+
+0.8.0 (from 0.7.0)
+- The instance attribute name id is now reserved. Rename a custom id column and its material bindings.
+  For stable instance identity, use instances.ids with a u32 buffer.
+- In kept sessions, accept reloaded and replaced as reuse values. After an open
+  fails, check the next render's revision and session_edit_refused warning to
+  identify a render of the previous scene.
+- Set render.resolution and render.fps in the scene. Previs supplies 1280x720 and 24 fps for omitted fields.
+  Call overrides take precedence, e.g. --set resolution=1080x1920 --set fps=30.
+- On image × attribute inputs, channel selects the image component. Supply the desired attribute component as a scalar column.
+- Remove time.pitch from scene nodes. Audio pitch follows clock speed.
+- Move each program.bindings.NAME to material.inputs.NAME = {"buffer":"..."} on each compute instance.
+- Curves now default to centripetal Catmull–Rom interpolation. Set
+  "basis": "linear" on curve geometry to keep straight polyline spans.
+- composition.space defaults to "3d" on scenes and nodes. Write "space":"2d" for canvases.
+- std/previs now draws matte grey clay with material cut-outs. Use std/final for textured previs.
+- A custom profile based on std/previs now inherits clay; set clay to null to keep your lit materials.
+- In custom profile files, replace "level": 0 or "level": 1 with "base": "std/final".
+  For level 0, add settings.samples = 4 if samples was omitted to keep the old
+  budget. The Final raster recipe can still change the look. Level 1 keeps its
+  eight-sample default. Keep any explicit samples value.
+  Replace "level": 2 with "base": "std/path" and "level": 3 with "base": "std/previs".
+  Keep version, description and settings. Omitted fields inherit the bundled base, including denoise and previs clay.
+  If your old profile omitted denoise and should keep it off, write
+  settings.denoise:false explicitly. For example, replace {"version":1,"level":1} with
+  {"version":1,"base":"std/final","settings":{"denoise":false}} to keep eight samples
+  with denoise off.
+- --profile std/draft selects std/final. Use std/final as the profile file base.
+- For picture sidecars, replace meta["settings"] reads with meta["render_settings"].
+  It contains profile, samples, adaptive, denoise, seed and resolution. Resolved
+  renderer techniques have no public replacement. For profile.level, read profile.base at
+  meta["render_settings"]["profile"]["base"].
+  Update the bundled skill and chunk joiner together with the renderer.
+- Recheck ID, normal and depth masks at silhouettes. Calibrated cameras sample these
+  channels at the pixel centre. For custom cameras see vork help outputs --all.
+- Replace authored exponential world fog with std/height_fog. For example,
+  scattering = albedo * d and absorption = (1 - albedo) * d, with
+  d = 0.01 * exp(-0.04 * world_position.y), becomes
+  {"program":"std/height_fog","inputs":{"density":0.01,"falloff":0.04,"color":[0.92,0.93,0.96],"absorption_color":[0.08,0.07,0.04],"anisotropy":0.3}}
+  for that albedo and phase. Other spatial programs require a closed carrier.
 
 0.7.0 (from 0.6.3)
 - SDK TextPaint was renamed to Paint in 0.7.0 (text now takes material paints too).
@@ -17,8 +59,11 @@ Use matching SDK and executable versions; regenerate SDK-written scenes after up
 - Custom propagation and scene queries preserve crossings and output state. Callable signatures
   are checked during shader preparation.
 - Recheck path lighting, hair, subsurface, glass and fog, especially nested glass, cameras inside
-  solids and transparent outputs with fog. Glass can block direct light. To let a lamp light through
-  its housing, leave the housing's tag out of the lamp's shadowed_by.
+  solids and transparent outputs with fog. Smooth transmissive thin panes pass tinted direct light in
+  `std/final` and `std/path`. Ordinary solid and frosted thin glass block straight lamp connections in `std/path`.
+  `std/final` approximates colored transmission through both, with absorption in solids. To bypass a
+  housing for one lamp, give the intended casters a tag, keep the housing outside it, and select it in
+  the lamp's `shadowed_by`.
 - Recheck adaptive path renders with rare bright paths or defocused details. Finite fog can now render
   alongside authored surfaces, and more spatial math and animated inputs can be bounded.
 - Recheck raster GI, reflections and layered transparency, and recheck focus and blur on animated or
@@ -58,7 +103,7 @@ Use matching SDK and executable versions; regenerate SDK-written scenes after up
 A 0.5.1 scene either loads unchanged or is refused in one line naming the edit below. No aliases.
 
 Scene fields that moved (refused; rewrite as shown, the picture is unchanged)
-- render.display is composition.view. A composition states its space; an old scene is a world, "3d".
+- render.display is composition.view.
   before: {"render": {"display": {"program": "std/standard", "inputs": {"gamma": 1.2}}}}
   after:  {"composition": {"space": "3d", "view": {"program": "std/standard", "inputs": {"gamma": 1.2}}}}
 - render.compositor is composition.compositor; a rendered image's graph moves beside its render.
@@ -168,7 +213,7 @@ Outputs and automation
   installed wheel over VORK_BIN and PATH.
 
 Not in 0.5.1 (spellings from development builds)
-- audio.preservesPitch is time.pitch: follow (false) or keep (true); keep is not built yet.
+- Remove audio.preservesPitch from development scenes.
 - Canvas CSS/SVG style tracks interpolate linearly by default; set interpolation STEP to hold.
 
 0.5.1 (from 0.5.0)

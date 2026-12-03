@@ -1,0 +1,8 @@
+terrain(scene, name, height, spacing, origin=(0, 0), noise=None, erode=None, strata=None, height_mask=None, slope_mask=None)
+Supply height rows along Z, columns along X, sample spacing and the first sample's X/Z origin.
+Lengths are metres and angles radians. Noise adds seeded smooth lattice noise with amplitude and wavelength.
+Erode routes rain per step through the catchment and relaxes loose soil at repose (default 0.593412).
+Strata repeats beds of thickness and relative erodibility from datum, with X/Z dip gradients and optional noise warp.
+Height and slope mask pairs set the zero and one endpoints of a smooth ramp.
+The mesh carries _SOIL, _FLOW, _WEAR and _DEPOSITION. Strata adds _HARD_WEAR.
+Requesting masks adds _HEIGHT_MASK or _SLOPE_MASK.

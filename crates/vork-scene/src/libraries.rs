@@ -2,11 +2,23 @@
 //!
 //! A module named `<library>/<module>` is imported as `import <library>.<module>;`;
 //! a material program is referenced as `"program": "<library>/<module>"`.
+pub mod terrain;
+
 pub struct Module {
     pub name: &'static str,
     pub source: &'static str,
     /// Whether the module exports an authored material stage rather than library functions.
     pub material: bool,
+    /// Float input in stops shared by the display transform and transport.
+    pub exposure_input: Option<&'static str>,
+}
+
+/// Bundled sockets can opt into the existing typed Attribute input when bound,
+/// while retaining their literal type and initializer in the default variant.
+pub fn attribute_input_switch(source: &str, input: &str) -> Option<String> {
+    let symbol = format!("STD_ATTRIBUTE_{input}");
+    let directive = format!("#ifdef {symbol}");
+    source.lines().any(|line| line.trim() == directive).then_some(symbol)
 }
 #[derive(Clone, Copy)]
 pub enum ProgramImage {
@@ -16,9 +28,12 @@ pub enum ProgramImage {
 }
 
 pub struct Library {
+    pub listed: bool,
     pub name: &'static str,
     /// `vork help <library>`.
     pub help: &'static str,
+    /// A small ordinary scene exposing the fixed compute interfaces warmed by setup.
+    pub compute_scene: Option<&'static str>,
     pub modules: &'static [Module],
     /// Render profiles `<library>/<name>`: settings-tier data files.
     pub profiles: &'static [(&'static str, &'static str)],
@@ -45,13 +60,16 @@ pub struct ProgramData {
 }
 
 macro_rules! modules {
-    ($library:literal: $($module:literal $material:literal),* $(,)?) => {
+    ($library:literal: $($module:literal $material:literal $(=> $exposure:literal)?),* $(,)?) => {
         &[$(Module {
             name: concat!($library, "/", $module),
             source: include_str!(concat!("../../../libraries/", $library, "/", $module, ".slang")),
             material: $material,
+            exposure_input: modules!(@exposure $($exposure)?),
         }),*]
     };
+    (@exposure $input:literal) => { Some($input) };
+    (@exposure) => { None };
 }
 
 // The tables are statics: each is in the executable once, and `LIBRARIES` points at
@@ -68,15 +86,17 @@ pub const LIBRARIES: &[Library] = &[
     // Fundamental and hard to write correctly. `vork setup` prebuilds its programs.
     Library {
         name: "std",
+        listed: true,
         help: include_str!("../../../libraries/std/HELP.txt"),
+        compute_scene: None,
         modules: modules!("std":
             "openpbr_core" false, "texture" false, "normal_filter" false, "hair" true, "hair_bsdf" false,
-            "camera" true, "sky" true, "environment_image" true, "grid" false, "pnanovdb" false,
+            "ground" true, "soil" true, "stone" true,
+            "height_fog" true, "camera" true, "sky" true, "environment_image" true, "grid" false, "pnanovdb" false,
             "color" false, "white_balance" false, "bloom" true, "procedurals" false, "vector" false,
-            "agx" true, "agx_destination" false, "standard" true, "view" false, "gaussian_math" false, "gaussian" true),
+            "agx" true => "exposure", "agx_destination" false, "standard" true => "exposure", "view" false, "gaussian_math" false, "gaussian" true),
         profiles: &[
             ("std/previs", include_str!("../../../libraries/std/profiles/previs.json")),
-            ("std/draft", include_str!("../../../libraries/std/profiles/draft.json")),
             ("std/final", include_str!("../../../libraries/std/profiles/final.json")),
             ("std/path", include_str!("../../../libraries/std/profiles/path.json")),
         ],
@@ -92,26 +112,46 @@ pub const LIBRARIES: &[Library] = &[
                 luminances: &[[1000., 203.], [1000., 100.]], instead_of: Some("lut"), read_when: Some(("look", "none")) },
         ],
     },
+    Library {
+        name: "geo",
+        listed: false,
+        help: include_str!("../../../libraries/geo/HELP.txt"),
+        compute_scene: None,
+        modules: &[], profiles: &[], images: &[],
+    },
+    Library {
+        name: "sim",
+        listed: false,
+        help: include_str!("../../../libraries/sim/HELP.txt"),
+        compute_scene: None,
+        modules: &[], profiles: &[], images: &[],
+    },
     // Blender node and socket compatibility for the bridge and Blender-faithful scenes.
     Library {
         name: "blender",
+        listed: true,
         help: include_str!("../../../libraries/blender/HELP.txt"),
+        compute_scene: None,
         modules: modules!("blender":
             "nodes" false, "volume" false, "white_balance" false,
-            "texture_coordinate" false, "color" false, "vector" false, "procedurals" false, "filmic" true, "display_lut" false),
+            "texture_coordinate" false, "color" false, "vector" false, "procedurals" false, "filmic" true => "exposure", "display_lut" false),
         profiles: &[],
         images: &[ProgramData { program: "blender/filmic", input: "lut", image: ProgramImage::File("libraries/blender/filmic.exr"), displays: &[], luminances: &[], instead_of: None, read_when: None }],
     },
     Library {
         name: "fluid",
+        listed: true,
         help: include_str!("../../../libraries/fluid/HELP.txt"),
+        compute_scene: None,
         modules: modules!("fluid": "config" false, "solver" false, "surface" false, "whitewater" false, "film" false, "particles" false, "volume" false, "reconstruction" false),
         profiles: &[],
         images: &[],
     },
     Library {
         name: "smoke",
+        listed: true,
         help: include_str!("../../../libraries/smoke/HELP.txt"),
+        compute_scene: Some(include_str!("../../../libraries/smoke/compute.json")),
         modules: modules!("smoke": "grid" false, "advect" false, "sources" false,
             "forces" false, "divergence" false, "pressure" false, "project" false),
         profiles: &[],
@@ -119,7 +159,9 @@ pub const LIBRARIES: &[Library] = &[
     },
     Library {
         name: "cloth",
+        listed: true,
         help: include_str!("../../../libraries/cloth/HELP.txt"),
+        compute_scene: None,
         modules: modules!("cloth": "solver" false, "body" false, "self" false),
         profiles: &[],
         images: &[],
@@ -133,15 +175,18 @@ impl Library {
         self.modules.iter().filter(|module| module.material).map(|module| module.name)
     }
 }
-/// The library `vork setup` prebuilds, so a scene using only its programs compiles
-/// nothing at render time. Other libraries compile on first use.
-pub const PREBUILT: &str = "std";
+/// Bundled material programs installed by exhaustive setup and portable preparation.
 pub fn prebuilt_programs() -> impl Iterator<Item = &'static str> {
-    library(PREBUILT).expect("prebuilt library").programs()
+    LIBRARIES.iter().flat_map(Library::programs)
+}
+
+pub(crate) fn profile_name(name: &str) -> &str {
+    if name == "std/draft" { "std/final" } else { name }
 }
 
 /// A bundled profile's file text by `<library>/<name>`.
 pub fn profile(name: &str) -> Option<&'static str> {
+    let name = profile_name(name);
     LIBRARIES.iter().flat_map(|library| library.profiles).find(|(key, _)| *key == name).map(|(_, text)| *text)
 }
 pub fn profile_names() -> impl Iterator<Item = &'static str> {
@@ -155,8 +200,11 @@ pub fn library(name: &str) -> Option<&'static Library> {
 pub fn modules() -> impl Iterator<Item = &'static Module> {
     LIBRARIES.iter().flat_map(|library| library.modules)
 }
+pub fn module(name: &str) -> Option<&'static Module> {
+    modules().find(|module| module.name == name)
+}
 pub fn module_source(name: &str) -> Option<&'static str> {
-    modules().find(|module| module.name == name).map(|module| module.source)
+    module(name).map(|module| module.source)
 }
 /// The library data a bundled program's unbound `Image` input reads when its result is for `display`. The
 /// caller checks `luminances` against the destination's.
@@ -191,5 +239,12 @@ fn permanent_std_homes_are_visible_and_unique() {
     for name in ["std/bloom", "std/procedurals", "std/vector", "std/color", "std/white_balance"] {
         assert!(library("std").unwrap().modules.iter().any(|module| module.name == name));
         assert_eq!(modules().filter(|module| module.name == name).count(), 1);
+    }
+}
+
+#[test]
+fn geometry_and_simulation_libraries_have_help() {
+    for name in ["geo", "sim"] {
+        assert!(library(name).unwrap().help.starts_with(name));
     }
 }

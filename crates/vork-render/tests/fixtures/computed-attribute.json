@@ -26,10 +26,7 @@
     "copy_predecessor": {
       "source": "import vork;\nstruct Inputs {};\nvoid compute(ComputeContext ctx, Inputs inputs) { p_store(ctx.id.x, geometry_POSITION_load(ctx.id.x)); }\n",
       "schedule": "simulation",
-      "dispatch": 3,
-      "bindings": {
-        "p": "positions"
-      }
+      "dispatch": 3
     },
     "reader_surface": {
       "source": "import vork;\nstruct Inputs { Attribute<float3> observed; };\nClosure surface(ShadingContext ctx, Inputs inputs) { return unlit(abs(read_attribute(inputs.observed,ctx).value)); }\n"
@@ -37,7 +34,10 @@
   },
   "materials": {
     "compute_inputs": {
-      "program": "copy_predecessor"
+      "program": "copy_predecessor",
+      "inputs": {
+        "p": {"buffer": "positions"}
+      }
     },
     "reader_material": {
       "program": "reader_surface",

@@ -151,8 +151,11 @@ def build(*, callbacks, extent: Sequence[float], particle_budget: int | Sequence
     programs, materials = {}, {}
     def add(name, module, dispatch, stage=None):
         programs[name] = dict(source=config+callbacks+'\nstruct Inputs {int stage=0;};\n#include "fluid/'+module+'.slang"\n', schedule='simulation',
-                              dispatch=dispatch, bindings={k:k for k in buffers if k != 'white_width'})
-        materials[name] = dict(program=name, **(dict(inputs=dict(stage=stage)) if stage is not None else {}))
+                              dispatch=dispatch)
+        inputs = {k: dict(buffer=k) for k in buffers if k != 'white_width'}
+        if stage is not None:
+            inputs['stage'] = stage
+        materials[name] = dict(program=name, inputs=inputs)
     stages = {'init':0,'transfer_velocity':1,'divergence':2,'pressure_red':3,'pressure_black':4,'project':5,
               'volume':9,'correct':10,'reset_correction':11,'marker_init':14,'marker_advect':15,
               'bin_clear':16,'bin_fill':17,'marker_surface':19,'marker_publish':20,'pressure_surface':21,

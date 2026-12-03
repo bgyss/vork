@@ -1,0 +1,61 @@
+{
+  "version": 2,
+  "materials": {
+    "camera": {
+      "program": "std/camera"
+    }
+  },
+  "nodes": [
+    {
+      "type": "asset",
+      "file": "coated-thin-gltf.gltf"
+    },
+    {
+      "type": "camera",
+      "name": "camera",
+      "material": "camera",
+      "translation": [
+        0,
+        0,
+        5
+      ],
+      "target": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "type": "light",
+      "shape": "sun",
+      "energy": 1,
+      "translation": [
+        1,
+        2,
+        3
+      ],
+      "target": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "type": "light",
+      "shape": "environment",
+      "energy": 1,
+      "color": [
+        0.1,
+        0.1,
+        0.1
+      ]
+    }
+  ],
+  "render": {
+    "camera": "camera",
+    "resolution": [
+      64,
+      64
+    ]
+  }
+}

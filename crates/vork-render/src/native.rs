@@ -106,8 +106,18 @@ pub(crate) fn module(
         std::fs::write(std::path::PathBuf::from(directory).join(format!("{name}.metal")), source)
             .expect("capture installed MSL");
     }
+    // MacCI supplies only MSL to the no-op device, which otherwise picks SPIR-V.
+    #[cfg(all(test, feature = "macci-capture"))]
+    let capturing_metal = crate::macci_capture::enabled();
+    #[cfg(all(test, feature = "macci-capture"))]
+    let spirv = spirv.filter(|_| !capturing_metal || msl.is_none());
+
     // Slang does not annotate vertex positions. Depth-equal prepass/forward
     // pairs need invariance even when their vertex entry points differ.
+    #[cfg(all(test, feature = "macci-capture", not(target_vendor = "apple")))]
+    let invariant = msl.filter(|_| capturing_metal).map(invariant_vertex_positions);
+    #[cfg(all(test, feature = "macci-capture", not(target_vendor = "apple")))]
+    let msl = invariant.as_deref().or(msl);
     #[cfg(target_vendor = "apple")]
     let msl = msl.map(invariant_vertex_positions);
 
@@ -298,7 +308,12 @@ import bsdf;
     #[test]
     fn late_surface_artifacts_keep_dispatch_sizes_and_accept_capabilities() -> anyhow::Result<()> {
         use crate::{forward_variant::*,surface_native::SurfaceKernel};
-        for &(family,_,_,_,_,shader) in SURFACES {
+        use std::collections::BTreeSet;
+
+        let mut interfaces = BTreeSet::new();
+        for &(family,rays,probes,coverage,boundaries,shader) in SURFACES {
+            assert!(interfaces.insert((family.name(), rays, probes, coverage, boundaries)),
+                "duplicate surface interface {}", shader.name);
             let threads=match family {
                 SurfaceKernel::Gi=>GI_RAY_COMPUTE.threads,
                 SurfaceKernel::Reflections=>REFLECTIONS_HITS_COMPUTE.threads,
@@ -315,6 +330,39 @@ import bsdf;
             specialize_surface(&mut complete,&variant_capabilities(u128::MAX,true,true,true))?;
             assert_ne!(minimal,complete,"{} has no late capabilities",shader.name);
         }
+
+        let mut expected = BTreeSet::new();
+        for family in SurfaceKernel::ALL {
+            for coverage in [false, true] {
+                match family {
+                    SurfaceKernel::Evaluate => {
+                        for probes in [false, true] {
+                            expected.insert((family.name(), true, probes, coverage, 0));
+                            if !coverage {
+                                expected.insert((family.name(), false, probes, false, 0));
+                            }
+                        }
+                    }
+                    SurfaceKernel::Indirect => {
+                        expected.insert((family.name(), true, true, coverage, 0));
+                    }
+                    SurfaceKernel::Occupancy => {}
+                    SurfaceKernel::Gi | SurfaceKernel::Reflections => {
+                        for probes in [false, true] {
+                            expected.insert((family.name(), false, probes, coverage, 0));
+                        }
+                    }
+                    SurfaceKernel::Probes | SurfaceKernel::Directional => {
+                        expected.insert((family.name(), false, true, coverage, 0));
+                    }
+                }
+            }
+        }
+        // Boundary-aware entries require ray bindings, probes and coverage.
+        for family in [SurfaceKernel::Evaluate, SurfaceKernel::Occupancy] {
+            expected.insert((family.name(), true, true, true, 1));
+        }
+        assert_eq!(interfaces, expected);
         Ok(())
     }
 
@@ -399,7 +447,7 @@ import bsdf;
                 assert_eq!(attributes(reflection,"varyingOutput").len(),count as usize,"{}",vertex.name);
             }
         }
-        for &(count,_,_,_,fragment) in CONTROL_GENERICS {
+        for &(count,_,_,fragment) in CONTROL_GENERICS {
             let vertex = if count==0 {&DEPTH_MAIN_VS} else {
                 STREAMS.iter().find(|&&(a,m,e,_)|a==count && m=="depth" && e=="main_vs").unwrap().3
             };
@@ -821,14 +869,12 @@ import bsdf;
         };
         for field in [true, false] {
             for stage in [Stage::OpaqueControls, Stage::Controls] {
-                for hashed in [false, true] {
-                    let key = ForwardKey::generic(stage, hashed);
-                    let name = format!("runtime_{}_field_{field}", key.name());
-                    let defines: &[&str] = if field {&["-DVORK_IMPLICIT_CONTROLS", "-DVORK_FIELD_OUTLINE"]} else {&["-DVORK_NO_IMPLICIT"]};
-                    let groups: &[&[BindGroupLayoutEntry]] = if field {&retained} else {&depth};
-                    let required: &[&str] = if field {&["frame", "fragment_hit_buffers", "fragment_draw_table", "fragment_object_draws"]} else {&["frame"]};
-                    check(&name, &key.module_with(None), key.entry(), defines, groups, required)?;
-                }
+                let key = ForwardKey::generic(stage);
+                let name = format!("runtime_{}_field_{field}", key.name());
+                let defines: &[&str] = if field {&["-DVORK_IMPLICIT_CONTROLS", "-DVORK_FIELD_OUTLINE"]} else {&["-DVORK_NO_IMPLICIT"]};
+                let groups: &[&[BindGroupLayoutEntry]] = if field {&retained} else {&depth};
+                let required: &[&str] = if field {&["frame", "fragment_hit_buffers", "fragment_draw_table", "fragment_object_draws"]} else {&["frame"]};
+                check(&name, &key.module_with(None), key.entry(), defines, groups, required)?;
             }
         }
         check("runtime_masked", r#"
@@ -867,7 +913,7 @@ import bsdf;
         let frame = fields!(crate::Uniform: vp, light_vp, eye, background, radiance, params, flags,
             previous_vp, next_vp, inverse_vp, view, ao, projection, lens, aperture, temporal, environment,
             environment_rotation, environment_color, environment_mean, scene, shadow_links,
-            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry);
+            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface);
         let object = fields!(crate::GpuObject: model, previous_model, next_model, opacity, material_index, reserved, metadata, padding);
         let light = fields!(crate::lights::Light: shadow_offsets, position,
             direction, radiance, params, emitter_u, emitter_v, emission, projection);
@@ -996,6 +1042,9 @@ import bsdf;
         checked.push((&PAINT_MOVIE_PUBLISH, paint_movie));
         checked.push((&PAINT_MIP_REDUCE, paint_mip));
         for shader in [&DENOISE_PACK, &DENOISE_UNPACK] {checked.push((shader,denoise_groups));}
+        let aov = crate::aov::layout_entries();
+        let aov_groups: &[&[BindGroupLayoutEntry]] = &[&aov];
+        checked.push((&AOV_RESOLVE_AOV_ACCUMULATE, aov_groups));
         let variance = crate::passes::path::variance_entries();
         let variance_groups: &[&[BindGroupLayoutEntry]] = &[&variance];
         checked.push((&PATH_VARIANCE_REDUCE, variance_groups));
@@ -1045,7 +1094,7 @@ import bsdf;
             for groups in layouts { checked.push((shader, &groups[..])); }
         }
         // Controls share the depth layout; emitted descriptors stay in groups 0/1.
-        for shader in CONTROL_GENERICS.iter().map(|s| s.4) {
+        for shader in CONTROL_GENERICS.iter().map(|s| s.3) {
             for groups in &depth { checked.push((shader, &groups[..])); }
         }
         let demand = crate::passes::ao::demand_entries();

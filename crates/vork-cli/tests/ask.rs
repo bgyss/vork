@@ -25,6 +25,9 @@ impl Fixture {
         Self(root)
     }
     fn run(&self, questions: &Value, stdin: bool) -> Output {
+        self.run_with_args(questions, stdin, &[])
+    }
+    fn run_with_args(&self, questions: &Value, stdin: bool, args: &[&str]) -> Output {
         let mut command = Command::new(binary());
         command
             .env("VORK_GPU", "no-such-device")
@@ -37,6 +40,7 @@ impl Fixture {
         } else {
             command.arg(questions.to_string());
         }
+        command.args(args);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -66,6 +70,25 @@ impl Fixture {
             String::from_utf8_lossy(&result.stderr)
         );
         serde_json::from_slice(&result.stdout).unwrap()
+    }
+}
+
+#[test]
+fn audio_only_ask_validates_an_explicit_camera() {
+    let query = json!([{"audio":"group","window":[0,0.01],"read":"loudness"}]);
+    let world = Fixture::new(json!({"version":2,"nodes":[{"name":"group"},{"name":"view","type":"camera"}]}));
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d"},"nodes":[{"name":"group"}]}));
+    let level = world.ask(query.clone());
+    assert_eq!(level[0]["peak"], 0.0);
+    assert_eq!(canvas.ask(query.clone()), level);
+    let valid = world.run_with_args(&query, true, &["--set", "camera=view"]);
+    assert!(valid.status.success(), "{}", String::from_utf8_lossy(&valid.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&valid.stdout).unwrap(), level);
+    for (fixture, expected) in [(&world, "unknown camera"), (&canvas, "requires a 3D view")] {
+        let refused = fixture.run_with_args(&query, true, &["--set", "camera=missing"]);
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{error}");
+        assert!(refused.stdout.is_empty() && error.contains(expected), "{error}");
     }
 }
 impl Drop for Fixture {
@@ -135,6 +158,167 @@ fn pixel_enclosure(actual: &Value, geometric: [f64; 4]) {
 }
 
 #[test]
+fn asset_info_checks_the_complete_source_report_with_or_without_a_scene_reference() {
+    // The root face winds toward +Z. The child turns that same mesh halfway around Y.
+    let f = Fixture::new(serde_json::from_str(include_str!("fixtures/ask-asset/scene.json")).unwrap());
+    std::fs::write(f.0.join("front.glb"), include_bytes!("fixtures/ask-asset/front.glb")).unwrap();
+    let question = json!({"asset":"front.glb","read":"info"});
+    let mut expected: Value = serde_json::from_str(include_str!("fixtures/ask-asset/expected.json")).unwrap();
+
+    let result = f.ask(json!([question, {"node":"hero","read":"bounds"}, question]));
+    let file = &mut expected["warnings"][0]["requested"]["file"];
+    *file = json!(f.0.join("front.glb"));
+    assert_eq!(result[0], expected);
+    near(&result[1], &json!([[99,0,-3],[104,2,1]]));
+    assert_eq!(result[2], expected);
+    expected["warnings"][0]["requested"]["file"] = json!(std::path::Path::new(".").join("front.glb"));
+
+    let mut child = Command::new(binary())
+        .current_dir(&f.0)
+        .env("VORK_GPU", "no-such-device")
+        .env("VORK_NO_UPDATE_NOTIFIER", "1")
+        .args(["ask", "-", &json!([question]).to_string()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"version":2,"nodes":[]}"#).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), json!([expected]));
+
+    let invalid = f.run(&json!([{"asset":"front.glb","read":"info","at":0}]), false);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains(r#""at" is not valid"#));
+}
+
+#[test]
+fn asset_info_reports_the_import_convention_without_claiming_model_facing() {
+    let f = Fixture::new(json!({"version":2,"nodes":[]}));
+    // The Tripo deer's measured bounds, represented by two triangles facing -Z.
+    let min = [-0.19078368_f32, -0.49997067, -0.37067884];
+    let max = [0.19089882_f32, 0.49979421, 0.37063342];
+    let positions: Vec<u8> = [min[2], max[2]]
+        .into_iter()
+        .flat_map(|z| [[min[0], min[1], z], [min[0], max[1], z], [max[0], min[1], z]])
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(f.0.join("p.bin"), positions).unwrap();
+    let gltf = json!({
+        "asset":{"version":"2.0"},
+        "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "buffers":[{"uri":"p.bin","byteLength":72}],
+        "bufferViews":[{"buffer":0,"byteLength":72}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":min,"max":max}]
+    });
+    std::fs::write(f.0.join("deer-bounds.gltf"), gltf.to_string()).unwrap();
+
+    let answer = f.ask(json!([{"asset":"deer-bounds.gltf","read":"info"}]));
+    let info = &answer[0];
+    assert_eq!(info["import_convention"], json!({"up":[0,1,0],"front":[0,0,1],"meters_per_unit":1}));
+    assert!(!info.as_object().unwrap().contains_key("forward"));
+    let identity = json!([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+    near(&info["source_to_vork"], &identity);
+    near(&info["nodes"][0]["transform"], &identity);
+    near(&info["bounds"]["asset"], &json!([min,max]));
+    near(&info["bounds"]["vork"], &json!([min,max]));
+}
+
+#[test]
+fn asset_info_caps_node_rows_but_keeps_all_placements_in_bounds() {
+    let f = Fixture::new(json!({"version":2,"nodes":[]}));
+    let mut positions = Vec::new();
+    for coordinate in [0f32,0.,0., 1.,0.,0., 0.,1.,0.] {
+        positions.extend(coordinate.to_le_bytes());
+    }
+    std::fs::write(f.0.join("p.bin"), positions).unwrap();
+    let mut nodes: Vec<_> = (0..1100).map(|i| json!({"mesh":0,"translation":[i,0,0]})).collect();
+    nodes.push(json!({"mesh":0,"translation":[2222,0,0],"scale":[1,0,1]}));
+    let gltf = json!({
+        "asset":{"version":"2.0"},"scenes":[{"nodes":(0..nodes.len()).collect::<Vec<_>>()}],
+        "nodes":nodes,"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "buffers":[{"uri":"p.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]
+    });
+    std::fs::write(f.0.join("large.gltf"), gltf.to_string()).unwrap();
+    let answer = f.ask(json!([{"asset":"large.gltf","read":"info"}]));
+    assert_eq!(answer[0]["node_count"], 1101);
+    assert_eq!(answer[0]["nodes"].as_array().unwrap().len(), 1024);
+    assert_eq!(answer[0]["counts"]["instances"], 1101);
+    near(&answer[0]["bounds"]["asset"], &json!([[0,0,0],[2223,1,0]]));
+    near(&answer[0]["bounds"]["vork"], &json!([[0,0,0],[1100,1,0]]));
+}
+
+#[test]
+fn asset_info_handles_a_deep_chain_and_warns_for_reached_cameras() {
+    let f = Fixture::new(json!({"version":2,"nodes":[]}));
+    let depth = 200_000;
+    let mut nodes: Vec<_> = (1..depth)
+        .map(|child| json!({"children":[child]}))
+        .collect();
+    nodes.push(json!({"camera":0,"name":"deep"}));
+    nodes.push(json!({"camera":0,"name":"unreachable"}));
+    let source = json!({
+        "asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":nodes,
+        "cameras":[{"type":"perspective","perspective":{"yfov":0.6,"znear":0.01}}]
+    });
+    std::fs::write(f.0.join("deep.gltf"), source.to_string()).unwrap();
+    let answer = f.ask(json!([{"asset":"deep.gltf","read":"info"}]));
+    assert_eq!(answer[0]["node_count"], depth);
+    assert_eq!(answer[0]["nodes"].as_array().unwrap().len(), 1024);
+    assert_eq!(answer[0]["warning_count"], 1);
+    assert_eq!(answer[0]["warnings"][0]["code"], "camera_far_clip");
+    assert_eq!(
+        answer[0]["warnings"][0]["requested"]["camera"],
+        "deep.gltf/deep"
+    );
+}
+
+#[test]
+fn asset_info_bounds_match_the_node_query_in_deformed_rest_poses() {
+    for (skinned, node_weights, expected) in [
+        (false, None, json!([[-1, -1, -1], [1, 1, 1]])),
+        (
+            false,
+            Some(0.5),
+            json!([[-0.75, -0.75, -0.75], [0.75, 0.75, 0.75]]),
+        ),
+        (true, None, json!([[2, -1, -1], [4, 1, 1]])),
+    ] {
+        let f = Fixture::new(json!({"version":2,"nodes":[
+            {"type":"asset","name":"rig","file":"rig.gltf"}]}));
+        let mut source: Value = serde_json::from_str(include_str!(
+            "../../vork-render/tests/goldens/skinned-box.gltf"
+        ))
+        .unwrap();
+        source["scenes"][0]["nodes"] = json!([2, 1]);
+        source["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"parent","children":[0]}));
+        source["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        source["meshes"][0]["weights"] = json!([1]);
+        if let Some(weight) = node_weights {
+            source["nodes"][0]["weights"] = json!([weight]);
+        }
+        if skinned {
+            source["nodes"][1]["translation"] = json!([3, 0, 0]);
+        } else {
+            source["nodes"][0].as_object_mut().unwrap().remove("skin");
+        }
+        std::fs::write(f.0.join("rig.gltf"), source.to_string()).unwrap();
+        let result = f.ask(json!([{"asset":"rig.gltf","read":"info"},
+            {"node":"rig","read":"bounds"}]));
+        near(&result[1], &expected);
+        for space in ["asset", "vork"] {
+            near(&result[0]["bounds"][space], &result[1]);
+            near(&result[0]["nodes"][0]["bounds"][space], &result[1]);
+            near(&result[0]["nodes"][1]["bounds"][space], &result[1]);
+        }
+    }
+}
+
+#[test]
 fn gaussian_assets_share_cpu_transforms_and_support_bounds() {
     let fixture=Fixture::new(json!({"version":2,"nodes":[
         {"type":"asset","name":"capture","file":"point.ply","translation":[2,-1,4],"scale":[2,3,4]}]}));
@@ -144,10 +328,18 @@ fn gaussian_assets_share_cpu_transforms_and_support_bounds() {
     }
     ply.push_str("end_header\n1 2 3 0 -1 -2 0 1 0 0 0 0.1 0.2 0.3\n");
     std::fs::write(fixture.0.join("point.ply"),ply).unwrap();
-    let result=fixture.ask(json!([{"node":"capture","read":"transform"},{"node":"capture","read":"bounds"}]));
+    let result=fixture.ask(json!([{"node":"capture","read":"transform"},{"node":"capture","read":"bounds"},
+        {"asset":"point.ply","read":"info"}]));
     near(&result[0],&json!([2,0,0,0,0,3,0,0,0,0,4,0,2,-1,4,1]));
     let y=9.0*(-1.0f64).exp();let z=12.0*(-2.0f64).exp();
     near(&result[1],&json!([[-2,5.-y,16.-z],[10,5.+y,16.+z]]));
+    let info = &result[2];
+    assert_eq!(info["format"], "ply");
+    assert_eq!(info["counts"], json!({"vertices":0,"triangles":0,"instances":1,"splats":1,"flat_normal_primitives":0}));
+    assert_eq!(info["nodes"], json!([]));
+    assert_eq!(info.get("import_convention"), Some(&Value::Null));
+    near(&info["bounds"]["asset"], &json!([[-2,2.-y/3.,3.-z/4.],[4,2.+y/3.,3.+z/4.]]));
+    assert_eq!(info["bounds"]["asset"], info["bounds"]["vork"]);
 }
 
 #[test]
@@ -573,7 +765,8 @@ fn imported_morph_defaults_and_partial_named_tracks_match_explicit_zeroes() {
 fn gpu_written_geometry_refuses_only_dependent_answers() {
     let mut scene = triangle();
     scene["programs"] = json!({"move":{"source":"import vork; struct Inputs {}; void compute(ComputeContext ctx, Inputs i) { p_store(ctx.id.x,float3(0.)); }",
-      "bindings":{"p":"p"},"dispatch":3,"schedule":"frame"}});
+      "dispatch":3,"schedule":"frame"}});
+    scene["materials"]["move"] = serde_json::json!({"program":"move","inputs":{"p":{"buffer":"p"}}});
     let fixture = Fixture::new(scene);
     near(
         &fixture.ask(json!([{"field":"nodes.hero.translation"}])),

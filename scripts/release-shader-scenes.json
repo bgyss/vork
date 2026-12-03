@@ -1,0 +1,8 @@
+{
+  "public": [
+    "crates/vork-scene/src/starter.json",
+    "crates/vork-render/src/fixtures/coated-thin-gltf.json",
+    "crates/vork-render/src/fixtures/path-callables.json"
+  ],
+  "private": []
+}

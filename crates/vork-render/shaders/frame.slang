@@ -8,6 +8,19 @@ __exported import vork_visibility;
 __exported import vork_sampling;
 [[vk::binding(0,0)]] ConstantBuffer<Frame> frame : register(b0);
 [[vk::binding(1,0)]] StructuredBuffer<Object> objects : register(t1);
+// Candidates one inline ray query may hand its walk (loop_bound.slang): every
+// primitive the installed scene can deliver along a ray, with repeat headroom,
+// never below the floor (rt::Rays::candidate_allowance). Zero means a uniform
+// that does not carry it: the floor applies.
+uint ray_query_candidate_allowance() {return frame.integrator.y!=0u ? frame.integrator.y : REG_RAY_QUERY_CANDIDATE_ALLOWANCE;}
+// Triangles supply a draw-local ordinal. Curves supply a strand.
+uint authored_primitive_id(Object object, uint primitive, uint strand, StructuredBuffer<uint> words) {
+    if (object.padding.x == REG_PRIMITIVE_ID_STRAND) return strand;
+    if (object.padding.x == REG_PRIMITIVE_ID_LOCAL) return primitive;
+    let row = object.reserved + REG_OBJECT_HEADER_WORDS;
+    if (object.padding.x == REG_PRIMITIVE_ID_AFFINE) return words[row] + primitive;
+    return words[row + primitive];
+}
 // Matrices in the WGSL convention (Slang row i = WGSL column i), so mul(v,m) = M*v.
 float4x4 affine_matrix(float4 rows[3]) {return transpose(float4x4(rows[0],rows[1],rows[2],float4(0.,0.,0.,1.)));}
 float4x4 object_model(uint object) {return affine_matrix(objects[object].model);}

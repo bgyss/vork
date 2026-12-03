@@ -1,8 +1,8 @@
 MATERIALS
 A 2D path or text node can bind a material to its fill or stroke. See vork help paint for the fragment entry and coordinates.
 Use std/openpbr (the default) for constant, image and named attribute inputs.
-Instance attributes are equal-length columns in node.instances.attributes;
-material attribute bindings select a column by name.
+Instance attributes are equal-length columns in node.instances.attributes. Bind a column by name and read it with Attribute<T> using float, int or uint scalars or vectors of up to four components. Use the node.instances.ids u32 buffer to match surviving instances across row reordering and compaction. Each live ID must be unique. A birth uses its current pose for motion history. Omitting ids matches by row.
+Bind material.inputs.impacts = {"buffer":"impacts"} to read impacts_load(i) and impacts_count in surface or lit.
 Custom logic needs a surface program. Data bindings share shipped code.
 Custom surfaces can add first-render compilation.
 OpenPBR defines emission_luminance in cd/m²; currently vork uses its value
@@ -14,7 +14,8 @@ base_color is linear RGB; base_metalness=1
 makes metal; specular_roughness controls highlight width. Inputs and defaults:
 vork help field material.inputs
 Image inputs bind {"image": name}; std/openpbr uses UV0, red for scalar inputs
-and RGB for colour. Custom factors, channels and UV transforms need a program.
+and RGB for colour. Add attribute and/or factor to multiply their linear values, e.g. {"image":"cloth","attribute":"COLOR_0","factor":[1,0.8,0.6]}.
+With an image, channel selects the sampled image component. With only an attribute, it selects the attribute component. Custom UV transforms need a program.
 For tiled colour textures and rotated normal maps, see vork help images.
 For true displacement, subdivide the mesh or supply a dense grid. Bind a height
 image and UV attribute to an authored program with surface and displace stages.
@@ -24,10 +25,12 @@ For glass panes use transmission_weight: 1 and geometry_thin_walled: true.
 Use transmission_color for glass tint and subsurface_color for scattering colour.
 Use std/path when refraction or indirect lighting is important.
 Profile coverage, emissive lighting and transport selection: vork help profiles.
-OpenPBR diffuse roughness uses Lambert diffuse. Transmission scatter and its
-anisotropy use Beer-only transmission without interior scattering. Zero values
-are neutral; nonzero values or varying bindings/tracks render with one
-approximation warning per material. Use a volume material for interior scattering.
+OpenPBR diffuse roughness uses Lambert diffuse. On a static closed mesh under
+std/path, set positive transmission_weight and transmission_depth, then set
+transmission_scatter to scatter light inside the solid. transmission_color sets
+the extinction at that depth and transmission_scatter_anisotropy controls the
+Henyey–Greenstein phase. A depth of zero tints the interface. Final and previs
+report the Beer-only approximation for scattering.
 
 <!-- all -->
 MATERIAL REFERENCE

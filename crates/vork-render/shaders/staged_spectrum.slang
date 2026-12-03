@@ -26,7 +26,7 @@ bool path_has_arrival_sensor() {
 float3 path_arrival(float optical_length) {
     var ctx=path_sensor_context;ctx.path_length=optical_length;
 #ifdef VORK_STAGED_CAMERA
-    let response=(frame.camera_program.z&1u)!=0u ? spectral_factors(4u) : float3(1.);
+    let response=vork_path_wavelength>0. ? spectral_factors(4u) : float3(1.);
 #ifdef VORK_STAGED_FLIGHT
     // Resolve applies the common spectral conversion when there is no authored sensor.
     if (!path_has_arrival_sensor()) return float3(1.);
@@ -50,7 +50,7 @@ float3 path_arrival(float optical_length) {
 #endif
 }
 float3 path_spectrum(float3 rgb,bool emission=false) {
-    if ((frame.camera_program.z&1u)==0u) return rgb;
+    if (vork_path_wavelength<=0.) return rgb;
 #ifdef VORK_STAGED_CAMERA
     return float3(dot(max(rgb,float3(0.)),spectral_factors(0u))*(emission ? spectral_factor(3u) : 1.));
 #else

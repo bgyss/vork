@@ -34,17 +34,11 @@ fn hidden_world_medium_has_no_absorption_or_emission() -> Result<()> {
             input["composition"]["space"] = "3d".into(); input["composition"]["compositor"] = capture_test::compositor(&mut input, "feed");
         }
         if falloff > 0. && !bounded {
-            // Certified exponential-height world fog installs and renders below.
-            // A varying world profile without that certificate (Gaussian in
-            // height here) still requires a finite domain.
-            let certified = include_str!("../../vork-scene/tests/fixtures/medium.slang");
-            let uncertified = certified.replace("exp(-inputs.height_falloff*ctx.position.y)", "exp(-inputs.height_falloff*ctx.position.y*ctx.position.y)");
-            assert_ne!(uncertified, certified, "fixture height profile changed");
-            let mut refused = input.clone();
-            refused["materials"]["fog"]["program"]["source"] = serde_json::Value::String(uncertified);
-            let error = renderer.install(vork_scene::v2::from_test_value(refused)?, &base)
-                .err().expect("uncertified varying world fog must require a finite domain");
-            assert!(format!("{error:#}").contains("sampled heterogeneous world medium fog needs a finite domain"), "{error:#}");
+            let error = renderer.install(vork_scene::v2::from_test_value(input.clone())?, &base)
+                .err().expect("authored varying world fog must require a finite domain");
+            assert!(format!("{error:#}").contains("std/height_fog"), "{error:#}");
+            input["materials"]["fog"]=serde_json::json!({"program":"std/height_fog","inputs":{
+                "density":0.5,"falloff":falloff,"absorption_color":[1,1,1],"color":[0,0,0],"emission":[0.3,0,0]}});
         }
         let mut installed = renderer.install(vork_scene::v2::from_test_value(input.clone())?,&base)?;
         let mut frame = installed.create_frame_slot(&renderer,Default::default())?;

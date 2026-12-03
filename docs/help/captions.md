@@ -11,7 +11,6 @@ list in order for the complete sequence, then a fallback colour face. The chosen
 artwork supplies advance and visible glyph animation bounds.
 
 examples/animation-recipes/captions.py converts UTF-8 SRT (BOM/CRLF accepted) into
-one text node and STEP track. It does not transcribe, infer word times or paginate. It keeps multiline cues and markup literal, clears
-gaps and rejects malformed, nonpositive, unordered or overlapping cues. For
-overlapping speakers, use separate positioned nodes/tracks. Commands are in
-examples/animation-recipes/README.md. Fields: vork help text.
+one text node and STEP track. It preserves line breaks and literal markup, clears gaps,
+and rejects malformed, nonpositive, unordered or overlapping cues. Use separate positioned
+nodes, each with its own track, for overlapping speakers. Commands: examples/animation-recipes/README.md. Fields: vork help text.

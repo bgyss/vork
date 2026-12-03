@@ -12,9 +12,6 @@
 //!   `scale_factor` / `image` (heap-decoded), plus `external` for a
 //!   browser-decoded, GPU-resident raster (wasm editor lane —
 //!   `insert_external` / `clear_external`, no pixels on the heap).
-//! - [`pattern::build_pattern_paint`] → [`pattern::PatternPaint`] — the
-//!   per-node pattern instance (416-byte `PathPatternData` ABI) + texture
-//!   key + sampler choice.
 //! - [`probe::probe_svg`] — usvg per-asset manifest probe.
 
 pub mod constants;
@@ -24,7 +21,6 @@ mod image_frame;
 pub use image_frame::{ImageFrame, ImageSlot};
 #[cfg(feature = "native-io")]
 pub mod fetch;
-pub mod pattern;
 pub mod probe;
 pub mod report;
 pub mod sizing;
@@ -40,12 +36,20 @@ pub use fetch::{
     fetch_media_bytes_blocking, prefetch_blocking, AssetFailure, BlankAsset, PrefetchConfig,
     PrefetchReport, SvgProbeWarning, REMOTE_URL_NOT_ALLOWED,
 };
-pub use pattern::{ImageFillState, PatternInstance, PatternPaint};
 
 /// The fontdb byte-decode callers (the wasm editor lane) lay out SVG `<text>` with: the text
 /// engine's fonts ([`svg::engine_fontdb`]).
 fn default_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     svg::engine_fontdb()
+}
+
+/// Presentation state of an image fill (`WebGPUTextureManager.ts:27` /
+/// `getImageFillState`, lines 445-459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFillState {
+    Loading,
+    Loaded,
+    Failed,
 }
 
 /// Decode pattern-fill bytes that an external host fetched (the wasm

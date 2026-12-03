@@ -2,13 +2,14 @@
 'use strict';
 const {spawn} = require('node:child_process');
 const target = `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`;
-if (!['linux-x64', 'darwin-arm64', 'windows-x64'].includes(target)) {
+const native = `@voyager-so/vork-${target}`;
+if (!Object.hasOwn(require('./package.json').optionalDependencies, native)) {
   console.error(`vork: unsupported platform ${target}`);
   process.exit(1);
 }
 let binary;
 try {
-  binary = require.resolve(`@voyager-so/vork-${target}/runtime/${process.platform === 'win32' ? 'vork.exe' : 'vork'}`);
+  binary = require.resolve(`${native}/runtime/${process.platform === 'win32' ? 'vork.exe' : 'vork'}`);
 } catch {
   console.error('vork: native package missing. Reinstall @voyager-so/vork with optional dependencies enabled (--include=optional).');
   process.exit(1);

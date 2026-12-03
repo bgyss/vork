@@ -29,6 +29,17 @@ public Varying software_surface(uint object,uint primitive,float4 raster,float2 
         float3 previous=float3(0.);float3 following=float3(0.);
         let weights=float3(1.-b.x-b.y,b);
         for(uint corner=0u;corner<3u;corner++) {
+            if (hit_geometry_kind(g,r)==REG_HIT_KIND_CURVE) {
+                if (g.word(r+7u)!=0u) {
+                    let poses=g.word(r+5u);
+                    previous+=weights[corner]*raster_curve_pose<FragmentGeometry>(g,r,primitive,corner,poses,8u,0u);
+                    following+=weights[corner]*raster_curve_pose<FragmentGeometry>(g,r,primitive,corner,poses,8u,4u);
+                } else {
+                    previous+=weights[corner]*st.t.c[corner].POSITION;
+                    following+=weights[corner]*st.t.c[corner].POSITION;
+                }
+                continue;
+            }
             let index=g.load(indices,first+corner);
             var row=index;
             if(compact) row/=g.load(g.word(r),g.word(r+1u)+1u);

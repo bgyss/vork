@@ -19,23 +19,25 @@ buffer.dims: [u32,u32,u32]|null; positive dense typed array dimensions; data or 
 buffer.file: file-path; little-endian, or .vdb/.nvdb with grid; XOR data; JSON shape: string|null
 buffer.grid: name|null; .vdb/.nvdb only; f32 or vec3 voxels; JSON shape: string|null
 buffer.offset: u64; bytes, multiple of 4; default 0; JSON shape: integer
-buffer.type: f32|i32|u32|vec2|vec3|vec4|uvec4|mat4; JSON shape: "f32"|"i32"|"u32"|"vec2"|"vec3"|"vec4"|"uvec4"|"mat4"
+buffer.type: f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4; JSON shape: "f32"|"i32"|"u32"|"vec2"|"vec3"|"vec4"|"ivec2"|"ivec3"|"ivec4"|"uvec2"|"uvec3"|"uvec4"|"mat4"
 node.focus_object (camera): node-name|null; camera-axis depth supplied to the program at sample time; default null; JSON shape: string|null
 node.material (camera): material-name|inline material|null; omitted = std/camera; optics are program inputs; default null; JSON shape: string|Material object|null
 composition.color_space: Linear Rec.709|Linear Rec.2020|ACEScg|sRGB|Display P3; omitted: worlds Linear Rec.709, canvases sRGB; JSON shape: "Linear Rec.709"|"Linear Rec.2020"|"ACEScg"|"sRGB"|"Display P3"
 composition.compositor: (material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a 2D group with entries draws its children over transparent black on a render-sized local grid and places the result in painter order; values are premultiplied in its working encoding (sRGB by default); JSON shape: (string|Material object|CompositeNode object)[]
 composition.preserveAspectRatio: string|null; none, or x(Min|Mid|Max)Y(Min|Mid|Max) then meet|slice; null = xMidYMid meet; unsupported on a canvas inside a canvas; JSON shape: string|null
-composition.space: 2d|3d; 2d: a canvas, top-left origin, y down, painted in node order; 3d: a standalone or nested closed world; JSON shape: "2d"|"3d"
+composition.space: 2d|3d; omitted: 3d; default 3d; JSON shape: "2d"|"3d"
 composition.view: material-name|inline material; local default: worlds std/agx, canvases std/standard; never inherited; JSON shape: string|Material object
 composition.viewBox: [min-x,min-y,width,height]|null; the canvas's own coordinates, placed in render.resolution; null = render.resolution px; unsupported on a canvas inside a canvas; JSON shape: [number, number, number, number]|null
 compositor.resolution: [width,height] pixels or positive output scale; floor, minimum 1; null = output; last image resampled to output; JSON shape: [integer, integer]|number|null
 geometry.attributes: {name: buffer-name|inline buffer}; POSITION required (glTF names and types; COLOR_n: linear vec3/vec4, alpha defaults to 1); implicit: exactly one f32 dense grid, zero threshold; custom f32/vec2/vec3/vec4 bind to material inputs; JSON shape: {name: string|Buffer object}
+geometry.basis: centripetal (default)|linear; centreline interpolation for curves; JSON shape: "centripetal"|"linear"|null
 geometry.count: one-element u32 buffer|null; points only; overflow rejects the exposure; JSON shape: string|Buffer object|null
 geometry.crease_edge: {vertices:[u32,u32],crease:number}[]; OpenSubdiv sharpness, 0 smooth, ≥10 sharp; JSON shape: EdgeCrease object[]
 geometry.crease_edge.crease: number; ≥0; JSON shape: number
 geometry.crease_edge.vertices: [u32,u32]; JSON shape: [integer, integer]
 geometry.curve_vertex_counts: u32 buffer; points per curve, ≥2; curves only; JSON shape: string|Buffer object|null
 geometry.face_vertex_counts: u32[]|null; polygon corner counts; absent = triangles; JSON shape: integer[]|null
+geometry.generation: pinned take generation; JSON shape: string|null
 geometry.ids: u32 buffer|null; points only; one unique identity per live point; matches previous poses across compact rows; births use current-pose motion placeholders; JSON shape: string|Buffer object|null
 geometry.indices: u32-buffer-name|inline buffer|null; JSON shape: string|Buffer object|null
 geometry.material_ranges: {start,count,material_index}[]; partition indices into node.materials slots; empty = one material; default []; JSON shape: MaterialRange object[]
@@ -45,6 +47,7 @@ geometry.material_ranges.start: u32; first index offset, a multiple of 3; JSON s
 geometry.morphs: {name:{POSITION,NORMAL?}}; default {}; JSON shape: {name: Morph object}
 geometry.morphs.NORMAL: buffer-name|inline buffer|null; JSON shape: string|Buffer object|null
 geometry.morphs.POSITION: vec3-buffer-name|inline buffer; JSON shape: string|Buffer object
+geometry.output: named take output; JSON shape: string|null
 geometry.status: {buffer,message}|null; one u32, zero succeeds, nonzero rejects output with message and value; producer keeps failure sticky until reset; JSON shape: GeometryStatus object|null
 geometry.status.buffer: one-element u32 buffer-name|inline buffer; zero succeeds, nonzero rejects the exposure; JSON shape: string|Buffer object
 geometry.status.message: nonempty failure message including producer identity and remedy; reported u32 value appended; JSON shape: string
@@ -52,6 +55,7 @@ geometry.subdivision: {subdivision_type?,render_levels?,use_limit_surface?}|null
 geometry.subdivision.render_levels: u32; refinement iterations; allocation checked against device limits; default 2; JSON shape: integer
 geometry.subdivision.subdivision_type: catmull_clark|simple; default catmull_clark; JSON shape: "catmull_clark"|"simple"
 geometry.subdivision.use_limit_surface: bool; default true; JSON shape: boolean
+geometry.take: file path; play a published take on the node resource clock; JSON shape: string|null
 geometry.topology: triangles|points|curves|implicit; points render as spheres; default triangles; JSON shape: "triangles"|"points"|"curves"|"implicit"
 geometry.widths: f32 buffer; diameter per point; curves and points; required; JSON shape: string|Buffer object|null
 image.color_space: sRGB|Display P3|Linear Rec.709|Linear Rec.2020|ACEScg|Non-Color|null; omitted/null: embedded colour description, else hdr/exr/ies linear Rec.709 and other files sRGB; default null; JSON shape: "sRGB"|"Linear Rec.709"|"Linear Rec.2020"|"ACEScg"|"Display P3"|"Non-Color"|null
@@ -60,7 +64,7 @@ image.composition.compositor: same ordered image graph as composition.compositor
 image.file: file-path; XOR render; png jpg tif hdr exr ies mov mp4 mkv webm or %04d frame pattern; 8-bit may be block-compressed; 16-bit integer and floating-point inputs use uncompressed half-float precision, not exact source integer codes; ies: LM-63 Type C; JSON shape: string|null
 image.mag_filter: nearest|linear; default linear; JSON shape: "nearest"|"linear"
 image.min_filter: nearest|linear|nearest_mipmap_nearest|linear_mipmap_nearest|nearest_mipmap_linear|linear_mipmap_linear; default linear_mipmap_linear; JSON shape: "nearest"|"linear"|"nearest_mipmap_nearest"|"linear_mipmap_nearest"|"nearest_mipmap_linear"|"linear_mipmap_linear"
-image.render: ImageRender; renders a camera view into the texture; inherits integrator, fps, AOVs; sampling budget follows quality/cost level; closed shutter; scene-linear premultiplied RGBA; default null; JSON shape: ImageRender object|null
+image.render: ImageRender; renders a camera view into the texture; inherits the parent’s profile settings, including its sample budget and any --set samples override; inherits fps and AOVs; closed shutter; scene-linear premultiplied RGBA; default null; JSON shape: ImageRender object|null
 image.render.background: environment|transparent|RGB; default environment; JSON shape: [number, number, number]|"environment"|"transparent"|string
 image.render.camera: camera-node-name|null; null = the only authored camera, else first imported; default null; JSON shape: string|null
 image.render.resolution: uvec2; default [1920,1080]; JSON shape: [integer, integer]
@@ -87,11 +91,13 @@ material.aov.aov: render.aovs name; JSON shape: string
 material.attribute.attribute: string; geometry or instance attribute name; colour values are linear Rec.709 (no sRGB decoding); JSON shape: string
 material.attribute.channel: r|g|b|a|rgb; omitted: r scalar, rgb colour, exact for vectors; JSON shape: "r"|"g"|"b"|"a"|"rgb"|null
 material.attribute.factor: number|vector; omitted = 1; JSON shape: number|number[]|null
+material.buffer.buffer: buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored; JSON shape: string|Buffer object
 material.channel.channel: color|depth|view_normal|object_index|motion|shadow_catcher; compositor programs; JSON shape: "color"|"depth"|"view_normal"|"object_index"|"motion"|"shadow_catcher"
 material.double_sided: bool; false culls back faces; default true; JSON shape: boolean
+material.extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted; JSON shape: number|null
 material.geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time; JSON shape: string
 material.grid.grid: buffer-name|inline buffer; buffer with a grid; JSON shape: string|Buffer object
-material.inputs: {name: number|vector|bool|enum-token|{image}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|GeometryBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|ChannelBinding object|StepBinding object|string}
+material.inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|BufferBinding object|GeometryBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|ChannelBinding object|StepBinding object|string}
 material.inputs (std/openpbr): OpenPBR Surface; accepted inputs: base_weight base_color base_metalness specular_weight specular_color specular_roughness specular_roughness_anisotropy specular_ior transmission_weight transmission_color transmission_depth subsurface_weight subsurface_color subsurface_radius subsurface_radius_scale subsurface_scatter_anisotropy coat_weight coat_color coat_roughness coat_roughness_anisotropy coat_ior coat_darkening fuzz_weight fuzz_color fuzz_roughness emission_luminance emission_color thin_film_weight thin_film_thickness thin_film_ior geometry_opacity geometry_thin_walled geometry_normal geometry_tangent geometry_coat_normal geometry_coat_tangent transmission_dispersion_scale transmission_dispersion_abbe_number alpha_cutoff base_diffuse_roughness transmission_scatter transmission_scatter_anisotropy
 material.inputs.alpha_cutoff: number; Negative disables threshold; otherwise geometry_opacity >= alpha_cutoff produces 1, else 0; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default -1
 material.inputs.base_color: color3; Base reflection albedo (dielectric); F0 colour at normal incidence (metal); range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0.8, 0.8, 0.8)
@@ -132,13 +138,14 @@ material.inputs.transmission_color: color3; Transmission colour; sets the extinc
 material.inputs.transmission_depth: number; Depth at which `transmission_color` is realised; 0 = constant on-surface tint; range [0,inf); units metres; constant|texture|attribute; animatable; default 0
 material.inputs.transmission_dispersion_abbe_number: number; Physical Abbe number of the base dielectric medium; range (0,inf); units dimensionless; constant|texture|attribute; animatable; default 20
 material.inputs.transmission_dispersion_scale: number; Linearly scales the amount of dispersion; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
-material.inputs.transmission_scatter: color3; Interior scattering albedo; approximated with Beer-only transmission; range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0, 0, 0)
-material.inputs.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotropy; approximated without interior scattering; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default 0
+material.inputs.transmission_scatter: color3; Scattering coefficient times transmission_depth; raster approximates with Beer-only transmission; range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0, 0, 0)
+material.inputs.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotropy of the transmission medium; raster omits interior scattering; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 material.inputs.transmission_weight: number; Mix weight between translucent base and opaque base slabs; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 material.opacity: coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration; default null; JSON shape: "coverage"|"transmittance"|null
 material.priority: integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only; default 0; JSON shape: integer
 material.program: program-name|inline program|<library>/<module>; std/openpbr, std/hair (curves only), or custom; default std/openpbr; JSON shape: string|Program object
 material.step.step: earlier compositor entry name; clamped bilinear image sampling; JSON shape: string
+material.texture.channel: r|g|b|a|rgb; selects the sampled image channel before multiplication by an attribute; JSON shape: "r"|"g"|"b"|"a"|"rgb"|null
 material.texture.image: image-name|inline image; the program owns sampling and UV transforms; JSON shape: string|Image object
 node.active: true|false|[start,end); parent seconds; false removes picture and sound, children included; a window starts the clock at start; a boolean is keyable (step); JSON shape: boolean|[number|string, number|string]
 node.animation: layer[]; tracks on this node's clock in content seconds; paths start here; a property has one owner; the clock cannot key itself; JSON shape: NodeLayer object[]
@@ -151,8 +158,8 @@ node.animation.layer.speed: number; default 1; JSON shape: number
 node.animation.layer.tracks: track[]|null; XOR clip; paths start at this node: ["translation"], ["children",name,...]; keys in this node's seconds; JSON shape: Track object[]|null
 node.animation.layer.weight: number; default 1; JSON shape: number
 node.file (asset): file-path; JSON shape: string
-node.materials (asset): {imported-name|#index|*: material-name|inline material}; #index = glTF material index; specific beats *; default {}; JSON shape: {name: string|Material object}
-node.nodes (asset): {imported-name|#index: overrides}; #index = glTF node index; default {}; JSON shape: {name: AssetNodeOverrides object}
+node.materials (asset): Imported material bindings (named or inline). See vork help nodes.; default {}; JSON shape: {name: string|Material object}
+node.nodes (asset): Imported node overrides. See vork help nodes.; default {}; JSON shape: {name: AssetNodeOverrides object}
 node.nodes.<name>.light_link_tags (asset): string[]|null; replaces inherited tags; JSON shape: string[]|null
 node.nodes.<name>.pass_index (asset): u32|null; 1..65535; object ID; JSON shape: integer|null
 node.audio: {file,gain}|null; file relative to scene; gain defaults to 1 and scales source plus children; active mutes, visible does not; node time controls playback and pitch; JSON shape: Audio object|null
@@ -160,7 +167,7 @@ node.audio.file: file-path|null; mono/stereo; relative to scene; omitted = movie
 node.audio.gain: number; linear amplitude over source plus children; default 1; keyable; default 1; JSON shape: number
 node.children: node[]; default []; JSON shape: Node object[]
 node.clip-path: node-name|null; 2D; that node's shape, in this node's coordinates, clips this node; it is not painted itself; JSON shape: string|null
-node.composition: composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box; JSON shape: Composition object|null
+node.composition: composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent; JSON shape: Composition object|null
 node.content (text): string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines; JSON shape: string|Run object[]
 node.d (path): string; SVG path data, px; "none" or empty paints nothing; default none; JSON shape: string
 node.direction (text): ltr|rtl; default ltr; JSON shape: "ltr"|"rtl"
@@ -169,7 +176,7 @@ node.fill (text): "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill
 node.fill-opacity (path): number; 0..1; default 1; JSON shape: number
 node.fill-rule (path): nonzero|evenodd; default nonzero; JSON shape: "nonzero"|"evenodd"
 node.filter: string|null; 2D; blur(), brightness(), contrast(), drop-shadow(), grayscale(), hue-rotate(), invert(), opacity(), saturate(), sepia(); nonzero lengths require px; blur length is the Gaussian standard deviation before transforms; JSON shape: string|null
-node.font (text): file-path|file-path[]; .ttf/.otf; a list offers faces font-weight and font-style choose from; JSON shape: string|string[]
+node.font (text): file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family; JSON shape: string|string[]
 node.font-feature-settings (text): string; default normal; JSON shape: string
 node.font-size (text): number; px; default 16; JSON shape: number
 node.font-style (text): normal|italic|oblique; default normal; JSON shape: "normal"|"italic"|"oblique"
@@ -186,8 +193,9 @@ node.mask: node-name|null; 2D; that node's picture, in this node's coordinates, 
 node.mask-type: luminance|alpha; default luminance; JSON shape: "luminance"|"alpha"
 node.geometry (mesh): geometry-name|inline geometry; JSON shape: string|Geometry object
 node.instances (mesh): instances|null; JSON shape: Instances object|null
-node.instances.attributes (mesh): equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32, pass_index u32, custom columns bind to material inputs; JSON shape: {name: string|Buffer object}
+node.instances.attributes (mesh): equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs; default {}; JSON shape: {name: string|Buffer object}
 node.instances.count (mesh): one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure; JSON shape: string|Buffer object|null
+node.instances.ids (mesh): u32 identity buffer; one unique ID per live row; omitted matches by row; JSON shape: string|Buffer object|null
 node.materials (mesh): (material-name|inline material)[]; empty = default std/openpbr with roughness 0.3; default []; JSON shape: (string|Material object)[]
 node.morph_weights (mesh): {name:number}; default {}; JSON shape: {name: number}
 node.skin (mesh): skin|null; JSON shape: Skin object|null
@@ -211,13 +219,12 @@ node.stroke-miterlimit (path): number; at least 1; default 4; JSON shape: number
 node.stroke-opacity (path): number; 0..1; default 1; JSON shape: number
 node.stroke-width (path): number; px; 0 paints nothing; default 1; JSON shape: number
 node.stroke-width (text): number; px; default 1; JSON shape: number
-node.target: node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation; JSON shape: string|[number, number, number]|null
+node.target: node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation; JSON shape: string|[number, number, number]|null
 node.text-align (text): start|end|left|right|center|justify; default start; JSON shape: "start"|"end"|"left"|"right"|"center"|"justify"
 node.time: {start,offset,duration,speed,loop}|null; node-owned animation/media clock; time-reading programs, conflicting movie clocks and scene-time tracks inside retimed compositions refuse; null inherits parent/active-window clock; JSON shape: NodeClock object|null
 node.time.duration: number|rational string|null; content seconds used from offset; > 0; null = the rest of the one source; only active ends the node; JSON shape: number|string|null
 node.time.loop: bool; wraps inside [offset, offset+duration); needs an end; default false; JSON shape: boolean
 node.time.offset: number|rational string; content seconds where the clip begins; >= 0; default 0; JSON shape: number|string
-node.time.pitch: follow|keep; keep holds sound pitch when speed changes; keep is not built yet; default follow; JSON shape: "follow"|"keep"
 node.time.speed: number|rational string; keyable >= 0 and integrated; a constant < 0 plays the trimmed section backwards from its end; default 1; JSON shape: number|string
 node.time.start: number|rational string|null; parent seconds where local = offset; null = active window start, else 0; shifts loop phase; JSON shape: number|string|null
 node.translation: [x,y,z]; parent frame; default [0,0,0]; JSON shape: [number, number, number]
@@ -239,11 +246,10 @@ output.reference_white: positive cd/m², at most peak_luminance; omitted: SDR 10
 paint.fit: contain = fit inside; cover = fill and crop; fill = stretch; none = natural size; all centred; null or omitted = natural size from the box's top-left with image.wrap_s and image.wrap_t; JSON shape: "contain"|"cover"|"fill"|"none"|null
 paint.image: image-name; still, movie or frame sequence; clipped by the shape; JSON shape: string
 paint.material: material-name|inline material; path or text fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA; JSON shape: string|Material object
+profile.base: std/previs|std/final|std/path; JSON shape: "std/previs"|"std/final"|"std/path"
 profile.description: string; default ""; JSON shape: string
-profile.level: u8; 0..3; quality/cost level; 3 is previs; JSON shape: integer
 profile.settings: Settings; seed, samples and denoise only; default {}; JSON shape: Settings object
 profile.version: u32; JSON shape: integer
-program.bindings: <binding>_load(i), _store(i,v), _count; dense grids also expose _dims; u32 _atomic_min(i,v) returns prior value (OOB: UINT_MAX); mat4 = VorkMat4 {c0..c3 columns}; out-of-range loads 0, stores ignored; default {}; JSON shape: {name: string|Buffer object}
 program.dispatch: item count or [x,y,z] threads; install/init dt=0; frame schedule frame 0 dt=0; simulation ticks use fixed dt; JSON shape: integer|[integer, integer, integer]|null
 program.file: file-path; XOR source; Slang module, import vork; JSON shape: string|null
 program.schedule: install|frame|simulation; frame uses output FPS; simulation uses scene.simulation pass order; each material instance dispatches with its inputs; JSON shape: "frame"|"install"|"simulation"|null
@@ -285,7 +291,7 @@ scene.propagation: {program,bounds}|null; authored straight ray segments inside 
 scene.render: render; default {}; JSON shape: Render object
 scene.simulation: simulation|null; fixed-clock ordered retained compute; JSON shape: Simulation object|null
 scene.version: 2; JSON shape: 2
-settings.denoise: bool; optional OIDN on/off; off retains profile reconstruction; default false; JSON shape: boolean
+settings.denoise: bool; optional OIDN on/off; off retains profile reconstruction; defaults: std/final true, std/path true, std/previs false; custom profile files false; JSON shape: boolean
 settings.samples: u32; 1..4096; more samples means cleaner and slower; JSON shape: integer
 settings.seed: u32; deterministic sampling seed; default 0; JSON shape: integer
 simulation.dt: number|rational string; positive finite seconds; fixed tick independent of output FPS; inputs sample left endpoints; JSON shape: number|string
@@ -333,8 +339,8 @@ std/openpbr.transmission_color: color3; Transmission colour; sets the extinction
 std/openpbr.transmission_depth: number; Depth at which `transmission_color` is realised; 0 = constant on-surface tint; range [0,inf); units metres; constant|texture|attribute; animatable; default 0
 std/openpbr.transmission_dispersion_abbe_number: number; Physical Abbe number of the base dielectric medium; range (0,inf); units dimensionless; constant|texture|attribute; animatable; default 20
 std/openpbr.transmission_dispersion_scale: number; Linearly scales the amount of dispersion; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
-std/openpbr.transmission_scatter: color3; Interior scattering albedo; approximated with Beer-only transmission; range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0, 0, 0)
-std/openpbr.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotropy; approximated without interior scattering; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default 0
+std/openpbr.transmission_scatter: color3; Scattering coefficient times transmission_depth; raster approximates with Beer-only transmission; range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0, 0, 0)
+std/openpbr.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotropy of the transmission medium; raster omits interior scattering; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 std/openpbr.transmission_weight: number; Mix weight between translucent base and opaque base slabs; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible
 animation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter
@@ -347,7 +353,7 @@ material.attribute: binds geometry or instance columns to numeric inputs; custom
 material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption
 material.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)
 material.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light
-material.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; transmission_scatter and transmission_scatter_anisotropy use Beer-only transmission; zero is neutral, other values warn per material
+material.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission
 material.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy
 node.nodes.<name>.visible (asset): bool; default true
 node.nodes.<name>.visible_camera (asset): bool; default true

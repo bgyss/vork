@@ -1,8 +1,64 @@
+/// Keep journals whose supervisor and worker were killed together recoverable.
+/// A dedicated private directory bounds the scan to Metal journals.
+#[cfg(target_os = "macos")]
+pub fn journal() -> anyhow::Result<tempfile::TempDir> {
+    use std::{
+        fs, io,
+        os::unix::fs::{DirBuilderExt, MetadataExt},
+    };
+    let uid = unsafe { libc::geteuid() };
+    let root = std::env::temp_dir().join(format!("vork-metal-journals-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => {}
+    }
+    let meta = root.symlink_metadata()?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "expected private Metal journal directory at {}",
+        root.display()
+    );
+    for entry in fs::read_dir(&root)?.flatten() {
+        let name = entry.file_name();
+        let Some((pid, _)) = name.to_str().and_then(|n| n.split_once('-')) else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0
+            || unsafe { libc::kill(pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
+        let Ok(dir) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        if dir.try_lock().is_ok() {
+            // bind takes a shared lock before verifying the parent and opening
+            // a device. A still-running worker can therefore finish exiting.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("{}-", std::process::id()))
+        .tempdir_in(root)?)
+}
+
 // Worker startup must succeed before the worker may open any output or device.
 #[cfg(target_os = "macos")]
 pub fn bind() -> anyhow::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let parent: libc::pid_t = std::env::var("VORK_SUPERVISOR_PID")?.parse()?;
+    let journal = std::fs::File::open(
+        std::env::var_os(super::JOURNAL)
+            .ok_or_else(|| anyhow::anyhow!("missing worker journal"))?,
+    )?;
+    journal.lock_shared()?;
     let fd = unsafe { libc::kqueue() };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -26,6 +82,7 @@ pub fn bind() -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("supervisor lifetime".into())
         .spawn(move || {
+            let _journal = journal;
             let mut event = std::mem::MaybeUninit::uninit();
             loop {
                 let n = unsafe {

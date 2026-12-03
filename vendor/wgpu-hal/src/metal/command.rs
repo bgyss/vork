@@ -581,10 +581,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     const RECORDS_RESOURCE_TRANSITIONS: bool = false;
 
-    unsafe fn transition_buffers<'a, T>(&mut self, _barriers: T)
+    unsafe fn transition_buffers<'a, T>(&mut self, mut barriers: T)
     where
         T: Iterator<Item = crate::BufferBarrier<'a, super::Buffer>>,
     {
+        if barriers.any(|barrier| barrier.usage.from == wgt::BufferUses::ACCELERATION_STRUCTURE_SCRATCH) {
+            // Fence the preceding batch before another build overwrites its scratch.
+            self.leave_acceleration_structure_builder();
+        }
     }
 
     unsafe fn transition_textures<'a, T>(&mut self, _barriers: T)
@@ -1804,6 +1808,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let encoder = self.state.compute.as_ref().unwrap();
         encoder.setComputePipelineState(&pipeline.raw);
+        if let Some(table) = &pipeline.intersection_table {
+            unsafe { encoder.setIntersectionFunctionTable_atBufferIndex(Some(table), 29) };
+        }
         if let Some(table) = &pipeline.material_table {
             unsafe { encoder.setVisibleFunctionTable_atBufferIndex(Some(table), 30) };
         }
@@ -1929,10 +1936,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         buffer: &super::Buffer,
     ) {
         let command_encoder = self.enter_acceleration_structure_builder();
-        command_encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
+        command_encoder.writeCompactedAccelerationStructureSize_toBuffer_offset_sizeDataType(
             &acceleration_structure.raw,
             &buffer.raw,
             0,
+            objc2_metal::MTLDataType::ULong,
         );
     }
 

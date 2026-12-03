@@ -10,6 +10,8 @@ endpoint produces one clip at scene FPS. Missing endpoints use zero/last frame.
 --at conflicts with ranges. Clip time starts at zero; the report lists source
 frames. Native triangles and skin/TRS need no camera or GPU.
 
+Animation, geometry, materials, loss codes and SDK calls: vork help export --all.
+<!-- all -->
 Animation preserves native joint nodes, inverse bind matrices, JOINTS_0 and all
 four WEIGHTS_0 influences over rest geometry. External joints and their ancestors
 are included as transform dependencies for subtree skins; unrelated object
@@ -34,6 +36,8 @@ ranges, normals, UVs and authored tangents. Static instance TRS columns become
 nodes sharing meshes; zero-scale instances stay hidden. Live counts, time-offset
 instances and compute-written columns are refused. Native unbound colors are preserved
 as _VORK_COLOR_0 rather than introducing glTF's implicit color multiplication.
+Static curves use their authored basis and widths in a triangle approximation.
+Use --allow-loss curve_tessellation to accept the approximation.
 std/openpbr core factors and still base-color/emission PNGs are supported.
 Metallic/roughness images pack into G/B; sizes and samplers must match. Normal
 images require authored tangents. HDR emission factors and clearcoat use required
@@ -56,3 +60,20 @@ No asset is published after a refusal or an unacknowledged loss; refusals cannot
 TS: exportAsset(scenePath, {out, root?, at?, frameStart?, frameEnd?, allowLosses?}) returns the report.
 Python: export_asset(scene_path, out, root=None, at=None, frame_start=None, frame_end=None, allow_losses=None).
 These call the CLI; writeScene/write_scene still write authored scene JSON.
+
+## Simulation takes
+
+Publish with `vork take publish SCENE --output FILE.vtake`. The command prints the
+immutable generation as JSON. A geometry plays a named node output by setting
+`take` to the path, `generation` to that identity, and `output` to the published
+node name. Bind the same typed geometry attributes and grid dimensions as the
+producer. Compute-driven triangle meshes retain their fixed index topology. Bind the
+same vertex capacity and indices in the playback scene. Each output holds its latest sample on the consuming node's clock.
+The playback scene can omit the simulation and its programs.
+
+`vork take export FILE.vtake --output DIRECTORY` creates an indexed directory of
+Alembic Ogawa geometry and OpenVDB fields. Implicit fields also export their
+zero surface as Alembic meshes in world space. The same geometry binding can use
+the directory as its `take`. Install the host helper `vork-take-io` beside vork
+or select it with `VORK_TAKE_IO`. To build it from source, follow the
+[take I/O helper build instructions](../../tools/take-io/README.md).

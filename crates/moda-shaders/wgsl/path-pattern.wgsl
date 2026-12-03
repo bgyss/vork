@@ -328,7 +328,7 @@ fn applyColorChange(
         
         // Storage buffer for path pattern instances
         struct PathPatternData {
-          model: mat4x4<f32>,      // 16 floats
+          modelMatrix: mat4x4<f32>,      // 16 floats
           fillColor: vec4<f32>,    // 4 floats (mainly for opacity)
           strokeColor: vec4<f32>,  // 4 floats
           pathInfo: vec4<f32>,     // vertexOffset, vertexCount, strokeWidth, depth - 4 floats
@@ -342,14 +342,8 @@ fn applyColorChange(
           overlaySettings: vec2<f32>, // opacity, blendMode - 2 floats
           adjustB: vec2<f32>,      // image adjustments: tint, highlights - 2 floats
           // Color Change data
-          colorChangeSourceColor0: vec4<f32>,
-          colorChangeSourceColor1: vec4<f32>,
-          colorChangeSourceColor2: vec4<f32>,
-          colorChangeSourceColor3: vec4<f32>,
-          colorChangeTargetColor0: vec4<f32>,
-          colorChangeTargetColor1: vec4<f32>,
-          colorChangeTargetColor2: vec4<f32>,
-          colorChangeTargetColor3: vec4<f32>,
+          colorChangeSource: array<vec4<f32>, 4>,
+          colorChangeTarget: array<vec4<f32>, 4>,
           colorChangeParams: vec3<f32>, // x=count, y=tolerance, z=smoothness
           adjustShadows: f32, // image adjustment: shadows
           perspectiveRow0: vec4<f32>, // xyz = inverse homography row 0, w = enabled flag
@@ -395,7 +389,7 @@ fn applyColorChange(
           let localPos = vertex.position;
           
           // Transform to world space
-          let worldPos = path.model * vec4<f32>(localPos.x, localPos.y, 0.0, 1.0);
+          let worldPos = path.modelMatrix * vec4<f32>(localPos.x, localPos.y, 0.0, 1.0);
           output.worldPos = worldPos.xy; // Pass world position to fragment shader
           output.position = frameUniforms.viewProjection * worldPos;
           
@@ -409,12 +403,12 @@ fn applyColorChange(
           output.clip = projectRectClip(path.pageClipBounds);
           
           output.imageEdges = vec4<f32>(0.0); // no framebuffer pixel centre is zero
-          if (path.patternData.x > 0.6 && path.model[0].y == 0.0 && path.model[1].x == 0.0 &&
+          if (path.patternData.x > 0.6 && path.modelMatrix[0].y == 0.0 && path.modelMatrix[1].x == 0.0 &&
               abs(path.patternData.w) <= 0.001 && path.perspectiveRow0.w == 0.0) {
-            let axis = vec2<f32>(path.model[0].x, path.model[1].y);
+            let axis = vec2<f32>(path.modelMatrix[0].x, path.modelMatrix[1].y);
             let end = fma(path.textureDims, path.patternData.yz, path.patternOffset);
-            let a = fma(path.patternOffset, axis, path.model[3].xy);
-            let b = fma(end, axis, path.model[3].xy);
+            let a = fma(path.patternOffset, axis, path.modelMatrix[3].xy);
+            let b = fma(end, axis, path.modelMatrix[3].xy);
             output.imageEdges = projectRectClip(vec4<f32>(min(a, b), abs(b - a)));
           }
 
@@ -510,8 +504,8 @@ fn applyColorChange(
             // Apply color change first (match original image colors)
             textureColor = applyColorChange(
               textureColor,
-              path.colorChangeSourceColor0, path.colorChangeSourceColor1, path.colorChangeSourceColor2, path.colorChangeSourceColor3,
-              path.colorChangeTargetColor0, path.colorChangeTargetColor1, path.colorChangeTargetColor2, path.colorChangeTargetColor3,
+              path.colorChangeSource[0], path.colorChangeSource[1], path.colorChangeSource[2], path.colorChangeSource[3],
+              path.colorChangeTarget[0], path.colorChangeTarget[1], path.colorChangeTarget[2], path.colorChangeTarget[3],
               path.colorChangeParams
             );
           }
@@ -579,4 +573,5 @@ fn applyColorChange(
           }
           return premultiplyAlpha(color);
         }
-      
+
+@fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

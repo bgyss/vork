@@ -191,6 +191,11 @@ impl PublishedFiles {
     }
 
     fn container(&self, original: &Path, saved: &Path, query_buffers_only: bool) -> Result<Option<TempPath>> {
+        if crate::import::fbx::is_file(original) {
+            // The captured FBX keeps its extension. Its reader resolves images
+            // through this generation using their authored directory.
+            return Ok(None);
+        }
         let bytes = std::fs::read(saved)?;
         let mut glb = bytes.starts_with(b"glTF").then(|| gltf::binary::Glb::from_slice(&bytes)).transpose()?;
         let json = glb.as_ref().map_or(bytes.as_slice(), |container| container.json.as_ref());
@@ -221,5 +226,20 @@ impl PublishedFiles {
             serde_json::to_writer(copy.as_file_mut(), &doc)?;
         }
         Ok(Some(copy.into_temp_path()))
+    }
+}
+
+#[cfg(test)]
+mod fbx_publication_tests {
+    use super::*;
+
+    #[test]
+    fn captured_ascii_fbx_uses_its_admitted_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("mesh.fbx");
+        std::fs::write(&original, b"; FBX 7.4.0 project file\nFBXHeaderExtension: { FBXVersion: 7400 }\nObjects: { Model: 10,\"Model::Part\",\"Null\" { } }\nConnections: { C: \"OO\",10,0 }\n")?;
+        let publication = PublishedFiles::default();
+        publication.container(&original, &original, false)?;
+        Ok(())
     }
 }

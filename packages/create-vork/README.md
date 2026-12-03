@@ -1,5 +1,9 @@
 # create-vork
 
+**vork is the 3D, VFX and motion graphics engine for AI agents.** Your agent writes a
+scene as code, renders it on your GPU, looks at the frame and fixes it.
+[vork.world](https://vork.world) · [GitHub](https://github.com/voyager-so/vork)
+
 Create a vork scene and install its renderer and SDK:
 
 ```sh

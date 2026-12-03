@@ -1,3 +1,4 @@
+import emitter_rectangle;
 import frame;
 import material;
 import variant;
@@ -9,12 +10,34 @@ EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l,float3 world,float3 
     return emitter_eval_li<V>(l,world,direction,material_words);
 }
 
+struct EmitterProposal {
+    SphericalRectangle rectangle;
+};
+
+EmitterProposal emitter_proposal(LightValues light,float3 world,bool allow_solid_angle) {
+    EmitterProposal proposal={};
+    if(allow_solid_angle && light.position.w==3. && light.emitter_u.w==0.) {
+        proposal.rectangle=spherical_rectangle(light.position.xyz,light.emitter_u.xyz,light.emitter_v.xyz,world);
+    }
+    return proposal;
+}
+
+EmitterEvaluation emitter_eval_proposal_li<V:IVariant>(LightValues light,float3 world,float3 direction,EmitterProposal proposal) {
+    var value=emitter_eval_li<V>(light,world,direction);
+    if(value.pdf>0. && proposal.rectangle.solid_angle>0.) value.pdf=1./proposal.rectangle.solid_angle;
+    return value;
+}
+
 // Conditional source measure. Discrete source-selection probability remains in
 // the consumer, never folded into these shape PDFs. Delta radiance is the
 // integrated connection weight (a unit probability mass, no sr^-1 density).
-LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index=0u) {
+LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index,EmitterProposal proposal) {
     LightConnection sample={};sample.identity=identity;sample.sample_index=sample_index;sample.delta=emitter_delta(l);
-    sample.direction=emitter_direction(l,world,u,sample.distance);
+    if(proposal.rectangle.solid_angle>0.) {
+        sample.direction=spherical_rectangle_direction(proposal.rectangle,u,sample.distance);
+    } else {
+        sample.direction=emitter_direction(l,world,u,sample.distance);
+    }
     if(l.position.w>0.) {sample.endpoint=world+sample.direction*sample.distance;}
     if(sample.delta) {
         sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words);
@@ -24,10 +47,15 @@ LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3
             sample.radiance=denominator>0. ? sample.radiance/denominator*emitter_window(l,world,sample.direction) : float3(0.);
         }
     } else {
-        let value=emitter_eval_li<V>(l,world,sample.direction);
+        let value=emitter_eval_proposal_li<V>(l,world,sample.direction,proposal);
         sample.radiance=value.radiance;sample.pdf=value.pdf;
     }
     return sample;
+}
+
+LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index=0u) {
+    EmitterProposal proposal={};
+    return emitter_sample_li<V>(l,identity,world,u,sample_index,proposal);
 }
 
 // Analytic secondary-response approximation: one central source connection.

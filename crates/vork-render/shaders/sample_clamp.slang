@@ -13,7 +13,7 @@ public float3 clamp_sample(float3 value, float limit, inout uint dropped) {
         value=float3(0.);
         brightness=0.;
     }
-    return value*select(limit>0. && brightness>limit,limit/max(brightness,1e-20),1.);
+    return value*select(limit>0. && brightness>limit,limit/select(brightness>0.,brightness,1.),1.);
 }
 
 // Flush one path's total only when it dropped a contribution. Keeping buffer

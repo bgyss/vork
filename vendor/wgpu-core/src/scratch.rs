@@ -13,8 +13,8 @@ pub struct ScratchBuffer {
 }
 
 impl ScratchBuffer {
-    pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
-        let raw = unsafe {
+    pub(crate) fn allocate(device: &Device, size: wgt::BufferSize) -> Result<Box<dyn hal::DynBuffer>, DeviceError> {
+        unsafe {
             device
                 .raw()
                 .create_buffer(&hal::BufferDescriptor {
@@ -23,8 +23,11 @@ impl ScratchBuffer {
                     usage: BufferUses::ACCELERATION_STRUCTURE_SCRATCH,
                     memory_flags: hal::MemoryFlags::empty(),
                 })
-                .map_err(DeviceError::from_hal)?
-        };
+                .map_err(DeviceError::from_hal)
+        }
+    }
+    pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
+        let raw = Self::allocate(device, size)?;
         Ok(Self {
             raw: ManuallyDrop::new(raw),
             device: device.clone(),

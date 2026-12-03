@@ -1,0 +1,13 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "vork",
+  "description": "3D, VFX and motion graphics engine for AI agents. An agent writes a scene as code, renders it on the GPU, looks at the frame and revises it.",
+  "folders": ["docs/help", "skills", "examples"],
+  "excludeFolders": ["examples/assets"],
+  "rules": [
+    "Install vork with `curl -fsSL https://vork.world/install | sh` (Windows PowerShell: `irm https://vork.world/install.ps1 | iex`).",
+    "Start a scene with `vork init NAME`. `vork help` and `vork help TOPIC --all` are the reference for commands, fields and defaults; read them before writing a scene.",
+    "Check framing with a cheap preview first (`vork render scene.json --profile std/previs --out preview.png`), open the image and revise the scene. Use `vork help profiles` to choose a profile for judging materials and lighting and for delivery. Use `--profile std/path` for fog, media, physical hair, lens blur, multi-bounce lighting or caustics. Check the render warnings for omitted effects before delivery.",
+    "Run `vork skills add` in a project to install the bundled agent skill."
+  ]
+}

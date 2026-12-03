@@ -40,6 +40,7 @@ use base64::Engine as _;
 use moda_scene::types::RawNode;
 use moda_scene::{transform, Scene};
 
+use crate::paint::stroke_stencil::{StrokeStencil, append_reversed_triangles};
 use crate::seams::{MaskDraw, MaskImage, MaskPaint, MaskPlan, MaskRef, MaskText, MaskType};
 
 /// GPU texture views for rendered masks and registered captures.
@@ -928,6 +929,7 @@ impl PlanMasks<'_> {
             vec![MaskDraw {
                 first: 0,
                 count,
+                stroke_once: false,
                 paint,
             }]
         };
@@ -1066,7 +1068,7 @@ impl PlanMasks<'_> {
             mask_type,
             invert: false,
             feather: 0.0,
-            draws: vec![MaskDraw { first: 0, count: if empty { 0 } else { 6 }, paint: MaskPaint::Source { opacity: 1.0 } }].into(),
+            draws: vec![MaskDraw { first: 0, count: if empty { 0 } else { 6 }, stroke_once: false, paint: MaskPaint::Source { opacity: 1.0 } }].into(),
             mode: 3,
             image: Some(MaskImage {
                 rgba: Default::default(), width: 1, height: 1, offset: [0.0; 2],
@@ -1789,16 +1791,29 @@ struct LayerDraws {
 }
 
 impl LayerDraws {
-    fn push(&mut self, positions: &[f32], paint: MaskPaint) {
+    fn push(&mut self, positions: &[f32], mut paint: MaskPaint, stroke: bool) {
         if positions.is_empty() {
             return;
         }
+        let stroke_once = stroke && match &paint {
+            MaskPaint::Solid(c) => c[3] < 1.,
+            MaskPaint::Gradient { opacity, stops, .. } => *opacity < 1. || stops.iter().any(|stop| stop[4] < 1.),
+            MaskPaint::Program { .. } | MaskPaint::Source { .. } => true,
+        };
+        let first = (self.positions.len() / 2) as u32;
+        match &mut paint {
+            MaskPaint::Program { stroke_uv, .. } if !stroke_uv.is_empty() => {
+                append_reversed_triangles(&mut self.positions, positions);
+                std::sync::Arc::make_mut(stroke_uv).as_chunks_mut::<6>().0.reverse();
+            }
+            _ => self.positions.extend_from_slice(positions),
+        }
         self.draws.push(MaskDraw {
-            first: (self.positions.len() / 2) as u32,
+            first,
+            stroke_once,
             count: (positions.len() / 2) as u32,
             paint,
         });
-        self.positions.extend_from_slice(positions);
     }
 }
 
@@ -1856,7 +1871,7 @@ fn paint_layer_draws(scene: &Scene, node: &RawNode, node_opacity: f32) -> LayerD
             },
             paint => layer_paint(paint, opacity, &g, false, fill_stroke_width, &mut out.notes),
         };
-        out.push(&g.positions, paint);
+        out.push(&g.positions, paint, false);
     }
     for stroke in &strokes {
         let mut m = node.fields().clone();
@@ -1879,7 +1894,7 @@ fn paint_layer_draws(scene: &Scene, node: &RawNode, node_opacity: f32) -> LayerD
         };
         let opacity = node_opacity * layer_opacity(stroke.opacity);
         let paint = layer_paint(&stroke.paint, opacity, &g, true, stroke.width, &mut out.notes);
-        out.push(&band, paint);
+        out.push(&band, paint, true);
     }
     out
 }
@@ -2461,8 +2476,7 @@ const MASK_PROGRAM_OFFSET: usize = MASK_PROJECTION_OFFSET + 16;
 const MASK_GLOBALS_BYTE_SIZE: u64 = (MASK_PROGRAM_OFFSET + 16) as u64;
 const MASK_GLOBALS_ALIGNMENT: u64 = 512;
 
-/// MSAA sample count of the coverage draw (resolved into the r8 texture).
-/// 4 is guaranteed for r8unorm render + resolve by WebGPU.
+/// Preferred mask coverage sample count, negotiated against the adapter.
 pub const MASK_SAMPLE_COUNT: u32 = 4;
 
 /// Where a coverage texture sits in canvas space and how many texels it has.
@@ -2908,6 +2922,8 @@ pub struct MaskAtlas {
 /// working set is never evicted during that frame.
 pub struct MaskCache {
     layered_pipeline: Option<wgpu::RenderPipeline>,
+    stroke_pipelines: Option<[wgpu::RenderPipeline; 3]>,
+    samples: crate::device::MaskSampleCounts,
     working: Option<moda_shaders::WorkingColor>,
     pipeline: wgpu::RenderPipeline,
     linear_clamp: wgpu::Sampler,
@@ -2949,8 +2965,10 @@ pub const MASK_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 impl MaskCache {
     /// `working`: the owning engine's working colour, which a rendered mask's picture is in.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, working: Option<&moda_shaders::WorkingColor>) -> Result<MaskCache> {
-        let pipeline = coverage_pipeline(device, working, None)?;
+    /// Use sample counts negotiated for this device by [`crate::device::SampleCounts::query`].
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, working: Option<&moda_shaders::WorkingColor>, samples: crate::device::SampleCounts) -> Result<MaskCache> {
+        let samples = samples.masks();
+        let pipeline = coverage_pipeline(device, working, None, None, samples.color)?;
         // One linear clamp sampler for the coverage source (textSampler), the
         // ancestor coverage (anti-aliased, possibly at another resolution) and
         // consumption (`bindMaskGroup` fallback/clamp sampler).
@@ -2983,7 +3001,7 @@ impl MaskCache {
             "mask fallback ancestor texture",
         );
         Ok(MaskCache {
-            layered_pipeline: None, working: working.copied(),
+            layered_pipeline: None, stroke_pipelines: None, samples, working: working.copied(),
             pipeline,
             linear_clamp,
             white_rgba_view: white_rgba.create_view(&Default::default()),
@@ -3041,6 +3059,7 @@ fn is_full_rect(m: &MaskPlan, projection: [f64; 4]) -> bool {
             first: 0,
             count: 6,
             paint: MaskPaint::Solid(c),
+            ..
         }] => c[3] >= 1.0 && (m.mask_type != MaskType::Luminance || c[..3].iter().all(|v| *v >= 1.0)),
         _ => false,
     };
@@ -3176,6 +3195,7 @@ fn content_key(
         for d in m.draws.iter() {
             d.first.hash(&mut h);
             d.count.hash(&mut h);
+            d.stroke_once.hash(&mut h);
             hash_paint(&d.paint, &mut h);
         }
     }
@@ -3226,12 +3246,20 @@ fn hash_paint(p: &MaskPaint, h: &mut impl std::hash::Hasher) {
     }
 }
 
+pub(crate) type MaskProgramKey = (u32, bool, Option<StrokeStencil>);
+
+impl MaskPlan {
+    pub(crate) fn stroke_stencil(&self) -> bool {
+        self.draws.iter().any(|d| d.stroke_once)
+    }
+}
+
 #[derive(Default)]
 pub struct MaskPrograms {
     pub(crate) picture_projection: [f32; 4],
     pub(crate) coverage_projection: [f64; 4],
     pub(crate) revisions: Vec<Option<u64>>,
-    pub(crate) pipelines: std::sync::Arc<HashMap<(u32, bool), wgpu::RenderPipeline>>,
+    pub(crate) pipelines: std::sync::Arc<HashMap<MaskProgramKey, wgpu::RenderPipeline>>,
     pub(crate) inputs: Option<wgpu::BindGroup>,
 }
 
@@ -3253,7 +3281,7 @@ impl MaskAtlas {
     /// mirrors the production mask pre-pass). `mask_bgl` is the engine's
     /// path-pipeline mask bind group layout (group index 2). `px_scale` is the
     /// frame's canvas→pixel scale; coverage renders at [`coverage_scale`] of it,
-    /// 4× MSAA. Nothing is retained: every mask renders into a fresh texture.
+    /// with the selected sample count. Nothing is retained: every mask renders into a fresh texture.
     pub fn build(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -3263,11 +3291,12 @@ impl MaskAtlas {
         px_scale: f64,
         surfaces: &SurfaceViews, scratch: &crate::scratch::ScratchPool, programs: &MaskPrograms,
         working: Option<&moda_shaders::WorkingColor>,
+        samples: crate::device::SampleCounts,
     ) -> Result<MaskAtlas> {
         if masks.is_empty() {
             return Ok(MaskAtlas::empty());
         }
-        let mut local = MaskCache::new(device, queue, working)?;
+        let mut local = MaskCache::new(device, queue, working, samples)?;
         Self::build_inner(device, queue, encoder, mask_bgl, masks, px_scale, &mut local, false, false, surfaces, scratch, programs)
     }
 
@@ -3362,7 +3391,7 @@ impl MaskAtlas {
         surfaces: &SurfaceViews, scratch: &crate::scratch::ScratchPool, programs: &MaskPrograms,
     ) -> Result<MaskAtlas> {
         let n = masks.len();
-        let atlas_on = live && mask_atlas_enabled();
+        let atlas_on = live && cache.samples.color > 1 && mask_atlas_enabled();
         let max_dim = device.limits().max_texture_dimension_2d;
         // Full-rect masks, texture placements and cache keys, ancestors first (an
         // ancestor always has a smaller index).
@@ -3460,7 +3489,7 @@ impl MaskAtlas {
         let levels = mask_levels(masks, &to_render);
         let sizes: Vec<_> = to_render.iter().map(|&i| {
             let mask = &masks[i];
-            if mask.needs_coverage_filter() || (!atlas_on && mask.draws.iter().any(|d| matches!(d.paint, MaskPaint::Program { .. }))) {
+            if mask.stroke_stencil() || mask.needs_coverage_filter() || (!atlas_on && mask.draws.iter().any(|d| matches!(d.paint, MaskPaint::Program { .. }))) {
                 [0, 0]
             } else { placements[i].tex }
         }).collect();
@@ -3474,15 +3503,15 @@ impl MaskAtlas {
         }).collect();
         let price = |[w, h]: [u32; 2], layers, samples, usage| scratch.texture_price(device,
             crate::scratch::TexKey::capture(w, h, layers, samples, wgpu::TextureFormat::R8Unorm, usage));
-        let budget = device_coverage_budget(&inputs, device, scratch, headroom)?;
+        let budget = device_coverage_budget(&inputs, device, scratch, headroom, cache.samples)?;
         let mut tiles = budget.tiles;
-        let mut packing = if !live && to_render.len() > 1 && layers >= 2
+        let mut packing = if !live && cache.samples.color > 1 && to_render.len() > 1 && layers >= 2
             && device.features().contains(wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY) {
-            let packing = exact::pack(device, queue, scratch, &levels, &sizes, layers,
+            let packing = exact::pack(device, queue, scratch, &levels, &sizes, layers, cache.samples.color,
                 budget.bytes,
                 MASK_CACHE_BUDGET_BYTES.saturating_sub(cache.tex_bytes));
             if !packing.atlases.is_empty() && cache.layered_pipeline.is_none() {
-                cache.layered_pipeline = Some(make_coverage_pipeline(device, cache.working.as_ref(), None, std::num::NonZeroU32::new((1 << layers) - 1))?);
+                cache.layered_pipeline = Some(make_coverage_pipeline(device, cache.working.as_ref(), None, std::num::NonZeroU32::new((1 << layers) - 1), None, cache.samples.color)?);
             }
             packing
         } else {
@@ -3495,7 +3524,7 @@ impl MaskAtlas {
         packing.atlases.retain(|atlas| {
             let draws: usize = atlas.slots.iter().map(|&slot| inputs[slot].draws).sum();
             let extra = if atlas_on && !admitted.contains(&atlas.size) {
-                [1, MASK_SAMPLE_COUNT].into_iter().map(|samples|
+                [1, cache.samples.color].into_iter().map(|samples|
                     price(atlas.size, 1, samples, coverage_attachment(atlas.size, 1, samples).usage)).sum()
             } else { 0 };
             if draws > budget.record_capacity || extra > atlas_room {
@@ -3775,6 +3804,12 @@ impl MaskAtlas {
                     binding: 1, resource: stop_buffer.as_entire_binding(),
                 }],
             })).collect();
+            if cache.stroke_pipelines.is_none() && to_render.iter().any(|&i| masks[i].stroke_stencil()) {
+                let build = |mode| coverage_pipeline(device, cache.working.as_ref(), None, Some(mode), cache.samples.stencil);
+                cache.stroke_pipelines = Some([
+                    build(StrokeStencil::Disabled)?, build(StrokeStencil::Paint)?, build(StrokeStencil::Reset)?,
+                ]);
+            }
             let slot_binds = |slot: usize,
                               shared_bg1: &mut Option<wgpu::BindGroup>,
                               shared_bg2: &mut HashMap<Option<usize>, wgpu::BindGroup>| {
@@ -3831,32 +3866,43 @@ impl MaskAtlas {
                 let m = &masks[to_render[slot]];
 
                 let vertices = (m.positions.len() / 2) as u32;
+                let has_stencil = m.stroke_stencil();
                 for (d, draw) in m.draws.iter().enumerate() {
                     let end = (draw.first + draw.count).min(vertices);
-                    if draw.first >= end {
-                        continue;
-                    }
+                    if draw.first >= end { continue; }
                     let uv = uv_start.get(&(slot, draw.first));
                     let instance = layer.unwrap_or(0);
-                    if let MaskPaint::Program { body, .. } = &draw.paint {
-                        pass.set_pipeline(&programs.pipelines[&(body.binding.unit, uv.is_some())]);
-                        pass.set_bind_group(3, programs.inputs.as_ref().expect("installed path inputs"), &[]);
-                    } else {
-                        pass.set_pipeline(if layer.is_some() { cache.layered_pipeline.as_ref().unwrap() } else { &cache.pipeline });
-                    }
                     let index = first_record + d;
                     let offset = (index % records_per_page) as u64 * MASK_GLOBALS_ALIGNMENT;
-                    pass.set_bind_group(0, &globals_groups[index / records_per_page], &[offset as u32]);
-                    pass.set_bind_group(1, bg1, &[]);
-                    pass.set_bind_group(2, bg2, &[]);
-                    let mut first=draw.first;
-                    while first < end {
-                        let mut n=positions.bind(pass,0,position_start[slot]+u64::from(first),end-first);
-                        if let Some(start) = uv {
-                            n=uvs.bind(pass,1,*start+u64::from(first-draw.first),n);
+                    let modes: &[StrokeStencil] = if draw.stroke_once {
+                        &[StrokeStencil::Paint, StrokeStencil::Reset]
+                    } else {
+                        &[StrokeStencil::Disabled]
+                    };
+                    for &mode in modes {
+                        if let MaskPaint::Program { body, .. } = &draw.paint {
+                            pass.set_pipeline(&programs.pipelines[&(body.binding.unit, uv.is_some(), has_stencil.then_some(mode))]);
+                            pass.set_bind_group(3, programs.inputs.as_ref().expect("installed path inputs"), &[]);
+                        } else {
+                            let pipeline = match (has_stencil, layer, mode) {
+                                (true, _, mode) => &cache.stroke_pipelines.as_ref().unwrap()[mode as usize],
+                                (false, Some(_), _) => cache.layered_pipeline.as_ref().unwrap(),
+                                (false, None, _) => &cache.pipeline,
+                            };
+                            pass.set_pipeline(pipeline);
                         }
-                        pass.draw(0..n,instance..instance+1);
-                        first+=n;
+                        pass.set_bind_group(0, &globals_groups[index / records_per_page], &[offset as u32]);
+                        pass.set_bind_group(1, bg1, &[]);
+                        pass.set_bind_group(2, bg2, &[]);
+                        let mut first = draw.first;
+                        while first < end {
+                            let mut n = positions.bind(pass, 0, position_start[slot] + u64::from(first), end - first);
+                            if let Some(start) = uv {
+                                n = uvs.bind(pass, 1, *start + u64::from(first - draw.first), n);
+                            }
+                            pass.draw(0..n, instance..instance + 1);
+                            first += n;
+                        }
                     }
                 }
             };
@@ -3877,6 +3923,7 @@ impl MaskAtlas {
             let mut shared_bg2: HashMap<Option<usize>, wgpu::BindGroup> = HashMap::new();
             let mut atlas_targets = HashMap::new();
             let mut tile_msaa = HashMap::new();
+            let mut tile_stencil = HashMap::new();
             let mut tile_resolves = HashMap::new();
             let mut filter = None;
             let mut atlas_passes = 0u64;
@@ -3926,10 +3973,8 @@ impl MaskAtlas {
                             let binds = slot_binds(slot, &mut shared_bg1, &mut shared_bg2);
                             let tile = tiles[slot].tile(tile_index);
                             let size = tile.grid.tex;
-                            let msaa = tile_msaa.entry(size).or_insert_with(|| {
-                                let desc = coverage_attachment(size,1,MASK_SAMPLE_COUNT);
-                                scratch.view(&scratch.texture(device,&desc))
-                            });
+                            let has_stencil = masks[to_render[slot]].stroke_stencil();
+                            let samples = cache.samples.for_pass(has_stencil);
                             let copy = tiles[slot].len() > 1;
                             let target = if copy {
                                 &*tile_resolves.entry(size).or_insert_with(|| {
@@ -3938,16 +3983,37 @@ impl MaskAtlas {
                                     scratch.view(&scratch.texture(device,&desc))
                                 })
                             } else { &render_views[slot] };
+                            let msaa = (samples > 1).then(|| &*tile_msaa.entry((size, samples)).or_insert_with(|| {
+                                let desc = coverage_attachment(size, 1, samples);
+                                scratch.view(&scratch.texture(device, &desc))
+                            }));
+                            let stencil = if has_stencil {
+                                let view = tile_stencil.entry(size).or_insert_with(|| {
+                                    let desc = wgpu::TextureDescriptor {
+                                        label: Some("mask stroke stencil"),
+                                        format: wgpu::TextureFormat::Stencil8,
+                                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                                        ..coverage_attachment(size, 1, samples)
+                                    };
+                                    scratch.view(&scratch.texture(device, &desc))
+                                });
+                                Some(wgpu::RenderPassDepthStencilAttachment {
+                                    view, depth_ops: None, stencil_ops: Some(StrokeStencil::CLEAR),
+                                })
+                            } else { None };
                             let profile_ts = crate::gpu_profile::pass_timestamps();
                             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some(&format!("MaskCoveragePass:{}", masks[to_render[slot]].owner_node_id)),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: msaa,
-                                    resolve_target: Some(target),
-                                    ops: clear,
+                                    view: msaa.unwrap_or(target),
+                                    resolve_target: msaa.map(|_| target),
+                                    ops: wgpu::Operations {
+                                        store: if msaa.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                                        ..clear
+                                    },
                                     depth_slice: None,
                                 })],
-                                depth_stencil_attachment: None,
+                                depth_stencil_attachment: stencil,
                                 timestamp_writes: crate::gpu_profile::render_writes(&profile_ts),
                                 occlusion_query_set: None,
                                 multiview_mask: None,
@@ -3981,7 +4047,7 @@ impl MaskAtlas {
                                     let texture = scratch.texture(device, &coverage_attachment(atlas.size, atlas.layers, samples));
                                     scratch.view(&texture)
                                 };
-                                (view(MASK_SAMPLE_COUNT), view(1))
+                                (view(cache.samples.color), view(1))
                             });
                             let layered = atlas.layers > 1;
                             let binds: Vec<_> = atlas
@@ -4270,14 +4336,18 @@ fn inv_or_zero(v: f64) -> f32 {
 pub(crate) fn coverage_pipeline(
     device: &wgpu::Device, working: Option<&moda_shaders::WorkingColor>,
     program: Option<(&crate::paint::PathProgramSource, bool, &wgpu::BindGroupLayout)>,
+    stencil: Option<StrokeStencil>,
+    samples: u32,
 ) -> Result<wgpu::RenderPipeline> {
-    make_coverage_pipeline(device, working, program, None)
+    make_coverage_pipeline(device, working, program, None, stencil, samples)
 }
 
 fn make_coverage_pipeline(
     device: &wgpu::Device, working: Option<&moda_shaders::WorkingColor>,
     program: Option<(&crate::paint::PathProgramSource, bool, &wgpu::BindGroupLayout)>,
     views: Option<std::num::NonZeroU32>,
+    stencil: Option<StrokeStencil>,
+    samples: u32,
 ) -> Result<wgpu::RenderPipeline> {
     let src = moda_shaders::module_source("mask-coverage")
         .ok_or_else(|| anyhow!("no extracted WGSL module 'mask-coverage'"))?;
@@ -4380,6 +4450,8 @@ fn make_coverage_pipeline(
             });
         }
     }
+    let reset_stroke = stencil == Some(StrokeStencil::Reset);
+    if reset_stroke { fs_entry = "resetStroke"; }
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("mask coverage layout"),
         bind_group_layouts: &groups,
@@ -4397,7 +4469,7 @@ fn make_coverage_pipeline(
 
     // M5b (docs/productionization.md): env-gated pipeline-compile stats.
     if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-        eprintln!("moda-pipeline-stat: mask-coverage desc=0 msaa={MASK_SAMPLE_COUNT} blend=-");
+        eprintln!("moda-pipeline-stat: mask-coverage desc=0 msaa={samples} blend=-");
     }
     Ok(
         moda_text_draw::device::create_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
@@ -4419,17 +4491,20 @@ fn make_coverage_pipeline(
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::R8Unorm,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if reset_stroke { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                 })],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: None,
-            // Anti-aliased coverage: 4× MSAA, resolved into the r8 texture.
+            depth_stencil: stencil.map(|mode| wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Stencil8,
+                depth_write_enabled: None, depth_compare: None,
+                stencil: mode.state(), bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState {
-                count: MASK_SAMPLE_COUNT,
+                count: samples,
                 ..Default::default()
             },
             multiview_mask: views,
@@ -4493,6 +4568,26 @@ mod tests {
         // An unrelated ambiguous edge forces the complete capture representation.
         membership.ambiguous.insert("outside-the-occurrence".into());
         MaskPageScope { membership: Some(std::sync::Arc::new(membership)) }
+    }
+
+    #[test]
+    fn fallback_masks_only_price_single_sample_attachments() {
+        use crate::device::MaskSampleCounts;
+        use wgpu::TextureFormat as F;
+
+        let grid = coverage_placement([0.; 2], [64.; 2], 1., 8192).unwrap();
+        let tiles = mask_tiles(grid, 0., 8192, 8192);
+        let price = |[w, h]: [u32; 2], samples: u32, format, _| {
+            assert!(matches!(format, F::R8Unorm | F::Stencil8));
+            assert_eq!(samples, 1, "{format:?} attachment");
+            u64::from(w) * u64::from(h)
+        };
+        let bytes = mandatory_coverage_bytes(
+            [(tiles, false, false), (tiles, false, true)].into_iter(),
+            MaskSampleCounts { color: 1, stencil: 1 },
+            price,
+        );
+        assert_eq!(bytes, 3 * 64 * 64, "two destinations and one shared stencil");
     }
 
     #[test]
@@ -4878,8 +4973,8 @@ mod tests {
     #[test]
     fn mask_budget_accounts_for_the_output_and_work_before_recording_tiles() {
         let grid = coverage_placement([0.; 2], [1920., 1080.], 1., 8192).unwrap();
-        let price = |[w, h]: [u32; 2], samples, _| u64::from(w) * u64::from(h) * u64::from(samples);
-        let plan = |room| budget::coverage_budget(&[CoverageRequest { grid, feather: 0., filtered: false, draws: 1 }], 8192, Some(room), price);
+        let price = |[w, h]: [u32; 2], samples, _, _| u64::from(w) * u64::from(h) * u64::from(samples);
+        let plan = |room| budget::coverage_budget(&[CoverageRequest { grid, feather: 0., filtered: false, draws: 1, stroke_draws: 0 }], 8192, Some(room), crate::device::MaskSampleCounts { color: 4, stencil: 4 }, price);
         let destination = 1920 * 1080;
         for room in [0, 1, destination, destination + MASK_GLOBALS_ALIGNMENT] {
             let Err(error) = plan(room) else { panic!("admitted {room} bytes"); };
@@ -4891,7 +4986,7 @@ mod tests {
         assert!(tiles.len() > 1 && tiles.len() < 128);
         assert!(budget.bytes <= room);
         assert_eq!(tiles.iter().map(|t| u64::from(t.size[0]) * u64::from(t.size[1])).sum::<u64>(), destination);
-        let attachments = mandatory_coverage_bytes([(tiles, false)].into_iter(), price);
+        let attachments = mandatory_coverage_bytes([(tiles, false, false)].into_iter(), crate::device::MaskSampleCounts { color: 4, stencil: 4 }, price);
         assert!(budget.bytes >= attachments + 2 * budget.record_capacity as u64 * MASK_GLOBALS_ALIGNMENT
             + 3 * tiles.len() as u64 * budget::COMMAND_ALLOWANCE_BYTES);
     }
@@ -4919,6 +5014,30 @@ mod tests {
         masks[0].invert = true;
         assert_eq!(full_rect_masks(&masks, [1., 1., 0., 0.]), [false, false]);
         assert!(visible_masks(&masks, view, 1., [1., 1., 0., 0.], 8192).is_err());
+    }
+
+    #[test]
+    fn fractional_and_incomplete_rectangles_need_mask_coverage() {
+        let scene = scene(moda_scene::value::json!({
+            "nodes": [
+                {"id":"g","type":"group","children":["m","c"],"clipMaskNodeId":"m"},
+                {"id":"m","type":"rectangle","x":8,"y":8,"width":48,"height":48,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]},
+                {"id":"c","type":"rectangle","width":64,"height":64}
+            ],
+            "pages":[{"id":"p","width":64,"height":64,"nodeIds":["g"]}]
+        }));
+        let mut plan = PlanMasks::default();
+        plan.mask_ref_for_node(&scene, "c").unwrap();
+        let mut mask = plan.masks.pop().unwrap();
+        let aligned = [1., 1., 0., 0.];
+        assert!(is_full_rect(&mask, aligned), "aligned rectangle fixture");
+        assert!(!is_full_rect(&mask, [1., 1., 0.25, 0.]), "fractional edges need antialiasing");
+
+        // The triangles share the top edge. Their areas sum to the rectangle's,
+        // but they overlap at the top and leave a wedge uncovered at the bottom.
+        mask.positions = vec![0., 0., 48., 0., 48., 48., 0., 0., 48., 0., 0., 48.].into();
+        assert!(!is_full_rect(&mask, aligned), "the uncovered wedge needs to stay transparent");
     }
 
     /// A luminance mask is the luminance of the mask's picture as sRGB. In an sRGB plan a lone shape's paints

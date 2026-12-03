@@ -24,8 +24,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 loader.exec_module(module)
 with tempfile.TemporaryDirectory(prefix='vork-wheel-') as directory:
     work = Path(directory)
-    python_files = {f'vork/{f.name}': f for f in (ROOT / 'packages/python/vork').iterdir() if f.is_file()}
-    module.wheel(work, 'vork', version, 'any', python_files)
+    module.wheel(work, 'vork', version, 'any', module.sdk_wheel_members())
     # Test each packaging route in its own fresh environment.
     for index, wheel in enumerate((a.wheel.resolve(), next(work.glob('*.whl')))):
         env = work / str(index)
@@ -37,6 +36,8 @@ from importlib.metadata import distribution
 from pathlib import Path
 import os, sys, tempfile
 import vork
+import vork.geo
+import vork.sim
 from vork import Scene, std, render, write_scene
 package = distribution('vork')
 assert package.version == sys.argv[1], package.version

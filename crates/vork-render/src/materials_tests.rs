@@ -1,6 +1,70 @@
     use super::*;
 
     #[test]
+    fn product_binding_keeps_its_image_attribute_and_factor_in_one_tap() -> Result<()> {
+        let scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2, "nodes":[{"type":"camera"}],
+            "images":{"rough":{"file":"rough.png","color_space":"Non-Color"}},
+            "materials":{"paint":{"inputs":{"geometry_opacity":{
+                "image":"rough","attribute":"mask","channel":"g","factor":0.6
+            }}}}
+        }))?;
+        let tracks = Default::default();
+        let values = openpbr_values(&scene, Some("paint"), &tracks, |name| {
+            assert_eq!(name, "rough");
+            Ok(0x1234_5678_90ab_cdef)
+        })?;
+        let material = openpbr_pending_unreported(&scene, Some("paint"), &tracks, values);
+        assert_eq!(material.record.tag[0], 0);
+        assert_eq!(material.record.get("geometry_opacity"), &[0.6]);
+        assert_eq!((material.record.inputs[param("geometry_opacity").0] >> 28) & 7, 0);
+        assert_eq!(material.taps.len(), 1);
+        let tap = material.taps[0];
+        assert_eq!((tap[8], tap[0]), (0x1234_5678, 0x90ab_cdef));
+        use vork_slang::registry::{
+            MATERIAL_ATTRIBUTE_SLOT_MASK, MATERIAL_ATTRIBUTE_SLOT_SHIFT,
+            MATERIAL_PRODUCT_CHANNEL_MASK, MATERIAL_PRODUCT_CHANNEL_SHIFT,
+        };
+        assert_eq!((tap[1] >> MATERIAL_PRODUCT_CHANNEL_SHIFT) & MATERIAL_PRODUCT_CHANNEL_MASK, 1);
+        let max_slot = MATERIAL_ATTRIBUTE_SLOT_MASK as usize;
+        assert_eq!(
+            (attribute_tap_flags(max_slot)? >> MATERIAL_ATTRIBUTE_SLOT_SHIFT) & MATERIAL_ATTRIBUTE_SLOT_MASK,
+            MATERIAL_ATTRIBUTE_SLOT_MASK,
+        );
+        assert!(attribute_tap_flags(max_slot + 1).is_err());
+        assert_eq!(material.uv_sets(), 1);
+        assert!(matches!(material.coverage_inputs(), CoverageInputs::Attribute));
+        Ok(())
+    }
+
+    #[test]
+    fn closest_coverage_uses_geometry_inputs_independently_of_transmission() -> Result<()> {
+        let mut material = PendingMaterial::program(0, false);
+        material.integrate_opacity(None, true, false);
+        let mut builder = RecordBuilder::openpbr();
+        for (opacity, cutoff, expected) in [
+            (1., -1., ClosestCoverage::Full),
+            (0., -1., ClosestCoverage::Empty),
+            (0.25, -1., ClosestCoverage::Filtered),
+            (0., 0., ClosestCoverage::Full),
+            (0.25, 0.5, ClosestCoverage::Empty),
+            (0.5, 0.5, ClosestCoverage::Full),
+        ] {
+            builder.set("geometry_opacity", &[opacity]);
+            builder.set("alpha_cutoff", &[cutoff]);
+            material.record.values = builder.record.values;
+            assert_eq!(material.finish().closest_coverage, expected);
+        }
+        material.opacity_animated = true;
+        assert_eq!(material.finish().closest_coverage, ClosestCoverage::Filtered);
+        material.opacity_animated = false;
+        builder.bind("geometry_opacity", Tap::plain(0), 3)?;
+        material.record.inputs = builder.record.inputs;
+        assert_eq!(material.finish().closest_coverage, ClosestCoverage::Filtered);
+        Ok(())
+    }
+
+    #[test]
     fn zero_opacity_requires_static_table_proof() -> Result<()> {
         let mut material = PendingMaterial::program(0, false);
         let mut builder = RecordBuilder::openpbr();
@@ -104,7 +168,7 @@
             "images":[{"uri":"alpha.png"}],"textures":[{"source":0}],
             "materials":[
                 {"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
-                {"alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+                {"alphaMode":"MASK","pbrMetallicRoughness":{"baseColorFactor":[0.2,0.4,0.6,0.8],"baseColorTexture":{"index":0}}},
                 {"alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}
             ]
         }"#,
@@ -123,6 +187,13 @@
             assert_eq!(installed.record.tag[0],0,"ordinary glTF stays in the shared material table");
             assert_ne!(installed.record.tag[2]&vork_slang::registry::FLAG_SAMPLE_MATERIAL,0,"textured imports retain covered-sample evaluation");
             assert!(installed.record.bound("base_color"),"imported texture taps stay in the table");
+            if material.alpha_mode() == gltf::material::AlphaMode::Mask {
+                assert_eq!(installed.record.get("base_color"), &[0.2, 0.4, 0.6]);
+                assert_eq!(installed.record.get("geometry_opacity"), &[0.8]);
+                assert!(installed.record.bound("geometry_opacity"));
+                assert_ne!(installed.record.tag[2] & constants::FLAG_VERTEX_COLOR, 0);
+                assert_ne!(installed.record.tag[2] & constants::FLAG_VERTEX_ALPHA, 0);
+            }
             assert!(!installed.transparent,"non-transmitting imports use bounded camera visibility");
             assert_eq!(installed.alpha_mask,material.alpha_mode()!=gltf::material::AlphaMode::Opaque);
             assert_eq!(installed.record.extra[1],match material.alpha_mode() {gltf::material::AlphaMode::Blend=>2.,gltf::material::AlphaMode::Mask=>3.,gltf::material::AlphaMode::Opaque=>0.});
@@ -136,6 +207,30 @@
     }
 
     /// Regenerate with VORK_BLESS=1 cargo test -p vork-render generated_slang.
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn map_only_fbx_glass_transmits_shadow_rays() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let render_images = Default::default();
+        let mut textures = TextureInstaller::new(&r, &render_images);
+        let doc = gltf::Gltf::from_slice(br#"{
+            "asset":{"version":"2.0"},"images":[{"uri":"glass.png"}],"textures":[{"source":0}],
+            "materials":[{"extras":{"values":{"transmission_weight":[1]},
+                "maps":{"transmission_weight":{"info":{"index":0},"rgb":false,"srgb":false}}}}]
+        }"#)?.document;
+        let source = doc.materials().next().unwrap();
+        let images = [gltf::image::Data {
+            pixels: vec![255; 4], format: gltf::image::Format::R8G8B8A8, width: 1, height: 1,
+        }.into()];
+        let keys = [blake3::hash(&[255; 4])];
+        let surface = install_gltf_surface(&mut textures, &doc, Some(&source), &images, &keys,
+            false, Some((std::path::Path::new("glass.fbx"), &[])))?;
+        assert!(surface.record.bound("transmission_weight"));
+        assert!(surface.transmissive && surface.transparent);
+        assert_eq!(surface.record.tag[2] & vork_slang::registry::FLAG_OPAQUE_BLOCKER, 0);
+        Ok(())
+    }
+
     #[test]
     fn generated_slang_modules_are_current() {
         for (name, text) in input_slang() {
@@ -151,6 +246,17 @@
                 path.display()
             );
         }
+    }
+    #[test]
+    fn material_record_matches_shader_byte_layout() {
+        use std::mem::{offset_of, size_of};
+
+        // Fixed byte offsets and array stride of the shader's packed vec4 layout.
+        assert_eq!(offset_of!(MaterialRecord, tag), 0);
+        assert_eq!(offset_of!(MaterialRecord, extra), 16);
+        assert_eq!(offset_of!(MaterialRecord, inputs), 32);
+        assert_eq!(offset_of!(MaterialRecord, values), 192);
+        assert_eq!(size_of::<MaterialRecord>(), 448);
     }
     use ::vork_scene::v2::Scene;
     #[test]
@@ -430,6 +536,71 @@
         for field in ["geometry_thin_walled","specular_ior","specular_weight","transmission_dispersion_scale"] {
             assert!(material(true,false,1.5,1.,0.,false,false,Some(field)),"{field}");
         }
+    }
+
+    #[test]
+    fn pane_candidate_uses_evaluated_opacity() -> Result<()> {
+        for (opacity, cutoff, covered) in [
+            (0.75, 0.5, true), (0.5, 0.5, true), (0.25, 0.5, false),
+            (0.75, -1., false), (1., -1., true), (0., 0., true),
+        ] {
+            let scene = scene(serde_json::json!({"pane":{"inputs":{
+                "transmission_weight":1., "specular_roughness":0., "specular_ior":1.5,
+                "geometry_opacity":opacity, "alpha_cutoff":cutoff
+            }}}));
+            let (facts, _) = static_openpbr(&scene, "pane")?;
+            assert_eq!(facts.pane_candidate, covered, "opacity {opacity}, cutoff {cutoff}");
+        }
+        for bound in ["geometry_opacity", "alpha_cutoff"] {
+            let mut inputs = serde_json::json!({"transmission_weight":1., "specular_roughness":0.,
+                "geometry_opacity":0.25, "alpha_cutoff":0.5});
+            inputs[bound] = serde_json::json!({"attribute":"mask"});
+            let scene = scene(serde_json::json!({"pane":{"inputs":inputs}}));
+            assert!(static_openpbr(&scene, "pane")?.0.pane_candidate, "{bound}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pane_candidate_changes_with_static_transmission_and_roughness() -> Result<()> {
+        for (weight, roughness, ior, expected) in [(1., 0., 1.5, true), (0.9, 0., 1.5, false),
+            (1., 0.01, 1.5, false), (1., 0., 1., false)] {
+            let scene = scene(serde_json::json!({"pane":{"inputs":{
+                "transmission_weight":weight, "specular_roughness":roughness, "specular_ior":ior, "geometry_thin_walled":false
+            }}}));
+            let (facts, _) = static_openpbr(&scene, "pane")?;
+            assert_eq!(facts.pane_candidate, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn static_openpbr_edits_leave_installed_emission_guide_intact() -> Result<()> {
+        let scene = scene(serde_json::json!({"paint":{"inputs":{"base_metalness":0.75}}}));
+        let (_, words) = static_openpbr(&scene, "paint")?;
+        let mut record = RecordBuilder::openpbr().record;
+        record.values[PROGRAM_EMISSION_GUIDE_WORD] = 32.;
+        for (value, word) in record.values.iter_mut().zip(words) {
+            *value = f32::from_bits(word);
+        }
+        assert_eq!(record.get("base_metalness"), &[0.75]);
+        assert_eq!(record.values[PROGRAM_EMISSION_GUIDE_WORD], 32.);
+        Ok(())
+    }
+
+    #[test]
+    fn clay_preserves_default_transmittance_without_loading_the_transmission_texture() -> Result<()> {
+        let mut s = scene(serde_json::json!({
+            "glass":{"inputs":{"geometry_opacity":0.5,"transmission_weight":{"image":"d"}}}
+        }));
+        s.animation.clear();
+        let tracks = Default::default();
+        let reference = openpbr_values(&s, Some("glass"), &tracks, |_| Ok(1))?;
+        let expected = openpbr_pending(&s, Some("glass"), &tracks, reference).record.extra[1];
+        s.render.settings.object_grey = true;
+        let clay = openpbr_values(&s, Some("glass"), &tracks, |_| panic!("unused transmission texture"))?;
+        assert_eq!(openpbr_pending(&s, Some("glass"), &tracks, clay).record.extra[1], expected);
+        Ok(())
     }
 
     #[test]
@@ -937,15 +1108,15 @@
         s = vork_scene::v2::from_test_value(authored).unwrap();
         values(&s, "paint").unwrap();
     }
-    /// Only dithered coverage selects the depth and control entries that read
-    /// SV_PrimitiveID; opaque, cutout and blended table materials never do.
+    /// Only dithered coverage selects the masked depth entry that reads SV_PrimitiveID.
     #[test]
     fn only_dithered_materials_select_hashed_coverage_entries() {
-        use crate::{bundles::Kind, forward_variant::FEATURE_DITHERED, pipelines::Role};
+        use crate::{bundles::Kind, pipelines::Role};
         use vork_scene::Opacity::{Transmittance, Coverage};
         for (method, transmission, dithered) in [
             (None, false, false),
             (Some(Transmittance), false, false),
+            (Some(Transmittance), true, false),
             (Some(Coverage), false, true),
             (Some(Coverage), true, true),
             (None, true, false),
@@ -956,21 +1127,12 @@
             }
             let material = pending.finish();
             assert_eq!(material.dithered, dithered, "{method:?} {transmission}");
-            assert_eq!(material.features & FEATURE_DITHERED, 0, "a pipeline-role bit, not a material capability");
             let flags = crate::plan::DrawFlags { hair: false, transparent: material.transparent, moving: false,
                 casts_shadows: true, alpha_mask: material.alpha_mask };
-            let mut controls = 0;
-            for &kind in Role::kinds(&flags, true) {
-                match Role::of(kind, &flags, &material) {
-                    Role::Controls(m) | Role::TransparentControls(m) => {
-                        controls += 1;
-                        assert_eq!(m & FEATURE_DITHERED != 0, dithered, "{method:?} {transmission}");
-                    }
-                    Role::MaskedDepth { hashed } => assert_eq!(hashed, dithered),
-                    _ => (),
-                }
-            }
-            assert_eq!(controls, 1);
+            let controls = Role::kinds(&flags, true).iter().filter(|&&kind| {
+                matches!(Role::of(kind, &flags, &material), Role::Controls(_) | Role::TransparentControls(_))
+            }).count();
+            assert_eq!(controls, 1, "{method:?} {transmission}");
             if material.alpha_mask && !material.transparent {
                 assert_eq!(Role::of(Kind::Depth, &flags, &material), Role::MaskedDepth { hashed: dithered });
             }
@@ -1099,11 +1261,13 @@
             lit: false,
             hair: false,
             physical_hair: false,
+            program_coverage: None,
             opacity_animated: false,
             shading: 0,
             response_animated: 0,
             receiver_animated: 0,
             response_program: 0,
+            zero_surface_metal: false,
             unique: unique.map(str::to_owned),
         };
         assert_ne!(pending(None).key(), pending(Some("paint")).key());

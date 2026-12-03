@@ -5,7 +5,7 @@
 use anyhow::{Result, ensure};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 type Stencil = Vec<(u32, f32)>;
 #[derive(Clone, Serialize, Deserialize)]
@@ -14,6 +14,7 @@ pub struct Plan {
     pub indices: Vec<u32>,
     /// Original control-face ordinal for each output triangle.
     pub primitive_ids: Vec<u32>,
+    normal_vertices: Vec<u32>,
 }
 #[derive(Default)]
 struct Edge {
@@ -135,6 +136,21 @@ impl Plan {
         simple: bool,
         limit: bool,
     ) -> Result<Self> {
+        Self::build(count, indices, sizes, creases, levels, simple, limit, &[])
+            .map(|(plan, _)| plan)
+    }
+
+    /// Each UV channel carries one index per control-face corner.
+    pub fn build(
+        count: usize,
+        indices: &[u32],
+        sizes: Option<&[u32]>,
+        creases: &[([u32; 2], f32)],
+        levels: u32,
+        simple: bool,
+        limit: bool,
+        uv: &[(&[u32], &[[f32; 2]])],
+    ) -> Result<(Self, Vec<Vec<[f32; 2]>>)> {
         ensure!(
             count > 0 && count <= u32::MAX as usize,
             "subdivision control vertices must fit the u32 topology index limit"
@@ -168,11 +184,7 @@ impl Plan {
                 sharp
                     .insert(
                         (a.min(b), a.max(b)),
-                        if crease >= 10. {
-                            f32::INFINITY
-                        } else {
-                            crease
-                        }
+                        if crease >= 10. { f32::INFINITY } else { crease }
                     )
                     .is_none(),
                 "duplicate crease edge"
@@ -192,8 +204,14 @@ impl Plan {
         // OpenSubdiv consumes scene sharpness directly.
         let weights: Vec<_> = creases.iter().map(|c| c.1).collect();
         use opensubdiv_rs::{far, sdc};
-        let descriptor =
-            far::TopologyDescriptor::new(count, &counts, indices).with_creases(&pairs, &weights);
+        assert!(uv.len() <= 2 && (uv.is_empty() || levels > 0));
+        let channels = uv
+            .iter()
+            .map(|&(indices, values)| far::FVarChannelDescriptor::new(values.len(), indices))
+            .collect::<Vec<_>>();
+        let descriptor = far::TopologyDescriptor::new(count, &counts, indices)
+            .with_creases(&pairs, &weights)
+            .with_fvar_channels(&channels);
         let options = sdc::Options {
             vtx_boundary_interpolation: sdc::VtxBoundaryInterpolation::EdgeOnly,
             ..Default::default()
@@ -208,7 +226,12 @@ impl Plan {
             options,
         )
         .map_err(|e| anyhow::anyhow!("subdivision topology: {e:?}"))?;
-        Self::refined_counts(count, indices, Some(&counts.iter().map(|&n| n as u32).collect::<Vec<_>>()), levels)?;
+        Self::refined_counts(
+            count,
+            indices,
+            Some(&counts.iter().map(|&n| n as u32).collect::<Vec<_>>()),
+            levels,
+        )?;
         if levels > 0 {
             refiner.refine_uniform(far::UniformOptions::new(levels as usize));
         }
@@ -217,7 +240,7 @@ impl Plan {
             last.num_vertices() <= u32::MAX as usize,
             "subdivision vertices exceed the u32 topology index limit"
         );
-        let stencils = if levels == 0 {
+        let stencils: Vec<Stencil> = if levels == 0 {
             (0..count).map(|i| vec![(i as u32, 1.)]).collect()
         } else {
             let table = if limit && !simple {
@@ -243,10 +266,56 @@ impl Plan {
                 })
                 .collect()
         };
+        let primvars = far::PrimvarRefiner::new(&refiner);
+        let refined_uv: Vec<_> = uv
+            .iter()
+            .enumerate()
+            .map(|(channel, &(_, values))| {
+                let mut values = values.to_vec();
+                for level in 1..=levels as usize {
+                    let mut next = vec![[0.; 2]; refiner.level(level).num_fvar_values(channel)];
+                    primvars.interpolate_face_varying(level, channel, &values, &mut next);
+                    values = next;
+                }
+                if limit && !simple {
+                    let mut next = vec![[0.; 2]; values.len()];
+                    primvars.limit_face_varying(channel, &values, &mut next);
+                    values = next;
+                }
+                values
+            })
+            .collect();
+        let mut split_vertices = HashMap::new();
+        let mut normal_vertices = Vec::new();
+        let mut split_stencils = Vec::new();
+        let mut split_uv = vec![Vec::new(); uv.len()];
         let mut triangles = Vec::new();
         let mut primitive_ids = Vec::new();
         for f in 0..last.num_faces() {
             let face = last.face_vertices(f);
+            let mut split_face = Vec::new();
+            let face = if uv.is_empty() {
+                face
+            } else {
+                let face_uv: Vec<_> = (0..uv.len())
+                    .map(|channel| last.face_fvar_values(f, channel))
+                    .collect();
+                for (corner, &vertex) in face.iter().enumerate() {
+                    let uv0 = face_uv[0][corner];
+                    let uv1 = face_uv.get(1).map_or(0, |values| values[corner]);
+                    let index = *split_vertices.entry((vertex, uv0, uv1)).or_insert_with(|| {
+                        let index = split_stencils.len() as u32;
+                        split_stencils.push(stencils[vertex as usize].clone());
+                        normal_vertices.push(vertex);
+                        for (channel, values) in face_uv.iter().enumerate() {
+                            split_uv[channel].push(refined_uv[channel][values[corner] as usize]);
+                        }
+                        index
+                    });
+                    split_face.push(index);
+                }
+                &split_face
+            };
             let mut original = f;
             for level in (1..=levels as usize).rev() {
                 original = refiner.refinement(level).child_face_parent_face(original) as usize;
@@ -256,11 +325,19 @@ impl Plan {
                 primitive_ids.push(original as u32);
             }
         }
-        Ok(Self {
-            stencils,
-            indices: triangles,
-            primitive_ids,
-        })
+        Ok((
+            Self {
+                stencils: if uv.is_empty() {
+                    stencils
+                } else {
+                    split_stencils
+                },
+                indices: triangles,
+                primitive_ids,
+                normal_vertices,
+            },
+            split_uv,
+        ))
     }
     pub fn evaluate<const N: usize>(&self, values: &[[f32; N]]) -> Vec<[f32; N]> {
         self.stencils
@@ -283,13 +360,25 @@ impl Plan {
             let n = (Vec3::from(positions[b]) - Vec3::from(positions[a]))
                 .cross(Vec3::from(positions[c]) - Vec3::from(positions[a]));
             for i in [a, b, c] {
-                normals[i] += n;
+                let normal = self
+                    .normal_vertices
+                    .get(i)
+                    .map_or(i, |&index| index as usize);
+                normals[normal] += n;
             }
         }
-        normals
+        let normals: Vec<_> = normals
             .into_iter()
             .map(|n| n.normalize_or_zero().to_array())
-            .collect()
+            .collect();
+        if self.normal_vertices.is_empty() {
+            normals
+        } else {
+            self.normal_vertices
+                .iter()
+                .map(|&i| normals[i as usize])
+                .collect()
+        }
     }
 }
 

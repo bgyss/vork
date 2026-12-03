@@ -422,6 +422,13 @@ void aov(ShadingContext ctx,Inputs inputs,inout AovOutputs output) {
     assert_eq!(program.inputs.fields[0].ty,Type::Aov);
     assert!(program.aov.is_some());
     assert!(program.slang.contains("public void vork_aov_aov"));
+    let bindings = std::collections::BTreeMap::from([
+        ("heat".to_owned(), serde_json::json!({"aov":"shared"})),
+        ("tint".to_owned(), serde_json::json!({"aov":"shared"})),
+    ]);
+    let packed = program.inputs.pack(&bindings, |_, _| Ok(27)).unwrap();
+    // Both handles index local slot zero. Only its owner scatters to scene slot 27.
+    assert_eq!(packed, [3, 27, 27, 0, 0]);
     let hair_source = source.replace(
         "Closure surface(ShadingContext ctx,Inputs inputs) {Closure c={};return c;}",
         "Hair surface(ShadingContext ctx,Inputs inputs) {Hair h={};return h;}",
@@ -442,7 +449,7 @@ fn bundled_hair_accepts_every_documented_socket() {
     assert!(program.capabilities.hair);
     let sockets = ["parametrization", "color", "melanin", "melanin_redness", "tint",
         "absorption_coefficient", "roughness", "radial_roughness", "coat", "ior", "offset",
-        "random_roughness", "random_color", "random"];
+        "random_roughness", "random_color", "random", "bound_color_image", "bound_color_channel"];
     let reflected: std::collections::BTreeSet<_> = program
         .inputs
         .fields
@@ -493,8 +500,30 @@ Closure surface(ShadingContext ctx, Inputs inputs) {
 fn typed_attribute_inputs_reflect_and_read_footprints() {
     let source = "struct Inputs {Attribute<float> a;Attribute<float2> b;Attribute<float3> c;Attribute<float4> d;}; Closure surface(ShadingContext ctx, Inputs i) {Closure c={};c.base_color=read_attribute(i.c,ctx).value+float3(read_attribute(i.b,ctx).dx,read_attribute(i.a,ctx).dy)+read_attribute(i.d,ctx).value.xyz;return c;}";
     let program=Compiler::discover().compile_surface(&abi(), source, Path::new("attributes.slang"), "attrs").unwrap();
-    assert_eq!(program.inputs.fields.iter().map(|f|f.ty).collect::<Vec<_>>(), (1..=4).map(Type::Attribute).collect::<Vec<_>>());
+    assert_eq!(program.inputs.fields.iter().map(|f|f.ty).collect::<Vec<_>>(), (1..=4).map(|width| Type::Attribute(width,vork_slang::AttributeScalar::Float)).collect::<Vec<_>>());
     assert!(program.wgsl.contains("vork_attribute"));
+}
+
+#[test]
+#[ignore = "requires pinned Slang toolchain"]
+fn integer_attribute_inputs_preserve_kind_and_width() -> anyhow::Result<()> {
+    use vork_slang::AttributeScalar::{Int, Uint};
+    let mut fields = String::new();
+    let mut expression = String::from("0u");
+    let mut types = Vec::new();
+    for (name, scalar) in [("int", Int), ("uint", Uint)] {
+        for width in 1..=4 {
+            let ty = if width == 1 {name.into()} else {format!("{name}{width}")};
+            fields.push_str(&format!("Attribute<{ty}> a_{name}{width};"));
+            let component = if width == 1 {""} else {".x"};
+            expression.push_str(&format!(" ^ uint(read_attribute(i.a_{name}{width},ctx).value{component})"));
+            types.push(Type::Attribute(width, scalar));
+        }
+    }
+    let source = format!("struct Inputs {{{fields}}}; Closure surface(ShadingContext ctx,Inputs i) {{Closure c={{}};c.base_color=float3(({expression}) & 1u);return c;}}");
+    let program = Compiler::discover().compile_surface(&abi(), &source, Path::new("integers.slang"), "integers")?;
+    assert_eq!(program.inputs.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), types);
+    Ok(())
 }
 
 #[test]
@@ -843,6 +872,7 @@ fn medium_work_proof_refuses_unknown_loops_even_with_bounded_coefficients() {
     for (body,bounded) in [
         ("float v=0.;for(uint j=0u;j<4u;j++){v+=c.position.y;}m.absorption=float3(abs(v));",true),
         ("float v=0.;while(v<c.position.x){v+=1.;}m.absorption=float3(clamp(v,0.,1.));",false),
+        ("float v=0.;for(int j=0;j<4;j++){if(c.position.x>0.)break;j-=1;v+=c.position.y;}m.absorption=float3(abs(v));",false),
     ] {
         let source=format!("struct Inputs {{}}; MediumCoefficients medium(MediumContext c,Inputs i){{MediumCoefficients m={{}};{body}return m;}}");
         let program=compiler.compile_medium(&abi,&source,Path::new("work.slang"),"workproof").unwrap();
@@ -862,40 +892,11 @@ fn authored_grid_sample_cannot_bypass_medium_work_proof() {
     assert!(format!("{error:#}").contains("loop count is not provably finite"),"{error:#}");
 }
 
-#[test]
-#[ignore = "requires pinned Slang toolchain"]
-fn exponential_world_proof_accepts_world_and_identity_local_coordinates() {
-    let compiler=Compiler::discover();let abi=abi();
-    for coordinate in ["c.position.y","c.world_position.y"] {
-        let source=format!("struct Inputs {{}}; MediumCoefficients medium(MediumContext c,Inputs i){{MediumCoefficients m={{}};m.absorption=float3(.5*exp(-.7*{coordinate}));return m;}}");
-        let program=compiler.compile_medium(&abi,&source,Path::new("world-height.slang"),"worldheight").unwrap();
-        let (absorption,scattering,gradient)=program.exponential_for_inputs(&abi,&[]).unwrap().expect(coordinate);
-        assert_eq!(absorption,[0.5;3]);assert_eq!(scattering,[0.;3]);
-        assert_eq!(gradient,[0.,-0.7,0.]);
-    }
-}
 
-#[test]
-#[ignore = "requires pinned Slang toolchain"]
-fn height_medium_preserves_provably_vacuum_channels() {
-    let compiler=Compiler::discover();let abi=abi();
-    let program=compiler.compile_medium(&abi,include_str!("fixtures/fog-height.slang"),Path::new("height.slang"),"heightvacuum").unwrap();
-    let inputs=serde_json::from_value(serde_json::json!({"absorption":[0,0.5,1],"scattering":[0,0,0],"emission":[0,0,0],"falloff":0.7})).unwrap();
-    let words=program.inputs.pack(&inputs,|_,_|unreachable!()).unwrap();
-    let proof=words.into_iter().map(Some).collect::<Vec<_>>();
-    assert!(program.scattering_free_for_inputs(&abi,&proof).unwrap());
-    assert!(program.emission_free_for_inputs(&abi,&proof).unwrap());
-    assert!(program.exponential_for_inputs(&abi,&proof).unwrap().is_some());
-}
 
-#[test]
-#[ignore = "requires pinned Slang toolchain"]
-fn exponential_world_proof_refuses_vanished_positive_amplitude() {
-    let compiler=Compiler::discover();let abi=abi();
-    let source="struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m={};m.absorption=float3(exp(-c.world_position.y-1000.));return m;}";
-    let program=compiler.compile_medium(&abi,source,Path::new("thin-world.slang"),"thinworld").unwrap();
-    assert!(program.exponential_for_inputs(&abi,&[]).unwrap().is_none());
-}
+
+
+
 
 #[test]
 fn removed_imports_refuse_with_replacement() {
@@ -965,5 +966,56 @@ fn object_vectors_and_normals_retain_runtime_material_effects() {
         let source = format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx, Inputs i) {{ Closure c={{}}; c.transmission_weight={helper}(ctx,float3(0.,1.,0.)).x; return c; }}");
         let program = Compiler::discover().compile_surface(&abi,&source,Path::new("object-vector.slang"),"vectorEffects").unwrap();
         assert!(program.capabilities.transmission, "{helper} depends on the installed object transform");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Slang toolchain"]
+fn medium_work_admits_std_procedurals() {
+    let compiler = Compiler::discover();
+    let abi = abi();
+    let cases = [
+        "tex_random(int3(p))",
+        "noise(p, 5., i.detail)",
+        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Multifractal, 1, p.z)",
+        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Hybrid_Multifractal, 2)",
+        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Ridged_Multifractal, 4, p.z, 1.)",
+        "noise(p, 5., i.detail, .5, 2., 0., true, NoiseType.Hetero_Terrain)",
+        "noise_color(p, 5., i.detail).x",
+        "voronoi(p).distance",
+        // The smooth 2D neighborhood covers this mode within the medium work budget.
+        "voronoi(p, 5., 1., VoronoiFeature.Smooth_F1, DistanceMetric.Euclidean, 1., .5, 2, 0., i.detail).distance",
+        "voronoi(p, 5., 1., VoronoiFeature.Distance_To_Edge).distance",
+        "wave(p, 5., 1., i.detail)",
+        "gabor(p, 5., 2., 1., i.dimensions).value",
+        "magic(p, 5., 1., i.depth).factor",
+        "white_noise(p, i.dimensions).value",
+        "brick(p).factor",
+    ];
+
+    for (index, expr) in cases.into_iter().enumerate() {
+        let source = format!(
+            "import std.procedurals;
+             struct Inputs {{ float detail=2.5; int dimensions=3; int depth=10; }};
+             MediumCoefficients medium(MediumContext ctx, Inputs i) {{
+                 float3 p=ctx.position;
+                 MediumCoefficients m={{}};
+                 m.absorption=float3(saturate({expr}));
+                 return m;
+             }}"
+        );
+        let program = compiler
+            .compile_medium(&abi, &source, Path::new("std-procedural-medium.slang"), &format!("stdProc{index}"))
+            .unwrap_or_else(|error| panic!("{expr}: {error:#}"));
+        let words = program.inputs.pack(&BTreeMap::new(), |_, _| unreachable!()).unwrap();
+        let mut words: Vec<_> = words.into_iter().map(Some).collect();
+        if index == 1 {
+            // Prove the octave loop even with a detail value unknown to the prover.
+            words.fill(None);
+        }
+        let work = program.bounded_work_for_inputs(&abi, &words)
+            .unwrap_or_else(|error| panic!("{expr}: {error:#}"));
+        assert!(work > 0, "{expr}");
+        eprintln!("{expr}: {work} operations");
     }
 }

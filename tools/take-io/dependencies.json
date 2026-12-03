@@ -1,0 +1,68 @@
+{
+  "libraries": {
+    "Alembic": {
+      "version": "1.8.9",
+      "cmake": {
+        "USE_HDF5": false,
+        "USE_BINARIES": false,
+        "USE_TESTS": false
+      },
+      "license": "BSD-3-Clause",
+      "notice": "Alembic-LICENSE.txt"
+    },
+    "OpenVDB": {
+      "version": "13.1.0",
+      "cmake": {
+        "OPENVDB_BUILD_BINARIES": false,
+        "OPENVDB_CORE_STATIC": false
+      },
+      "license": "Apache-2.0",
+      "notice": "../../libraries/std/third_party/OpenVDB-LICENSE"
+    }
+  },
+  "platforms": {
+    "linux-x64": {
+      "executable": "vork-take-io",
+      "dependencies": [
+        "Alembic",
+        "OpenVDB",
+        "Imath",
+        "Boost",
+        "oneTBB",
+        "Blosc",
+        "zlib"
+      ],
+      "linked_compression_libraries": [
+        "LZ4",
+        "Snappy",
+        "Zstandard",
+        "bzip2",
+        "liblzma"
+      ]
+    },
+    "darwin-arm64": {
+      "executable": "vork-take-io",
+      "dependencies": [
+        "Alembic",
+        "OpenVDB",
+        "Imath",
+        "Boost",
+        "oneTBB",
+        "Blosc",
+        "zlib"
+      ]
+    },
+    "windows-x64": {
+      "executable": "vork-take-io.exe",
+      "dependencies": [
+        "Alembic",
+        "OpenVDB",
+        "Imath",
+        "Boost",
+        "oneTBB",
+        "Blosc",
+        "zlib"
+      ]
+    }
+  }
+}

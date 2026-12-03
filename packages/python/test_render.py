@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,36 @@ from vork import render
 
 
 class RenderExposure(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('VORK_BIN'), 'requires a real VORK_BIN')
+    def test_wav_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scene = Path(directory, 'scene.json')
+            scene.write_text(json.dumps({'version': 2, 'render': {'fps': 4, 'duration': 1}, 'nodes': []}))
+            for first, last, options in [(0, 3, {}), (1, 2, dict(frame_start=1, frame_end=2)),
+                                         (2, 3, dict(frame_start=2))]:
+                with self.subTest(options=options):
+                    output = str(Path(directory, f'{first}.wav'))
+                    result = render(str(scene), output, **options)
+                    record = json.loads(Path(output + '.meta.json').read_text())
+                    self.assertEqual((record['kind'], record['frame_start'], record['frame_end']),
+                                     ('audio', first, last))
+                    self.assertEqual(result, {'warnings': record['warnings'], 'exposure': []})
+
+    @unittest.skipUnless(os.environ.get('VORK_BIN') and os.environ.get('VORK_GPU_TESTS'),
+                         'requires a real renderer and GPU')
+    def test_start_only_preserves_range_shaped_whole_exr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scene = Path(directory, 'scene.json')
+            scene.write_text(json.dumps({'version': 2, 'render': {'resolution': [32, 32], 'fps': 4, 'duration': 1},
+                                         'nodes': [{'type': 'camera'}]}))
+            render(str(scene), str(Path(directory, 'shot_000000-000009_%06d.exr')))
+            whole = Path(directory, 'shot_000000-000009.exr.meta.json')
+            before = whole.read_bytes()
+            result = render(str(scene), str(Path(directory, 'shot_%06d.exr')), frame_start=0)
+            chunk = json.loads(Path(directory, 'shot_000000-000003.exr.meta.json').read_text())
+            self.assertEqual(result['warnings'], chunk['warnings'])
+            self.assertEqual(whole.read_bytes(), before)
+
     def test_rational_output_rates_reach_the_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             output = os.path.join(directory, 'frame.png')
@@ -39,6 +70,23 @@ class RenderExposure(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs, {'check': True})
             self.assertEqual(result, {'exposure': [{'output': out, 'exposure': summaries[i]} for i, out in enumerate(outputs[:3])], 'warnings': [warning, degradation]})
 
+
+    def test_frame_ranges_of_sequences_read_their_chunk_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            frames = os.path.join(directory, 'frames')
+            os.makedirs(frames)
+            records = {os.path.join(frames, '000003-000005.meta.json'): 'three',
+                       os.path.join(frames, '000006-000099.meta.json'): 'six',
+                       os.path.join(directory, 'shot_000003-000005.exr.meta.json'): 'exr'}
+            for path, code in records.items():
+                with open(path, 'w') as stream:
+                    json.dump({'warnings': [{'code': code}]}, stream)
+            exr = os.path.join(directory, 'shot_%06d.exr')
+            for out, options, code in [(frames, dict(frame_start=3, frame_end=5), 'three'),
+                                       (exr, dict(frame_start=3, frame_end=5), 'exr'),
+                                       (frames + '/', dict(frame_start=6), 'six')]:
+                with patch('vork._engine.engine', return_value='vork'), patch('subprocess.run'):
+                    self.assertEqual(render('shot.json', out, **options)['warnings'], [{'code': code}])
 
 
 if __name__ == '__main__':

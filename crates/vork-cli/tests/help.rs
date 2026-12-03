@@ -11,6 +11,58 @@ fn help_args(args: &[&str]) -> String {
 
 fn help(topic: &str) -> String { help_args(&[topic]) }
 
+fn upgrade_080() -> String {
+    let text = help_args(&["upgrade", "--all"]);
+    let (_, versions) = text.split_once("0.8.0 (from 0.7.0)").unwrap();
+    let (this, previous) = versions.split_once("0.7.0 (from 0.6.3)").unwrap();
+    assert!(this.contains("Remove time.pitch"));
+    assert!(!previous.contains("Remove time.pitch"));
+    this.to_owned()
+}
+
+#[test]
+fn final_level_one_upgrade_example_keeps_eight_undenoised_samples() {
+    let upgrade = upgrade_080();
+    let (_, example) = upgrade.split_once("replace {\"version\":1,\"level\":1} with").unwrap();
+    let document = example.trim_start().split_once(" to keep").unwrap().0;
+    let profile = vork_scene::Profile::parse("from-upgrade.json", document.as_bytes()).unwrap();
+    let call = vork_scene::CallOverrides::default();
+    let settings = profile.resolve(&call.settings).unwrap();
+    assert_eq!(settings.samples, 8);
+    assert!(settings.integrator.denoiser().is_none());
+    assert!(profile.default_denoise_fallback(&settings, &call).is_none());
+}
+
+#[test]
+fn upgrade_explains_sidecar_and_kept_session_migration() {
+    let upgrade = upgrade_080();
+    for term in [
+        "meta[\"settings\"]", "meta[\"render_settings\"]", "samples, adaptive, denoise, seed and resolution",
+        "techniques have no public replacement", "profile.level", "profile.base", "chunk joiner",
+        "reloaded and replaced", "revision and session_edit_refused",
+    ] {
+        assert!(upgrade.contains(term), "missing {term:?} in the 0.8.0 upgrade");
+    }
+}
+
+#[test]
+fn fracture_is_absent_from_public_help() {
+    assert_eq!(help_args(&["std", "camera"]), help("std/camera"));
+    assert_eq!(help_args(&["std", "hair"]), help("std/hair"));
+    assert!(!help("geo").contains("fracture"));
+    for (args, topic) in [
+        (&["geo", "fracture"][..], "geo/fracture"),
+        (&["geo/fracture"][..], "geo/fracture"),
+        (&["fracture"][..], "fracture"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vork"))
+            .arg("help").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(&format!("unknown help topic {topic:?}")), "{stderr}");
+    }
+}
+
 #[test]
 fn unknown_canvas_terms_point_to_existing_help() {
     for (topic, destinations) in [
@@ -59,9 +111,28 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     for (topic, knob) in [("profiles", "settings.seed"), ("profiles", "settings.denoise")] {
         assert!(!help(topic).lines().any(|line| line.starts_with(knob)), "field line in the {topic} concept page");
         let all = help_args(&[topic, "--all"]);
-        assert!(all.lines().any(|line| line.starts_with(knob) && line.contains("; default ")), "{topic} --all lost {knob}");
+        assert!(all.lines().any(|line| line.starts_with(knob) && line.contains("; default")), "{topic} --all lost {knob}");
     }
-    let root = help_args(&[]);
+    let denoise = help_args(&["field", "settings.denoise"]);
+    assert!(denoise.contains("std/final true, std/path true, std/previs false; custom profile files false"));
+    let summary = help_args(&[]);
+    assert!(summary.contains("Edit scene.json") && summary.contains("TOPICS"));
+    assert!(summary.contains("vork help --all"));
+    assert!(!summary.contains("COMMON FIELDS"));
+    let root = help_args(&["--all"]);
+    assert!(root.starts_with(summary.trim_end()));
+    assert!(!root.contains("--set KEY=VALUE accepts"));
+    assert!(help("render").contains("--set KEY=VALUE accepts"));
+    for (topic, detail) in [
+        ("upgrade", "0.8.0 (from 0.7.0)"),
+        ("limits", "Canvas nodes support transform"),
+        ("outputs", "EXR channels:"),
+        ("render", "SESSION"),
+    ] {
+        assert!(help(topic).contains(&format!("vork help {topic} --all")));
+        assert!(!help(topic).contains(detail));
+        assert!(help_args(&[topic, "--all"]).contains(detail));
+    }
     for (topic, field, declaration) in [
         ("cameras", "node.material (camera):", "material: material-name|inline material|null = null; omitted = std/camera"),
         ("lights", "node.energy (light):", "energy: number|null; sun W/m²; local W; environment multiplier"),
@@ -74,14 +145,14 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     assert!(!help("render").contains("settings.seed:"));
     assert!(help("diagnostics").contains("VORK_CACHE_BYTES"));
     assert!(help_args(&["diagnostics", "--all"]).contains("VORK_CACHE_BYTES"));
+    assert!(root.contains("repeat --out PATH"));
     let outputs = help("outputs");
-    assert!(root.contains("repeat --out PATH") && !outputs.contains("<!--"));
-    // Decoding contracts an agent needs to read outputs stay in the default page.
-    for contract in ["camera.json", "depth_unit_m", "view_normal RGB8", "motion RGB16", "EXR channels", "aov"] {
-        assert!(outputs.contains(contract), "default outputs help lost {contract}");
-    }
+    assert!(outputs.contains("vork help outputs --all") && !outputs.contains("<!--"));
     let outputs_all = help_args(&["outputs", "--all"]);
-    for detail in ["EXR channels:", "--exr-codec", "OUT.meta.json"] {
+    for contract in ["camera.json", "depth_unit_m", "view_normal RGB8", "motion RGB16", "EXR channels", "aov"] {
+        assert!(outputs_all.contains(contract), "outputs --all lost {contract}");
+    }
+    for detail in ["EXR channels:", "--exr-codec", "OUT.meta.json", "view axis for calibrated", "along the generated ray otherwise"] {
         assert!(outputs_all.contains(detail), "outputs --all lost {detail}");
     }
     assert!(root.contains("all includes render.aovs"));
@@ -102,6 +173,7 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     // Root keeps the fragment contract; retained signatures remain on demand.
     assert!(root.contains("Std builders return {buffers,geometry}"));
     let std_page = help("std");
+    assert!(std_page.contains("inline JSON, a file path, or - for stdin"));
     let programs_page = help("programs");
     for builder in ["box", "sphere", "grid", "cylinder", "cone", "torus", "capsule", "revolve", "sweep"] {
         let signature = format!("{builder}:");
@@ -114,7 +186,7 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     for page in [&root, &std_all] {
         assert!(page.contains("omit name: the table key or inline position owns identity"));
     }
-    assert!(std_all.contains("vork std expand - < scene.json > expanded.json"));
+    assert!(std_all.contains("vork std expand scene.json > expanded.json"));
     assert!(std_all.contains("Expansion does not validate the whole scene"));
     assert!(std_all.contains("Image references are relative to the working directory by default. Pass an existing scene_dir for a scene saved elsewhere."));
     assert!(!root.contains("rounded_box:"));
@@ -134,14 +206,14 @@ fn field_and_program_routes_and_topic_suggestions() {
     let geometry = help_args(&["field", "geometry"]);
     assert!(geometry.contains("geometry.material_ranges.start: u32; first index offset, a multiple of 3"));
     assert!(geometry.contains("geometry.material_ranges.count: u32; number of indices, a multiple of 3"));
-    for path in ["program.bindings", "mesh.instances.attributes"] {
+    for path in ["mesh.instances.attributes"] {
         assert!(help_args(&["field", path]).contains("JSON shape: {name: string|Buffer object}"));
     }
     assert!(help_args(&["nodes", "--all"]).lines().any(|line|
         line.starts_with("node.instances.attributes (mesh):") && line.contains("JSON shape: {name: string|Buffer object}")));
-    assert!(!help_args(&[]).contains("JSON shape:"));
+    assert!(!help_args(&["--all"]).contains("JSON shape:"));
     let abi = help_args(&["programs", "--all"]);
-    assert!(abi.lines().any(|line| line.starts_with("program.bindings:") && line.contains("JSON shape: {name: string|Buffer object}")));
+    assert!(abi.lines().any(|line| line.contains("material.inputs.NAME")));
     for name in ["struct ShadingContext", "struct ViewContext", "struct Closure"] {
         assert!(abi.contains(name), "missing {name}");
     }
@@ -170,7 +242,7 @@ fn every_field_remains_addressable_without_duplicate_topic_listings() {
     let topics: String = ["contract", "nodes", "cameras", "lights", "materials", "paint", "geometry", "buffers",
         "images", "animation", "render", "outputs", "profiles", "programs", "compositor", "std"]
         .iter().map(|topic| help_args(&[topic, "--all"])).collect();
-    let root = help_args(&[]);
+    let root = help_args(&["--all"]);
     // Parse API object blocks back to full wire paths, independent of field selection.
     let mut fields = std::collections::BTreeMap::<String, Vec<&str>>::new();
     let mut object = None;
@@ -249,7 +321,7 @@ fn image_render_help_matches_capture_fields_and_settings() {
         assert!(help.contains(&format!("image.render.{field}:")), "{field}");
     }
     assert!(help_args(&["field", "image.composition"]).contains("image.composition.compositor:"));
-    assert!(help.contains("sampling budget follows quality/cost level"));
+    assert!(help.contains("inherits the parent’s profile settings, including its sample budget and any --set samples override"));
     assert!(help.contains("closed shutter"));
     assert!(help_args(&["images", "--all"]).contains("aperture sampling is renderer-selected"));
     assert!(!help.contains("image.render.seed") && !help.contains("image.render.motion_blur"));
@@ -404,13 +476,82 @@ fn every_bundled_program_input_is_addressable() {
 }
 
 #[test]
-fn std_filename_diagnostic_names_json_and_stdin() {
-    let output = Command::new(env!("CARGO_BIN_EXE_vork")).args(["std", "expand", "scene.json"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(3));
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("JSON argument") && message.contains("vork std expand - < scene.json"), "{message}");
-    let output = Command::new(env!("CARGO_BIN_EXE_vork")).args(["std", "rounded_box", "{}"]).output().unwrap();
-    assert!(output.status.success());
+fn std_arguments_accept_inline_json_files_and_stdin() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("options with spaces.json"),
+        b"\xef\xbb\xbf{}",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("{}"), br#"{"name":"wrong"}"#).unwrap();
+    std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+    let command = |argument: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vork"));
+        command
+            .current_dir(dir.path())
+            .args(["std", "rounded_box", argument]);
+        command
+    };
+
+    let inline = command("{}").output().unwrap();
+    assert!(inline.status.success(), "{inline:?}");
+    assert!(!String::from_utf8_lossy(&inline.stdout).contains("wrong"));
+    let file = command("options with spaces.json").output().unwrap();
+    assert!(file.status.success(), "{file:?}");
+    assert_eq!(file.stdout, inline.stdout);
+
+    let mut child = command("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\xef\xbb\xbf{}")
+        .unwrap();
+    let stdin = child.wait_with_output().unwrap();
+    assert!(stdin.status.success(), "{stdin:?}");
+    assert_eq!(stdin.stdout, inline.stdout);
+
+    let missing = command("missing.json").output().unwrap();
+    assert_eq!(missing.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        message.contains("inline JSON, a file path, or - for stdin")
+            && message.contains("no such file"),
+        "{message}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("options.json"), "{}").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = std::fs::metadata(private.join("options.json"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        let inaccessible = command("private/options.json").output().unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if denied {
+            // Real I/O failures use the CLI's filesystem exit code.
+            assert_eq!(inaccessible.status.code(), Some(5));
+            let message = String::from_utf8_lossy(&inaccessible.stderr);
+            assert!(
+                message.contains("private/options.json") && message.contains("Permission denied"),
+                "{message}"
+            );
+        }
+    }
+    let bad = command("bad.json").output().unwrap();
+    assert_eq!(bad.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        message.contains("invalid JSON in std argument file") && message.contains("bad.json"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -431,7 +572,7 @@ fn quoted_help_arguments_match_separate_arguments() {
 
 #[test]
 fn deferred_help_contracts_are_explicit_on_public_routes() {
-    for args in [vec!["field", "image.file"], vec!["images", "--all"], vec![]] {
+    for args in [vec!["field", "image.file"], vec!["images", "--all"], vec!["--all"]] {
         let text = help_args(&args);
         assert!(text.contains("half-float"), "missing image precision: {args:?}");
         assert!(!text.contains("exact data"));
@@ -443,7 +584,7 @@ fn deferred_help_contracts_are_explicit_on_public_routes() {
     for contract in ["full width", "full height", "width/height", "Horizontal", "Vertical", "Auto", "scene bounds"] {
         assert!(cameras.contains(contract), "camera help lost {contract}");
     }
-    assert!(help("outputs").contains("EXR stills require %06d"));
+    assert!(help_args(&["outputs", "--all"]).contains("EXR stills require %06d"));
     assert!(help("profiles").contains("unchanged evaluated scene inputs, frame identity, render settings and backend"));
     assert!(help("sdk").contains("Regenerate SDK-written scenes with the matching SDK after upgrading."));
 }
@@ -496,15 +637,15 @@ fn canvas_limits_are_explicit_where_the_features_are_advertised() {
             assert!(!help_args(&args).contains("Sessions reject canvas documents"), "{args:?}");
         }
     }
-    for topic in ["ask", "limits"] {
-        for args in [vec![topic], vec![topic, "--all"]] {
-            assert!(help_args(&args).contains("Canvas nodes support transform"), "{args:?}");
-        }
+    for args in [["ask", "--all"], ["limits", "--all"]] {
+        assert!(help_args(&args).contains("Canvas nodes support transform"), "{args:?}");
     }
-    for topic in ["nodes", "images", "limits"] {
-        for args in [vec![topic], vec![topic, "--all"]] {
-            assert!(help_args(&args).contains("A canvas inside a canvas cannot set viewBox or preserveAspectRatio"), "{args:?}");
-        }
+    assert!(help("ask").contains("Canvas nodes support transform"));
+    let restriction = "A canvas inside a canvas cannot set viewBox or preserveAspectRatio";
+    assert!(help("nodes").contains(restriction));
+    for topic in ["images", "limits"] {
+        assert!(help(topic).contains("For nested canvas fields, see vork help nodes"));
+        assert!(!help_args(&[topic, "--all"]).contains(restriction));
     }
     for field in ["composition.viewBox", "composition.preserveAspectRatio"] {
         assert!(help_args(&["field", field]).contains("unsupported on a canvas inside a canvas"), "{field}");

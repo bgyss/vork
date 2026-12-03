@@ -1,0 +1,75 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["blake3==1.0.8"]
+# ///
+"""Transfer the native cache of a single setup run between installations."""
+import argparse
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+from shader_bundle import NATIVE, digest, validate_seed, write_pipeline_seeds
+
+
+def export(binary, cache, archive):
+    with tempfile.TemporaryDirectory(dir=archive.parent) as staging:
+        root = Path(staging)
+        seeds = write_pipeline_seeds(binary, cache, root, include_portable=False)
+        output = root / "archive"
+        with tarfile.open(output, "w:gz") as bundle:
+            for seed in seeds:
+                bundle.add(seed, arcname=seed.name)
+        output.replace(archive)
+
+
+def install(binary, archive):
+    directory = binary.resolve().parent / "shaders" / "pipeline-seeds"
+    directory.mkdir(parents=True, exist_ok=True)
+    binary_hash = digest(binary)
+    with tempfile.TemporaryDirectory(dir=directory) as staging, tarfile.open(archive) as bundle:
+        seeds = []
+        families = set()
+        for member in bundle:
+            if not member.isreg() or not NATIVE.fullmatch(member.name):
+                raise ValueError(f"unexpected cache archive member {member.name!r}")
+            family = "queued-path" if ".queued-path." in member.name else "general"
+            if family in families:
+                raise ValueError(f"duplicate {family} cache")
+            families.add(family)
+            seed = Path(staging) / member.name
+            with bundle.extractfile(member) as src, seed.open("w+b") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.seek(0)
+                validate_seed(dst, member.name, binary_hash)
+            seeds.append(seed)
+        if "general" not in families:
+            raise ValueError("missing general cache")
+        for seed in seeds:
+            seed.replace(directory / seed.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("export", "import"):
+        command = commands.add_parser(name)
+        command.add_argument("binary", type=Path, help="installed vork executable")
+        if name == "export":
+            command.add_argument("cache", type=Path, nargs="?", help="existing isolated setup cache; omitted to run setup --all")
+        command.add_argument("archive", type=Path)
+    args = parser.parse_args()
+    if args.command == "export":
+        if args.cache is None:
+            with tempfile.TemporaryDirectory(prefix="vork-bake-") as cache:
+                binary = args.binary.resolve()
+                subprocess.run([binary, "setup", "--all"], check=True,
+                               env={**os.environ, "VORK_CACHE_DIR": cache})
+                export(binary, Path(cache), args.archive)
+        else:
+            export(args.binary, args.cache, args.archive)
+    else:
+        install(args.binary, args.archive)

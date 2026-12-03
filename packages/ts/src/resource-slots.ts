@@ -72,6 +72,13 @@ export const resourceSlots = {
         }
       ]
     },
+    "BufferBinding": {
+      "properties": {
+        "buffer": {
+          "ref": "NameOr3"
+        }
+      }
+    },
     "Clip": {
       "properties": {
         "file": {
@@ -166,6 +173,9 @@ export const resourceSlots = {
                 }
               ]
             },
+            "take": {
+              "file": true
+            },
             "widths": {
               "branches": [
                 {
@@ -224,6 +234,9 @@ export const resourceSlots = {
     "Input": {
       "branches": [
         {
+          "ref": "BufferBinding"
+        },
+        {
           "ref": "TextureBinding"
         },
         {
@@ -239,6 +252,13 @@ export const resourceSlots = {
           }
         },
         "count": {
+          "branches": [
+            {
+              "ref": "NameOr3"
+            }
+          ]
+        },
+        "ids": {
           "branches": [
             {
               "ref": "NameOr3"
@@ -680,11 +700,6 @@ export const resourceSlots = {
       "branches": [
         {
           "properties": {
-            "bindings": {
-              "values": {
-                "ref": "NameOr3"
-              }
-            },
             "file": {
               "file": true
             }
@@ -692,11 +707,6 @@ export const resourceSlots = {
         },
         {
           "properties": {
-            "bindings": {
-              "values": {
-                "ref": "NameOr3"
-              }
-            },
             "source_origin": {
               "file": true
             }

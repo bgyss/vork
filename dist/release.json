@@ -3,5 +3,6 @@
   "repository": "voyager-so/vork",
   "license": "LicenseRef-vork-Preview",
   "copyright": "See LICENSE",
+  "require_vdb": true,
   "vorkUpdate": { "reason": "", "regression": false }
 }

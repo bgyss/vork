@@ -66,6 +66,23 @@
         Ok(())
     }
 
+    #[test]
+    fn immutable_instance_ids_reject_duplicates_but_allow_the_full_u32_range() -> Result<()> {
+        let mut value = json!({"version":2,"nodes":[{"type":"camera"},{"type":"mesh","geometry":"g",
+            "instances":{"ids":"ids"}}],"geometry":{"g":{"attributes":{"POSITION":"p"}}},
+            "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]},
+                       "ids":{"type":"u32","data":[0,u32::MAX]}}});
+        let decode = |value| {
+            let scene = crate::test_scene(value, Path::new("."))?;
+            SceneBuffers::decode(&scene, Path::new("."))
+        };
+        decode(value.clone())?;
+        value["buffers"]["ids"]["data"] = json!([u32::MAX,u32::MAX]);
+        let error = decode(value).err().context("duplicate instance ID admitted")?;
+        assert!(format!("{error:#}").contains("duplicate instance identity 4294967295"));
+        Ok(())
+    }
+
     fn attributes(ids: Vec<u32>, transforms: usize) -> SceneBuffers {
         let mut data = std::collections::BTreeMap::new();
         data.insert(
@@ -73,7 +90,7 @@
             AttributeData {
                 element_type: ::vork_scene::v2::BufferType::U32,
                 width: 1,
-                words: ids,
+                words: ids.into(),
             },
         );
         data.insert(
@@ -81,7 +98,7 @@
             AttributeData {
                 element_type: ::vork_scene::v2::BufferType::Vec3,
                 width: 3,
-                words: vec![0; transforms * 3],
+                words: vec![0; transforms * 3].into(),
             },
         );
         SceneBuffers { data, grids: Default::default() }

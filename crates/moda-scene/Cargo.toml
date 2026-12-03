@@ -25,5 +25,3 @@ hashbrown = { version = "0.16", default-features = false }
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-png = "0.18"
-proptest = { version = "1", default-features = false, features = ["std"] }

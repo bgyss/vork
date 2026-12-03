@@ -1,24 +1,25 @@
 std: "program":"std/<m>"; import std.<m>;
 Geometry builders: box, sphere, grid, cylinder, cone, torus, capsule, revolve,
 rounded_box, text, extrude and sweep. Options: vork help std --all.
+vork std NAME ARGUMENT accepts inline JSON, a file path, or - for stdin.
 Rounded sweep elbows: vork help geometry.
 Programs: std/hair (curves), std/sky
 (environment). Depth of field: std/camera use_dof; motion blur: render.motion_blur.
 std/agx (default) and std/standard: Blender 5.2.1 view programs; bind at composition.view.
 Inputs: exposure (stops), gamma; AgX also look, lut and destination_lut.
-AgX display and luminance limits: vork help outputs.
+AgX display and luminance limits: vork help outputs --all.
 Animate named view inputs with material tracks (STEP for look).
 <!-- all -->
 SHAPE REFERENCE
-For vork std NAME JSON, name defaults to NAME and prefixes geometry and buffers.
-Scene geometry uses its table key or inline position for identity. Shapes are centred;
+For vork std, name defaults to NAME and prefixes geometry and buffers.
+Shapes are centred;
 dimensions are metres and size is the full XYZ extent. Negative or non-finite values
 are errors. Rounded-box radii fit half the smallest extent. Bevel segments round up
 to an even count, preserving exact planar faces. Extrusion rims fit depth/2 and
 profile clearance. Box faces span 0..1 UV. Round shapes use Y as axis; cylinder
 has both caps, cone has a bottom cap, capsule height includes caps, and torus
 radius measures to the tube centre. Round UVs run from +X toward -Z around Y
-and top to bottom. Grid lies in XZ with +Y normals; size is its full XZ extent.
+and top to bottom.
 Sweep scale must be positive; closed paths require matching endpoint scales and whole turns of twist.
 SVG extrusion uses XY metres without flipping Y.
 <!-- generated-shapes:start -->
@@ -38,8 +39,10 @@ sweep: {name?:string="sweep",profile:vec2[],path:vec3[],scale?:number|number[]=1
 <!-- generated-shapes:end -->
 
 SHADER REFERENCE
-std/hair: Principled Hair (Chiang); curves only. Physical hair needs path transport
-(--profile std/path); raster profiles refuse it. Inputs below.
+std/hair: Principled Hair (Chiang); curves only. Use --profile std/path for physical hair shading.
+Raster profiles draw lit curves and warn about the approximation. Inputs below.
+color reads linear RGB. Bind a point attribute with {"attribute":"COLOR_0"}.
+Repeat a strand's color at each of its points for a uniform strand.
 std/environment_image: Image image; optional Image lighting_weight; lat-long +Y up, longitude atan2(z,x)/2pi+0.5; lighting_weight.r weights lighting only (unbound = 1).
 std/sky: Nishita scattering atmosphere.
 vork std sky: atmosphere plus declared solar light; sun_size is full angle, sun_intensity scales solar emission.

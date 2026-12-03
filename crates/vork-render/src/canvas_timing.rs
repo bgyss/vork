@@ -1,8 +1,27 @@
 //! Diagnostic receipt semantics for every canvas output path.
-use moda_engine::prof::HostTimings;
+use moda_engine::prof::{capture_add, HostTimings};
 use serde_json::{json, Value};
 
-pub(crate) fn frame(host: &HostTimings, gpu: Option<moda_engine::gpu_profile::GpuTime>) -> Value {
+const WORLD_WORK: &str = "canvas.world_gpu";
+const WORLD_ELAPSED: &str = "canvas.world_gpu_elapsed";
+const WORLD_WORK_MISSING: &str = "canvas.world_gpu_work_missing";
+
+pub(crate) fn record_world_gpu(work_ms: Option<f64>, elapsed_ms: f64) {
+    capture_add(WORLD_ELAPSED, elapsed_ms);
+    match work_ms {
+        Some(ms) => capture_add(WORLD_WORK, ms),
+        None => capture_add(WORLD_WORK_MISSING, 1.),
+    }
+}
+
+pub(crate) fn frame(
+    host: &mut HostTimings,
+    gpu: Option<moda_engine::gpu_profile::GpuTime>,
+) -> Value {
+    // These entries travel with the frame capture and are reported separately from host spans.
+    let world_work_ms = host.remove(WORLD_WORK).unwrap_or(0.);
+    let world_elapsed_ms = host.remove(WORLD_ELAPSED).unwrap_or(0.);
+    let world_work_complete = host.remove(WORLD_WORK_MISSING).is_none();
     let get = |name| host.get(name).copied().unwrap_or(0.);
     let mut value = json!({
         "evaluation_ms": get("$evaluation"), "planning_ms": get("$planning"),
@@ -11,8 +30,10 @@ pub(crate) fn frame(host: &HostTimings, gpu: Option<moda_engine::gpu_profile::Gp
         "encoder_handoff_ms": get("$encoder_handoff"), "input_decode_ms": get("$input_decode"),
         "other_host_ms": get("$other_host"), "encoder_start_ms": 0.,
         "nested_world_host_ms": get("$nested_world"),
-        "gpu_busy_ms": gpu.filter(|g| g.untimed_passes == 0).map(|g| g.busy_ms + get("canvas.world_gpu")),
+        "gpu_busy_ms": gpu.filter(|g| g.untimed_passes == 0 && world_work_complete)
+            .map(|g| g.busy_ms + world_work_ms),
         "gpu_span_ms": gpu.map(|g| g.span_ms),
+        "nested_world_gpu_elapsed_ms": world_elapsed_ms,
         "gpu_timed_passes": gpu.map(|g| g.timed_passes),
         "gpu_untimed_passes": gpu.map(|g| g.untimed_passes),
     });
@@ -47,12 +68,13 @@ pub(crate) fn total(samples: &[Value], setup: &HostTimings, start: f64, finish: 
         "host": "exclusive CPU wall spans; planning excludes coverage planning; nested world host excludes its separately reported completion waits",
         "gpu_busy_ms": "sum of pass timestamp intervals plus nested-world pass intervals; overlaps host and completion waits; excludes queue idle gaps",
         "gpu_span_ms": "first to last canvas pass, including queue idle gaps; overlaps GPU busy and host; do not add",
+        "nested_world_gpu_elapsed_ms": "Sum of nested world exposure envelopes, including queue idle gaps. Can overlap the canvas span.",
         "completion_wait_ms": "host acceptance/readback and output credit waits; overlaps GPU busy and other frames",
         "encoder_handoff_ms": "host encoder release/push and writer handoff including bounded ring backpressure; completion-driven push precedes acceptance/readback; asynchronous GPU/encode/mux work runs outside this span",
         "encoder_start_ms": "prepare plus open; prepare overlaps document/device setup; render-level only, per-frame zero",
         "frame_wall_ms": "frame-start-to-delivery latency; frames overlap; never sum as render wall time",
         "host_spans_inclusive_ms": "nested detail, not additive; $ entries are exclusive categories",
-        "gpu_unavailable": "null rather than zero; gpu_untimed_passes reports invalid timestamps"
+        "gpu_unavailable": "Busy time is null when any canvas pass or nested world lacks work timing. gpu_untimed_passes counts invalid canvas timestamps. gpu_available indicates a canvas timestamp result."
     });
     value
 }
@@ -117,10 +139,42 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn nested_world_missing_work_preserves_elapsed_timing() {
+        let _capture = moda_engine::prof::capture(category);
+        let mut gpu = moda_engine::gpu_profile::GpuTime::default();
+        gpu.busy_ms = 2.;
+        gpu.span_ms = 12.;
+        gpu.timed_passes = 1;
+
+        record_world_gpu(Some(3.), 8.);
+        let complete = frame(&mut moda_engine::prof::take_capture(), Some(gpu));
+        assert_eq!(complete["gpu_busy_ms"], 5.);
+        assert_eq!(complete["gpu_span_ms"], 12.);
+        assert_eq!(complete["nested_world_gpu_elapsed_ms"], 8.);
+
+        record_world_gpu(None, 7.);
+        record_world_gpu(Some(3.), 8.);
+        let mut host = moda_engine::prof::take_capture();
+        let incomplete = frame(&mut host, Some(gpu));
+        assert!(host.is_empty());
+        assert!(incomplete["gpu_busy_ms"].is_null());
+        assert_eq!(incomplete["gpu_span_ms"], 12.);
+        assert_eq!(incomplete["nested_world_gpu_elapsed_ms"], 15.);
+
+        let samples = [
+            json!({"breakdown": complete}),
+            json!({"breakdown": incomplete}),
+        ];
+        let receipt = total(&samples, &HostTimings::new(), 0., 0.);
+        assert!(receipt["gpu_busy_ms"].is_null());
+        assert_eq!(receipt["gpu_span_ms"], 24.);
+        assert_eq!(receipt["nested_world_gpu_elapsed_ms"], 23.);
+    }
+    #[test]
     fn totals_preserve_unavailable_gpu_and_separate_startup_from_frames() {
         let samples = vec![
-            json!({"breakdown": frame(&HostTimings::from([("$evaluation", 2.)]), None)}),
-            json!({"breakdown": frame(&HostTimings::from([("$evaluation", 3.)]), None)}),
+            json!({"breakdown": frame(&mut HostTimings::from([("$evaluation", 2.)]), None)}),
+            json!({"breakdown": frame(&mut HostTimings::from([("$evaluation", 3.)]), None)}),
         ];
         let total = total(&samples, &HostTimings::new(), 4., 5.);
         assert_eq!(total["evaluation_ms"], 5.);

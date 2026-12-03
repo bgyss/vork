@@ -537,8 +537,6 @@ pub struct Device {
     counters: Arc<wgt::HalCounters>,
     pending_materials: device::PendingMaterials,
     material_functions: Mutex<std::collections::HashMap<String, MaterialFunction>>,
-    /// Pipelines this device has recorded in a binary archive: archive misses that compiled.
-    archive_additions: core::sync::atomic::AtomicUsize,
 }
 
 pub struct Surface {
@@ -1025,6 +1023,7 @@ impl crate::DynRenderPipeline for RenderPipeline {}
 #[derive(Debug)]
 pub struct ComputePipeline {
     material_slots: Vec<String>,
+    intersection_table: Option<Retained<ProtocolObject<dyn objc2_metal::MTLIntersectionFunctionTable>>>,
     material_table: Option<Retained<ProtocolObject<dyn objc2_metal::MTLVisibleFunctionTable>>>,
     raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     cs_info: PipelineStageInfo,
@@ -1171,42 +1170,105 @@ unsafe impl Sync for CommandBuffer {}
 /// has a fixed size and evicts large pipeline binaries, so callers that persist this
 /// cache get a warm path that does not depend on what else ran on the machine.
 ///
-/// The archives opened from the supplied data are only read. Metal cannot serialize
-/// an archive opened from a file once it gains a render pipeline that shares a stage
-/// function with a stored one ("expecting 'fragment' stage in pipeline no. N"), and
-/// a failed serialization empties the archive: the next one writes only what was
-/// added after the failure. This process's pipelines therefore go to an archive of
-/// their own, and the cache data is every loaded archive's file, byte for byte,
-/// followed by that archive (`archive_segments`).
+/// Once serialized, an archive is only used for lookup. In particular, adding
+/// another render pipeline to an already serialized archive can cause Apple's
+/// archiver to reject and empty it. Every checkpoint records into a fresh segment.
 #[derive(Debug)]
 pub struct PipelineCache {
-    /// The staged files of the archives opened from the supplied data, in order. Those
-    /// archives are never added to or serialized, so each file stays its archive's data.
-    loaded_files: Vec<std::path::PathBuf>,
-    /// The archive of the pipelines this process compiled.
-    archive: Retained<ProtocolObject<dyn objc2_metal::MTLBinaryArchive>>,
-    /// Every loaded archive, then `archive`: what pipeline creation looks up.
-    lookup: Retained<objc2_foundation::NSArray<ProtocolObject<dyn objc2_metal::MTLBinaryArchive>>>,
-    /// Set when `archive` gains a pipeline, cleared by the serialization that writes it.
-    /// Metal serializes an archive that gained nothing by moving its backing file
-    /// away, so the one after that fails; such a request reuses `saved` instead.
-    gained: Arc<core::sync::atomic::AtomicBool>,
-    /// The last serialization of `archive`; `None` until it has gained a pipeline.
-    /// Read and written under `files`.
-    saved: Mutex<Option<std::path::PathBuf>>,
-    /// Metal may empty `archive` on a serialization error, so later serializations
-    /// must not replace the previously saved data with an incomplete archive.
-    serialization_failed: core::sync::atomic::AtomicBool,
-    /// Files backing the archives: the staged input and the current serialization.
-    /// Metal reads entries lazily from an archive's current backing file and moves
-    /// them on the next serialization, so these live as long as the cache.
-    /// The lock also serializes additions and serialization. Shared with the
-    /// process registry so an exit that skips destructors can still remove them.
+    /// Backing files and the lock that serializes recording and checkpointing.
+    /// Shared with the exit cleanup registry.
     files: Arc<Mutex<Vec<std::path::PathBuf>>>,
-    /// Additions that found a serialization in progress. Creating a pipeline never
-    /// waits for one (it holds `files` for 0.02 to 0.1 s per megabyte): whoever
-    /// next holds `files`, the next serialization included, records these first.
-    deferred: Mutex<Vec<DeferredAddition>>,
+    /// Descriptors accepted by the current archive, retained until checkpointing
+    /// succeeds so a destructive driver failure can be replayed.
+    pending: Mutex<Vec<device::ArchiveAddition>>,
+    /// Additions that could not acquire the recording lock immediately.
+    deferred: Mutex<Vec<device::ArchiveAddition>>,
+    /// Swapped under a short lock. Lookups never wait for recording or serialization.
+    archives: RwLock<device::Archives>,
+    coverage: Mutex<ArchiveCoverage>,
+}
+
+/// Pipelines recorded or excluded by this cache since it was opened.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArchiveCoverage {
+    pub archived: usize,
+    pub excluded: usize,
+}
+
+/// The result of a successful Metal checkpoint. A failed checkpoint carries
+/// an error instead, including when no archive had previously been saved.
+#[derive(Debug)]
+pub struct ArchiveCheckpoint {
+    pub data: ArchiveData,
+    pub coverage: ArchiveCoverage,
+}
+
+#[derive(Debug)]
+pub enum ArchiveData {
+    /// No pipeline has been recorded or excluded.
+    Empty,
+    /// The driver refused every archivable pipeline, or the descriptors were skipped.
+    AllExcluded,
+    /// The existing segments match the published generation.
+    Unchanged,
+    /// The full envelope for the new generation.
+    Archived(Vec<u8>),
+}
+
+/// Whether one recipe dependency made it into a sealed archive.
+#[derive(Clone, Debug)]
+pub struct ArchivePipeline(Arc<core::sync::atomic::AtomicU8>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ArchiveAdmission {
+    Pending,
+    Archived,
+    Excluded,
+}
+
+impl ArchivePipeline {
+    pub fn admission(&self) -> ArchiveAdmission {
+        use core::sync::atomic::Ordering;
+        match self.0.load(Ordering::Acquire) {
+            0 => ArchiveAdmission::Pending,
+            1 => ArchiveAdmission::Archived,
+            2 => ArchiveAdmission::Excluded,
+            _ => unreachable!(),
+        }
+    }
+
+    fn set(&self, admission: ArchiveAdmission) {
+        self.0.store(admission as u8, core::sync::atomic::Ordering::Release);
+    }
+}
+
+std::thread_local! {
+    static RECIPE: core::cell::RefCell<Option<Vec<ArchivePipeline>>> = const {
+        core::cell::RefCell::new(None)
+    };
+}
+
+/// Capture the archive admissions for the synchronous creations of one recipe.
+pub fn capture_archive_recipe<T>(create: impl FnOnce() -> T) -> (T, Vec<ArchivePipeline>) {
+    struct Restore(Option<Vec<ArchivePipeline>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECIPE.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(RECIPE.replace(Some(Vec::new())));
+    let result = create();
+    (result, RECIPE.take().unwrap())
+}
+
+fn capture_archive_pipeline() -> Option<ArchivePipeline> {
+    RECIPE.with_borrow_mut(|recipe| {
+        let recipe = recipe.as_mut()?;
+        let pipeline = ArchivePipeline(Arc::default());
+        recipe.push(pipeline.clone());
+        Some(pipeline)
+    })
 }
 
 /// Cache data: the number of archives (u32), each archive's byte length (u64), then
@@ -1238,37 +1300,6 @@ fn join_archive_segments(segments: &[Vec<u8>]) -> Vec<u8> {
         data.extend_from_slice(segment);
     }
     data
-}
-
-/// Records one compiled pipeline in a binary archive. Recording is a compiler
-/// request (the driver compiles again unless it still holds the binary), so it
-/// is postponed work of the compile admission.
-struct DeferredAddition(compile_admission::Deferred);
-// The pipeline descriptor it holds is used by one thread at a time, under `files`.
-unsafe impl Send for DeferredAddition {}
-impl fmt::Debug for DeferredAddition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DeferredAddition")
-    }
-}
-
-impl PipelineCache {
-    /// Record the additions that were deferred, each as its own admitted
-    /// compiler request with its pipeline's estimate and the same retry
-    /// (`Admission::record`).
-    ///
-    /// The caller holds `files` and must not hold a permit of `admission`.
-    /// Waiting for admission here cannot deadlock, because an admitted
-    /// compilation never waits for `files` (it tries the lock and defers), so
-    /// everything in flight finishes. A pipeline the archive refuses here is
-    /// only missing from the cache; it was created.
-    fn record_deferred(&self, admission: &compile_admission::Admission) {
-        use core::sync::atomic::Ordering;
-        let deferred = core::mem::take(&mut *self.deferred.lock());
-        if !self.serialization_failed.load(Ordering::Acquire) {
-            admission.record(deferred.into_iter().map(|addition| addition.0));
-        }
-    }
 }
 
 impl Drop for PipelineCache {

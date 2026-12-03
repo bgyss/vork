@@ -33,6 +33,22 @@ pub fn family(index: usize) -> String {
     format!("vork-font-{index}")
 }
 
+fn list_family(list: usize, group: usize) -> String {
+    if group == 0 { family(list) } else { format!("{}-{group}", family(list)) }
+}
+
+fn font_family_name(face: &ttf_parser::Face<'_>) -> Option<String> {
+    use ttf_parser::{name_id, Language};
+    [name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY].into_iter().find_map(|id| {
+        face.names().into_iter()
+            .filter(|name| name.name_id == id)
+            .filter_map(|name| Some((name.language(), name.to_string()?)))
+            .filter(|(_, name)| !name.trim().is_empty())
+            .min_by_key(|(language, _)| *language != Language::English_UnitedStates)
+            .map(|(_, name)| name.trim().to_lowercase())
+    })
+}
+
 /// Each list's font files, read.
 pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, Result<Vec<u8>>)) -> Result<Vec<Vec<Face>>> {
     lists
@@ -50,11 +66,8 @@ pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, Result<V
 
 /// A Moda catalog, manifest and families index for the faces, installed with the faces themselves in
 /// a host-owned immutable in-memory overlay under a directory named by their
-/// bytes, and loaded as a text host. Each list is one family (`family(index)`); its faces are the ones
-/// font-weight and font-style choose from, by each face's OS/2 weight class and style. The manifest's
-/// `keys` give Moda's degraded tier (`TextHost::degraded_engine`, the lane that shapes right-to-left and
-/// complex scripts) the same faces under the same families, and `systemFonts: false` keeps the
-/// machine's own fonts out of it, so a scene draws the same everywhere.
+/// bytes, and loaded as a text host. Files with the same typographic family are weight/style
+/// variants. A list registers those families in first-appearance order for both shaping lanes.
 pub fn host(lists: &[Vec<Face>]) -> Result<moda_text::TextHost> {
     let mut identity = blake3::Hasher::new();
     for face in lists.iter().flatten() {
@@ -67,32 +80,45 @@ pub fn host(lists: &[Vec<Face>]) -> Result<moda_text::TextHost> {
     let key = |name: &str| root.join(name).to_string_lossy().into_owned();
     let mut overlay = HashMap::new();
     let mut families = Vec::new();
+    let mut font_lists = serde_json::Map::new();
     let mut files = serde_json::Map::new();
     let mut keys = serde_json::Map::new();
     for (index, list) in lists.iter().enumerate() {
-        let mut variants = Vec::new();
+        let mut groups: Vec<(Option<String>, Vec<serde_json::Value>)> = Vec::new();
         for (number, face) in list.iter().enumerate() {
             let parsed = parse_face(&face.label, &face.bytes)?;
-            let style = if parsed.is_italic() {
-                "italic"
-            } else if parsed.is_oblique() {
+            let name = font_family_name(&parsed);
+            let group = name.as_ref().and_then(|_| groups.iter().position(|(key, _)| *key == name))
+                .unwrap_or_else(|| {
+                    groups.push((name, Vec::new()));
+                    groups.len() - 1
+                });
+            let style = if parsed.is_oblique() {
                 "oblique"
+            } else if parsed.is_italic() {
+                "italic"
             } else {
                 "normal"
             };
             let url = format!("vork-font:{index}:{number}");
             let file = format!("/vork-font-data/{}.ttf", blake3::hash(&face.bytes).to_hex());
-            variants.push(serde_json::json!({"weight": parsed.weight().to_number(), "style": style, "msdf_ready": true,
+            groups[group].1.push(serde_json::json!({"weight": parsed.weight().to_number(), "style": style, "msdf_ready": true,
                 "atlas_urls": ["vork:vector-lane-only"], "ttf_url": url}));
             // Moda's store reads a manifest path joined to the host's directory, overlay first.
             files.insert(url, serde_json::json!({"path": file}));
-            keys.insert(format!("{index}-{number}"), serde_json::json!({"family": family(index), "ttfPath": file, "order": number}));
+            keys.insert(format!("{index}-{number}"), serde_json::json!({"family": list_family(index, group), "ttfPath": file, "order": number}));
             overlay.insert(key(&file), face.bytes.clone());
         }
-        families.push(serde_json::json!({"family_name": family(index), "category": "", "variants": variants}));
+        let mut ordered = Vec::new();
+        for (group, (_, variants)) in groups.into_iter().enumerate() {
+            let name = list_family(index, group);
+            families.push(serde_json::json!({"family_name": name, "category": "", "variants": variants}));
+            ordered.push(name);
+        }
+        font_lists.insert(family(index), serde_json::json!(ordered));
     }
     overlay.insert(key("catalog.json"), serde_json::to_vec(&serde_json::json!({"platform_fonts": families}))?);
-    overlay.insert(key("MANIFEST.json"), serde_json::to_vec(&serde_json::json!({"files": files, "keys": keys, "systemFonts": false}))?);
+    overlay.insert(key("MANIFEST.json"), serde_json::to_vec(&serde_json::json!({"files": files, "keys": keys, "systemFonts": false, "fontLists": font_lists}))?);
     overlay.insert(key("families-index.json"), serde_json::to_vec(&serde_json::json!({"families": {}}))?);
     moda_text::TextHost::load_with_files(Path::new(&root), overlay).map_err(|error| anyhow::anyhow!("fonts: {error}"))
 }
@@ -304,6 +330,50 @@ mod tests {
         drop(first);
         assert!(second.vector_font_store_lenient().font_for_variant(&second.catalog, &family(1), 400, "normal", None).is_some());
         let _ = second.degraded_engine();
+    }
+
+    #[test]
+    fn authored_families_select_faces_before_falling_back() {
+        let face = |bytes: &[u8]| Face { label: "test".into(), bytes: bytes.to_vec() };
+        let regular = include_bytes!("../tests/fonts/LiberationSans-Regular.ttf");
+        let bold = include_bytes!("../tests/fonts/LiberationSans-Bold.ttf");
+        let arabic = include_bytes!("../tests/fonts/NotoSansArabic-Regular.ttf");
+        let host = host(&[
+            vec![face(arabic), face(regular), face(bold)],
+            vec![face(regular), face(arabic), face(bold)],
+            vec![face(bold)],
+            vec![face(arabic)],
+        ]).unwrap();
+        let store = host.vector_font_store_lenient();
+        let vector = |body: &str| {
+            let spec = moda_text::ops::TextNodeSpec { html: format!(
+                "<p style='font-size:40px;font-weight:700'>{body}</p>"
+            ).into(), ..Default::default() };
+            moda_text::vector::accept_vector_layout(
+                &spec, &store, &host.catalog, moda_text::vector::VectorPlacement::VectorParity, true, Some(&host)
+            ).unwrap()
+        };
+        let span = |i, text| format!("<span style='font-family:{}'>{text}</span>", family(i));
+        let fallback = vector(&span(0, "1₂A"));
+        let explicit = vector(&format!("{}{}", span(3, "1"), span(2, "₂A")));
+        assert_eq!(fallback.lines()[0].advance, explicit.lines()[0].advance);
+        assert_eq!(fallback.code_point_boxes(3), explicit.code_point_boxes(3));
+        assert!(fallback.code_point_boxes(3).iter().all(Option::is_some));
+
+        let engine = host.canvas_engine();
+        let spec = |body: String| moda_text::ops::TextNodeSpec { html: format!(
+            "<p style='font-size:40px;font-weight:700;line-height:1'>{body}</p>"
+        ).into(), ..Default::default() };
+        // The base dot is present in both families; the Arabic mark forces
+        // the entire grapheme onto the secondary face.
+        let mixed = spec(span(1, "1.\u{0651}"));
+        let explicit = spec(format!("{}{}", span(2, "1"), span(3, ".\u{0651}")));
+        assert_eq!(widest_line(&engine.layout_json(&mixed).unwrap()), widest_line(&engine.layout_json(&explicit).unwrap()));
+        assert_eq!(engine.glyph_outlines(&mixed).unwrap(), engine.glyph_outlines(&explicit).unwrap());
+        let missing = spec(span(1, "1☃"));
+        assert!(engine.layout_json(&missing).unwrap_err().contains("☃"));
+        assert!(engine.render_node(&missing).err().unwrap().contains("☃"));
+        assert!(engine.glyph_outlines(&missing).unwrap_err().contains("☃"));
     }
 
     struct Measure;

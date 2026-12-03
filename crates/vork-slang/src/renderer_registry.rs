@@ -2,6 +2,9 @@
 //! Shared CPU/shader ABI values come from the common numeric registry.
 use crate::registry as common;
 use std::fmt::Write;
+
+// The dielectric atlas reduction assigns one row element to each workgroup lane.
+const _: () = assert!(common::BRDF_ALBEDO_SIZE == REG_COMPUTE_TILE * REG_COMPUTE_TILE);
 trait Value {
     fn shader(&self, ty: &str, slang: bool) -> String;
 }

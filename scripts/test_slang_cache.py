@@ -1,5 +1,7 @@
 """Cache integrity tests; real compiler checks opt in with VORK_SLANGC."""
 import importlib.util
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,9 @@ import tempfile
 import subprocess
 import sys
 import unittest
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('slang_cache', Path(__file__).with_name('slang-cache.py'))
 cache = importlib.util.module_from_spec(spec)
@@ -14,6 +19,39 @@ spec.loader.exec_module(cache)
 
 
 class CacheTests(unittest.TestCase):
+    def test_windows_identity_does_not_query_wmi(self):
+        with (patch.object(cache.sys, 'platform', 'win32'),
+              patch.object(cache.sys, 'getwindowsversion', create=True,
+                           return_value=SimpleNamespace(platform_version=(10, 0, 26100))),
+              patch.object(cache.sysconfig, 'get_platform', return_value='win-amd64'),
+              patch.object(cache.platform, 'platform', side_effect=AssertionError('WMI lookup'))):
+            self.assertEqual(cache.host_identity(), ((10, 0, 26100), 'win-amd64'))
+
+    def test_log_failure_after_compile_keeps_outputs_and_reports_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = root/'store'
+            store.mkdir()
+            (store/'events.jsonl').mkdir()
+            outputs = [root/'code', root/'reflection']
+            args = ['main.slang', '-target', 'spirv', '-o', str(outputs[0]),
+                    '-reflection-json', str(outputs[1])]
+
+            def compile_shader(command):
+                for path in outputs:
+                    path.write_bytes(b'compiled')
+                return 0
+
+            with (patch.object(cache, 'snapshot', return_value=('inputs', [])),
+                  patch.object(cache, 'toolchain', return_value='compiler'),
+                  patch.object(cache, 'native_libraries', return_value=[]),
+                  patch.object(subprocess, 'call', side_effect=compile_shader) as compile_call,
+                  redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(cache.run(store, Path('slangc'), args), 0)
+                compile_call.assert_called_once()
+            self.assertEqual([p.read_bytes() for p in outputs], [b'compiled', b'compiled'])
+            self.assertEqual(stderr.getvalue().count('Slang shared cache: '), 1)
+
     def test_contended_lock_serializes_processes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -40,19 +78,48 @@ for _ in range(20):
 
     def test_restore_validates_all_outputs_before_publishing(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); entry = root / 'entry'; entry.mkdir()
+            root = Path(temporary); entry = root / 'entry.zip'
             outputs = [root / 'code', root / 'reflection']
-            for i, value in enumerate((b'code', b'layout')):
-                (entry / str(i)).write_bytes(value)
             manifest = dict(key='request', files=[cache.digest(b'code'), cache.digest(b'layout')])
-            (entry / 'manifest.json').write_text(json.dumps(manifest))
+            def write_entry(layout):
+                with zipfile.ZipFile(entry, 'w') as archive:
+                    archive.writestr('0', b'code')
+                    archive.writestr('1', layout)
+                    archive.writestr('manifest.json', json.dumps(manifest))
+            write_entry(b'layout')
             self.assertTrue(cache.restore(entry, outputs, 'request'))
             self.assertEqual([p.read_bytes() for p in outputs], [b'code', b'layout'])
             outputs[0].write_bytes(b'previous')
-            (entry / '1').write_bytes(b'corrupt')
+            write_entry(b'corrupt')
             self.assertFalse(cache.restore(entry, outputs, 'request'))
             self.assertEqual(outputs[0].read_bytes(), b'previous')
             self.assertFalse(cache.restore(entry, outputs, 'different-request'))
+
+    def test_prune_counts_legacy_entries_and_preserves_unrecognized_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = root / ('a' * 64)
+            legacy.mkdir()
+            payloads = [b'shader', b'reflection']
+            for index, payload in enumerate(payloads):
+                (legacy / str(index)).write_bytes(payload)
+            manifest = legacy / 'manifest.json'
+            manifest.write_text(json.dumps(dict(key=legacy.name, files=list(map(cache.digest, payloads)))))
+            os.utime(manifest, (1, 1))
+            zipped = root / ('b' * 64 + '.zip')
+            zipped.write_bytes(b'newer archive')
+            os.utime(zipped, (2, 2))
+            unrelated = root / ('c' * 64)
+            unrelated.mkdir()
+            for name in ('0', '1', 'manifest.json'):
+                (unrelated / name).write_bytes((legacy / name).read_bytes())
+
+            budget = manifest.stat().st_size + sum(map(len, payloads))
+            cache.prune(root, limit=budget)
+            self.assertFalse(legacy.exists())
+            self.assertTrue((root / (legacy.name + '.lock')).is_file())
+            self.assertTrue(zipped.is_file())
+            self.assertTrue(unrelated.is_dir())
 
     def test_compiler_identity_includes_libraries_and_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -65,6 +132,19 @@ for _ in range(20):
             before = cache.toolchain(compiler)
             compiler.write_bytes(b'different compiler')
             self.assertNotEqual(before, cache.toolchain(compiler))
+
+    def test_native_library_key_ignores_rustc_only_libraries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.dict(os.environ, {'LD_LIBRARY_PATH': str(root)}, clear=True):
+                for name in ('libLLVM.so.22.1-rust-1.96.1-stable',
+                             'libLLVM-22-rust-1.96.1-stable.so', 'libstd-01abcdef01234567.so'):
+                    (root / name).write_bytes(b'rust')
+                self.assertEqual(cache.native_libraries(), [])
+                (root / 'libslang-compiler.so').write_bytes(b'override')
+                self.assertEqual(cache.native_libraries(), [
+                    (str(root.resolve()), [('libslang-compiler.so', cache.digest(b'override'))]),
+                ])
 
     @unittest.skipUnless(os.environ.get('VORK_SLANGC'), 'requires pinned Slang')
     def test_real_capture_shadowing_relocation_flags_and_corruption(self):
@@ -91,7 +171,7 @@ for _ in range(20):
             subprocess.run([str(compiler), *args(two)], check=True)
             self.assertEqual(clean, (two/'code.spv').read_bytes())
             self.assertEqual(cached_reflection, (two/'layout.json').read_bytes())
-            entry = store/events()[-1]['key']; (entry/'0').write_bytes(b'bad')
+            (store / (events()[-1]['key'] + '.zip')).write_bytes(b'bad')
             self.assertEqual(cache.run(store, compiler, args(two)), 0)
             self.assertEqual(events()[-1]['event'], 'miss')
             self.assertEqual(clean, (two/'code.spv').read_bytes())

@@ -576,7 +576,6 @@ pub fn stroke_uv(
         bounds: geometry.bounds,
         fill_dropped: geometry.fill_dropped.clone(),
         stroke_dropped: geometry.stroke_dropped.clone(),
-        stroke_warning: geometry.stroke_warning,
         stroke_uv: emit.uv,
     })
 }

@@ -4,15 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vork"
-version = "0.7.0"
+version = "0.8.0"
 requires-python = ">=3.11"
 description = "Scene types and Python SDK for the vork renderer"
 readme = "README.md"
 license-files = ["LICENSE"]
 license = "LicenseRef-vork-Preview"
+keywords = ["3d", "rendering", "vfx", "motion-graphics", "animation", "video", "gpu", "ray-tracing", "ai-agents"]
+
+[project.urls]
+Homepage = "https://vork.world"
+Repository = "https://github.com/voyager-so/vork"
 
 [tool.setuptools]
-packages = ["vork"]
+packages = ["vork", "vork.geo", "vork.sim"]
 
 [tool.setuptools.package-data]
 vork = ["py.typed", "_resource_slots.json"]

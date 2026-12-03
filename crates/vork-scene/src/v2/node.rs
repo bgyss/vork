@@ -38,7 +38,7 @@ impl Isolation {
     fn is_auto(&self) -> bool { *self == Self::Auto }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(remote = "Self")]
 pub struct Node {
     #[serde(default)]
@@ -47,7 +47,7 @@ pub struct Node {
     /// glTF node TRS, written directly on the node (`translation`, `rotation`, `scale`).
     #[serde(default, flatten)]
     pub transform: Transform,
-    #[schemars(extend("x-source" = "Blender Track To constraint (vork target shorthand)", "x-help-path" = "node.target", "x-help" = "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation"))]
+    #[schemars(extend("x-source" = "Blender Track To constraint (vork target shorthand)", "x-help-path" = "node.target", "x-help" = "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation"))]
     pub target: Option<AimTarget>,
     #[serde(default)]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.children", "x-help" = "node[]"))]
@@ -122,10 +122,45 @@ pub struct Node {
     /// `{space: "2d"}`: a canvas whose children paint to one picture; `{space: "3d"}`, in a canvas: a closed
     /// 3D world rendered to one picture and placed in the canvas (END-STATE-API §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-source" = "END-STATE-API §7", "x-help-path" = "node.composition", "x-help" = "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box"))]
+    #[schemars(extend("x-source" = "END-STATE-API §7", "x-help-path" = "node.composition", "x-help" = "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent"))]
     pub composition: Option<Composition>,
     #[serde(flatten)]
     pub kind: NodeKind,
+}
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        self.clone_with(self.children.clone(), self.animation.clone())
+    }
+}
+
+impl Node {
+    pub(super) fn clone_with(&self, children: Vec<Node>, animation: Vec<NodeLayer>) -> Self {
+        Self {
+            name: self.name.clone(),
+            transform: self.transform.clone(),
+            target: self.target.clone(),
+            children,
+            visibility: self.visibility.clone(),
+            light_link_tags: self.light_link_tags.clone(),
+            pass_index: self.pass_index,
+            is_holdout: self.is_holdout,
+            is_shadow_catcher: self.is_shadow_catcher,
+            opacity: self.opacity,
+            clip_path: self.clip_path.clone(),
+            mask: self.mask.clone(),
+            mask_type: self.mask_type,
+            mix_blend_mode: self.mix_blend_mode,
+            isolation: self.isolation,
+            filter: self.filter.clone(),
+            audio: self.audio.clone(),
+            active: self.active.clone(),
+            time: self.time.clone(),
+            animation,
+            composition: self.composition.clone(),
+            kind: self.kind.clone(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Node {
@@ -268,11 +303,11 @@ pub enum NodeKind {
         #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.file", "x-help" = "file-path"))]
         file: String,
         #[serde(default)]
-        #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.materials", "x-help" = "{imported-name|#index|*: material-name|inline material}; #index = glTF material index; specific beats *"))]
+        #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.materials", "x-help" = "Imported material bindings (named or inline). See vork help nodes."))]
         #[schemars(with = "Table<NameOr<Material>>")]
         materials: Table<String>,
         #[serde(default)]
-        #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes", "x-help" = "{imported-name|#index: overrides}; #index = glTF node index"))]
+        #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes", "x-help" = "Imported node overrides. See vork help nodes."))]
         nodes: Table<AssetNodeOverrides>,
     },
     #[schemars(title = "CameraNode")]
@@ -337,7 +372,7 @@ pub enum NodeKind {
     Text {
         #[schemars(extend("x-source" = "END-STATE-API §7 (content)", "x-help-path" = "node.content (text)", "x-help" = "string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines"))]
         content: Content,
-        #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "node.font (text)", "x-help" = "file-path|file-path[]; .ttf/.otf; a list offers faces font-weight and font-style choose from"))]
+        #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "node.font (text)", "x-help" = "file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family"))]
         font: FontFiles,
         #[serde(rename = "font-size", default = "text::font_size")]
         #[schemars(extend("default" = 16.0, "x-source" = "CSS font-size", "x-help-path" = "node.font-size (text)", "x-help" = "number; px"))]
@@ -853,38 +888,23 @@ pub struct Audio {
 mod audio_tests {
     use super::*;
     #[test]
-    fn clock_pitch_defaults_to_follow_and_round_trips() {
-        for clock in [serde_json::json!({"speed":2}), serde_json::json!({"speed":2,"pitch":"follow"})] {
-            let scene = super::super::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
-                "version":2,"composition":{"space":"2d"},"nodes":[{"time":clock,"audio":{"file":"track.wav"}}]
-            })).unwrap()).unwrap();
-            assert_eq!(scene.nodes[0].time.as_ref().unwrap().pitch, Pitch::Follow);
-            let value = serde_json::to_value(scene).unwrap();
-            assert_eq!(value["nodes"][0]["time"]["pitch"], "follow");
-            assert!(value["nodes"][0]["audio"].get("preservesPitch").is_none());
-        }
-    }
-    #[test]
-    fn pitch_keep_refuses_until_built() {
-        for node in [
-            serde_json::json!({"time":{"speed":2,"pitch":"keep"},"audio":{"file":"track.wav"}}),
-            serde_json::json!({"time":{"pitch":"keep"},"children":[{"audio":{"file":"track.wav"}}]}),
-        ] {
+    fn removed_clock_pitch_names_the_edit() {
+        for pitch in ["follow", "keep"] {
             let error = super::super::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
-                "version":2,"composition":{"space":"2d"},"nodes":[node]
+                "version":2,"composition":{"space":"2d"},"nodes":[{"time":{"speed":2,"pitch":pitch}}]
             })).unwrap()).unwrap_err().to_string();
-            assert!(error.contains("time.pitch: keep is not built yet"), "{error}");
+            assert!(error.contains("remove time.pitch; audio pitch follows clock speed"), "{error}");
             assert_eq!(error.lines().count(), 1, "{error}");
         }
     }
     #[test]
-    fn old_pitch_spellings_refuse_and_name_clock_pitch() {
+    fn old_audio_pitch_spellings_refuse() {
         for spelling in ["preservesPitch", "preserves_pitch"] {
             for value in [false, true] {
                 let error = super::super::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
                     "version":2,"composition":{"space":"2d"},"nodes":[{"children":[{"audio":{spelling:value}}]}]
                 })).unwrap()).unwrap_err().to_string();
-                assert!(error.contains("time.pitch: keep"), "{error}");
+                assert!(error.contains("unknown field") && error.contains(spelling), "{error}");
                 assert!(error.contains("vork help upgrade"), "{error}");
                 assert_eq!(error.lines().count(), 1, "{error}");
             }

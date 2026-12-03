@@ -180,6 +180,37 @@ class PublicationTests(unittest.TestCase):
 
 
 class ConcurrentProducerTests(unittest.TestCase):
+    def test_workspace_producers_share_host_queue_but_lock_same_source(self):
+        import fcntl
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        admitted = []
+
+        @contextmanager
+        def admit(label):
+            admitted.append(label)
+            with (work / (label + '.ticket')).open('a') as ticket:
+                yield ticket.fileno(), 9
+
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            a = SimpleNamespace(work=work, jobs=32, admission=work / 'vork-bin')
+            base, candidate = 'a' * 40, 'b' * 40
+            with patch.object(b.runpy, 'run_path', return_value={'admit_producer': admit}):
+                with b.producer(a, base) as (jobs, descriptors):
+                    self.assertEqual(jobs, 9)
+                    with self.assertRaises(BlockingIOError), b.source_lock(work, base, wait=False):
+                        self.fail('two identities could mutate the same source')
+                    with (work / 'producer.lock').open('a') as gate:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    a.jobs = 4
+                    with b.producer(a, candidate) as (other_jobs, other_descriptors):
+                        self.assertEqual(other_jobs, 4)
+                        self.assertEqual(len(set(descriptors + other_descriptors)), 6)
+            self.assertEqual(admitted, ['workspace:' + base, 'workspace:' + candidate])
+
     def test_two_clients_never_hold_the_same_cloud_lock(self):
         import threading
         state_lock = threading.Lock()
@@ -237,7 +268,7 @@ class SourceProvenanceTests(unittest.TestCase):
             a = SimpleNamespace(work=work)
             with patch.object(b, 'run', return_value=' M tracked.rs'), patch.object(b.subprocess, 'run') as compile:
                 with self.assertRaisesRegex(RuntimeError, 'dirty'):
-                    b.build(a, 'a' * 40, {}, work / 'stage')
+                    b.build(a, 'a' * 40, {}, work / 'stage', 1, ())
                 compile.assert_not_called()
 
     def test_source_head_change_during_build_never_publishes(self):
@@ -248,7 +279,7 @@ class SourceProvenanceTests(unittest.TestCase):
             with patch.object(b, 'run', side_effect=['', 'b' * 40]), patch.object(b, 'environment', return_value={}), patch.object(b, 'cache_ready'), \
                  patch.object(b.subprocess, 'run', return_value=SimpleNamespace(returncode=0)), patch.object(b, 'identity') as fingerprint:
                 with self.assertRaisesRegex(RuntimeError, 'source changed'):
-                    b.build(a, 'a' * 40, {}, work / 'stage')
+                    b.build(a, 'a' * 40, {}, work / 'stage', 1, ())
                 fingerprint.assert_not_called()
             self.assertFalse((work / 'stage').exists())
 

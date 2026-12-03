@@ -6,6 +6,9 @@ import std_opacity;
 
 import variant;
 __exported import material_bindings;
+bool material_has_interior_medium(uint material) {
+    return material!=~0u && (material_records[material].tag.z&REG_FLAG_INTERIOR_MEDIUM)!=0u;
+}
 // Addresses refer to length-prefixed scene-sized bitsets in the immutable word table.
 export bool links_intersection_words(uint a, uint b) {
     if(a==0u || b==0u) return false;
@@ -42,6 +45,7 @@ struct MaterialUv { float2 TEXCOORD_0; float2 TEXCOORD_1; float2 dx0; float2 dy0
 #ifndef VORK_ATTRIBUTES
 #define VORK_ATTRIBUTES 0
 #endif
+static uint attribute_instance_row=0u;
 #if VORK_ATTRIBUTES > 0
 // The fragment's named attribute values (material_uv fills them); taps flagged
 // REG_MATERIAL_ATTRIBUTE_FLAG read one.
@@ -58,57 +62,91 @@ import hit_geometry;
 [[vk::binding(0,3)]] StructuredBuffer<uint> attribute_streams[REG_RAY_HIT_BUFFERS];
 #define ATTRIBUTE_STREAM(index) attribute_streams[NonUniformResourceIndex(index)]
 #endif
-static uint attribute_buffer, attribute_count, attribute_instance_row;
+static uint attribute_buffer, attribute_count;
 static uint3 attribute_corner;
 static float3 attribute_weights;
 static float4 attribute_db;
 static bool attribute_surface_gradient;
-float4 read_attribute_corner(uint word) {
-    let stream=ATTRIBUTE_STREAM(attribute_buffer);
+float4 read_attribute_corner(StructuredBuffer<uint> stream,uint word) {
     return asfloat(uint4(stream[word],stream[word+1u],stream[word+2u],stream[word+3u]));
 }
 #endif
-// Kernel-only attribute reader shared by typed programs and OpenPBR sockets.
-float4 material_attribute(uint slot,uint differential) {
+
+uint4 material_instance_words(uint slot) {
+    if (attribute_instance_row == 0u) return uint4(0u);
+    let at=attribute_instance_row+3u+slot*4u;
+    return uint4(material_words[at],material_words[at+1u],material_words[at+2u],material_words[at+3u]);
+}
+
+float4 material_instance_value(uint slot) {
+    let raw=material_instance_words(slot);
+    if ((material_words[attribute_instance_row+1u]&(1u<<slot))!=0u) return float4(asint(raw));
+    if ((material_words[attribute_instance_row+2u]&(1u<<slot))!=0u) return float4(raw);
+    return asfloat(raw);
+}
+
+struct MaterialAttributeSample {
+    float4 value;
+    float4 dx;
+    float4 dy;
+};
+
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+float4 material_attribute_difference(float4 a,float4 b,float4 c,float4 center,float2 db) {
+    if(attribute_surface_gradient) return (b-a)*db.x+(c-a)*db.y;
+    let n=attribute_weights+float3(-db.x-db.y,db);
+    return select((a==b)&(a==c),float4(0.),a*n.x+b*n.y+c*n.z-center);
+}
+#endif
+
+// Keep sample members independent so an inlined caller can discard those it does not use.
+MaterialAttributeSample material_attribute_sample(uint slot) {
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
     if(slot<32u && attribute_instance_row!=0u && (material_words[attribute_instance_row]&(1u<<slot))!=0u) {
-        if(differential!=0u) return float4(0.);
-        let at=attribute_instance_row+1u+slot*4u;
-        return asfloat(uint4(material_words[at],material_words[at+1u],material_words[at+2u],material_words[at+3u]));
+        return {material_instance_value(slot),float4(0.),float4(0.)};
     }
-    if(slot>=attribute_count) return float4(0.);
+    if(slot>=attribute_count) return {};
     if ((attribute_buffer & 0x80000000u)!=0u) {
-        if (differential!=0u) return float4(0.);
         let descriptor=ATTRIBUTE_STREAM(attribute_corner.y)[slot];
-        if (descriptor==0xffffffffu) return float4(0.);
+        if (descriptor==0xffffffffu) return {};
         let stream=ATTRIBUTE_STREAM(attribute_buffer&0x7fffffffu);
         let first=attribute_corner.x+(descriptor&0xffffffu);
         float4 value=float4(0.);
         [unroll] for(uint i=0u;i<4u;++i) if(i<(descriptor>>24u)) value[i]=asfloat(stream[first+i]);
-        return value;
+        return {value,float4(0.),float4(0.)};
     }
+    let stream=ATTRIBUTE_STREAM(attribute_buffer);
     let offsets=attribute_corner+slot*4u;
-    let a=read_attribute_corner(offsets.x);
-    let b=read_attribute_corner(offsets.y);
-    let c=read_attribute_corner(offsets.z);
+    let a=read_attribute_corner(stream,offsets.x);
+    let b=read_attribute_corner(stream,offsets.y);
+    let c=read_attribute_corner(stream,offsets.z);
     let w=attribute_weights;
     let center=a*w.x+b*w.y+c*w.z;
-    if(differential==0u) return center;
-    let db=differential==1u ? attribute_db.xy : attribute_db.zw;
-    if(attribute_surface_gradient) return (b-a)*db.x+(c-a)*db.y;
-    let n=w+float3(-db.x-db.y,db);
-    return select((a==b)&(a==c),float4(0.),a*n.x+b*n.y+c*n.z-center);
+    return {center,material_attribute_difference(a,b,c,center,attribute_db.xy),
+            material_attribute_difference(a,b,c,center,attribute_db.zw)};
 #elif VORK_ATTRIBUTES > 0
-    if(differential!=0u && (material_instance_mask & (1u<<slot))!=0u) return float4(0.);
+    MaterialAttributeSample sample={};
     // Constant element accesses let the driver keep the fixed attribute ABI in
     // scalar registers instead of dynamically indexed per-thread arrays.
     [unroll] for(uint i=0u;i<VORK_ATTRIBUTES;i++) {
-        if(slot==i) {return differential==0u ? material_attributes[i] : (differential==1u ? material_attribute_dx[i] : material_attribute_dy[i]);}
+        if(slot==i) {
+            sample={material_attributes[i],material_attribute_dx[i],material_attribute_dy[i]};
+            break;
+        }
     }
-    return float4(0.);
+    let instance=(material_instance_mask & (1u<<slot))!=0u;
+    sample.dx=instance ? float4(0.) : sample.dx;
+    sample.dy=instance ? float4(0.) : sample.dy;
+    return sample;
 #else
-    return float4(0.); // Unreachable: install rejects unbound attribute handles.
+    return {};
 #endif
+}
+
+// Scalar lookup for OpenPBR sockets and displacement.
+float4 material_attribute(uint slot,uint differential) {
+    let sample=material_attribute_sample(slot);
+    return differential==0u ? sample.value : (differential==1u ? sample.dx : sample.dy);
 }
 // One tap: its transformed coordinates and gradients, table word and whether its map
 // turns the UV axes (then normal maps take derivative tangents), or a named attribute.
@@ -121,14 +159,8 @@ uint material_byte<V:IVariant>(uint r, uint input) {
     if (V.specialized && !input_textured<V>(input)) {return 0u;}
     return material_records[r].inputs[input/4u][input%4u];
 }
-Tap material_tap(uint r, uint tap, MaterialUv m) {
-    let w=material_records[r].tag.y+(tap-1u)*REG_MATERIAL_TAP_WORDS;
-    let flags=material_words[w+1u];let second=(flags&1u)!=0u;
-#if VORK_ATTRIBUTES > 0 || defined(VORK_HIT_ATTRIBUTE_TABLE)
-    if ((flags&REG_MATERIAL_ATTRIBUTE_FLAG)!=0u) {
-        return Tap(float2(0.),float2(0.),float2(0.),float2(0.),float2(0.),uint2(0),false,material_attribute((flags>>8u)&255u,0u),true);
-    }
-#endif
+Tap material_image_tap(uint w,uint flags,MaterialUv m) {
+    let second=(flags&1u)!=0u;
     let t=float2x2(asfloat(material_words[w+2u]),asfloat(material_words[w+3u]),asfloat(material_words[w+4u]),asfloat(material_words[w+5u]));
     let offset=float2(asfloat(material_words[w+6u]),asfloat(material_words[w+7u]));
     let dx=mul(select(second,m.dx1,m.dx0),t);let dy=mul(select(second,m.dy1,m.dy0),t);
@@ -157,6 +189,22 @@ float4 material_sample(Tap t) {
     if (!material_filtered(t)) {return material_sample_one(t);}
     return ((material_sample_one(material_filter_tap(t,0u))+material_sample_one(material_filter_tap(t,1u)))
            +(material_sample_one(material_filter_tap(t,2u))+material_sample_one(material_filter_tap(t,3u))))*.25;
+}
+Tap material_tap(uint r,uint tap,MaterialUv m) {
+    let w=material_records[r].tag.y+(tap-1u)*REG_MATERIAL_TAP_WORDS;
+    let flags=material_words[w+1u];
+#if VORK_ATTRIBUTES > 0 || defined(VORK_HIT_ATTRIBUTE_TABLE)
+    if ((flags&REG_MATERIAL_ATTRIBUTE_FLAG)!=0u) {
+        var value=material_attribute((flags>>REG_MATERIAL_ATTRIBUTE_SLOT_SHIFT)&REG_MATERIAL_ATTRIBUTE_SLOT_MASK,0u);
+        if ((flags&REG_MATERIAL_PRODUCT_FLAG)!=0u) {
+            let channel=(flags>>REG_MATERIAL_PRODUCT_CHANNEL_SHIFT)&REG_MATERIAL_PRODUCT_CHANNEL_MASK;
+            let image=material_sample(material_image_tap(w,flags,m));
+            value*=select(channel==4u,image,float4(image[min(channel,3u)]));
+        }
+        return Tap(float2(0.),float2(0.),float2(0.),float2(0.),float2(0.),uint2(0),false,value,true);
+    }
+#endif
+    return material_image_tap(w,flags,m);
 }
 float material_value(uint r, uint word) {return material_records[r].values[word/4u][word%4u];}
 float3 material_constant_color(uint r, uint word) {return float3(material_value(r,word),material_value(r,word+1u),material_value(r,word+2u));}
@@ -207,17 +255,17 @@ float material_float(uint r,uint input,uint word,MaterialUv m) {return material_
 float3 material_color(uint r,uint input,uint word,MaterialUv m) {return material_color<Unspecialized>(r,input,word,m);}
 float material_alpha(uint r,MaterialUv m,float color_alpha) {return material_alpha<Unspecialized>(r,m,color_alpha);}
 
-// Object header word 13 points to its material-attribute row, or zero.
+// The object header points to its material-attribute row, or zero.
 void material_instance_attributes(uint object_header) {
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
-    attribute_instance_row=material_words[object_header+13u];
+    attribute_instance_row=material_words[object_header+REG_OBJECT_ATTRIBUTE_ROW_WORD];
 #elif VORK_ATTRIBUTES > 0
-    let row=material_words[object_header+13u];
+    let row=material_words[object_header+REG_OBJECT_ATTRIBUTE_ROW_WORD];
+    attribute_instance_row=row;
     material_instance_mask=row==0u ? 0u : material_words[row];
     [unroll] for(uint slot=0u;slot<VORK_ATTRIBUTES;slot++) {
         if((material_instance_mask & (1u<<slot))!=0u) {
-            let at=row+1u+slot*4u;
-            material_attributes[slot]=float4(asfloat(material_words[at]),asfloat(material_words[at+1u]),asfloat(material_words[at+2u]),asfloat(material_words[at+3u]));
+            material_attributes[slot]=material_instance_value(slot);
         }
     }
 #endif

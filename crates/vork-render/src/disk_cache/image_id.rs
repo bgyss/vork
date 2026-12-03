@@ -12,11 +12,11 @@ pub(super) fn advisory_entry(_path: &std::path::Path) -> bool {
     false
 }
 
-pub(super) fn running(_store: &super::Store) -> Option<blake3::Hash> {
+pub(super) fn running(#[cfg(windows)] store: &super::Store) -> Option<blake3::Hash> {
     static ID: OnceLock<Option<blake3::Hash>> = OnceLock::new();
     *ID.get_or_init(|| {
         #[cfg(windows)]
-        let id = windows::running(_store);
+        let id = windows::running(store);
         #[cfg(not(windows))]
         let id = loaded_image();
         if id.is_none() {
@@ -150,7 +150,6 @@ fn loaded_image() -> Option<blake3::Hash> {
 mod tests {
     #[test]
     fn finds_the_running_elf_build_id() {
-        let store = super::super::Store::for_test(std::path::PathBuf::new());
-        assert!(super::running(&store).is_some());
+        assert!(super::running().is_some());
     }
 }

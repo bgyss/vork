@@ -1,3 +1,6 @@
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 #ifdef VORK_FIBRE
 import fibre_transport;
 #endif
@@ -42,6 +45,15 @@ struct Output {
 #ifdef VORK_PROBES
 #endif
 struct RasterShadows<V:IVariant> : IShadows {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
+#ifdef VORK_RAY_BINDINGS
+        return curve_strand_origin(ray_scene,ReceiverGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
+#else
+        return surface_ray_origin(world,error,outward,direction);
+#endif
+    }
+#endif
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {
 #if defined(VORK_PROBES) && defined(VORK_RAY_BINDINGS)
@@ -129,7 +141,7 @@ Response surface_lobes<V:IVariant, P:IProgram>(Varying v, bool front, Surface fi
             sum.color+=r.color;sum.direct+=r.direct;
             sum.radiance.direct+=r.radiance.direct;sum.radiance.emission+=r.radiance.emission;
             sum.radiance.diffuse_indirect+=r.radiance.diffuse_indirect;sum.radiance.glossy_indirect+=r.radiance.glossy_indirect;
-            sum.baseline.diffuse+=r.baseline.diffuse;sum.baseline.glossy+=r.baseline.glossy;sum.reflected+=r.reflected;sum.diffuse+=r.diffuse;
+            sum.baseline.diffuse+=r.baseline.diffuse;sum.baseline.glossy_world_base+=r.baseline.glossy_world_base;sum.baseline.glossy_world_coat+=r.baseline.glossy_world_coat;sum.reflected+=r.reflected;sum.diffuse+=r.diffuse;
             // Keep the retained BSDF and its weight with the selected reflective controls.
             if (reflects(r)>best) {best=reflects(r);sum.roughness=r.roughness;sum.normal=r.normal;sum.reflection=r.reflection;}
         }

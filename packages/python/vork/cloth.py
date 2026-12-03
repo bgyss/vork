@@ -349,16 +349,15 @@ def _build(
             source=source,
             schedule="simulation",
             dispatch=count,
-            bindings={
-                (k + "_raw" if k in metadata else k): k
+        )
+        inputs = {
+                (k + "_raw" if k in metadata else k): dict(buffer=k)
                 for k in buffers
                 if k != "indices"
-            },
-        )
-        materials[name] = dict(
-            program=name,
-            **(dict(inputs=dict(body=dict(geometry=body[0]))) if body else {}),
-        )
+            }
+        if body:
+            inputs["body"] = dict(geometry=body[0])
+        materials[name] = dict(program=name, inputs=inputs)
 
     program("integrate", "cloth_integrate(ctx,inputs);", n)
     program("solve", "cloth_solve(ctx,inputs);", 64)
@@ -614,14 +613,13 @@ def attach(
         fragment["buffers"]["normal"]["data"] = normals
     remap = lambda key: prefix + key
     programs = {
-        remap(k): dict(
-            v,
-            bindings={alias: remap(target) for alias, target in v["bindings"].items()},
-        )
+        remap(k): v
         for k, v in fragment["programs"].items()
     }
     materials = {
-        remap(k): dict(v, program=remap(v["program"]))
+        remap(k): dict(v, program=remap(v["program"]), inputs={
+            name: dict(buffer=remap(value["buffer"])) if isinstance(value, dict) and "buffer" in value else value
+            for name, value in v["inputs"].items()})
         for k, v in fragment["materials"].items()
     }
     geometry = deepcopy(shape)

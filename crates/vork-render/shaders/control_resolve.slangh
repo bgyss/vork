@@ -32,9 +32,9 @@ void resolve_pixel(uint3 gid) {
     int2 p = int2(gid.xy);
     var c=sample_controls(p,depth,ids,normals,ambient,motion,uint(CONTROL_SAMPLES));
     let flags=uint(guide_frame.projection.w);
-    let final_sample=guide_frame.temporal.x+1.>=guide_frame.temporal.y;
+    let final_sample=guide_frame.integrator.x!=0u || guide_frame.temporal.x+1.>=guide_frame.temporal.z;
     let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION|REG_COMPOSITOR_IDS|REG_COMPOSITOR_MOTION;
-    if(final_sample && (flags&controls)!=0u)
+    if(final_sample && (flags&(controls|REG_COMPOSITOR_SURFACE))!=0u)
         resolve_emitter_controls(c,gid.xy,uint2(width,height),guide_frame,control_lights,control_material_words);
     out_depth[p]=c.depth.xy;
     // IDs feed indirect response and final exported controls.

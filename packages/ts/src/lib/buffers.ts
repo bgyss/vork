@@ -118,6 +118,11 @@ const _BUF_TYPES = {
   vec2: [2, "f32"],
   vec3: [3, "f32"],
   vec4: [4, "f32"],
+  ivec2: [2, "i32"],
+  ivec3: [3, "i32"],
+  ivec4: [4, "i32"],
+  uvec2: [2, "u32"],
+  uvec3: [3, "u32"],
   uvec4: [4, "u32"],
   mat4: [16, "f32"],
 } as const;

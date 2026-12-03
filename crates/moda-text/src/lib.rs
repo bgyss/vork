@@ -12,6 +12,7 @@
 //! ```
 
 pub mod area;
+mod authored_fonts;
 pub mod bidi_visual;
 pub mod catalog;
 pub mod character;

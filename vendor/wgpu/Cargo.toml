@@ -46,6 +46,7 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [features]
+macci-capture = ["noop", "wgpu-hal/macci-capture"]
 angle = ["wgpu-core?/angle"]
 counters = ["wgpu-core?/counters"]
 custom = []

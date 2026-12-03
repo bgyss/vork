@@ -437,6 +437,9 @@ pub(crate) struct Graph {
 impl Graph {
     pub(crate) fn uses(&self,name:&str)->bool {self.intervals.contains_key(name)}
     pub(crate) fn runs(&self, pass: Pass) -> bool {self.order.iter().any(|s|s.pass==pass)}
+    pub(crate) fn rasterizes(&self) -> bool {
+        self.runs(Pass::Depth) || self.runs(Pass::Visibility) || self.runs(Pass::Forward)
+    }
     pub(crate) fn draws(&self, kind:crate::bundles::Kind) -> bool {
         use crate::bundles::Kind;
         self.runs(match kind {Kind::Depth=>Pass::Depth,Kind::Controls=>Pass::Forward,
@@ -488,6 +491,7 @@ impl Graph {
             (false,false)=>&[],
         };
         if let Some(outputs)=outputs {
+            let contact = outputs.beauty && settings.map_or(plan.effects.studio_contact, |s| s.studio_clay.is_some());
             for d in &mut b.0 {
                 match d.pass {
                     Pass::Compositor => {d.reads=outputs.resources();d.enabled &= outputs.color;},
@@ -495,6 +499,7 @@ impl Graph {
                         d.enabled &= outputs.beauty || outputs.catcher;
                         if !plan.effects.indirect && !plan.effects.reflections {
                             d.reads=vec!["HDR resolved","linear sample accumulation"];
+                            if contact { d.reads.extend(["resolved depth", "resolved normals"]); }
                         }
                     },
                     Pass::Denoise => {
@@ -511,10 +516,11 @@ impl Graph {
                     Pass::Resolve if plan.effects.fuse_controls() && outputs.color => {
                         d.reads=vec!["HDR resolved","linear sample accumulation"];
                         if outputs.controls() {d.reads.extend(MSAA);}
+                        else if contact {d.reads.extend(["depth 4x", "ID 4x", "world normals 4x"]);}
                     },
                     Pass::Resolve if plan.effects.compositor || !outputs.color || (!plan.effects.indirect && !plan.effects.reflections) => {
                         d.reads=if outputs.color {if plan.effects.compositor {vec!["compositor colour"]} else {vec!["HDR resolved","linear sample accumulation"]}} else if plan.effects.fuse_controls() && outputs.controls() {MSAA.to_vec()} else {Vec::new()};
-                        for (needed,name) in [(outputs.controls(),"resolved depth"),(outputs.controls(),"resolved IDs"),(outputs.normals,"resolved normals"),(outputs.motion,"resolved motion")] {
+                        for (needed,name) in [(outputs.controls() || contact,"resolved depth"),(outputs.controls(),"resolved IDs"),(outputs.normals || contact,"resolved normals"),(outputs.motion,"resolved motion")] {
                             if needed && !plan.effects.fuse_controls() {d.reads.push(name);}
                         }
                     },
@@ -810,7 +816,7 @@ impl PathFeedback {
         }
         // A measured recording does not grow: its intervals are not read.
         let mut intervals = segments.take_path_intervals();
-        if self.resolve.is_none() { intervals.clear(); }
+        if self.resolve.is_none() && !self.tiles.host_timed { intervals.clear(); }
 
         if let Some(resolve) = &self.resolve {
             for (slot, (queries, begin)) in intervals.iter().filter_map(|i| i.query.as_ref()).take(LIVE_PAIRS as usize).enumerate() {
@@ -848,7 +854,7 @@ impl PathFeedback {
             }
         }
         // A mapped range is only as aligned as its allocation; copy rather than cast.
-        let ticks: Vec<u64> = if intervals.is_empty() { Vec::new() }
+        let ticks: Vec<u64> = if intervals.is_empty() || self.tiles.host_timed { Vec::new() }
             else { bytemuck::pod_collect_to_vec(&mapped[widths as usize..spans_at as usize]) };
         let mut pairs = ticks.chunks_exact(2);
         let read = intervals.iter().map(|interval| {
@@ -857,6 +863,12 @@ impl PathFeedback {
             (interval.launch, interval.rays, ms)
         }).collect();
         let costs = charge_intervals(read, host_ms);
+        if self.tiles.host_timed && host_ms.is_finite() {
+            let recorded = segments.raster_feedback.get_or_insert_with(Default::default);
+            for &(_, _, rate) in &costs {
+                recorded.observe(&self.tiles.cost, rate);
+            }
+        }
         drop(mapped);
         self.readback.unmap();
         Ok((drained, costs))
@@ -903,11 +915,20 @@ impl Dispatch {
         self
     }
     #[cfg(target_os="macos")]
-    fn encode_metal_stage(&self,pass:&mut wgpu::ComputePass<'_>,dims:[u32;3],specialized:bool) {
+    fn encode_metal_stage(&self, pass: &mut wgpu::ComputePass<'_>, dims: [u32; 3],
+                          specialized: bool, prepared_queue: &mut Option<[u32; 3]>) {
         if let Some((pipeline,bind,_))=&self.metal_args {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0,bind,self.dynamic_offset.as_slice());
-            pass.dispatch_workgroups(1,1,1);
+            // Indirect stages consume a published queue. Their outputs go to
+            // other queues or later rounds. Consecutive consumers of the same
+            // input address can share the converted threadgroup dimensions.
+            if *prepared_queue != Some(dims) {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0,bind,self.dynamic_offset.as_slice());
+                pass.dispatch_workgroups(1,1,1);
+                *prepared_queue = Some(dims);
+            }
+        } else {
+            *prepared_queue = None;
         }
         pass.set_pipeline(self.trace.as_ref().unwrap().current(specialized));
         pass.set_bind_group(0,&self.bind,self.dynamic_offset.as_slice());
@@ -921,7 +942,7 @@ impl Dispatch {
         #[cfg(target_os="macos")]
         {
             let mut pass=encoder.begin_compute_pass(&Default::default());
-            self.encode_metal_stage(&mut pass,dims,specialized);
+            self.encode_metal_stage(&mut pass,dims,specialized,&mut None);
         }
         #[cfg(not(target_os="macos"))]
         unsafe {
@@ -1013,7 +1034,7 @@ pub(crate) struct Compute {
     /// Binds the view's colour output as group 1.
     output: bool,
     dispatches: Vec<Dispatch>,
-    path_pilot: Option<Dispatch>,
+    path_pilot: Option<[Dispatch; 2]>,
     raster_work: Option<crate::raster_budget::Work>,
     /// Maximum dispatches per submission segment; zero keeps the step together.
     separate: usize,
@@ -1096,7 +1117,10 @@ impl Compute {
                         #[cfg(target_os="macos")]
                         {
                             let mut pass=encoder.begin_compute_pass(&Default::default());
-                            for dispatch in sequence {dispatch.encode_metal_stage(&mut pass,dispatch.groups,specialized);}
+                            let mut prepared_queue = None;
+                            for dispatch in sequence {
+                                dispatch.encode_metal_stage(&mut pass, dispatch.groups, specialized, &mut prepared_queue);
+                            }
                         }
                         #[cfg(not(target_os="macos"))]
                         {
@@ -1262,14 +1286,14 @@ impl Recorder {
         }
         self.0.last_mut().unwrap().1.feedback=feedback;
     }
-    pub(crate) fn staged_path_pilot(&mut self, dispatch: Dispatch) {
+    pub(crate) fn staged_path_pilot(&mut self, dispatch: [Dispatch; 2]) {
         // Reduce exactly the completed pilot exposure, before its next admission.
         let (_, first) = self.0.iter_mut().rev().find(|(_, step)| {
             step.dispatches.first().and_then(|d| d.path_position) == Some((0, 6, 0))
         }).expect("staged path reset");
         first.path_pilot = Some(dispatch);
     }
-    pub(crate) fn path_pilot(&mut self, dispatch: Dispatch) {
+    pub(crate) fn path_pilot(&mut self, dispatch: [Dispatch; 2]) {
         let (pass, step) = self.0.last_mut().expect("recorded path step");
         debug_assert_eq!(*pass, Pass::Path);
         step.path_pilot = Some(dispatch);
@@ -1386,10 +1410,14 @@ impl Transients {
     /// Retained keys are speculative until all recording succeeds. Prefixes may
     /// already be queued, so neither resetting keys nor replacing one slot can
     /// recover shared captures, lighting, field publication and simulation state.
-    pub(crate) fn record(&self, encode: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// A lost GPU is not this installation's failure: its error says to quit vork,
+    /// because resubmitting in the same process can wedge a Mac GPU.
+    pub(crate) fn record(&self, loss: &crate::failure::SessionLoss, encode: impl FnOnce() -> Result<()>) -> Result<()> {
+        loss.check()?;
         self.check_recording()?;
-        encode().map_err(|error| {
+        crate::failure::after_gpu(loss, encode()).map_err(|error| {
             self.recording_error.get_or_init(|| format!("{error:#}"));
+            if error.is::<crate::failure::GpuLost>() { return error; }
             error.context("frame recording aborted; reinstall the scene before submitting again")
         })
     }
@@ -1547,9 +1575,15 @@ pub(crate) fn encode_view(
 ) -> Result<()> {
     if step.pass==Pass::Reflections && f.decoupled.as_ref().is_some_and(|v|v.packets) {return Ok(());}
     if let Work::Compute(work) = &step.work {
-        if let Some(pilot) = &work.path_pilot {
-            let minimum = ((f.sample_count as f32).sqrt() as usize).max(16);
-            if f.sample_index == minimum && minimum < f.sample_count {
+        let budget = f.sample_budget();
+        if let Some([calibrate, pilot]) = &work.path_pilot
+            && let Some(minimum) = crate::passes::path::adaptive_pilot(budget)
+        {
+            if f.sample_index == minimum {
+                calibrate.encode_packet(encoder, false);
+            }
+            if f.sample_index >= minimum && f.sample_index < budget
+                && f.sample_index % minimum == 0 && (f.sample_index / minimum).is_power_of_two() {
                 pilot.encode_packet(encoder, false);
             }
         }
@@ -1595,7 +1629,11 @@ pub(crate) fn encode_view(
             let index = first.path_position.unwrap().2;
             let chunk = &feedback.tiles.chunks[index];
             let tile_rays = || {
-                let planes = feedback.sample_batch.min(f.sample_count.saturating_sub(f.sample_index));
+                // The nominal control pass follows the beauty samples and traces
+                // one camera ray per pixel even after the beauty budget is spent.
+                let planes = if f.nominal_sample { 1 } else {
+                    feedback.sample_batch.min(f.sample_budget().saturating_sub(f.sample_index))
+                };
                 chunk.rays(planes as u32)
             };
             if transport && mode == 6 {
@@ -1815,8 +1853,8 @@ mod tests {
             recording_error: Default::default(),
             publication_checks: Default::default(),
         };
-        transients.record(|| Ok(()))?;
-        let error = transients.record(|| {
+        transients.record(&Default::default(), || Ok(()))?;
+        let error = transients.record(&Default::default(), || {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing footage").into())
         }).unwrap_err();
         assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
@@ -1826,10 +1864,32 @@ mod tests {
         transients.state.set_bytes(1);
         assert_eq!(ledger.evict(1), 1);
         drop(transients.retain());
-        let retry = transients.record(|| panic!("failed installation admitted recording")).unwrap_err();
+        let retry = transients.record(&Default::default(), || panic!("failed installation admitted recording")).unwrap_err();
         assert!(retry.to_string().contains("reinstall"));
         assert!(retry.to_string().contains("missing footage"));
         Ok(())
+    }
+    #[test]
+    fn gpu_loss_during_recording_says_quit_not_reinstall() {
+        let ledger = std::sync::Arc::new(crate::residency::Ledger::default());
+        let transients = Transients {
+            probe_collection: Default::default(),
+            intervals: Default::default(), state: crate::residency::Cache::new(&ledger),
+            submit: Default::default(), recording_error: Default::default(),
+            publication_checks: Default::default(),
+        };
+        let loss = crate::failure::SessionLoss::default();
+        let error = transients.record(&loss, || {
+            loss.record("GPU device lost: Caused GPU Timeout Error (kIOGPUCommandBufferCallbackErrorTimeout)".into());
+            anyhow::bail!("command buffer failed")
+        }).unwrap_err();
+        let retry = transients.record(&loss, || panic!("recorded after GPU loss")).unwrap_err();
+        for error in [error, retry] {
+            let message = format!("{error:#}");
+            assert!(error.is::<crate::failure::GpuLost>(), "{message}");
+            assert!(message.contains("the GPU stopped responding") && !message.contains("reinstall"), "{message}");
+            assert!(message.contains("kIOGPUCommandBufferCallbackErrorTimeout"), "{message}");
+        }
     }
     #[test]
     fn asynchronous_publication_failure_invalidates_all_slots() -> Result<()> {
@@ -1843,7 +1903,7 @@ mod tests {
         // A slot retains this handle even after its transient storage is evicted.
         let slot = transients.recording_error.clone();
         slot.set("medium work budget exhausted in render-image capture".into()).unwrap();
-        let error = transients.record(|| panic!("invalid publication was reused")).unwrap_err();
+        let error = transients.record(&Default::default(), || panic!("invalid publication was reused")).unwrap_err();
         assert!(error.to_string().contains("reinstall"));
         assert!(error.to_string().contains("render-image capture"));
         Ok(())

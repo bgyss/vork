@@ -6,7 +6,8 @@ public struct RadianceTerms {
 };
 // Exact shaded terms owned by later provider substitution. They are weighted
 // with the receiver's coverage and transmittance, just like colour.
-public struct ReplaceableBaselines {public float3 diffuse; public float3 glossy;};
+// Glossy baselines carry only the World fallback of each lobe.
+public struct ReplaceableBaselines {public float3 diffuse; public float3 glossy_world_base; public float3 glossy_world_coat;};
 // Providers return a correction to their own exact shaded baseline.
 public float3 compose_indirect(float3 shaded, float3 diffuse_baseline, float visibility, float3 glossy_correction, float3 diffuse_response, float3 incident) {
     return shaded-diffuse_baseline*(1.-visibility)+glossy_correction+diffuse_response*incident;

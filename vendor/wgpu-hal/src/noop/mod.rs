@@ -12,6 +12,19 @@ use crate::TlasInstance;
 
 mod buffer;
 pub use buffer::Buffer;
+const BLAS_BYTES: u64 = 256;
+
+#[cfg(feature = "macci-capture")]
+mod metal_capture;
+#[cfg(feature = "macci-capture")]
+use metal_capture::{BindGroupLayout, PipelineLayout, ShaderModule};
+#[cfg(not(feature = "macci-capture"))]
+use self::Resource as BindGroupLayout;
+#[cfg(not(feature = "macci-capture"))]
+use self::Resource as PipelineLayout;
+#[cfg(not(feature = "macci-capture"))]
+use self::Resource as ShaderModule;
+
 mod command;
 pub use command::CommandBuffer;
 
@@ -64,10 +77,10 @@ impl crate::Api for Api {
     type AccelerationStructure = Resource;
     type PipelineCache = Resource;
 
-    type BindGroupLayout = Resource;
+    type BindGroupLayout = BindGroupLayout;
     type BindGroup = Resource;
-    type PipelineLayout = Resource;
-    type ShaderModule = Resource;
+    type PipelineLayout = PipelineLayout;
+    type ShaderModule = ShaderModule;
     type RenderPipeline = Resource;
     type ComputePipeline = Resource;
 }
@@ -76,16 +89,19 @@ crate::impl_dyn_resource!(Buffer, CommandBuffer, Context, Fence, Queue, Resource
 
 impl crate::DynAccelerationStructure for Resource {}
 impl crate::DynBindGroup for Resource {}
+#[cfg(not(feature = "macci-capture"))]
 impl crate::DynBindGroupLayout for Resource {}
 impl crate::DynBuffer for Buffer {}
 impl crate::DynCommandBuffer for CommandBuffer {}
 impl crate::DynComputePipeline for Resource {}
 impl crate::DynFence for Fence {}
 impl crate::DynPipelineCache for Resource {}
+#[cfg(not(feature = "macci-capture"))]
 impl crate::DynPipelineLayout for Resource {}
 impl crate::DynQuerySet for Resource {}
 impl crate::DynRenderPipeline for Resource {}
 impl crate::DynSampler for Resource {}
+#[cfg(not(feature = "macci-capture"))]
 impl crate::DynShaderModule for Resource {}
 impl crate::DynSurfaceTexture for Resource {}
 impl crate::DynTexture for Resource {}
@@ -193,9 +209,9 @@ pub const CAPABILITIES: crate::Capabilities = {
             max_binding_array_sampler_elements_per_shader_stage: ALLOC_MAX_U32,
             max_binding_array_acceleration_structure_elements_per_shader_stage: ALLOC_MAX_U32,
             max_uniform_buffer_binding_size: ALLOC_MAX_U64,
-            max_storage_buffer_binding_size: ALLOC_MAX_U64,
+            max_storage_buffer_binding_size: isize::MAX as u64,
             max_vertex_buffers: ALLOC_MAX_U32,
-            max_buffer_size: ALLOC_MAX_U64,
+            max_buffer_size: isize::MAX as u64,
             max_vertex_attributes: ALLOC_MAX_U32,
             max_vertex_buffer_array_stride: ALLOC_MAX_U32,
             max_inter_stage_shader_variables: ALLOC_MAX_U32,
@@ -408,20 +424,26 @@ impl crate::Device for Context {
     unsafe fn create_bind_group_layout(
         &self,
         desc: &crate::BindGroupLayoutDescriptor,
-    ) -> DeviceResult<Resource> {
+    ) -> DeviceResult<BindGroupLayout> {
+        #[cfg(feature = "macci-capture")]
+        return Ok(BindGroupLayout::new(desc));
+        #[cfg(not(feature = "macci-capture"))]
         Ok(Resource)
     }
-    unsafe fn destroy_bind_group_layout(&self, bg_layout: Resource) {}
+    unsafe fn destroy_bind_group_layout(&self, bg_layout: BindGroupLayout) {}
     unsafe fn create_pipeline_layout(
         &self,
-        desc: &crate::PipelineLayoutDescriptor<Resource>,
-    ) -> DeviceResult<Resource> {
+        desc: &crate::PipelineLayoutDescriptor<BindGroupLayout>,
+    ) -> DeviceResult<PipelineLayout> {
+        #[cfg(feature = "macci-capture")]
+        return Ok(PipelineLayout::new(desc));
+        #[cfg(not(feature = "macci-capture"))]
         Ok(Resource)
     }
-    unsafe fn destroy_pipeline_layout(&self, pipeline_layout: Resource) {}
+    unsafe fn destroy_pipeline_layout(&self, pipeline_layout: PipelineLayout) {}
     unsafe fn create_bind_group(
         &self,
-        desc: &crate::BindGroupDescriptor<Resource, Buffer, Resource, Resource, Resource>,
+        desc: &crate::BindGroupDescriptor<BindGroupLayout, Buffer, Resource, Resource, Resource>,
     ) -> DeviceResult<Resource> {
         Ok(Resource)
     }
@@ -431,21 +453,44 @@ impl crate::Device for Context {
         &self,
         desc: &crate::ShaderModuleDescriptor,
         shader: crate::ShaderInput,
-    ) -> Result<Resource, crate::ShaderError> {
+    ) -> Result<ShaderModule, crate::ShaderError> {
+        #[cfg(feature = "macci-capture")]
+        return ShaderModule::new(desc, shader);
+        #[cfg(not(feature = "macci-capture"))]
         Ok(Resource)
     }
-    unsafe fn destroy_shader_module(&self, module: Resource) {}
+    unsafe fn destroy_shader_module(&self, module: ShaderModule) {}
     unsafe fn create_render_pipeline(
         &self,
-        desc: &crate::RenderPipelineDescriptor<Resource, Resource, Resource>,
+        desc: &crate::RenderPipelineDescriptor<PipelineLayout, ShaderModule, Resource>,
     ) -> Result<Resource, crate::PipelineError> {
+        #[cfg(feature = "macci-capture")]
+        {
+            use wgt::ShaderStages;
+            match &desc.vertex_processor {
+                crate::VertexProcessor::Standard { vertex_stage, .. } => {
+                    desc.layout.capture(vertex_stage, ShaderStages::VERTEX, desc.label)?;
+                }
+                crate::VertexProcessor::Mesh { task_stage, mesh_stage } => {
+                    if let Some(stage) = task_stage {
+                        desc.layout.capture(stage, ShaderStages::TASK, desc.label)?;
+                    }
+                    desc.layout.capture(mesh_stage, ShaderStages::MESH, desc.label)?;
+                }
+            }
+            if let Some(stage) = &desc.fragment_stage {
+                desc.layout.capture(stage, ShaderStages::FRAGMENT, desc.label)?;
+            }
+        }
         Ok(Resource)
     }
     unsafe fn destroy_render_pipeline(&self, pipeline: Resource) {}
     unsafe fn create_compute_pipeline(
         &self,
-        desc: &crate::ComputePipelineDescriptor<Resource, Resource, Resource>,
+        desc: &crate::ComputePipelineDescriptor<PipelineLayout, ShaderModule, Resource>,
     ) -> Result<Resource, crate::PipelineError> {
+        #[cfg(feature = "macci-capture")]
+        desc.layout.capture(&desc.stage, wgt::ShaderStages::COMPUTE, desc.label)?;
         Ok(Resource)
     }
     unsafe fn destroy_compute_pipeline(&self, pipeline: Resource) {}
@@ -506,7 +551,7 @@ impl crate::Device for Context {
         // Nonzero mock sizes let core record native Build/Update descriptors;
         // a zero scratch size short-circuits the whole tracked build path.
         crate::AccelerationStructureBuildSizes {
-            acceleration_structure_size: 256,
+            acceleration_structure_size: BLAS_BYTES,
             update_scratch_size: 256,
             build_scratch_size: 256,
         }

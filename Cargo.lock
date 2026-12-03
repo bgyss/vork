@@ -751,6 +751,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -840,6 +850,15 @@ dependencies = [
  "slotmap",
  "tinyvec",
  "ttf-parser",
+]
+
+[[package]]
+name = "form_urlencoded"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+dependencies = [
+ "percent-encoding",
 ]
 
 [[package]]
@@ -1240,6 +1259,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "decf2a22ec8fa68f1a0c1129a3f8583f8f8bc24e8b9ccbe98ead99f62a4dc3a8"
 
 [[package]]
+name = "icu_normalizer"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f9cf5f235641ed274641dd81c3f28d870e276763d0797aeeab72317b1c646f"
+dependencies = [
+ "icu_collections",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
+ "smallvec",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_normalizer_data"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1563da1ed3e0b3bf3d74c9b85917ac9c56464d2f57242270c09c9e752f8021a0"
+
+[[package]]
+name = "icu_properties"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e7ca276ad3145661a65914e6daf131ca5120cd3dcee8f8f3214b8875184a148"
+dependencies = [
+ "displaydoc",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties_data",
+ "icu_provider",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_properties_data"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e590f038c1464a96894fd6d10127e90a8be4509f56ff7ecef851b15cee0b7caa"
+
+[[package]]
 name = "icu_provider"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1277,6 +1337,27 @@ name = "icu_segmenter_data"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae293c039020f9ec10710af98d29ce6aa2051486638b49c9a6409f3b4a9e98ad"
+
+[[package]]
+name = "idna"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
+dependencies = [
+ "idna_adapter",
+ "smallvec",
+ "utf8_iter",
+]
+
+[[package]]
+name = "idna_adapter"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
+dependencies = [
+ "icu_normalizer",
+ "icu_properties",
+]
 
 [[package]]
 name = "image"
@@ -1637,7 +1718,6 @@ dependencies = [
  "bytemuck",
  "fast_image_resize",
  "image",
- "moda-scene",
  "moxcms",
  "png",
  "resvg",
@@ -1690,8 +1770,6 @@ dependencies = [
  "i_overlay",
  "indexmap",
  "kurbo",
- "png",
- "proptest",
  "rayon",
  "rustc-hash 2.1.3",
  "serde",
@@ -1714,6 +1792,7 @@ dependencies = [
  "blake3",
  "cosmic-text",
  "ego-tree",
+ "fontconfig-parser",
  "half",
  "icu_provider",
  "icu_segmenter",
@@ -1732,6 +1811,7 @@ dependencies = [
  "unicode-properties",
  "unicode-segmentation",
  "vork-inputs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3094,6 +3174,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3245,6 +3335,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ufbx"
+version = "0.9.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3354,6 +3451,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "url"
+version = "2.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+dependencies = [
+ "form_urlencoded",
+ "idna",
+ "percent-encoding",
+ "serde",
+]
+
+[[package]]
 name = "urlencoding"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3422,7 +3531,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hound",
@@ -3434,29 +3543,35 @@ dependencies = [
 
 [[package]]
 name = "vork-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "flate2",
  "libc",
+ "memmap2",
  "semver",
  "serde",
+ "sha2",
  "stacker",
+ "tar",
  "tempfile",
  "ureq",
+ "url",
  "vork-json",
  "vork-render",
  "vork-scene",
  "vork-slang",
  "vork-std",
+ "vork-take",
  "vork-time",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vork-encode"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -3473,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3482,7 +3597,7 @@ dependencies = [
 
 [[package]]
 name = "vork-json"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3490,11 +3605,11 @@ dependencies = [
 
 [[package]]
 name = "vork-limits"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "vork-media"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -3508,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "vork-mesh"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -3519,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "vork-render"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -3528,6 +3643,7 @@ dependencies = [
  "bytemuck",
  "cc",
  "exr",
+ "getrandom 0.4.3",
  "glam",
  "gltf",
  "half",
@@ -3557,6 +3673,7 @@ dependencies = [
  "svgtypes",
  "tempfile",
  "texture2ddecoder",
+ "ufbx",
  "urlencoding",
  "vork-audio",
  "vork-encode",
@@ -3570,6 +3687,7 @@ dependencies = [
  "vork-slang",
  "vork-splat",
  "vork-std",
+ "vork-take",
  "vork-time",
  "wgpu",
  "wgpu-types",
@@ -3578,7 +3696,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3594,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3613,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3622,7 +3740,7 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3647,8 +3765,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vork-take"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vork-time",
+]
+
+[[package]]
 name = "vork-time"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -4273,6 +4402,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
 dependencies = [
  "displaydoc",
+ "yoke",
+ "zerofrom",
  "zerovec",
 ]
 

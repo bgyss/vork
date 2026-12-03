@@ -7,8 +7,78 @@ pub struct ComputeProgram {
     pub inputs: InputLayout,
     pub dependencies: Vec<PathBuf>,
     pub warnings: String,
+    pub previous_columns: BTreeSet<u32>,
     pub queries: Vec<QueryFilter>,
+    #[serde(default)]
+    pub reads_rest_positions: bool,
 }
+// The diagnostic module name is stable. Relative includes still resolve
+// against the authored origin passed to the compiler, including on a cache miss.
+pub(super) fn compute_source(source: &str) -> String {
+    program_text(source, Path::new("compute.slang"))
+}
+
+/// Relocate only Slang's root location lines. Included modules retain their own locations.
+pub fn compute_diagnostic(message: &str, origin: &Path) -> String {
+    message.split_inclusive('\n').map(|line| {
+        if let Some((prefix, location)) = line.split_once("--> compute.slang:") {
+            if prefix.trim().is_empty() && location.starts_with(|c: char| c.is_ascii_digit()) {
+                return format!("{prefix}--> {}:{location}", origin.display());
+            }
+        }
+        line.to_owned()
+    }).collect()
+}
+
+/// Slang prints the source line followed by a caret under the nonconstant expression.
+pub(super) fn compute_error(error: anyhow::Error, origin: &Path, bindings: &str) -> anyhow::Error {
+    let mut message = compute_diagnostic(&format!("{error:#}"), origin);
+    let needs_hint = message.lines().zip(message.lines().skip(1)).any(|(source, marker)| {
+        let Some((_, source)) = source.split_once("| ") else { return false };
+        let Some((_, marker)) = marker.split_once("| ") else { return false };
+        if !marker.contains("expression does not evaluate to a compile-time constant") { return false; }
+        let Some(start) = marker.find('^') else { return false };
+        let Some(before) = source.get(..start) else { return false };
+        let Some(extent) = before.rsplit_once('[').and_then(|(_, prefix)| {
+            if prefix.contains(']') { return None; }
+            source[before.len()-prefix.len()..].split_once(']').map(|(extent,_)| extent)
+        }) else { return false };
+        extent.split(|c:char| !c.is_ascii_alphanumeric() && c != '_').any(|word| {
+            (word.ends_with("_count") && bindings.contains(&format!("property uint {word} "))) ||
+            (word.ends_with("_dims") && bindings.contains(&format!("property uint3 {word} ")))
+        })
+    });
+    if needs_hint {
+        message.push_str("\nhint: size a fixed array from a literal or a declared maximum, and bounds-check against the runtime count.");
+    }
+    anyhow::anyhow!(message)
+}
+
+pub const COMPUTE_ATOMICS: &[&str] = &["add","sub","min","max","and","or","xor","exchange","compare_exchange"];
+
+// Scalar binding slots are linked at pipeline creation. Slang compiles the
+// authored module once, independently of how many physical pages back it.
+pub const COMPUTE_PAGE_INTERFACE: &str = r#"
+uint4 vork_binding_record(uint i) { __target_switch { case wgsl: __intrinsic_asm "vork_binding_record($0)"; } }
+uint2 vork_binding_address(uint i,uint word) { __target_switch { case wgsl: __intrinsic_asm "vork_binding_address($0,$1)"; } }
+uint vork_page_read(uint2 a) { __target_switch { case wgsl: __intrinsic_asm "vork_page_read($0)"; } }
+uint vork_previous_read(uint2 a,uint column) { __target_switch { case wgsl: __intrinsic_asm "vork_previous_read($0,$1)"; } }
+uint vork_geometry_read(uint2 a) { __target_switch { case wgsl: __intrinsic_asm "vork_geometry_read($0)"; } }
+void vork_page_write(uint2 a,uint v) { __target_switch { case wgsl: __intrinsic_asm "vork_page_write($0,$1)"; } }
+uint vork_page_atomic(uint2 a,uint op,uint v,uint desired) { __target_switch { case wgsl: __intrinsic_asm "vork_page_atomic($0,$1,$2,$3)"; } }
+"#;
+
+pub(super) const PAGE_VALIDATION: &str = r#"
+@group(7) @binding(0) var<storage,read> vork_compute_proof_words:array<vec4<u32>>;
+fn vork_binding_record(i:u32)->vec4<u32>{return vork_compute_proof_words[i];}
+fn vork_binding_address(i:u32,word:u32)->vec2<u32>{return vork_compute_proof_words[i+word].xy;}
+fn vork_page_read(a:vec2<u32>)->u32{return vork_compute_proof_words[a.y].x;}
+fn vork_previous_read(a:vec2<u32>,column:u32)->u32{return vork_compute_proof_words[a.y].x;}
+fn vork_geometry_read(a:vec2<u32>)->u32{return vork_compute_proof_words[a.y].x;}
+fn vork_page_write(a:vec2<u32>,v:u32){}
+fn vork_page_atomic(a:vec2<u32>,op:u32,v:u32,desired:u32)->u32{return vork_compute_proof_words[a.y].x;}
+"#;
+
 impl Compiler {
     /// `bindings` supplies install-resolved typed accessors before the authored module.
     /// The module defines `void compute(ComputeContext ctx, Inputs inputs)`.
@@ -18,7 +88,6 @@ impl Compiler {
         origin: &Path,
         bindings: &str,
         workgroup: u32,
-        threads: [u32; 3],
     ) -> Result<ComputeProgram> {
         self.version()?;
         let work = Workspace::new()?;
@@ -31,17 +100,17 @@ impl Compiler {
             },
             source,
         )?;
-        let [x, y, z] = threads;
         let mut includes = vec![work.0.clone()];
         includes.extend(include_paths(origin));
         let program = format!(
             "import vork;\n{bindings}\n{}",
-            program_text(source, origin)
+            compute_source(source)
         );
         let probe = format!(
             "{program}ConstantBuffer<Inputs> vork_inputs; [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{}}"
         );
-        let reflected = self.run(&work, &probe, &includes, true)?;
+        let diagnostic = |error: anyhow::Error| compute_error(error, origin, bindings);
+        let reflected = self.run(&work, &probe, &includes, true).map_err(diagnostic)?;
         let mut inputs = InputLayout::reflect(&reflected.reflection)?;
         enums::reflect(&work.0, &mut inputs)?;
         ensure!(
@@ -53,22 +122,20 @@ impl Compiler {
         );
         let decode = inputs.slang_decode();
         let source = format!(
-            "{program}\n[shader(\"compute\")][numthreads({workgroup},1,1)] void vork_entry(uint3 id:SV_DispatchThreadID) {{ if(id.x >= {x}u-vork_offset.value.x || id.y >= {y}u-vork_offset.value.y || id.z >= {z}u-vork_offset.value.z) return; id+=vork_offset.value.xyz; uint base=0; {decode} compute(ComputeContext(id, vork_tick.frame, vork_tick.time, vork_tick.dt, vork_tick.reserved), inputs); }}"
+            "{program}\n[shader(\"compute\")][numthreads({workgroup},1,1)] void vork_entry(uint3 id:SV_DispatchThreadID) {{ if(id.x >= vork_offset.value.w) return; id+=vork_offset.value.xyz; uint base=0; {decode} compute(ComputeContext(id, vork_tick.frame, vork_tick.time, vork_tick.dt, vork_tick.reserved), inputs); }}"
         );
-        let mut output = self.run(&work, &source, &includes, false)?;
-        validate(
-            &output.wgsl,
-            &Abi { aov_count: 0,
-                context: Abi::spec_context(),
-                closure: openpbr_fields(),
-            },
-        )?;
-        let queries=if effects::calls_trace(&output.wgsl,"vork_entry",&Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()})? {
-            effects::compute_query_filters(&output.wgsl,&Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()})?
-        } else {Vec::new()};
+        let mut output = self.run(&work, &source, &includes, false).map_err(diagnostic)?;
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        output.wgsl.push_str("\nfn vork_decode_rest_position(words:vec3<u32>)->vec3<f32>{return bitcast<vec3<f32>>(words);}\n");
+        let module = validated_module(&output.wgsl, &abi)?;
+        let [traces, reads_rest_positions] = effects::calls_intrinsics(&output.wgsl, "vork_entry", &abi,
+            ["vork_trace_field", "vork_decode_rest_position"])?;
+        let queries = if traces { effects::compute_query_filters(&output.wgsl, &abi)? } else { Vec::new() };
         output.dependencies.retain(|p| !p.starts_with(&work.0));
         Ok(ComputeProgram {
+            previous_columns: effects::previous_columns(&module)?,
             queries,
+            reads_rest_positions,
             slang: source,
             wgsl: output.wgsl,
             inputs,
@@ -82,6 +149,40 @@ impl Compiler {
 mod tests {
     use super::*;
     #[test]
+    fn cached_compute_warning_follows_each_authored_origin() {
+        let cached = "warning: unused value\n --> compute.slang:2:4\n --> lib/compute.slang:7:2\n";
+        for origin in ["first.slang","second.slang"] {
+            let warning = compute_diagnostic(cached, Path::new(origin));
+            assert!(warning.contains(&format!(" --> {origin}:2:4")));
+            assert!(warning.contains(" --> lib/compute.slang:7:2"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn runtime_count_extent_names_the_fix_and_authored_file() {
+        let error = Compiler::discover().compile_compute(
+            "struct Inputs {}; void compute(ComputeContext ctx, Inputs inputs) { uint scratch[result_count]; }",
+            Path::new("extent.slang"),
+            "StructuredBuffer<uint> sizes; property uint result_count { get { return sizes[0]; } }",
+            64,
+        ).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("extent.slang:1:"), "{message}");
+        assert!(message.contains("size a fixed array from a literal or a declared maximum, and bounds-check against the runtime count"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn compute_error_names_authored_root() {
+        let error = Compiler::discover().compile_compute(
+            "struct Inputs {}; void compute(ComputeContext ctx, Inputs inputs) { missing_symbol(); }",
+            Path::new("solver.slang"), "", 64,
+        ).unwrap_err();
+        assert!(format!("{error:#}").contains("solver.slang:1:"));
+    }
+
+    #[test]
     #[ignore = "requires pinned Slang"]
     fn compute_query_filters_follow_arguments_and_reject_unbounded_work() -> Result<()> {
         let compiler=Compiler::discover();
@@ -94,11 +195,11 @@ mod tests {
             (4,"result_min(ctx.id.x,4u);result_store(ctx.id.x,probe(ctx.id,2u,1u));",vec![QueryFilter {mask:2,object:Some(1)}]),
         ] {
             let source=format!("struct Inputs {{uint target=1u;}};float probe(uint3 id,uint mask,uint object) {{return trace(float3(id),float3(0.,-1.,0.),0.,10.,mask,object).distance;}}void compute(ComputeContext ctx,Inputs inputs) {{{body}}}");
-            let program=compiler.compile_compute(&source,Path::new(&format!("compute-query-{index}.slang")),header,64,[3,1,1])?;
+            let program=compiler.compile_compute(&source,Path::new(&format!("compute-query-{index}.slang")),header,64)?;
             assert_eq!(program.queries,expected,"case {index}");
         }
         let source="struct Inputs {bool again=false;};void compute(ComputeContext ctx,Inputs i) {while(i.again){result_store(ctx.id.x,trace(float3(0.),float3(0.,-1.,0.),0.,1.).distance);}}";
-        assert!(format!("{:#}",compiler.compile_compute(source,Path::new("compute-query-loop.slang"),header,64,[1,1,1]).unwrap_err()).contains("provably finite"));
+        assert!(format!("{:#}",compiler.compile_compute(source,Path::new("compute-query-loop.slang"),header,64).unwrap_err()).contains("provably finite"));
         Ok(())
     }
     #[test]
@@ -108,7 +209,7 @@ mod tests {
             "enum Mode {Add=7,Multiply=11}; struct Inputs {uint amount=3; Mode mode=Mode::Add;}; void compute(ComputeContext ctx, Inputs inputs) { result_store(ctx.id.x, inputs.mode==Mode::Add ? inputs.amount : 2*inputs.amount); }",
             Path::new("compute-inputs.slang"),
             "struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset { uint4 value; }; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset; [[vk::binding(2,0)]] RWStructuredBuffer<uint> result; void result_store(uint i,uint v){result[i]=v;}",
-            64,[1,1,1])?;
+            64)?;
         assert_eq!(program.inputs.fields.len(), 2);
         assert_eq!(
             program.inputs.fields[1].enumeration.as_ref().unwrap().cases,
@@ -135,7 +236,7 @@ mod tests {
             &source,
             Path::new("compute-import.slang"),
             "struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset { uint4 value; }; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;",
-            64,[1,1,1],
+            64,
         )?;
             ensure!(
                 program.dependencies.is_empty(),
@@ -191,7 +292,7 @@ mod tests {
                 void compute(ComputeContext ctx,Inputs inputs) {{{entry}}}
             "#, module.name);
             let program = Compiler::discover().compile_compute(
-                &source, Path::new("smoke-include.slang"), &bindings, 64, [960,1,1])
+                &source, Path::new("smoke-include.slang"), &bindings, 64)
                 .with_context(|| format!("include {}", module.name))?;
             ensure!(program.dependencies.is_empty(),
                 "bundled smoke includes must not depend on checkout paths");
@@ -220,18 +321,20 @@ print(json.dumps(scenes))
         ensure!(output.status.success(),"cloth authoring failed: {}",String::from_utf8_lossy(&output.stderr));
         let scenes:Vec<serde_json::Value>=serde_json::from_slice(&output.stdout)?;
         for scene in scenes {
-            for program in scene["programs"].as_object().unwrap().values() {
+            for material in scene["materials"].as_object().unwrap().values() {
+                let program = &scene["programs"][material["program"].as_str().unwrap()];
                 let mut bindings=String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
                 // The renderer supplies these evaluated-geometry accessors; this
                 // code-only test checks includes/types, while L4 tests exercise sampling.
                 bindings+="float3 geometry_POSITION_load(uint i){return float3(0);} float3 geometry_POSITION_load(Geometry g,uint i){return float3(0);} float3 geometry_to_world(Geometry g,float3 p){return p;}";
-                for (alias,target) in program["bindings"].as_object().unwrap() {
-                    let buffer=&scene["buffers"][target.as_str().unwrap()];
+                for (alias, value) in material["inputs"].as_object().unwrap() {
+                    let Some(target) = value["buffer"].as_str() else {continue;};
+                    let buffer=&scene["buffers"][target];
                     let ty=match buffer["type"].as_str().unwrap() {"f32"=>"float","u32"=>"uint","vec2"=>"float2","vec3"=>"float3","vec4"=>"float4",_=>unreachable!()};
                     bindings+=&format!("{ty} {alias}_load(uint i){{return {ty}(0);}} void {alias}_store(uint i,{ty} value){{}}");
                     if ty=="uint" {bindings+=&format!("uint {alias}_atomic_max(uint i,uint value){{return 0u;}}");}
                 }
-                let result=Compiler::discover().compile_compute(program["source"].as_str().unwrap(),Path::new("cloth-include.slang"),&bindings,64,[64,1,1])?;
+                let result=Compiler::discover().compile_compute(program["source"].as_str().unwrap(),Path::new("cloth-include.slang"),&bindings,64)?;
                 ensure!(result.dependencies.is_empty(),"bundled cloth includes must not depend on checkout paths");
             }
         }
@@ -267,7 +370,7 @@ print(json.dumps(scenes))
             if ty=="uint" {bindings+=&format!("uint {name}_atomic_min(uint i,uint v) {{return 0xffffffffu;}} uint {name}_atomic_compare_exchange(uint i,uint expected,uint desired) {{return expected;}}");}
         }
         for &name in programs {
-            let result=Compiler::discover().compile_compute(scene["programs"][name]["source"].as_str().unwrap(),Path::new("fluid-include.slang"),&bindings,64,[1,1,1])?;
+            let result=Compiler::discover().compile_compute(scene["programs"][name]["source"].as_str().unwrap(),Path::new("fluid-include.slang"),&bindings,64)?;
             ensure!(result.dependencies.is_empty(),"bundled fluid includes must not depend on checkout paths");
         }
         Ok(())

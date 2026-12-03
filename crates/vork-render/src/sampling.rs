@@ -148,32 +148,41 @@ pub(crate) fn offset(index: usize,count: usize) -> [f32;2] {
     [sign*radius*angle.cos(),sign*radius*angle.sin()]
 }
 
-/// Analytic CDF of Cycles' separable Blackman–Harris film kernel at width 1.5.
-/// Cycles doubles the width internally: support is [-1.5, 1.5] pixels.
-fn path_filter_cdf(x: f64) -> f64 {
-    let t = std::f64::consts::PI*x/1.5;
-    0.5 + (0.35875*x + 1.5/std::f64::consts::PI *
-        (0.48829*t.sin()+0.14128*(2.*t).sin()/2.+0.01168*(3.*t).sin()/3.)) / (3.*0.35875)
+/// Analytic CDF of Cycles' separable Blackman–Harris film kernel on [-radius, radius].
+fn path_filter_cdf(x: f64, radius: f64) -> f64 {
+    let t = std::f64::consts::PI*x/radius;
+    0.5 + (0.35875*x + radius/std::f64::consts::PI *
+        (0.48829*t.sin()+0.14128*(2.*t).sin()/2.+0.01168*(3.*t).sin()/3.)) / (2.*radius*0.35875)
 }
 
 pub(crate) type PathFilterTable = [f32;vork_slang::registry::PATH_FILTER_INTERVALS+1];
 
+pub(crate) fn append_path_filter(words: &mut Vec<u32>, radius: f32) {
+    // Keep one table resident across installs. A new radius replaces the last one.
+    static TABLE: std::sync::Mutex<Option<(f32, PathFilterTable)>> = std::sync::Mutex::new(None);
+    let mut cached = TABLE.lock().unwrap();
+    let (_, table) = match &mut *cached {
+        Some(pair) if pair.0 == radius => pair,
+        slot => slot.insert((radius, path_filter_table(radius))),
+    };
+    words.extend(table.iter().map(|v| v.to_bits()));
+}
+
 /// Inverse CDF, retained once in the installed ray table. Two interpolated lookups
 /// per camera ray; no filter evaluation or extra transport samples on the GPU.
-pub(crate) fn path_filter_table() -> &'static PathFilterTable {
-    static TABLE: std::sync::OnceLock<PathFilterTable> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| {
+pub(crate) fn path_filter_table(radius: f32) -> PathFilterTable {
+    std::array::from_fn(|i| {
         let n = vork_slang::registry::PATH_FILTER_INTERVALS;
-        if i == 0 { return -1.5; }
-        if i == n { return 1.5; }
+        if i == 0 { return -radius; }
+        if i == n { return radius; }
         let u = i as f64/n as f64;
-        let (mut lo,mut hi) = (-1.5,1.5);
+        let (mut lo,mut hi) = (-f64::from(radius),f64::from(radius));
         for _ in 0..48 {
             let mid = (lo+hi)*0.5;
-            if path_filter_cdf(mid)<u {lo=mid;} else {hi=mid;}
+            if path_filter_cdf(mid,f64::from(radius))<u {lo=mid;} else {hi=mid;}
         }
         ((lo+hi)*0.5) as f32
-    }))
+    })
 }
 
 // Global camera dimensions need a non-affine permutation: a rotation or affine
@@ -291,7 +300,12 @@ mod tests {
 
     #[test]
     fn path_filter_lookup_matches_blackman_harris_cdf() {
-        let table=path_filter_table();
+        let radius = vork_scene::v2::PathIntegrator::default().quality.film_filter.width;
+        let table=path_filter_table(radius);
+        use sha2::Digest;
+        let bytes: Vec<_> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(format!("{:x}", sha2::Sha256::digest(bytes)),
+            "d59da0b8db22ab8b02925b65dcc53c18d309e0353f46d60eb7b47d9cfb01c6a3");
         let n=vork_slang::registry::PATH_FILTER_INTERVALS;
         let at=|i:usize| table[i];
         assert_eq!(at(0),-1.5); assert_eq!(at(n),1.5);
@@ -301,7 +315,7 @@ mod tests {
             for fraction in [0.,0.25,0.5,0.75] {
                 let x=at(i) as f64*(1.-fraction)+at(i+1) as f64*fraction;
                 let u=(i as f64+fraction)/n as f64;
-                assert!((path_filter_cdf(x)-u).abs()<0.0007);
+                assert!((path_filter_cdf(x,1.5)-u).abs()<0.0007);
             }
         }
     }

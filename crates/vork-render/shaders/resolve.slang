@@ -115,7 +115,61 @@ float3 screen_reflection(int2 p) {
 bool colour_requires_controls() {
     return !fused_controls && (frame.flags.w>0. || (frame.projection.z==REG_REFLECTIONS_RAY && frame.sampling.w>0u));
 }
+float studio_probe_depth(int2 p) {
+    if (!fused_controls) return depth.Load(int3(p,0)).x;
+#ifdef VORK_RESOLVE_SINGLE
+    return raster_depth.Load(int3(p,0));
+#else
+    return sample_surface_depth(p,raster_depth,raster_ids,raster_samples);
+#endif
+}
+float3 studio_position(int2 p,float z) {
+    let ndc=(float2(p)+.5)/frame.display.yz*float2(2.,-2.)+float2(-1.,1.);
+    let h=mul(float4(ndc,z,1.),frame.inverse_vp);
+    return h.xyz/h.w;
+}
+// Trace three short segments towards a broad camera-relative key. A finite
+// depth slab rejects unrelated foreground silhouettes and caps shadow length.
+float studio_visibility(int2 p) {
+    let z=control_depth(p).x;
+    if (z>=1. || frame.clay_surface.z<=0. || frame.clay_surface.w<=0.) return 1.;
+    let center=studio_position(p,z);
+    let normal=control_normals(p).xyz;
+    let pixel_width=length(studio_position(p+int2(1,0),z)-center);
+    let reach=max(1e-8,pixel_width*frame.display.z*frame.clay_surface.z);
+    var shade=0.;
+    for (int ray=-1;ray<=1;ray++) {
+        let key=normalize(normalize(frame.clay_key.xyz)+float3(.22,.12,0.)*ray);
+        let direction=mul(frame.view,float4(key,0.)).xyz;
+        let cosine=dot(normal,direction);
+        if (cosine<=0.) continue;
+        var blocked=0.;
+        for (int i=1;i<=12;i++) {
+            let t=float(i*i)/144.;
+            let probe=center+direction*(reach*t);
+            let clip=mul(float4(probe,1.),frame.vp);
+            if (clip.w<=0.) break;
+            let uv=clip.xy/clip.w*float2(.5,-.5)+.5;
+            if (any(uv<0.) || any(uv>=1.)) break;
+            let q=int2(uv*frame.display.yz);
+            let other=studio_probe_depth(q);
+            if (other>=1.) continue;
+            let delta=studio_position(q,other)-probe;
+            let front=mul(float4(delta,0.),frame.view).z;
+            let thickness=reach*.5;
+            let above=dot(normal,studio_position(q,other)-center);
+            let hit=smoothstep(pixel_width,3.*pixel_width,above)
+                *smoothstep(pixel_width,4.*pixel_width,front)
+                *saturate(1.-front/thickness);
+            blocked=max(blocked,hit*(1.-t));
+        }
+        shade+=blocked*saturate(3.*cosine);
+    }
+    return 1.-frame.clay_surface.w*shade/3.;
+}
 float3 linear_color(int2 p) {
+    if ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u)
+        return color.Load(int3(p,0)).rgb*studio_visibility(p);
     // Spectral matching functions have signed RGB samples. Retain the signs
     // until exposure integration; clipping each sample biases their mean.
     if (!colour_requires_controls()) {return color.Load(int3(p,0)).rgb;}
@@ -190,11 +244,11 @@ void resolve_pixel(uint3 gid) {
     let size=uint2(frame.display.yz);if (gid.x>=size.x || gid.y>=size.y) {return;}
     let p=int2(gid.xy);let i=gid.y*size.x+gid.x;let count=size.x*size.y;
     let full_i=gid.y*size.x+gid.x;
-    let flags=uint(frame.projection.w);let final_sample=frame.temporal.x+1.>=frame.temporal.y;
+    let flags=uint(frame.projection.w);let final_sample=frame.integrator.x!=0u || frame.temporal.x+1.>=frame.temporal.z;
     let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION;
     // Colour without post filters needs no surface guides. Output controls are
     // already published only on the final sample; acquire their inputs then.
-    if(fused_controls && (colour_requires_controls() || (final_sample && (flags&controls)!=0u))) {
+    if(fused_controls && ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u || colour_requires_controls() || (final_sample && (flags&controls)!=0u))) {
         raster_controls=sample_controls(p,raster_depth,raster_ids,raster_normals,raster_ambient,raster_motion,raster_samples);
         resolve_emitter_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
     }
@@ -203,7 +257,7 @@ void resolve_pixel(uint3 gid) {
         if (!fused_controls && frame.post.x>0.) {
             if (!final_sample) {return;}
             associated=post_color[full_i];
-            if (frame.post.x==2.) {associated/=frame.temporal.y;}
+            if (frame.post.x==2.) {associated/=frame.temporal.z;}
             alpha=associated.a;
             linear=display_color(associated);
         } else {

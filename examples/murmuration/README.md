@@ -37,16 +37,10 @@ The close birds use native upstroke/downstroke blend shapes with independently
 shifted pose keys; their animated parent motion stays attached to the body.
 Placement banks each bird using lateral acceleration; headings follow velocity.
 
-`integrations/blender/prepare_birds.py` records the offline Blender 5.2.1 asset build. Run with the
-licensed source downloads in `SOURCE/starling` and `SOURCE/crow`:
-
-```
-blender -b --python integrations/blender/prepare_birds.py -- SOURCE examples/murmuration/assets/birds
-```
-
-The compact derived meshes and textures are committed. The large source scan is
-not required at runtime. Full attribution, source URLs, licenses and modifications
-are in [CREDITS](CREDITS); keep that file with renders.
+The compact derived meshes and textures were built offline with internal tooling
+in Blender 5.2.1. The launch preparer stages the published assets for the renders
+above. Full attribution, source URLs, licenses and modifications are in
+[CREDITS](CREDITS). Keep that file with renders.
 
 ## Setting
 

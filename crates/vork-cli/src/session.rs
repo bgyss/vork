@@ -32,6 +32,12 @@ enum Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RenderRequest {
+    #[serde(default)]
+    supersedes: Option<serde_json::Value>,
+    #[serde(default)]
+    sample_budget: Option<u32>,
+    #[serde(default)]
+    continue_from: Option<serde_json::Value>,
     #[serde(deserialize_with = "one_or_many")]
     out: Vec<serde_json::Value>,
     #[serde(default)]
@@ -69,6 +75,9 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
 fn usage(error: anyhow::Error) -> anyhow::Error { error.context(vork_render::failure::FailureKind::Usage) }
 impl RenderRequest {
     fn shot(self) -> Result<Shot> {
+        if self.sample_budget == Some(0) || (self.sample_budget.is_some() && self.continue_from.is_some()) {
+            return Err(usage(anyhow::anyhow!("declare a positive sample_budget on the first render only")));
+        }
         // Exactly what `--set KEY=VALUE` accepts: a string value is read as the
         // CLI reads it (resolution also as WxH or W,H), so the messages hold.
         let mut settings = serde_json::Map::new();
@@ -77,7 +86,7 @@ impl RenderRequest {
             anyhow::ensure!(vork_scene::CallOverrides::KEYS.contains(&key.as_str()),
                 "{}", usage(anyhow::anyhow!("unknown render-call field {key}; fields: {}", vork_scene::CallOverrides::KEYS.join(", "))));
             let value = match value {
-                serde_json::Value::String(text) => vork_scene::CallOverrides::parse(&format!("{key}={text}")).map_err(usage)?.1,
+                serde_json::Value::String(text) if key != "camera" => vork_scene::CallOverrides::parse(&format!("{key}={text}")).map_err(usage)?.1,
                 value => value,
             };
             settings.insert(key, value);
@@ -86,12 +95,17 @@ impl RenderRequest {
             settings.insert("samples".into(), 1.into());
             settings.insert("denoise".into(), false.into());
         }
-        let out = self.out.into_iter().map(|value| match value.as_str() {
+        let pixels = self.out == [serde_json::json!({"reply":"rgba8"})];
+        if pixels && (self.frame_start.is_some() || self.frame_end.is_some() || self.gpu_only || self.png_depth.is_some() || !self.channels.is_empty()) {
+            return Err(usage(anyhow::anyhow!("RGBA8 reply requires a single color still")));
+        }
+        let out = self.out.into_iter().filter(|_| !pixels).map(|value| match value.as_str() {
             Some(path) => path.parse().map_err(anyhow::Error::msg),
             None => serde_json::from_value(value).map_err(|e| anyhow::anyhow!("output descriptor: {e}")),
         }).collect::<Result<Vec<_>>>().map_err(usage)?;
         Ok(Shot {
-            outputs: super::render_channels(self.channels, &out)?,
+            outputs: if pixels { vec![vork_render::shot::Output::Color] } else { super::render_channels(self.channels, &out)? },
+            reply_pixels: pixels.then(Default::default),
             out,
             profile: Some(vork_scene::Profile::load(self.profile.as_deref().unwrap_or(vork_scene::DEFAULT_PROFILE)).map_err(usage)?),
             settings,
@@ -100,12 +114,68 @@ impl RenderRequest {
             frame_end: self.frame_end,
             exr_codec: match self.exr_codec { Some(codec) => codec.parse().map_err(|e: String| usage(anyhow::anyhow!(e)))?, None => Default::default() },
             png_depth: match self.png_depth { Some(depth) => depth.parse().map_err(|e: String| usage(anyhow::anyhow!(e)))?, None => Default::default() },
-            no_write: self.no_write,
+            no_write: self.no_write || pixels,
             gpu_only: self.gpu_only,
             diagnostics: self.diagnostics,
             provisional,
             ..Default::default()
         })
+    }
+}
+
+struct Exposure {
+    id: serde_json::Value,
+    options: serde_json::Value,
+    window: vork_render::shot::SampleWindow,
+}
+
+impl Exposure {
+    fn prepare(previous: Option<&Self>, id: &serde_json::Value, value: &mut serde_json::Value) -> Result<Option<Self>> {
+        let continuation = value.get("continue_from");
+        let Some(budget) = value.get("sample_budget").or(continuation) else { return Ok(None) };
+        anyhow::ensure!(!id.is_null(), "progressive render requires a request id");
+        let prior = continuation.map(|source| {
+            previous.filter(|p| &p.id == source && source != id).context("continue_from requires the last delivered exposure id")
+        }).transpose()?;
+        let budget = if let Some(prior) = prior {
+            anyhow::ensure!(value.get("sample_budget").is_none(), "the initial render declares sample_budget");
+            prior.window.budget
+        } else {
+            let n = budget.as_u64().context("sample_budget must be a positive integer")?;
+            usize::try_from(n)?
+        };
+        let count = value["set"]["samples"].as_u64().context("progressive render requires integer set.samples")?;
+        let first = prior.map_or(0, |p| p.window.end);
+        let end = first.checked_add(usize::try_from(count)?).context("sample range overflow")?;
+        anyhow::ensure!(count > 0 && end <= budget, "requested samples exceed the declared budget or are zero");
+
+        let mut options = value.clone();
+        let obj = options.as_object_mut().context("expected render options")?;
+        for key in ["out","op","supersedes","continue_from","sample_budget"] { obj.remove(key); }
+        if let Some(set) = obj.get_mut("set").and_then(|v| v.as_object_mut()) {
+            set.remove("samples");
+            if set.is_empty() { obj.remove("set"); }
+        }
+        if let Some(prior) = prior {
+            // A continuation can repeat its initial options or inherit them.
+            for (key, field) in obj.iter() {
+                if key == "set" {
+                    for (k, v) in field.as_object().context("expected settings object")? {
+                        anyhow::ensure!(prior.options["set"].get(k) == Some(v), "continuation setting {k} changed");
+                    }
+                } else {
+                    anyhow::ensure!(prior.options.get(key) == Some(field), "continuation option {key} changed");
+                }
+            }
+            options = prior.options.clone();
+            for (key, field) in options.as_object().unwrap() { value[key] = field.clone(); }
+        }
+        let destination = serde_json::json!({"reply":"rgba8"});
+        let reply_pixels = value["out"] == destination || value["out"].as_array().is_some_and(|items| items.as_slice() == std::slice::from_ref(&destination));
+        anyhow::ensure!(reply_pixels && value["provisional"] != true,
+            "a progressive exposure requires a single RGBA8 still and an explicit sample count");
+        value["set"]["samples"] = u32::try_from(budget)?.into();
+        Ok(Some(Self { id:id.clone(), options, window:vork_render::shot::SampleWindow {first,end,budget} }))
     }
 }
 
@@ -284,7 +354,121 @@ fn open(worker: &mut Worker, scene: Option<PathBuf>, document: Option<serde_json
         _ => return Err(usage(anyhow::anyhow!(
             "open takes scene (a file path) or document (the whole scene as JSON, with base naming the directory for its relative files), not both"))),
     };
-    Ok(serde_json::json!({"revision": opened.revision, REUSE_KEY: opened.reuse.name(), "changed": opened.changed}))
+    Ok(serde_json::json!({"revision": opened.revision, REUSE_KEY: opened.reuse.name(), "changed": opened.changed, "_internal": opened.preparation}))
+}
+
+struct PendingLine {
+    line: String,
+    render_id: Option<serde_json::Value>,
+    supersedes: Option<serde_json::Value>,
+    superseded_by: Option<serde_json::Value>,
+}
+
+impl PendingLine {
+    fn new(line: String, scene: Option<&vork_render::shot::DeliveryScene>) -> Self {
+        let mut pending = Self { line, render_id: None, supersedes: None, superseded_by: None };
+        // Skip the scene body of an open. Parse the full render only when it
+        // asks to interrupt another request before the worker can validate it.
+        #[derive(Deserialize)]
+        struct Envelope {
+            op: String,
+            id: Option<serde_json::Value>,
+            supersedes: Option<serde_json::Value>,
+        }
+        if let Ok(Envelope { op, id: Some(id), supersedes }) = serde_json::from_str(&pending.line)
+            && op == "render"
+        {
+            if let Some(target) = supersedes && target != id
+                && vork_scene::diagnostics::too_deep(pending.line.as_bytes(), vork_scene::MAX_JSON_DEPTH + 1, "request").is_none()
+                && let Ok(mut value) = vork_scene::diagnostics::read_value(pending.line.as_bytes())
+                && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("id");
+                // A refused render must preserve the active render, retained exposure ID
+                // and sample prefix, installation count and revision.
+                // Admission can request a stop only after the execution checks
+                // pass. A continuation needs the worker's delivered prefix, so
+                // leave it queued until that state is known.
+                if Exposure::prepare(None, &id, &mut value).is_ok()
+                    && let Ok(Request::Render(render)) = serde_json::from_value(value)
+                    && let Ok(shot) = render.shot()
+                    && scene.is_some_and(|scene| shot.admits_eager_replacement(scene)) {
+                    pending.supersedes = Some(target);
+                }
+            }
+            pending.render_id = Some(id);
+        }
+        pending
+    }
+
+    // Only the worker can acknowledge the stop at publication. An admission
+    // racing a completed exchange leaves the entire packet (including pixels)
+    // intact. Only requests removed from the queue can skip that handshake.
+    fn complete(&self, reply: &mut serde_json::Value) -> Result<()> {
+        if reply["kind"] == "superseded" {
+            *reply = self.superseded_reply().context("worker stopped without a superseder")?;
+        }
+        Ok(())
+    }
+
+    fn superseded_reply(&self) -> Option<serde_json::Value> {
+        self.superseded_by.as_ref().map(|by| serde_json::json!({
+            "id":self.render_id, "ok":false, "kind":"superseded", "superseded_by":by,
+            "error":"render superseded by a later request"
+        }))
+    }
+}
+
+#[derive(Default)]
+struct ReadAhead {
+    pending: std::collections::VecDeque<PendingLine>,
+    partial: Vec<u8>,
+    scene: Option<vork_render::shot::DeliveryScene>,
+}
+
+impl ReadAhead {
+    fn admit(&mut self, line: PendingLine, active: &mut PendingLine, stop: &crate::supervise::SessionStop) {
+        if let Some(target) = &line.supersedes {
+            if active.render_id.as_ref() == Some(target) && active.superseded_by.is_none() {
+                active.superseded_by = line.render_id.clone();
+                stop.set(true);
+            } else if let Some(queued) = self.pending.iter_mut().find(|r| r.render_id.as_ref() == Some(target) && r.superseded_by.is_none()) {
+                queued.superseded_by = line.render_id.clone();
+            }
+        }
+        self.pending.push_back(line);
+    }
+
+    fn poll(&mut self, input: &mut BufReader<std::fs::File>, active: &mut PendingLine,
+        stop: &crate::supervise::SessionStop) -> Result<()> {
+        let available = queued_bytes(input.get_mut()).saturating_add(input.buffer().len() as u64).min(65536);
+        if available == 0 { return Ok(()); }
+        let mut chunk = Vec::new();
+        input.take(available).read_to_end(&mut chunk)?;
+        for part in chunk.split_inclusive(|c| *c == b'\n') {
+            self.partial.extend_from_slice(part);
+            if part.last() == Some(&b'\n') {
+                let line = String::from_utf8(std::mem::take(&mut self.partial)).context("read session request")?;
+                if !line.trim().is_empty() { let scene = self.scene.as_ref().filter(|_| !self.pending.iter().any(|line| is_open_request(&line.line)));
+                    self.admit(PendingLine::new(line, scene), active, stop); }
+            }
+        }
+        Ok(())
+    }
+
+    fn next(&mut self, input: &mut BufReader<std::fs::File>) -> Result<Option<PendingLine>> {
+        if let Some(line) = self.pending.pop_front() { return Ok(Some(line)); }
+        let mut bytes = std::mem::take(&mut self.partial);
+        match input.read_until(b'\n', &mut bytes) {
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => {},
+            other => { other.context("read session request")?; }
+        }
+        if bytes.is_empty() { return Ok(None); }
+        let mut line = String::from_utf8(bytes).context("read session request")?;
+        if !line.ends_with('\n') { line.push('\n'); }
+        Ok(Some(PendingLine::new(line, self.scene.as_ref())))
+    }
 }
 
 /// The parent speaks the public protocol. One worker owns the hot device and
@@ -297,70 +481,127 @@ fn supervised() -> Result<()> {
     let mut installs = 0;
     let mut revision_offset = 0;
     let mut installs_offset = 0;
-    let mut line = String::new();
+    let mut incoming = ReadAhead::default();
+    let mut latest_edit_refused = false;
     loop {
-        if let Some(active) = &worker
-            && let Some(reason) = idle_loss(&stdin, || active.terminal_reason())?
-        {
-            finish_terminal(&mut stdin, &mut stdout, worker.take(), None, &reason);
+        if let Some(active) = &worker {
+            let reason = if incoming.pending.is_empty() {
+                idle_loss(&stdin, || active.terminal_reason())?
+            } else { active.terminal_reason() };
+            if let Some(reason) = reason {
+                finish_terminal(&mut stdin, &mut stdout, worker.take(), None, &reason, &mut incoming);
+            }
         }
-        let read = match stdin.read_line(&mut line) {
-            #[cfg(unix)]
-            Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(0),
-            other => other,
-        };
-        if read.context("read session request")? == 0 { break; }
-        if line.trim().is_empty() {
-            line.clear();
-            continue;
-        }
-        if !line.ends_with('\n') { line.push('\n'); }
+        let Some(mut request) = incoming.next(&mut stdin)? else { break };
+        if request.line.trim().is_empty() { continue; }
+        if let Some(reply) = request.superseded_reply() { write_reply(&mut stdout, &reply)?; continue; }
         if worker.is_none() {
             let next = crate::supervise::SessionWorker::spawn()?;
             revision_offset = revision;
             installs_offset = installs;
             worker = Some(next);
         }
-        let response = worker.as_mut().unwrap().exchange(&line);
-        let mut reply = match response {
-            Ok(reply) => reply,
+        let active = worker.as_mut().unwrap();
+        let stop = active.stop.clone();
+        stop.set(false);
+        let response = if request.render_id.is_some() {
+            // The exchange still owns the entire reply, including binary data.
+            // Input monitoring never blocks on an unfinished line.
+            let line = request.line.clone();
+            std::thread::scope(|scope| -> Result<_> {
+                use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+                let (send, receive) = sync_channel(1);
+                scope.spawn(move || { let _ = send.send(active.exchange(&line)); });
+                loop {
+                    incoming.poll(&mut stdin, &mut request, &stop)?;
+                    match receive.recv_timeout(std::time::Duration::from_millis(2)) {
+                        Ok(reply) => return Ok(reply),
+                        Err(RecvTimeoutError::Timeout) => {},
+                        Err(RecvTimeoutError::Disconnected) => anyhow::bail!("session worker exchange stopped"),
+                    }
+                }
+            })?
+        } else { active.exchange(&request.line) };
+        let line = &request.line;
+        let (mut reply, pixels) = match response {
+            Ok(packet) => packet,
             Err(error) => {
                 let request = vork_scene::diagnostics::read_value(line.as_bytes()).unwrap_or_default();
                 if let Some(active) = &worker && let Some(reason) = active.terminal_reason() {
                     let reply = terminal_refusal(&request["id"], &reason);
-                    finish_terminal(&mut stdin, &mut stdout, worker.take(), Some(reply), &reason);
+                    finish_terminal(&mut stdin, &mut stdout, worker.take(), Some(reply), &reason, &mut incoming);
                 }
                 worker = None;
                 let mut reply = failure(&request["id"], &error);
                 reply["error"] = format!("{}. Open the scene again to start a new revision.", reply["error"].as_str().unwrap()).into();
-                reply
+                (reply, Vec::new())
             }
         };
         if let Some(reason) = reply["terminal_error"].as_str().map(str::to_owned) {
-            finish_terminal(&mut stdin, &mut stdout, worker.take(), Some(reply), &reason);
+            finish_terminal(&mut stdin, &mut stdout, worker.take(), Some(reply), &reason, &mut incoming);
         }
+        if let Some(facts) = reply.as_object_mut().and_then(|fields| fields.remove("_delivery_scene")) {
+            incoming.scene = serde_json::from_value(facts)?;
+        }
+        if worker.is_none() { incoming.scene = None; }
+        request.complete(&mut reply)?;
         if reply["ok"] == true {
             if let Some(local) = reply["revision"].as_u64() {
                 revision = local + revision_offset;
                 reply["revision"] = revision.into();
+                if let Some(receipt) = reply.get_mut("_internal") {
+                    receipt["revision"] = revision.into();
+                }
             }
             if let Some(local) = reply["installs"].as_u64() {
                 installs = local + installs_offset;
                 reply["installs"] = installs.into();
             }
+            if reply.get("changed").is_some() {
+                // A successful open publishes a revision, even for an identical document.
+                latest_edit_refused = false;
+            } else if latest_edit_refused && let Some(rendered) = reply.get_mut("result") {
+                let message = format!("Rendered revision {revision}. The latest session edit was refused.");
+                rendered["warnings"].as_array_mut().expect("render reply warnings").push(serde_json::json!(
+                    vork_render::RenderWarning {
+                        code: "session_edit_refused",
+                        requested: serde_json::json!({"operation": "open"}),
+                        dropped: message.clone(),
+                    }
+                ));
+                eprintln!("WARNING: {message}");
+            }
+        } else if is_open_request(&line) {
+            latest_edit_refused = true;
         }
         write_reply(&mut stdout, &reply)?;
+        if !pixels.is_empty() { stdout.write_all(&pixels)?; stdout.flush()?; }
         let closed = reply["ok"] == true && reply.get("revision").is_none();
         if closed { break; }
-        line.clear();
     }
     if let Some(worker) = worker { worker.finish()?; }
     Ok(())
 }
 
+fn is_open_request(line: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Operation { op: String }
+    // Skip the document so even a request refused at the scene depth limit can be identified.
+    line.trim_start().starts_with('{')
+        && serde_json::from_str::<Operation>(line).is_ok_and(|request| request.op == "open")
+}
+
 fn finish_terminal(stdin: &mut BufReader<std::fs::File>, stdout: &mut impl Write,
-    worker: Option<crate::supervise::SessionWorker>, failed: Option<serde_json::Value>, reason: &str) -> ! {
-    if let Err(error) = deliver_loss(stdin, |value| write_reply(stdout, &value), failed, reason) {
+    worker: Option<crate::supervise::SessionWorker>, failed: Option<serde_json::Value>, reason: &str, incoming: &mut ReadAhead) -> ! {
+    let result = (|| -> Result<()> {
+        if let Some(failed) = failed { write_reply(stdout, &failed)?; }
+        for line in incoming.pending.drain(..) {
+            let request = vork_scene::diagnostics::read_value(line.line.as_bytes()).unwrap_or_default();
+            write_reply(stdout, &terminal_refusal(&request["id"], reason))?;
+        }
+        deliver_loss_prefixed(stdin, |value| write_reply(stdout, &value), None, reason, std::mem::take(&mut incoming.partial))
+    })();
+    if let Err(error) = result {
         eprintln!("could not deliver GPU loss to session client: {error:#}");
     }
     if let Some(worker) = worker && let Err(error) = worker.reap_terminal() {
@@ -449,15 +690,21 @@ fn terminal_refusal(id: &serde_json::Value, reason: &str) -> serde_json::Value {
         "error": reason, "terminal_error": reason})
 }
 
-fn deliver_loss(stdin: &mut BufReader<std::fs::File>, mut reply: impl FnMut(serde_json::Value) -> Result<()>,
+fn deliver_loss(stdin: &mut BufReader<std::fs::File>, reply: impl FnMut(serde_json::Value) -> Result<()>,
     failed: Option<serde_json::Value>, reason: &str) -> Result<()> {
+    deliver_loss_prefixed(stdin, reply, failed, reason, Vec::new())
+}
+
+fn deliver_loss_prefixed(stdin: &mut BufReader<std::fs::File>, mut reply: impl FnMut(serde_json::Value) -> Result<()>,
+    failed: Option<serde_json::Value>, reason: &str, mut line: Vec<u8>) -> Result<()> {
     if let Some(failed) = failed { reply(failed)?; }
     #[derive(Deserialize)]
     struct Envelope { #[serde(default)] id: serde_json::Value }
     let available = queued_bytes(stdin.get_mut()) + stdin.buffer().len() as u64;
     let mut queued = stdin.take(available);
-    let mut line = Vec::new();
-    while queued.read_until(b'\n', &mut line)? != 0 {
+    loop {
+        queued.read_until(b'\n', &mut line)?;
+        if line.is_empty() { break; }
         if !line.iter().all(u8::is_ascii_whitespace) {
             match serde_json::from_slice::<Envelope>(&line) {
                 Ok(request) => reply(terminal_refusal(&request.id, reason))?,
@@ -500,10 +747,12 @@ fn session_input() -> Result<BufReader<std::fs::File>> {
 fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value, Reuse)>) -> Result<()> {
     let mut stdin = session_input()?;
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-    let mut reply = |value| write_reply(&mut stdout, &value);
     let mut worker = Worker::new();
     let loss = worker.gpu_loss().clone();
+    let stop = crate::supervise::SessionStop::for_worker()?;
+    let mut exposure: Option<Exposure> = None;
     loop {
+        let mut reply = |value| write_reply(&mut stdout, &value);
         // Leave ready input visible to maintenance until we hold the guard.
         if idle_loss(&stdin, || loss.is_lost().then_some(()))?.is_some() {
             exit_lost(&mut stdin, &mut reply, None);
@@ -545,38 +794,81 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
         if loss.is_lost() {
             exit_lost(&mut stdin, &mut reply, Some(failure(&id, &vork_render::failure::GpuLost.into())));
         }
+        let pending_exposure = if value["op"] == "render" {
+            match Exposure::prepare(exposure.as_ref(), &id, &mut value) {
+                Ok(pending) => pending,
+                Err(error) => { reply(failure(&id, &usage(error)))?; continue; }
+            }
+        } else { None };
         let request: Request = match serde_json::from_value(value) {
             Ok(request) => request,
             Err(error) => { reply(failure(&id, &usage(anyhow::anyhow!("{error}; requests are open {{scene | document, base}}, render {{out, at, profile, set, channels, provisional}}, ask {{questions}} and close"))))?; continue; }
         };
+        if let Request::Render(render) = &request && let Some(target) = &render.supersedes
+            && (id.is_null() || target == &id) {
+            reply(failure(&id, &usage(anyhow::anyhow!("supersedes requires a distinct render id"))))?;
+            continue;
+        }
+        let previous_generation = worker.exposure_generation();
         let closing = matches!(&request, Request::Close);
+        let mut pixel_sink = None;
         let result = match request {
             Request::Ask { questions } => worker.ask(&questions).map_err(crate::ask::single_line).map(|answers|serde_json::json!({
                 "id":id,"ok":true,"revision":worker.revision(),"answers":answers,
             })),
-            Request::Open { scene, document, base } => open(&mut worker, scene, document, base).map(|mut opened| {
+            Request::Open { scene, document, base } => open(&mut worker, scene, document, base).and_then(|mut opened| {
+                opened["_delivery_scene"] = serde_json::to_value(worker.delivery_scene())?;
                 opened["id"] = id.clone();
                 opened["ok"] = true.into();
-                opened
+                Ok(opened)
             }),
-            Request::Render(request) => { let provisional = request.provisional; request.shot().and_then(|shot| render(&mut worker, shot)).map(|(report, reuse)| {
-                serde_json::json!({
+            Request::Render(request) => { let provisional = request.provisional; request.shot().and_then(|mut shot| {
+                shot.sample_window = pending_exposure.as_ref().map(|p| p.window);
+                if let Some(stop) = &stop { shot.stop = Some(stop.clone()); }
+                pixel_sink = shot.reply_pixels.clone();
+                render(&mut worker, shot)
+            }).and_then(|(report, reuse)| {
+                if report["interrupted"] == true {
+                    pixel_sink = None;
+                    return Ok(serde_json::json!({"id":id,"ok":false,"kind":"superseded"}));
+                }
+                let mut rendered = serde_json::json!({
                     "id": id, "ok": true, "revision": worker.revision(), REUSE_KEY: reuse.name(), "installs": worker.installs(),
-                    "provisional": provisional,
+                    "provisional": provisional, "_internal": report["_internal"],
                     "device_reused": report["device_reused"], "install_reused": report["install_reused"],
                     "result": {"warnings": report["warnings"], "exposure": report["exposure"], "sidecars": report["sidecars"], "frames": report["frames"]},
                     "timing": {"wall_ms": report["wall_ms"], "device_ms": report["device_ms"], "install_ms": report["install_ms"],
                         "ready_ms": report["ready_ms"], "first_frame_ms": report["first_frame_ms"], "loop_wall_ms": report["loop_wall_ms"]},
                     "report": if report["render_settings"].is_null() { serde_json::Value::Null } else { serde_json::json!({"render_settings": report["render_settings"]}) },
-                })
+                });
+                if let Some(p) = &pending_exposure { rendered["result"]["samples"] = p.window.end.into(); }
+                if let Some(sink) = &pixel_sink {
+                    let bytes = sink.get().context("still completed without pixels")?;
+                    let [width, height]: [u32; 2] = serde_json::from_value(report["resolution"].clone())?;
+                    anyhow::ensure!(u64::from(width) * u64::from(height) == (bytes.len() / 4) as u64 && bytes.len() % 4 == 0,
+                        "RGBA8 readback size disagrees with render resolution");
+                    rendered["result"]["pixels"] = serde_json::json!({"format":"rgba8","width":width,"height":height,"bytes":bytes.len()});
+                }
+                Ok(rendered)
             }) }
             Request::Close => {
                 worker.close();
                 Ok(serde_json::json!({"id": id, "ok": true}))
             }
         };
+        // Follow the worker's publication of a new output or opened revision,
+        // and its ownership of a prefix taken for in-place continuation.
+        if worker.exposure_generation() != previous_generation {
+            exposure = pending_exposure.filter(|_| result.as_ref().is_ok_and(|reply| reply["ok"] == true));
+        }
         match vork_render::failure::after_gpu(&loss, result) {
-            Ok(value) => reply(value)?,
+            Ok(value) => {
+                reply(value)?;
+                if let Some(bytes) = pixel_sink.as_ref().and_then(|sink| sink.get()) {
+                    stdout.write_all(bytes)?;
+                    stdout.flush()?;
+                }
+            }
             Err(error) if error.is::<vork_render::failure::GpuLost>() => {
                 exit_lost(&mut stdin, &mut reply, Some(failure(&id, &error)))
             }
@@ -592,6 +884,7 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
     // Every output is delivered and every reply flushed; skip driver teardown like one-shot renders.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let _shutdown_guard = scratch::request();
+    let mut reply = |value| write_reply(&mut stdout, &value);
     if loss.is_lost() { exit_lost(&mut stdin, &mut reply, None); }
     std::io::stderr().flush()?;
     worker.finish_pipeline_save();
@@ -602,9 +895,90 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
 }
 
 #[cfg(test)]
+#[path = "../tests/support/render_refusals.rs"]
+mod render_refusals;
+
+#[cfg(test)]
 mod loss_tests {
     use super::*;
     use std::{process::{Command, Stdio}, time::{Duration, Instant}};
+
+    #[test]
+    fn reply_destination_selects_color_readback_without_a_file() -> Result<()> {
+        let request: RenderRequest = serde_json::from_value(serde_json::json!({
+            "out":{"reply":"rgba8"}, "at":0, "provisional":true
+        }))?;
+        let shot = request.shot()?;
+        assert!(shot.reply_pixels.is_some() && shot.no_write && shot.out.is_empty());
+        assert_eq!(shot.outputs, [vork_render::shot::Output::Color]);
+        assert_eq!(shot.settings["samples"], 1);
+        assert_eq!(shot.settings["denoise"], false);
+        Ok(())
+    }
+
+    fn test_delivery_scene() -> vork_render::shot::DeliveryScene {
+        serde_json::from_value(serde_json::json!({"duration":1,"fps":2,"resolution":[64,48],"aovs":[],"omitted_delivery":{"fps":false,"resolution":false},"canvas":false,"relative_stage":2})).unwrap()
+    }
+
+    #[test]
+    fn refused_replacement_leaves_stop_and_queue_unchanged() -> Result<()> {
+        use serde_json::json;
+        let scene = test_delivery_scene();
+        let dir = tempfile::tempdir()?;
+        let stop = crate::supervise::SessionStop::map(dir.path(), true)?;
+        for options in super::render_refusals::cases(&dir.path().join("look.png")) {
+            let mut request = json!({"op":"render","id":2,"supersedes":1});
+            request.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let mut active = PendingLine::new(json!({"id":1,"op":"render","out":{"reply":"rgba8"}}).to_string(), Some(&scene));
+            let mut incoming = ReadAhead::default();
+            incoming.admit(PendingLine::new(request.to_string(), Some(&scene)), &mut active, &stop);
+            assert!(!vork_render::shot::StopSignal::requested(&stop), "{request}");
+            assert!(active.superseded_reply().is_none(), "{request}");
+            assert_eq!(incoming.pending.len(), 1, "{request}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_admission_preserves_the_workers_published_reply() -> Result<()> {
+        use serde_json::json;
+        let scene = test_delivery_scene();
+        let mut active = PendingLine::new(json!({"id":1,"op":"render","out":"still.png"}).to_string(), Some(&scene));
+        let mut incoming = ReadAhead::default();
+        let dir = tempfile::tempdir()?;
+        let stop = crate::supervise::SessionStop::map(dir.path(), true)?;
+        // The worker has sent its publication acknowledgement; the supervisor
+        // drains a replacement from stdin before consuming that packet.
+        let published = json!({"id":1,"ok":true,"revision":1,"result":{"frames":1}});
+        let mut packet = published.clone();
+        let replacement = json!({"id":2,"op":"render","out":{"reply":"rgba8"},"supersedes":1});
+        incoming.admit(PendingLine::new(replacement.to_string(), Some(&scene)), &mut active, &stop);
+        assert!(vork_render::shot::StopSignal::requested(&stop));
+        active.complete(&mut packet)?;
+        assert_eq!(packet, published);
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_inherits_options_and_rejects_an_incompatible_range() -> Result<()> {
+        use serde_json::json;
+        let mut initial = json!({"op":"render","out":[{"reply":"rgba8"}], "profile":"std/path",
+            "at":0.5, "sample_budget":8, "set":{"samples":1,"seed":17,"resolution":[32,24]}});
+        let first = Exposure::prepare(None, &json!(10), &mut initial)?.unwrap();
+        assert_eq!(initial["set"]["samples"], 8);
+        for change in [json!({"at":0.75}), json!({"set":{"samples":8}}), json!({"continue_from":3}),
+            json!({"set":{"samples":1,"seed":2}}), json!({"set":{"samples":1,"resolution":[48,24]}})] {
+            let mut request = json!({"op":"render","out":{"reply":"rgba8"},"continue_from":10,"set":{"samples":7}});
+            request.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(Exposure::prepare(Some(&first), &json!(11), &mut request).is_err());
+        }
+        let mut next = json!({"op":"render","out":{"reply":"rgba8"},"continue_from":10,"set":{"samples":7}});
+        let last = Exposure::prepare(Some(&first), &json!(11), &mut next)?.unwrap();
+        assert_eq!(last.window, vork_render::shot::SampleWindow { first:1, end:8, budget:8 });
+        assert_eq!(next["at"], 0.5);
+        assert_eq!(next["set"], initial["set"]);
+        Ok(())
+    }
 
     #[test]
     fn loss_child() {
@@ -629,10 +1003,11 @@ mod loss_tests {
         panic!("session returned from terminal exit");
     }
 
+    // Terse output keeps the libtest name prefix off the reply stream when CI uses one test thread.
     #[test]
     fn loss_replies_to_queued_requests_and_exits_with_stdin_open() -> Result<()> {
         let mut child = Command::new(std::env::current_exe()?)
-            .args(["--exact", "session::loss_tests::loss_child", "--nocapture"])
+            .args(["--exact", "session::loss_tests::loss_child", "--nocapture", "--format=terse"])
             .env("VORK_TEST_SESSION_LOSS", "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut writer = child.stdin.take().unwrap();
@@ -646,7 +1021,7 @@ mod loss_tests {
             assert_eq!(reply["ok"], false);
             assert_eq!(reply["kind"], "device");
             let message = reply["error"].as_str().unwrap();
-            assert!(message.contains("the GPU was lost; restart the session"));
+            assert!(message.contains("the GPU stopped responding; this vork process cannot use it again"));
             assert!(message.contains("Mac GPU unresponsive"));
             assert_eq!(message.contains("injected command buffer timeout"), index == 0);
         }
@@ -672,7 +1047,7 @@ mod loss_tests {
     fn a_late_report_ends_an_idle_worker_with_stdin_open() -> Result<()> {
         let journal = crate::supervise::Journal::new()?;
         let mut child = journal.command()?
-            .args(["--exact", "session::loss_tests::loss_child", "--nocapture"])
+            .args(["--exact", "session::loss_tests::loss_child", "--nocapture", "--format=terse"])
             .env("VORK_TEST_SESSION_LOSS", "idle")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut writer = child.stdin.take().unwrap();

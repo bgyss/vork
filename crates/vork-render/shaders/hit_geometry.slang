@@ -9,6 +9,7 @@ public bool field_primitive(uint primitive) {
 // Shared current-pose hit geometry; no material or surface evaluation.
 import vork_constants;
 import frame;
+import curve_raster;
 import stream;
 
 // Metal binds a pass's hit buffer array through an argument buffer of this type.
@@ -20,6 +21,18 @@ public struct RayHitBuffersTable { public StructuredBuffer<uint> buffers[REG_RAY
 public interface IHitGeometry {
     uint word(uint index);
     uint load(uint buffer, uint index);
+}
+public uint hit_geometry_kind<G:IHitGeometry>(G g,uint record) {
+    return g.word(record+REG_HIT_GEOMETRY_KIND)&REG_HIT_KIND_MASK;
+}
+// Mesh material callables reconstruct a tangent plane for native surfaces.
+public uint callable_instance(uint instance,uint kind) {
+    if(kind==REG_HIT_KIND_CURVE) return instance|0x40000000u;
+    if(kind==REG_HIT_KIND_SPHERE || kind==REG_HIT_KIND_GAUSSIAN) return instance|0x80000000u;
+    return instance;
+}
+public uint instance_hit_record<G:IHitGeometry>(G g,uint instance) {
+    return g.word(instance*REG_RAY_SLOT_WORDS+2u);
 }
 // Entry-owned immutable geometry snapshot, forwarded through every reader.
 public struct RayGeometry : IHitGeometry {
@@ -65,6 +78,14 @@ public struct HitTriangle {
 float hit_float<G:IHitGeometry>(G g,uint buffer, uint i) {return asfloat(g.load(buffer,i));}
 public float3 hit_vec3<G:IHitGeometry>(G g,uint buffer, uint i) {return float3(hit_float<G>(g,buffer,i),hit_float<G>(g,buffer,i+1u),hit_float<G>(g,buffer,i+2u));}
 public float4 hit_vec4<G:IHitGeometry>(G g,uint buffer, uint i) {return float4(hit_vec3<G>(g,buffer,i),hit_float<G>(g,buffer,i+3u));}
+// Current rows may be packed point attributes, gathered poses, or a displaced page.
+public float4 point_pose<G:IHitGeometry>(G g,uint record,uint primitive) {
+    let row=g.word(record+REG_HIT_POINT_BASE)+primitive*g.word(record+REG_HIT_POINT_STRIDE);
+    return hit_vec4<G>(g,g.word(record+REG_HIT_POINT_POSE),row);
+}
+public float4 sphere_rest_pose<G:IHitGeometry>(G g,uint record,uint primitive) {
+    return hit_vec4<G>(g,g.word(record+REG_HIT_POINT_REST),primitive*g.word(record+REG_HIT_POINT_ATTRIBUTE_STRIDE));
+}
 // An optional attribute: 0xff offsets read the raster default stream's value.
 float2 hit_attribute2<G:IHitGeometry>(G g,uint buffer, uint vertex, uint offset) {
     return offset==0xffu ? float2(0.) : float2(hit_float<G>(g,buffer,vertex+offset),hit_float<G>(g,buffer,vertex+offset+1u));
@@ -88,11 +109,11 @@ HitTriangle decode_triangle<G:IHitGeometry, let points:bool>(G g,uint instance, 
     HitTriangle t;t.object=object;
 #ifdef VORK_MESH_SURFACE_CALLS
     t.instance=instance;
-#ifdef VORK_HIT_ATTRIBUTE_TABLE
-    uint custom=channels>>24u;
-    t.attribute_buffer=attributes;
-    t.attribute_count=custom==0xffu || attribute_stride<custom ? 0u : (attribute_stride-custom)/4u;
 #endif
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+    let table_start=channels>>24u;
+    t.attribute_buffer=attributes;
+    t.attribute_count=table_start==0xffu || attribute_stride<table_start ? 0u : (attribute_stride-table_start)/4u;
 #endif
     t.primitive_offset=points ? g.word(r+10u) : 0u;
     // A point placement adds translation and a positive uniform radius to
@@ -142,7 +163,7 @@ HitTriangle decode_triangle<G:IHitGeometry, let points:bool>(G g,uint instance, 
         }
 #endif
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
-        t.attribute_corner[corner]=a+custom;
+        t.attribute_corner[corner]=a+table_start;
 #endif
         t.c[corner]=c;
     }
@@ -313,12 +334,110 @@ public float3 hit_face(HitTriangle t) {return finite_unit_normal(mul(t.face,t.no
 
 // Current emitter geometry shares the same transformed/deformed corners as hits.
 public struct HitEmitterGeometry { public float3 point; public float3 face; public float area; };
+// Uniform object-space solid angle maps to world-space surface area with
+// r² |det M| |M^-T n|. Both proposal generation and hit MIS use this Jacobian.
+public float sphere_emitter_area(float radius,float3 normal,float3x3 model,float3x3 inverse) {
+    return 4.*REG_PI*radius*radius*abs(determinant(model))*length(mul(normal,inverse));
+}
+public float triangle_emitter_area(HitTriangle t) {
+    let model=object_model(t.object);
+    let a=mul(float4(t.c[1].POSITION-t.c[0].POSITION,0.),model).xyz;
+    let b=mul(float4(t.c[2].POSITION-t.c[0].POSITION,0.),model).xyz;
+    return length(cross(a,b))*.5;
+}
 public HitEmitterGeometry hit_emitter<G:IHitGeometry>(G g,uint instance, uint primitive, uint object, float3x4 inverse, float2 barycentrics) {
-    let t=hit_triangle<G>(g,instance,primitive,object,inverse);let m=object_model(object);
-    let a=mul(float4(t.c[1].POSITION-t.c[0].POSITION,0.),m).xyz;
-    let b=mul(float4(t.c[2].POSITION-t.c[0].POSITION,0.),m).xyz;
+    let record=instance_hit_record<G>(g,instance);
+    if(hit_geometry_kind<G>(g,record)==REG_HIT_KIND_SPHERE) {
+        // Invert the shared triangle warp to recover the two uniform variates.
+        let sum=barycentrics.x+barycentrics.y;
+        let y=1.-2.*sum*sum;
+        let azimuth=sum>0. ? REG_TAU*barycentrics.y/sum : 0.;
+        let radial=sqrt(max(0.,1.-y*y));
+        let normal=float3(radial*cos(azimuth),y,radial*sin(azimuth));
+        let pose=point_pose<G>(g,record,primitive);
+        let model=object_model(object);
+        let world=mul(float4(pose.xyz+pose.w*normal,1.),model).xyz;
+        let face=finite_unit_normal(mul(normal,(float3x3)inverse),float3(0.,1.,0.));
+        return HitEmitterGeometry(world,face,sphere_emitter_area(pose.w,normal,(float3x3)model,(float3x3)inverse));
+    }
+    let t=hit_triangle<G>(g,instance,primitive,object,inverse);
     let point=hit_point(t,float3(1.-barycentrics.x-barycentrics.y,barycentrics));
-    return HitEmitterGeometry(point,hit_face(t),length(cross(a,b))*.5);
+    return HitEmitterGeometry(point,hit_face(t),triangle_emitter_area(t));
+}
+
+void raster_curve_neighbours<G:IHitGeometry>(G g, uint buffer, uint stride, uint first,
+        uint left, float inv, float3 start, float3 end, out float3 preceding, out float3 following) {
+    preceding=start;
+    following=end;
+    if(left>0u) {
+        preceding=hit_vec4<G>(g,buffer,first-stride).xyz;
+        if(all(preceding==start)) preceding=hit_vec4<G>(g,buffer,first-3u*stride).xyz;
+    }
+    if(float(left+1u)*inv<0.99999994) {
+        following=hit_vec4<G>(g,buffer,first+4u*stride).xyz;
+        if(all(following==end)) following=hit_vec4<G>(g,buffer,first+6u*stride).xyz;
+    }
+}
+
+public float3 raster_curve_pose<G:IHitGeometry>(G g, uint record, uint primitive, uint corner,
+        uint buffer, uint stride, uint offset) {
+    let map = g.word(record + 1u);
+    let row = (primitive / 144u) * 5u;
+    let first = g.load(map, row) * stride + offset;
+    let left=g.load(map,row+3u);
+    let inv=asfloat(g.load(map,row+4u));
+    let a=hit_vec4<G>(g,buffer,first);
+    let d=hit_vec4<G>(g,buffer,first+3u*stride);
+    float3 preceding,following;
+    raster_curve_neighbours<G>(g,buffer,stride,first,left,inv,a.xyz,d.xyz,preceding,following);
+    let vertex = curve_raster_vertex(a, hit_vec4<G>(g, buffer, first + stride),
+        hit_vec4<G>(g, buffer, first + 2u * stride), d,
+        preceding, following, left, inv, primitive % 144u, corner);
+    return vertex.position;
+}
+
+HitTriangle raster_curve_triangle<G:IHitGeometry>(G g,uint r,uint draw,uint primitive,uint object,float3x4 inverse) {
+    let span=primitive/144u;
+    let map=g.word(r+1u);
+    let row=span*5u;
+    let first=g.load(map,row)*4u;
+    let key=g.load(map,row+1u);
+    let strand=g.load(map,row+2u);
+    let left=g.load(map,row+3u);
+    let inverse_count=asfloat(g.load(map,row+4u));
+    let controls=g.word(r);
+    let a=hit_vec4<G>(g,controls,first);
+    let b=hit_vec4<G>(g,controls,first+4u);
+    let c=hit_vec4<G>(g,controls,first+8u);
+    let d=hit_vec4<G>(g,controls,first+12u);
+    let attrs=g.word(r+3u);let stride=g.word(r+4u);
+    HitTriangle tri={};
+    tri.object=object;tri.normal_matrix=(float3x3)inverse;
+    tri.primitive_offset=strand-primitive;
+#ifdef VORK_MESH_SURFACE_CALLS
+    tri.instance=draw;
+#endif
+    float3 preceding,following;
+    raster_curve_neighbours<G>(g,controls,4u,first,left,inverse_count,a.xyz,d.xyz,preceding,following);
+    for(uint i=0u;i<3u;i++) {
+        let v=curve_raster_vertex(a,b,c,d,preceding,following,left,inverse_count,primitive%144u,i);
+        HitCorner h={};
+        h.POSITION=v.position;
+        h.rest=g.word(r+7u)!=0u ? raster_curve_pose<G>(g,r,primitive,i,g.word(r+6u),4u,0u) : v.position;
+        h.NORMAL=v.normal;h.TANGENT=float4(v.tangent,2.);
+        h.TEXCOORD_0=v.uv;h.TEXCOORD_1=float2(float(strand),0.);
+        let off=key*stride;
+        h.COLOR_0=lerp(hit_vec4<G>(g,attrs,off),hit_vec4<G>(g,attrs,off+stride),v.t);
+#if VORK_ATTRIBUTES > 0
+        for(uint k=0u;k<VORK_ATTRIBUTES;k++) {
+            let start=off+4u+4u*k;
+            h.attributes[k]=stride==0u ? float4(0.) : lerp(hit_vec4<G>(g,attrs,start),hit_vec4<G>(g,attrs,start+stride),v.t);
+        }
+#endif
+        tri.c[i]=h;
+    }
+    tri.face=finite_unit_normal(cross(tri.c[1].POSITION-tri.c[0].POSITION,tri.c[2].POSITION-tri.c[0].POSITION),tri.c[0].NORMAL);
+    return tri;
 }
 
 // A camera triangle and its world-space corners, shared by retained evaluation
@@ -331,7 +450,11 @@ public SurfaceTriangle surface_triangle<G:IHitGeometry>(G g,uint draw, uint prim
         return st;
     }
     let normal=object_normal(object);
-    let t=hit_triangle<G>(g,draw,primitive,object,float3x4(normal[0],normal[1],normal[2]));
+    let r=g.word(draw*REG_RAY_SLOT_WORDS+2u);
+    let inverse=float3x4(normal[0],normal[1],normal[2]);
+    HitTriangle t;
+    if(hit_geometry_kind<G>(g,r)==REG_HIT_KIND_CURVE) t=raster_curve_triangle<G>(g,r,draw,primitive,object,inverse);
+    else t=hit_triangle<G>(g,draw,primitive,object,inverse);
     let model=object_model(object);
     return SurfaceTriangle(t,primitive,mul(float4(t.c[0].POSITION,1.),model).xyz,mul(float4(t.c[1].POSITION,1.),model).xyz,mul(float4(t.c[2].POSITION,1.),model).xyz);
 }

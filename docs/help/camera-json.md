@@ -1,4 +1,4 @@
-CAMERA JSON sidecar, OpenCV conventions.
+CAMERA JSON sidecar, OpenCV conventions. For field names and units, use vork help camera-json --all.
 <!-- all -->
 version: integer; schema version 2
 fps: number|rational string; output frames per second
@@ -11,4 +11,5 @@ orthographic: {height:number}; vork-specific extension; vertical extent in metre
 frame_start: integer; frame sequences only (absent for --at stills); absolute index of frames[0], so frames[i] is frame frame_start+i
 frames: object[]; frame index/fps defines nominal output time; evaluated pose uses numeric seconds; constant fields at clip root, varying fields per frame
 
-Uncalibrated camera programs omit K, dist and orthographic; depth is distance along the generated ray in metres (PNG depth unit: 1 metre).
+Uncalibrated camera programs omit K, dist and orthographic. Their PNG depth unit
+is 1 metre. For depth conventions, see vork help outputs --all.

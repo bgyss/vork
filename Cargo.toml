@@ -1,16 +1,21 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves"]
+exclude = ["vendor/ufbx", "vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "LicenseRef-vork-Preview"
 publish = false
 
 [profile.release]
 debug = "line-tables-only"
+
+# Optimized builds for local lanes and merge-train checks.
+[profile.lane]
+inherits = "release"
+debug = 0
 
 # Keep renderer development usable without paying release optimization on edits.
 [profile.dev]

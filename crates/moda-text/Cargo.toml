@@ -35,3 +35,9 @@ unicode-properties = { version = "0.1", features = ["general-category"] }
 icu_segmenter = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
 icu_provider = "2"
 rustc-hash = "2"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
+fontconfig-parser = "0.5.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

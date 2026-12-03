@@ -42,6 +42,11 @@ def claim_target(target, source):
 def main():
     real = str(Path.home() / '.cargo/bin/cargo')
     args = sys.argv[1:]
+    compiles = any(arg in COMPILE_COMMANDS for arg in args)
+    if compiles:
+        jobs = os.environ.get('CARGO_BUILD_JOBS', '')
+        if not (jobs.isascii() and jobs.isdecimal() and len(jobs) <= 2 and 1 <= int(jobs) <= 60):
+            os.environ['CARGO_BUILD_JOBS'] = '60'
     if not os.environ.get('CARGO_TARGET_DIR'):
         os.execv(real, [real, *args])
     result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
@@ -52,7 +57,7 @@ def main():
         os.execv(real, [real, *args])
     target = target_for_checkout(Path(os.environ['CARGO_TARGET_DIR']), source)
     claim_target(target, source)
-    if not any(arg in COMPILE_COMMANDS for arg in args):
+    if not compiles:
         os.environ['CARGO_TARGET_DIR'] = str(target)
         os.execv(real, [real, *args])
     root = Path.home() / '.cache/vork-build-root'

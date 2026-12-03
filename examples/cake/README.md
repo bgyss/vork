@@ -13,3 +13,6 @@ vork render /tmp/vork-cake/scene.json --profile std/path --out /tmp/cake.mp4
 
 [Credits and asset licences](CREDITS.md). A low-resolution still checks the scene;
 it does not reproduce the final film's sampling budget or establish its render time.
+The path profile preserves the camera's physical depth of field. Preparation
+also writes `scene.profile.json` with the same path settings for tools that load
+a profile alongside the scene.

@@ -1963,32 +1963,37 @@ impl Global {
     }
 
     pub fn pipeline_cache_get_data(&self, id: id::PipelineCacheId) -> Option<Vec<u8>> {
-        use crate::pipeline_cache;
         api_log!("PipelineCache::get_data");
-        let hub = &self.hub;
-
-        if let Ok(cache) = hub.pipeline_caches.get(id).get() {
-            // TODO: Is this check needed?
-            if !cache.device.is_valid() {
-                return None;
-            }
-            let mut vec = unsafe { cache.device.raw().pipeline_cache_get_data(cache.raw()) }?;
-            let validation_key = cache.device.raw().pipeline_cache_validation_key()?;
-
-            let mut header_contents = [0; pipeline_cache::HEADER_LENGTH];
-            pipeline_cache::add_cache_header(
-                &mut header_contents,
-                &vec,
-                &cache.device.adapter.raw.info,
-                validation_key,
-            );
-
-            let deleted = vec.splice(..0, header_contents).collect::<Vec<_>>();
-            debug_assert!(deleted.is_empty());
-
-            return Some(vec);
+        let cache = self.hub.pipeline_caches.get(id).get().ok()?;
+        if !cache.device.is_valid() {
+            return None;
         }
-        None
+        let data = unsafe { cache.device.raw().pipeline_cache_get_data(cache.raw()) }?;
+        wrap_pipeline_cache_data(&cache, data)
+    }
+
+    #[cfg(metal)]
+    pub fn metal_archive_checkpoint(
+        &self,
+        id: id::PipelineCacheId,
+        published: Option<usize>,
+    ) -> Result<hal::metal::ArchiveCheckpoint, String> {
+        use hal::metal::ArchiveData;
+        let cache = self.hub.pipeline_caches.get(id).get()
+            .map_err(|_| String::from("invalid pipeline cache"))?;
+        if !cache.device.is_valid() {
+            return Err("the pipeline cache device was lost".into());
+        }
+        let device = cache.device.raw().as_any().downcast_ref::<hal::metal::Device>()
+            .ok_or_else(|| String::from("the cache device is not Metal"))?;
+        let native = cache.raw().as_any().downcast_ref::<hal::metal::PipelineCache>()
+            .ok_or_else(|| String::from("the cache is not a Metal binary archive"))?;
+        let mut checkpoint = device.archive_checkpoint(native, published)?;
+        if let ArchiveData::Archived(data) = checkpoint.data {
+            checkpoint.data = ArchiveData::Archived(wrap_pipeline_cache_data(&cache, data)
+                .ok_or_else(|| String::from("the Metal device did not supply a cache validation key"))?);
+        }
+        Ok(checkpoint)
     }
 
     pub fn device_drop(&self, device_id: DeviceId) {
@@ -2128,4 +2133,14 @@ impl Global {
         buffer.device.check_is_valid()?;
         buffer.unmap()
     }
+}
+
+
+fn wrap_pipeline_cache_data(cache: &pipeline::PipelineCache, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    use crate::pipeline_cache;
+    let validation_key = cache.device.raw().pipeline_cache_validation_key()?;
+    let mut header = [0; pipeline_cache::HEADER_LENGTH];
+    pipeline_cache::add_cache_header(&mut header, &data, &cache.device.adapter.raw.info, validation_key);
+    drop(data.splice(..0, header));
+    Some(data)
 }

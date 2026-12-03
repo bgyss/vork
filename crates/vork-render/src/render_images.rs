@@ -334,9 +334,11 @@ impl CaptureView {
         dependency_changed: bool,
         lighting_revisions: [u64; 2],
     ) -> Result<bool> {
+        let mut lights = s.light_plan.for_view(&frame.evaluated_lights, Some(&image.lights));
+        let lighting = values::ViewLightUniform::from_lights(&lights);
         self.sampled_uniforms.clear();
         for sample in 0..self.view.sample_count as u32 {
-            self.sampled_uniforms.push(values::capture_uniform(s, frame, image, &self.view, base, sample)?);
+            self.sampled_uniforms.push(values::capture_uniform(s, frame, image, &self.view, lighting, base, sample)?);
         }
         // GPU-authored scene data has no CPU input identity.
         // Their consumers replay even at the same time; compare observable inputs
@@ -381,7 +383,7 @@ impl CaptureView {
             for &object in &s.dynamic_objects {
                 inputs.extend_from_slice(bytemuck::bytes_of(&frame.object_values[object].gpu()));
             }
-            inputs.extend_from_slice(bytemuck::cast_slice(&frame.evaluated_lights));
+            inputs.extend_from_slice(bytemuck::cast_slice(&lights));
             if let Some(materials) = &frame.materials {
                 frame.changes.append_buffer_inputs(&materials.records, &mut inputs);
             }
@@ -407,18 +409,6 @@ impl CaptureView {
             0,
             bytemuck::cast_slice(&self.sampled_uniforms),
         );
-        let mut lights: Vec<_> = frame
-            .evaluated_lights
-            .iter()
-            .zip(&image.lights)
-            .map(|(light, included)| {
-                let mut light = *light;
-                if !included {
-                    light.radiance[..3].fill(0.);
-                }
-                light
-            })
-            .collect();
         self.view.lighting.upload_lights(&mut frame.changes, &mut lights)?;
         let view = self.sampled_uniforms[0].view;
         if !self.view.transparent_order.is_empty() {
@@ -521,7 +511,7 @@ pub(crate) fn publication_pipeline(r: &Renderer) -> wgpu::ComputePipeline {
         module: &shader,
         entry_point: Some(native::RENDER_IMAGES_PUBLISH.entry),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     })
 }
 

@@ -9,6 +9,9 @@ CSS gradients support any number of colour stops. Two stops at the same position
 Declare programs in scene.programs (vork help programs).
 See `vork help std --all` for `std.procedurals` (noise and patterns) and `std/bloom` (compositor bloom).
 
+For text, c.glyph_index counts Unicode grapheme clusters from zero, including spaces.
+Shader output, path and text coordinates, and image sampling: vork help paint --all.
+<!-- all -->
 Return premultiplied RGBA in the canvas working encoding. The renderer applies
 coverage, fill or stroke opacity, masks and node opacity. If the program returns NaN or
 infinity inside its own antialiased fill or stroke coverage, rendering refuses the frame
@@ -24,16 +27,14 @@ endpoint value (0 or 1). A closed subpath wraps from 1 to 0 at its start.
 c.stroke_uv.y is 0 on the left edge and 1 on the right edge, walking in path direction.
 On fills both components are zero. Use fwidth for antialiased bands inside the shape.
 
-See examples/motion-graphics/path-paint/scene.json for a cel band on a jacket
-and a tapered cheek line.
-
+Example: examples/motion-graphics/path-paint/scene.json.
 
 For text, c.position spans the laid-out text in local pixels and c.uv spans its box.
 c.glyph_box is the grapheme ink rectangle (left, top, right, bottom). c.glyph_uv
-measures position against that rectangle. c.glyph_index counts Unicode grapheme
-clusters from zero. c.glyph_count counts graphemes in the laid-out text, excluding
-newlines. c.line_index, c.index_in_line and c.run_index identify the wrapped line, grapheme within that
-line and authored run. Addressing individual graphemes separates ligatures.
+measures position against that rectangle.
+c.glyph_count counts graphemes in the laid-out text, excluding newlines.
+c.line_index, c.index_in_line and c.run_index identify the wrapped line, grapheme
+within that line and authored run. Addressing individual graphemes separates ligatures.
 Strokes on complex-script or right-to-left text are refused.
 Intrinsic-color emoji retain their RGB and take the fill paint's alpha.
 

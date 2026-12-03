@@ -19,8 +19,7 @@
 //! - perspective rows pack the flag in row0.w (1 = enabled); disabled rows
 //!   are the IDENTITY rows [1,0,0,0]/[0,1,0,0]/[0,0,1,0].
 
-use bytemuck::{Pod, Zeroable};
-use moda_assets::pattern::blend_mode_value;
+use bytemuck::Zeroable;
 use moda_scene::paint::{ImageAdjust, ImagePlacement, ImageSampler, ImageWrap, Paint};
 use moda_scene::types::RawNode;
 use moda_scene::value::Value;
@@ -40,57 +39,7 @@ pub const DEFAULT_PATTERN_BOUNDS: (f32, f32) = (200.0, 200.0);
 // GPU instance ABI — `PathPatternData` (wgsl/path-pattern.wgsl)
 // ---------------------------------------------------------------------------
 
-/// The 432-byte `PathPatternData` storage-buffer instance (linear layout —
-/// every vec2/vec4/vec3 lands on its natural WGSL alignment, no implicit
-/// padding).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct PatternInstance {
-    /// floats 0..16.
-    pub model_matrix: [f32; 16],
-    /// floats 16..20 — white tint; `.a` = node opacity.
-    pub fill_color: [f32; 4],
-    /// floats 20..24 — solid stroke color (a × opacity); zeroed when a
-    /// gradient-stroke overlay owns the stroke.
-    pub stroke_color: [f32; 4],
-    /// floats 24..28 — [vertexOffset, vertexCount, strokeWidth ‖ 1, depth].
-    pub path_info: [f32; 4],
-    /// floats 28..32 — [repeatMode, scaleX, scaleY, rotation(rad)].
-    pub pattern_data: [f32; 4],
-    /// floats 32..34 — bound texture dimensions in px.
-    pub texture_dims: [f32; 2],
-    /// floats 34..36 — `fillPatternOffset` (node-local units).
-    pub pattern_offset: [f32; 2],
-    /// floats 36..40 — [0, 0, width, height] shape bounds for UV.
-    pub bounds: [f32; 4],
-    /// floats 40..44.
-    pub page_clip_bounds: [f32; 4],
-    /// floats 44..48 — image adjustments (E7.18, [`image_adjust`]):
-    /// [exposure, contrast, saturation, temperature], each −1..1.
-    pub adjust_a: [f32; 4],
-    /// floats 48..52.
-    pub overlay_color: [f32; 4],
-    /// floats 52..54 — [opacity, blendMode (−1 = disabled)].
-    pub overlay_settings: [f32; 2],
-    /// floats 54..56 — image adjustments [tint, highlights].
-    pub adjust_b: [f32; 2],
-    /// floats 56..72.
-    pub color_change_source: [[f32; 4]; 4],
-    /// floats 72..88.
-    pub color_change_target: [[f32; 4]; 4],
-    /// floats 88..91 — [count, tolerance, smoothness] (vec3, 16-aligned).
-    pub color_change_params: [f32; 3],
-    /// float 91 — image adjustment: shadows.
-    pub adjust_shadows: f32,
-    /// floats 92..96 — inverse homography row 0; .w = enabled flag.
-    pub perspective_row0: [f32; 4],
-    /// floats 96..100.
-    pub perspective_row1: [f32; 4],
-    /// floats 100..104.
-    pub perspective_row2: [f32; 4],
-    /// [enabled, hue turns, saturation fraction, lightness fraction].
-    pub colorize: [f32; 4],
-}
+moda_shaders::define_pattern_instance!();
 
 impl super::PatternBody {
     pub(crate) fn publication_sampler(&self, projection: Option<[f32; 4]>) -> ImageSampler {
@@ -158,15 +107,31 @@ impl std::fmt::Debug for PatternInstance {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<PatternInstance>() == 432);
-
 // ---------------------------------------------------------------------------
 // Field helpers
 // ---------------------------------------------------------------------------
 
 /// `encodePatternRepeatMode` (`WebGPUPathRenderer.ts:194-209`).
 pub fn encode_pattern_repeat_mode(repeat: Option<&str>, force_repeat: bool) -> f32 {
-    moda_assets::pattern::encode_repeat_mode(repeat, force_repeat)
+    if force_repeat {
+        return 0.0;
+    }
+    match repeat {
+        Some("repeat-x") => 0.25,
+        Some("repeat-y") => 0.5,
+        Some("no-repeat") => 0.75,
+        _ => 0.0,
+    }
+}
+
+/// `getBlendModeValue` (`renderers/webgpu/constants/blendModes.ts:49-62`).
+fn blend_mode_value(mode: Option<&str>) -> f32 {
+    match mode {
+        Some("multiply") => 1.0,
+        Some("screen") => 2.0,
+        Some("overlay") => 3.0,
+        _ => 0.0,
+    }
 }
 
 /// Figma's image adjustments (E7.18) on one straight sRGB-encoded colour, each
@@ -244,10 +209,9 @@ fn one_if_falsy(v: f64) -> f64 {
     }
 }
 
-/// The placement and colour treatments of the node's top image or video fill
-/// (`moda_scene::paint::top_fill`). Anything else packs the defaults.
-pub fn image_fill_parts(node: &RawNode) -> (ImagePlacement, ImageAdjust, Option<ImageSampler>) {
-    match moda_scene::paint::top_fill(node).map(|f| f.paint) {
+/// Placement, colour treatments and sampler of the already selected fill.
+pub(crate) fn image_fill_parts(paint: Option<Paint>) -> (ImagePlacement, ImageAdjust, Option<ImageSampler>) {
+    match paint {
         Some(Paint::Image(p)) => (p.placement, p.adjust.unwrap_or_default(), p.sampler),
         Some(Paint::Video(p)) => (p.placement, p.adjust.unwrap_or_default(), None),
         _ => Default::default(),
@@ -404,6 +368,9 @@ pub fn node_distort(node: &RawNode) -> Option<NodeDistort> {
 /// Inputs the frame walk provides (everything else comes off the node).
 pub struct PatternInstanceContext<'a> {
     pub node: &'a RawNode,
+    pub placement: ImagePlacement,
+    pub adjust: ImageAdjust,
+    pub sampler: Option<ImageSampler>,
     pub model_matrix: [f32; 16],
     pub depth: f32,
     pub page_clip_bounds: [f32; 4],
@@ -430,13 +397,13 @@ pub struct PatternInstanceContext<'a> {
 /// Pack one `PathPatternData` instance
 /// (`WebGPUPathRenderer.ts:1326-1474` pattern branch).
 /// `path_info[0..2]` (vertexOffset/vertexCount) are fixed up at upload.
-pub fn build_pattern_instance(ctx: &PatternInstanceContext) -> PatternInstance {
+pub fn build_pattern_instance(ctx: PatternInstanceContext) -> PatternInstance {
     let node = ctx.node;
     let opacity = node.f64("opacity").unwrap_or(1.0) as f32;
     let is_placeholder = ctx.texture_state == PatternTextureState::Loading
         || ctx.texture_state == PatternTextureState::Failed;
 
-    let (placement, adjust, sampler) = image_fill_parts(node);
+    let PatternInstanceContext { placement, adjust, sampler, .. } = ctx;
 
     // Stroke: solid stroke color, or zeroed for a gradient-stroke overlay.
     let stroke = if ctx.gradient_stroke_overlay {
@@ -610,6 +577,7 @@ pub fn build_pattern_instance(ctx: &PatternInstanceContext) -> PatternInstance {
              (finite(c.saturation).clamp(0.0, 100.0) / 100.0) as f32,
              (finite(c.lightness).clamp(-100.0, 100.0) / 100.0) as f32]
         }),
+        ..PatternInstance::zeroed()
     }
 }
 
@@ -627,8 +595,12 @@ mod tests {
         state: PatternTextureState,
         perspective: Option<&'a PerspectivePattern>,
     ) -> PatternInstanceContext<'a> {
+        let (placement, adjust, sampler) = image_fill_parts(super::super::gradient::fill_paint(node));
         PatternInstanceContext {
             node,
+            placement,
+            adjust,
+            sampler,
             model_matrix: [0.0; 16],
             depth: 0.5,
             page_clip_bounds: [0.0, 0.0, 100.0, 100.0],
@@ -648,13 +620,13 @@ mod tests {
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {}, "adjust": {
                 "exposure": 0.5, "contrast": -0.25, "saturation": 2.0, "temperature": 0.1,
                 "tint": -0.2, "highlights": 0.3, "shadows": -0.4}}}]}));
-        let inst = build_pattern_instance(&ctx(&node, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&node, PatternTextureState::Loaded, None));
         assert_eq!(inst.adjust_a, [0.5, -0.25, 1.0, 0.1]);
         assert_eq!(inst.adjust_b, [-0.2, 0.3]);
         assert_eq!(inst.adjust_shadows, -0.4);
 
         // Placeholders draw unadjusted.
-        let inst = build_pattern_instance(&ctx(&node, PatternTextureState::Failed, None));
+        let inst = build_pattern_instance(ctx(&node, PatternTextureState::Failed, None));
         assert_eq!(inst.adjust_a, [0.0; 4]);
         assert_eq!(inst.adjust_b, [0.0; 2]);
         assert_eq!(inst.adjust_shadows, 0.0);
@@ -712,7 +684,7 @@ mod tests {
         let node = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {}, "adjust": {"overlay": {"enabled": true, "color": "#06a77d", "opacity": 0.55, "blendMode": "multiply"}, "recolor": {"enabled": true, "from": ["#dc3232", "#325adc"], "to": ["#06a77d", "#ffbe0b"], "tolerance": 0.3, "smoothness": 0.6}}}}]
         }));
-        let inst = build_pattern_instance(&ctx(&node, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&node, PatternTextureState::Loaded, None));
         assert_eq!(inst.overlay_settings, [0.55, 1.0]);
         assert!((inst.overlay_color[1] - 167.0 / 255.0).abs() < 1e-6);
         assert_eq!(inst.color_change_params[0], 2.0);
@@ -725,7 +697,7 @@ mod tests {
         let node2 = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {}, "adjust": {"recolor": {"from": ["#dc3232"], "to": ["#06a77d"]}}}}]
         }));
-        let inst2 = build_pattern_instance(&ctx(&node2, PatternTextureState::Loaded, None));
+        let inst2 = build_pattern_instance(ctx(&node2, PatternTextureState::Loaded, None));
         assert_eq!(inst2.color_change_params[0], 0.0);
         assert!((inst2.color_change_source[0][0] - 220.0 / 255.0).abs() < 1e-6);
     }
@@ -737,7 +709,7 @@ mod tests {
     fn scale_modes_resolve_against_the_box() {
         let fill = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {"fit": "cover", "naturalSize": {"width": 100, "height": 100}}}}]}));
-        let inst = build_pattern_instance(&ctx(&fill, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&fill, PatternTextureState::Loaded, None));
         // 260 × 200 box: cover scale 2.6, centred vertically.
         assert!((inst.pattern_data[1] - 2.6).abs() < 1e-5);
         assert!((inst.pattern_offset[0]).abs() < 1e-4);
@@ -746,14 +718,14 @@ mod tests {
 
         let fit = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {"fit": "contain", "naturalSize": {"width": 100, "height": 100}}}}]}));
-        let inst = build_pattern_instance(&ctx(&fit, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&fit, PatternTextureState::Loaded, None));
         assert!((inst.pattern_data[1] - 2.0).abs() < 1e-5);
         assert!((inst.pattern_offset[0] - 30.0).abs() < 1e-4);
 
         let crop = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {"fit": "crop",
                 "offset": {"x": -10, "y": -20}, "scale": {"x": 1.5, "y": 1.5}, "box": {"width": 130, "height": 100}}}}]}));
-        let inst = build_pattern_instance(&ctx(&crop, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&crop, PatternTextureState::Loaded, None));
         // The 130 × 100 box doubled to 260 × 200: the crop doubles with it.
         assert!((inst.pattern_data[1] - 3.0).abs() < 1e-5);
         assert!((inst.pattern_offset[0] + 20.0).abs() < 1e-4);
@@ -762,7 +734,7 @@ mod tests {
         // CSS `object-fit: fill`: stretched on each axis onto the 260 × 200 box, from its origin.
         let stretch = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {"fit": "fill", "naturalSize": {"width": 100, "height": 100}}}}]}));
-        let inst = build_pattern_instance(&ctx(&stretch, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&stretch, PatternTextureState::Loaded, None));
         assert!((inst.pattern_data[1] - 2.6).abs() < 1e-5);
         assert!((inst.pattern_data[2] - 2.0).abs() < 1e-5);
         assert!(inst.pattern_offset[0].abs() < 1e-4);
@@ -773,7 +745,7 @@ mod tests {
     fn scale_falsy_coercion_and_defaults() {
         let node = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "placement": {"fit": "tile", "scale": {"x": 0, "y": 2.5}, "rotation": 30}}}]}));
-        let inst = build_pattern_instance(&ctx(&node, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&node, PatternTextureState::Loaded, None));
         assert_eq!(inst.pattern_data[1], 1.0); // 0 → 1 (JS ||)
         assert_eq!(inst.pattern_data[2], 2.5);
         assert!((inst.pattern_data[3] - 30.0f32.to_radians()).abs() < 1e-7);
@@ -791,14 +763,14 @@ mod tests {
             "fills": [{"id": "fill-0", "paint": {"type": "image", "src": "data:image/png;base64,xx", "placement": {}}}],
             "distort": fixture_distort()}));
         let p = node_distort(&node).unwrap().as_pattern_warp();
-        let inst = build_pattern_instance(&ctx(&node, PatternTextureState::Loaded, Some(&p)));
+        let inst = build_pattern_instance(ctx(&node, PatternTextureState::Loaded, Some(&p)));
         assert_eq!(inst.perspective_row0[3], 1.0); // enabled flag
         assert_eq!(inst.bounds, [0.0, 0.0, 480.0, 320.0]); // source dims
 
         // No warp → identity rows, flag 0, tess bounds.
         let flat = raw(json!({"id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "image", "src": "data:x", "placement": {}}}]}));
-        let inst = build_pattern_instance(&ctx(&flat, PatternTextureState::Loaded, None));
+        let inst = build_pattern_instance(ctx(&flat, PatternTextureState::Loaded, None));
         assert_eq!(inst.perspective_row0, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(inst.bounds, [0.0, 0.0, 260.0, 200.0]);
     }
@@ -842,7 +814,7 @@ mod tests {
             "distort": fixture_distort()}));
         let dp = node_distort(&pattern_node).unwrap().as_pattern_warp();
         let inst =
-            build_pattern_instance(&ctx(&pattern_node, PatternTextureState::Loaded, Some(&dp)));
+            build_pattern_instance(ctx(&pattern_node, PatternTextureState::Loaded, Some(&dp)));
         assert_eq!(inst.perspective_row0[3], 1.0); // enabled flag
         assert_eq!(inst.bounds, [0.0, 0.0, 480.0, 320.0]); // source dims
 
@@ -925,6 +897,39 @@ mod tests {
             "distort": {"type": "matrix", "matrix": [1, 0, 0, 0, 1, 0, 1e-6, 0, 1]}}));
         assert!(node_distort(&lean).is_some());
     }
+    #[test]
+    fn adjacent_pattern_records_keep_colorize_and_the_next_matrix_separate() {
+        let painted = |enabled| raw(json!({"id":"node","type":"rectangle","width":32,"height":32,
+            "fills":[{"id":"f","paint":{"type":"image","adjust":{"colorize":{
+                "enabled":enabled,"hue":180,"saturation":75,"lightness":-25
+            }}}}]}));
+        let active = painted(true);
+        let inactive = painted(false);
+        let disabled = raw(json!({"id":"node","type":"rectangle","width":32,"height":32,
+            "fills":[{"id":"f","paint":{"type":"image"}}]}));
+        let mut next = ctx(&inactive, PatternTextureState::Loaded, None);
+        next.model_matrix = [1.0; 16];
+        let records = [
+            build_pattern_instance(ctx(&active, PatternTextureState::Loaded, None)),
+            build_pattern_instance(next),
+        ];
+        let stride = std::mem::size_of::<PatternInstance>() / std::mem::size_of::<f32>();
+        let colorize = std::mem::offset_of!(PatternInstance, colorize) / std::mem::size_of::<f32>();
+        let model = std::mem::offset_of!(PatternInstance, model_matrix) / std::mem::size_of::<f32>();
+        let words: &[f32] = bytemuck::cast_slice(&records);
+        assert_eq!(words[colorize..colorize + 4], [1., 0.5, 0.75, -0.25]);
+        assert_eq!(words[stride + model..stride + model + 16], [1.; 16]);
+        assert_eq!(words[stride + colorize..stride + colorize + 4], [0.; 4]);
+        assert!(format!("{:?}", records[0]).contains("colorize"));
+        let absent = build_pattern_instance(ctx(&disabled, PatternTextureState::Loaded, None));
+        let inactive = build_pattern_instance(ctx(&inactive, PatternTextureState::Loaded, None));
+        assert_eq!(format!("{absent:?}"), format!("{inactive:?}"));
+        assert!(!format!("{inactive:?}").contains("colorize"));
+        for state in [PatternTextureState::Loading, PatternTextureState::Failed] {
+            assert_eq!(build_pattern_instance(ctx(&active, state, None)).colorize, [0.; 4]);
+        }
+    }
+
     #[test]
     fn repeat_mode_encoding() {
         assert_eq!(encode_pattern_repeat_mode(Some("repeat"), false), 0.0);

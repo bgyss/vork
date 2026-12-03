@@ -69,7 +69,13 @@ uint attribute_stride() {return 1u+VORK_ATTRIBUTES;}
             for(uint a=0u;a<3u;a++) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(lo[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(hi[a]),ignored);}
             for(uint a=0u;a<10u;a++) current_output[evaluation.addresses.y+2u+vertex*10u+a]=0.;
             for(uint a=0u;a<3u;a++) current_output[evaluation.addresses.y+2u+vertex*10u+a]=valid ? center[a] : 0.;
-            current_output[evaluation.addresses.y+2u+vertex*10u+3u]=valid ? diameter : 0.;
+            let base=evaluation.addresses.y+2u+vertex*10u;
+            let sphere=evaluation.object_header.w!=0u;
+            current_output[base+3u]=valid ? (sphere ? radius : diameter) : 0.;
+            if(sphere) for(uint a=0u;a<3u;a++) {
+                current_output[base+4u+a]=valid ? lo[a] : 0.;
+                current_output[base+7u+a]=valid ? hi[a] : 0.;
+            }
         } else {
             for(uint a=0u;a<10u;a++) previous_output[evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u+a]=0.;
             for(uint a=0u;a<3u;a++) previous_output[evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u+a]=valid ? center[a] : 0.;

@@ -162,7 +162,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
         // Beer-Lambert absorption over transmission_depth (metres; glTF attenuation distance).
         // OpenPBR transmission_depth 0 is a surface tint; otherwise Beer-Lambert over the path.
         let entry_tint=rear_tir ? float3(1.) : surface_transmission_tint(c);
-        let segment=DielectricSegment(c.transmission_color,c.transmission_depth,dielectric_ior(c),dielectric_ior(c));
+        let segment=DielectricSegment(c.transmission_color,c.transmission_depth,dielectric_ior(c),dielectric_ior(c),~0u);
         let attenuation=entry_tint*exit_tint*segment_attenuation(segment,chord);
         let roughness=c.specular_roughness;
         let world_allowed=light_receives(frame.environment_links.x,frame.environment_links.y,objects[v.object].metadata.x)

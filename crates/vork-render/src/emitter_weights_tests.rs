@@ -1,6 +1,6 @@
 use crate::*;
 
-fn read(r:&Renderer,buffer:&wgpu::Buffer)->Result<Vec<f32>> {
+pub(crate) fn read(r:&Renderer,buffer:&wgpu::Buffer)->Result<Vec<f32>> {
     let output=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:buffer.size(),usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
     let mut encoder=r.device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(buffer,0,&output,0,buffer.size());let submission=r.queue.submit([encoder.finish()]);
@@ -164,6 +164,32 @@ fn area_reduction_crosses_workgroups_and_zeroes_padding()->Result<()> {
     r.errors.check()?;Ok(())
 }
 
+#[test]
+#[ignore="requires pinned Slang and Vulkan ray queries"]
+fn instanced_emitters_share_local_area_with_independent_world_power()->Result<()> {
+    let mut input=document();
+    input.as_object_mut().unwrap().remove("animation");
+    input["geometry"]["source"].as_object_mut().unwrap().remove("morphs");
+    input["nodes"][1].as_object_mut().unwrap().remove("morph_weights");
+    input["buffers"]["scales"]=serde_json::json!({"type":"vec3","data":[[1,1,1],[2,2,2],[3,3,3]]});
+    input["nodes"][1]["instances"]=serde_json::json!({"attributes":{"SCALE":"scales"}});
+    let r=Renderer::new()?;
+    let mut scene=r.install(vork_scene::v2::from_test_value(input)?,Path::new("."))?;
+    let mut frame=scene.create_frame_slot(&r,Default::default())?;
+    scene.render_frame(&r,&mut frame,0.)?;
+    let plan=scene.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
+    assert_eq!(plan.subtrees.len(),1);
+    assert_eq!(plan.leaves,4);
+    let weights=read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?;
+    assert_eq!(weights.len(),2*4*12);
+    let root=plan.subtrees[0].offset as usize;
+    assert_eq!(&weights[root+4..root+8],&[0.5,2.,0.,0.]);
+    for (weight,scale) in weights[4..7].iter().zip([1.,2.,3.]) {
+        assert!((weight-7.5*scale*scale).abs()<1e-4);
+    }
+    r.errors.check()
+}
+
 /// A glTF material without emission (black emissiveFactor; strength 1 by
 /// default, or 5 here) contributes no path mesh sources; a coloured factor does.
 #[test]
@@ -241,4 +267,34 @@ fn procedural_emission_retains_area_support_when_initially_dark()->Result<()> {
         assert!((weights[1]*(weights.len()/2) as f32-expected).abs()<1e-5,"program area support at {time}: {} != {expected}",weights[1]);
     }
     r.errors.check()?;Ok(())
+}
+
+#[test]
+#[ignore="requires pinned Slang and native ray queries"]
+fn point_emitter_lights_diffuse_receiver_at_projected_solid_angle()->Result<()> {
+    let r=crate::test_renderer()?;
+    let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut scene=vork_scene::v2::with_test_settings(include_str!("../tests/fixtures/analytic.json"),include_str!("../tests/presets/analytic-7fefd52a.json"))?;
+    scene["animation"]=serde_json::json!([]);
+    scene["render"]=serde_json::json!({"resolution":[8,8],"background":[0,0,0],"settings":{"integrator":"path","samples":256,"denoiser":null}});
+    scene["buffers"]["center"]=serde_json::json!({"type":"vec3","data":[[0.5,0,1.5]]});
+    scene["buffers"]["width"]=serde_json::json!({"type":"f32","data":[0.1]});
+    scene["geometry"]["point"]=serde_json::json!({"topology":"points","attributes":{"POSITION":"center"},"widths":"width"});
+    scene["materials"]=serde_json::json!({"source":{"inputs":{"base_weight":0,"specular_weight":0,"emission_color":[1,1,1],"emission_luminance":10}},
+        "receiver":{"inputs":{"base_color":[1,1,1],"specular_weight":0,"base_diffuse_roughness":0}}});
+    scene["nodes"]=serde_json::json!([
+        {"type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.01}}},
+        {"type":"mesh","geometry":"shape_box","materials":["receiver"]},
+        {"type":"mesh","geometry":"point","materials":["source"]},
+        {"type":"light","shape":"environment","energy":0,"color":[0,0,0]}]);
+    let installed=r.install(vork_scene::v2::from_test_value(scene)?,&root)?;
+    let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
+    slot.submit_outputs(&installed,&r,0.,ReadbackOutputs{float:FloatOutputs{color:true,..Default::default()},..Default::default()})?;
+    let pixels=slot.collect(&r)?.linear_rgba.unwrap();
+    let observed=pixels.iter().map(|p|p[0]).sum::<f32>()/pixels.len() as f32;
+    // A Lambertian receiver sees a uniformly bright disk of angular radius asin(r/d).
+    let expected=10.*0.05_f32.powi(2)/1.25_f32.powf(1.5);
+    assert!(slot.rays.as_ref().unwrap().emitter_weights.is_some(),"sphere missing from the direct-light proposal");
+    assert!((observed/expected-1.).abs()<0.08,"receiver radiance {observed}, expected {expected}");
+    Ok(())
 }

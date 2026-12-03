@@ -323,6 +323,44 @@ pub(crate) fn resolve_vector_runs_with(
                 },
             };
         }
+        if let Some((fonts, families)) = store.authored_fonts.as_ref()
+            .and_then(|fonts| Some((fonts, fonts.families(&run.font_family)?)))
+        {
+            let text = crate::parser::sanitize_text_keeping(&run.text, true);
+            match fonts.resolve(families, &text, run.font_weight.unwrap_or(400.0), &run.font_style, &run.font_features) {
+                Ok(chunks) => {
+                    let mut offset = 0;
+                    for (range, key) in chunks {
+                        let mut part = run.clone();
+                        part.text = text[range].to_owned();
+                        let end = offset + part.text.chars().count();
+                        part.source = run.source.slice(offset..end);
+                        part.paragraph_break_before &= offset == 0;
+                        part.font_family = key.family;
+                        part.font_weight = Some(key.weight as f64);
+                        part.font_style = if matches!(run.font_style.as_str(), "italic" | "oblique")
+                            && key.style == "normal"
+                        {
+                            crate::vector::ops::SYNTHETIC_OBLIQUE.to_string()
+                        } else {
+                            key.style
+                        };
+                        resolved.push(part);
+                        offset = end;
+                    }
+                    continue;
+                }
+                Err(detail) => return RunResolution::Fallback {
+                    reason: "coverage",
+                    family: None,
+                    diag: FallbackDiagnostics {
+                        cause: "coverage".into(),
+                        families: families.to_vec(),
+                        detail: Some(detail),
+                    },
+                },
+            }
+        }
         let Some(variant) = resolve_vector_run_variant(run, catalog) else {
             return RunResolution::Fallback {
                 reason: "unresolved-variant",

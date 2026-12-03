@@ -1,4 +1,8 @@
-# Python SDK
+# vork Python SDK
+
+**vork is the 3D, VFX and motion graphics engine for AI agents.** Your agent writes a
+scene as code, renders it on your GPU, looks at the frame and fixes it.
+[vork.world](https://vork.world) · [GitHub](https://github.com/voyager-so/vork)
 
 Requires Python 3.11+. Install the SDK from PyPI:
 
@@ -15,6 +19,7 @@ npm install -g @voyager-so/vork
 Keep npm's optional dependencies enabled and use matching SDK and renderer versions.
 Or use the [curl installer or platform archive](https://github.com/voyager-so/vork#install).
 The renderer must be on PATH, or set `VORK_BIN` to the vork executable.
+When using a development renderer, take the SDK from the same source commit.
 Types and scene writing work without the renderer.
 
 `from vork import Scene, std, write_scene`

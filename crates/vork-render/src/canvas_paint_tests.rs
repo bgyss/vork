@@ -157,7 +157,7 @@
             }))?)?))
         };
         let opened = crate::footage::Opened::default();
-        let call = LookOverrides::new(&Default::default(), None);
+        let call = LookOverrides::new(&Default::default(), Default::default(), None);
         let mut kept = Kept::prepare(&renderer, scene("red", "blue")?, base, call, Default::default(), &opened)?;
         let widths = |document: &Document| -> Result<Vec<u32>> {
             document.frame(&vork_time::Request::Numeric(0.))?.paint_images.slots(document.working()).iter()

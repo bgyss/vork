@@ -7,7 +7,7 @@ mod tracks;
 pub(crate) mod style;
 use tracks::Combine;
 use tracks::{Curve, Interpolation};
-pub(crate) use tracks::{blend, fold_material_inputs,ClockNode,MaterialBinding, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
+pub(crate) use tracks::{blend, fold_material_inputs,ClockNode,MaterialBinding, NodeTracks, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
 pub(crate) use tracks::Combine as BlendKind;
 
 type BindNodes = Vec<(Option<usize>, vork_scene::Transform, Vec<f32>)>;
@@ -22,6 +22,7 @@ pub(super) struct SourceCache {
 
 #[derive(Clone)]
 pub(super) struct Asset {
+    fbx: bool,
     layers: Arc<Vec<Layer>>,
     native: Option<(Arc<Plan>, usize)>,
     native_asset: Option<usize>,
@@ -48,6 +49,22 @@ pub(super) struct Pose {
     pub weights: Vec<Vec<f32>>,
     pub visibility: Vec<u32>,
 }
+pub(super) fn rest_weights<'a>(node: &gltf::Node<'a>) -> &'a [f32] {
+    node.weights()
+        .or_else(|| node.mesh().and_then(|mesh| mesh.weights()))
+        .unwrap_or(&[])
+}
+
+fn clip_node_indices(doc: &gltf::Document, fbx: bool) -> std::collections::HashMap<std::borrow::Cow<'_, str>, Option<usize>> {
+    let mut nodes = std::collections::HashMap::new();
+    for node in doc.nodes() {
+        if let Some(name) = crate::import::identity::clip_node_name(node.name(), fbx) {
+            nodes.entry(name).and_modify(|index| *index = None).or_insert(Some(node.index()));
+        }
+    }
+    nodes
+}
+
 impl Asset {
     /// Bind and clip data for one asset node; `clips` are the plan's clip layers
     /// that target it, by layer index. Templates share decoded bindings and tracks.
@@ -73,10 +90,7 @@ impl Asset {
                             rotation: Some(rotation),
                             scale,
                         },
-                        n.weights()
-                            .or_else(|| n.mesh().and_then(|m| m.weights()))
-                            .unwrap_or(&[])
-                            .to_vec(),
+                        rest_weights(&n).to_vec(),
                     )
                 })
                 .collect();
@@ -138,7 +152,7 @@ impl Asset {
                 );
                 source_doc.animations().nth(index)
             };
-            let clip_source = clip;
+            let external_fbx = external_path.as_deref().is_some_and(crate::import::fbx::is_file);
             let clip = selected.expect("clip selection was checked");
             let clip_key = (source_key.to_owned(), external_path, clip.index());
             if let Some(tracks) = cache.clips.get(&clip_key) {
@@ -148,30 +162,19 @@ impl Asset {
                 });
                 continue;
             }
+            let names = external.as_ref().map(|_| (
+                clip_node_indices(source_doc, external_fbx),
+                clip_node_indices(doc, crate::import::fbx::is_file(source_key.as_ref())),
+            ));
             let mut tracks = Vec::new();
             for c in clip.channels() {
-                let target = if clip_source.file.is_some() {
-                    let source = c.target().node();
-                    let name = source
-                        .name()
+                let target = if let Some((sources, targets)) = &names {
+                    let name = crate::import::identity::clip_node_name(c.target().node().name(), external_fbx)
                         .context("external animation target needs a node name")?;
-                    ensure!(
-                        source_doc
-                            .nodes()
-                            .filter(|n| n.name() == Some(name))
-                            .count()
-                            == 1,
-                        "ambiguous external animation node {name}"
-                    );
-                    let matches: Vec<_> = doc.nodes()
-                        .filter(|node| node.name() == Some(name))
-                        .map(|node| node.index())
-                        .collect();
-                    ensure!(
-                        matches.len() == 1,
-                        "external animation target {name} must match exactly one named node"
-                    );
-                    matches[0]
+                    ensure!(sources.get(&name).copied().flatten().is_some(), "ambiguous external animation node {name}");
+                    targets.get(&name).copied().flatten().with_context(||
+                        format!("external animation target {name} must match exactly one named node")
+                    )?
                 } else {
                     c.target().node().index()
                 };
@@ -277,6 +280,7 @@ impl Asset {
             .entry(source_key.to_owned())
             .or_insert_with(|| (Arc::clone(&nodes), Arc::clone(&skins)));
         let mut asset = Self {
+            fbx: crate::import::fbx::is_file(source_key.as_ref()),
             layers: Arc::new(layers),
             native: None,
             native_asset: None,
@@ -301,7 +305,7 @@ impl Asset {
         self.visibility = doc.nodes().map(|node| crate::buffers::imported_override(overrides, node.index(), node.name().unwrap_or(""))
             .and_then(|value| value.visibility.clone()).unwrap_or_default()).collect();
         self.bind_pose = Some(Arc::new(self.evaluate_sampled(None, None)));
-        let mut active = plan.bind_asset(doc, root, asset)?;
+        let mut active = plan.bind_asset(doc, root, asset, self.fbx)?;
         for imported in self.layers.iter() {
             for track in imported.tracks.iter() {
                 plan.add_clip_curve(
@@ -421,50 +425,42 @@ impl Asset {
     }
     fn evaluate_sampled(&self, sampled: Option<&Samples>, plan: Option<&Plan>) -> Pose {
         let (transforms, weights, visibility) = self.sample_local_inputs(sampled, plan);
-        fn world(
-            i: usize,
-            nodes: &[(Option<usize>, vork_scene::Transform, Vec<f32>)],
-            local: &[vork_scene::Transform],
-            out: &mut [Option<Mat4>],
-        ) -> Mat4 {
-            if let Some(m) = out[i] {
-                return m;
+        let mut worlds = vec![Mat4::IDENTITY; self.nodes.len()];
+        let mut masks = vec![constants::RAY_VISIBILITY_ALL; self.nodes.len()];
+        let mut collapsed = vec![false; self.nodes.len()];
+        let mut visited = vec![false; self.nodes.len()];
+        let mut pending = Vec::new();
+        // The document has already been checked for cycles. Walk up to a
+        // computed ancestor, then evaluate the pending nodes parent-first.
+        for index in 0..self.nodes.len() {
+            let mut next = Some(index);
+            while let Some(node) = next.filter(|&node| !visited[node]) {
+                pending.push(node);
+                next = self.nodes[node].0;
             }
-            let m = nodes[i]
-                .0
-                .map_or(Mat4::IDENTITY, |p| world(p, nodes, local, out))
-                * local[i].matrix();
-            out[i] = Some(m);
-            m
+            while let Some(node) = pending.pop() {
+                let parent = self.nodes[node].0;
+                worlds[node] =
+                    parent.map_or(Mat4::IDENTITY, |p| worlds[p]) * transforms[node].matrix();
+                masks[node] = parent.map_or(constants::RAY_VISIBILITY_ALL, |p| masks[p])
+                    & crate::lights::object_visibility_mask(&visibility[node]);
+                collapsed[node] =
+                    transforms[node].scale.contains(&0.) || parent.is_some_and(|p| collapsed[p]);
+                visited[node] = true;
+            }
         }
-        let mut worlds = vec![None; self.nodes.len()];
-        for i in 0..worlds.len() {
-            world(i, &self.nodes, &transforms, &mut worlds);
-        }
-        fn mask(i: usize, nodes: &BindNodes, local: &[vork_scene::Visibility], out: &mut [Option<u32>]) -> u32 {
-            if let Some(mask) = out[i] { return mask; }
-            let value = crate::lights::object_visibility_mask(&local[i])
-                & nodes[i].0.map_or(constants::RAY_VISIBILITY_ALL, |p| mask(p,nodes,local,out));
-            out[i] = Some(value);
-            value
-        }
-        let mut masks = vec![None; self.nodes.len()];
-        for i in 0..masks.len() { mask(i,&self.nodes,&visibility,&mut masks); }
-        fn collapsed(i: usize, nodes: &BindNodes, local: &[vork_scene::Transform], out: &mut [Option<bool>]) -> bool {
-            if let Some(value) = out[i] {return value;}
-            let value = local[i].scale.contains(&0.) || nodes[i].0.is_some_and(|p| collapsed(p,nodes,local,out));
-            out[i] = Some(value);
-            value
-        }
-        let mut collapsed_nodes = vec![None; self.nodes.len()];
-        for i in 0..collapsed_nodes.len() {collapsed(i,&self.nodes,&transforms,&mut collapsed_nodes);}
         Pose {
-            collapsed: collapsed_nodes.into_iter().map(Option::unwrap).collect(),
-            visibility: masks.into_iter().map(Option::unwrap).collect(),
-            worlds: worlds.into_iter().map(Option::unwrap).collect(),
+            worlds,
             weights,
+            visibility: masks,
+            collapsed,
         }
     }
+
+    pub fn rest_pose(&self) -> &Pose {
+        self.bind_pose.as_deref().expect("installed bind pose")
+    }
+
     pub fn matrices(&self, pose: &Pose, node: usize, skin: Option<usize>) -> Vec<Mat4> {
         skin.map_or_else(
             || vec![pose.worlds[node]],
@@ -508,19 +504,37 @@ pub(super) struct FrameDeform {
     pub chained: Option<crate::passes::deform::Chained>,
     /// Current pose, in the pool ray hits read (hit.slang).
     pub output: crate::geometry::VertexStream,
-    pub previous_output: wgpu::Buffer,
+    /// A zero-length stream has no reader in the installed graph.
+    pub previous_output: crate::geometry::VertexStream,
     pub params: wgpu::Buffer,
     pub previous_params: wgpu::Buffer,
     pub bind: wgpu::BindGroup,
 }
 
+impl FrameDeform {
+    pub(crate) fn pose_rows(&self) -> u32 {
+        if self.previous_output.size == 0 { 1 } else { 3 }
+    }
+}
+
 /// An installed asset named "actor" with the scene's clip layers and tracks.
 #[cfg(test)]
-fn actor(
+pub(crate) fn actor(
     doc: &gltf::Document,
     buffers: &[gltf::buffer::Data],
     scene: serde_json::Value,
     cache: &mut SourceCache,
+) -> Result<(Asset, Arc<Plan>)> {
+    actor_with_source(doc, buffers, scene, cache, "fixture.gltf")
+}
+
+#[cfg(test)]
+fn actor_with_source(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    scene: serde_json::Value,
+    cache: &mut SourceCache,
+    source_key: &str,
 ) -> Result<(Asset, Arc<Plan>)> {
     let mut scene = scene;
     scene["version"] = 2.into();
@@ -533,7 +547,7 @@ fn actor(
         .enumerate()
         .filter_map(|(index, layer)| layer.clip.as_ref().map(|clip| (index, clip)))
         .collect();
-    let mut asset = Asset::cached(doc, buffers, &clips, Path::new("."), "fixture", cache)?
+    let mut asset = Asset::cached(doc, buffers, &clips, Path::new("."), source_key, cache)?
         .register_native(&mut plan, doc, "actor", 0, &Default::default())?;
     plan.finish_asset_bindings()?;
     let plan = Arc::new(plan);
@@ -596,6 +610,21 @@ mod sharing_tests {
         Ok(())
     }
     #[test]
+    fn external_fbx_clip_binds_an_escaped_name_under_a_different_parent() -> Result<()> {
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/goldens/skinned-box.gltf"))?;
+        fixture["nodes"][1]["name"] = "/Walk/Foot%2FL".into();
+        let (source, source_buffers, _) = gltf::import_slice(serde_json::to_vec(&fixture)?)?;
+        fixture["nodes"][1]["name"] = "Foot/L".into();
+        let (target, buffers, _) = gltf::import_slice(serde_json::to_vec(&fixture)?)?;
+        let mut cache = SourceCache::default();
+        cache.files.insert(Path::new(".").join("walk.fbx"), Arc::new((source, source_buffers)));
+        let (external, _) = actor(&target, &buffers, serde_json::json!({"animation":[{"clip":{"target":"actor","file":"walk.fbx"}}]}), &mut cache)?;
+        let (embedded, _) = actor(&target, &buffers, serde_json::json!({"animation":[{"clip":{"target":"actor"}}]}), &mut cache)?;
+        assert!(external.pose(0.5).worlds[1].abs_diff_eq(embedded.pose(0.5).worlds[1], 1e-5));
+        Ok(())
+    }
+
+    #[test]
     fn imported_visible_keys_gate_subtrees_and_restore_static_refinements() -> Result<()> {
         let doc = gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},"nodes":[{"name":"parent","children":[1]},{"name":"child"},{"name":"sibling"}]}"#)?;
         let mut scene: vork_scene::Scene = serde_json::from_value(serde_json::json!({"version":2,
@@ -624,7 +653,7 @@ mod sharing_tests {
         // Index selectors use the same binding as names.
         scene.animation[0].tracks.as_mut().unwrap()[0].path[3] = "#0".into();
         let mut plan = Plan::compile(&scene,Path::new("."))?;
-        assert!(plan.bind_asset(&doc.document,"actor",0)?);
+        assert!(plan.bind_asset(&doc.document,"actor",0,false)?);
         Ok(())
     }
     #[test]
@@ -802,6 +831,296 @@ mod clip_layer_binding_tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fbx_file_gate {
+    use super::*;
+    use glam::Vec3;
+
+    // Compare the actual weighted mesh positions. Exporters may split UV seams
+    // differently, so vertex indices do not correspond between the two files.
+    fn skinned_points(
+        doc: &gltf::Document,
+        buffers: &[gltf::buffer::Data],
+        asset: &Asset,
+        pose: &Pose,
+    ) -> Vec<Vec3> {
+        let mut points = Vec::new();
+        for node in doc.nodes().filter(|n| n.skin().is_some()) {
+            let matrices = asset.matrices(pose, node.index(), node.skin().map(|s| s.index()));
+            for primitive in node.mesh().unwrap().primitives() {
+                let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+                let positions: Vec<_> = reader.read_positions().unwrap().map(Vec3::from).collect();
+                let mut skinned = vec![Vec3::ZERO; positions.len()];
+                for set in 0.. {
+                    let Some(joints) = reader.read_joints(set) else { break; };
+                    let weights = reader.read_weights(set).unwrap().into_f32();
+                    for (vertex, (joints, weights)) in joints.into_u16().zip(weights).enumerate() {
+                        for (j, w) in joints.into_iter().zip(weights) {
+                            skinned[vertex] += matrices[j as usize].transform_point3(positions[vertex]) * w;
+                        }
+                    }
+                }
+                points.extend(skinned);
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn skin_comparison_includes_the_fifth_influence() -> Result<()> {
+        let mut bytes = Vec::new();
+        let mut views = Vec::new();
+        let mut accessors = Vec::new();
+        let mut attribute = |data: &[u8], kind, component| {
+            let offset = bytes.len();
+            bytes.extend_from_slice(data);
+            views.push(serde_json::json!({"buffer":0,"byteOffset":offset,"byteLength":data.len()}));
+            accessors.push(serde_json::json!({"bufferView":views.len()-1,"count":1,"type":kind,"componentType":component}));
+        };
+        attribute(&[0; 12], "VEC3", 5126);
+        attribute(&[0,1,2,3], "VEC4", 5121);
+        attribute(bytemuck::cast_slice(&[0.2_f32; 4]), "VEC4", 5126);
+        attribute(&[4,0,0,0], "VEC4", 5121);
+        attribute(bytemuck::cast_slice(&[0.2_f32,0.,0.,0.]), "VEC4", 5126);
+        accessors[0]["min"] = serde_json::json!([0,0,0]);
+        accessors[0]["max"] = serde_json::json!([0,0,0]);
+        let doc = gltf::Document::from_json(serde_json::from_value(serde_json::json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1,2,3,4,5]}],
+            "nodes":[{"skin":0,"mesh":0},{},{},{},{},{"translation":[5,0,0]}],
+            "skins":[{"joints":[1,2,3,4,5]}],
+            "meshes":[{"primitives":[{"mode":0,"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}],
+            "accessors":accessors,"bufferViews":views,"buffers":[{"byteLength":bytes.len()}]
+        }))?)?;
+        let buffers = [gltf::buffer::Data(bytes)];
+        let (asset, _) = actor(&doc, &buffers, serde_json::json!({}), &mut Default::default())?;
+        let points = skinned_points(&doc, &buffers, &asset, asset.rest_pose());
+        assert_eq!(points.len(), 1);
+        assert!(points[0].abs_diff_eq(Vec3::X, 1e-6));
+        Ok(())
+    }
+
+    // libtest reports the default skip through #[ignore]. An explicitly
+    // requested gate must fail if it cannot perform the comparison.
+    fn fixture_dir(variable: &str, required: &[&str]) -> Result<PathBuf> {
+        let root = std::env::var_os(variable).map(PathBuf::from)
+            .with_context(|| format!("SKIPPED external FBX comparison: {variable} is unset"))?;
+        for name in required {
+            let path = root.join(name);
+            ensure!(path.is_file(), "SKIPPED external FBX comparison: fixture {} is missing", path.display());
+        }
+        Ok(root)
+    }
+
+    // Pass the directory containing both CC0 mannequins and walk.{fbx,glb}.
+    #[test]
+    #[ignore = "requires VORK_KINEMIQ_DIR with the KinemIQ v1.0 mannequin and walk fixtures"]
+    fn kinemiq_walk_and_seek() -> Result<()> {
+        let root = fixture_dir("VORK_KINEMIQ_DIR", &["KinemIQ_Mannequin.fbx", "KinemIQ_Mannequin.glb", "walk.fbx", "walk.glb"])?;
+        let mut actors = Vec::new();
+        let mut surfaces = Vec::new();
+        for ext in ["fbx", "glb"] {
+            let path = root.join(format!("KinemIQ_Mannequin.{ext}"));
+            let source = crate::import::open(&path)?;
+            let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
+            let scene = serde_json::json!({"animation":[{"clip":{"target":"actor","file":root.join(format!("walk.{ext}")),"name":"Walk_forwards"}}]});
+            let (asset, _) = actor_with_source(
+                &source.document,
+                &buffers,
+                scene,
+                &mut SourceCache::default(),
+                path.to_str().unwrap(),
+            )?;
+            let joints: std::collections::BTreeMap<_, _> = source
+                .document
+                .nodes()
+                .filter_map(|n| Some((n.name()?.rsplit('/').next()?.to_owned(), n.index())))
+                .collect();
+            assert_eq!(
+                source
+                    .document
+                    .nodes()
+                    .filter(|n| n.skin().is_some())
+                    .count(),
+                3
+            );
+            surfaces.push([
+                skinned_points(&source.document, &buffers, &asset, asset.rest_pose()),
+                skinned_points(&source.document, &buffers, &asset, &asset.pose(0.65)),
+            ]);
+            actors.push((asset, joints));
+        }
+        for (pose, label) in ["bind", "walk 0.65s"].iter().enumerate() {
+            let mut maximum = 0.0_f32;
+            for (from, to) in [
+                (&surfaces[0][pose], &surfaces[1][pose]),
+                (&surfaces[1][pose], &surfaces[0][pose]),
+            ] {
+                assert!(!from.is_empty() && !to.is_empty());
+                for p in from.iter().step_by(97) {
+                    let nearest = to
+                        .iter()
+                        .map(|q| p.distance_squared(*q))
+                        .fold(f32::INFINITY, f32::min);
+                    maximum = maximum.max(nearest.sqrt());
+                }
+            }
+            eprintln!("{label} sampled skin surface maximum distance {maximum} m");
+            assert!(maximum < 0.001, "{label}: {maximum} m");
+        }
+        let mut worst = 0.0_f32;
+        for time in [0., 0.2, 0.65, 1., 1.3, 0.37] {
+            let poses = [actors[0].0.pose(time), actors[1].0.pose(time)];
+            let mut matched = 0;
+            for (name, &a) in &actors[0].1 {
+                if let Some(&b) = actors[1].1.get(name) {
+                    if ["Armature", "Scene", "SuperHero_Male", "Eyes", "Eyebrows"]
+                        .contains(&name.as_str())
+                    {
+                        continue;
+                    }
+                    let error = poses[0].worlds[a]
+                        .transform_point3(Vec3::ZERO)
+                        .distance(poses[1].worlds[b].transform_point3(Vec3::ZERO));
+                    worst = worst.max(error);
+                    matched += 1;
+                }
+            }
+            eprintln!(
+                "walk {time}s matched {matched} joints, cumulative maximum distance {worst} m"
+            );
+            assert_eq!(matched, 66);
+        }
+        let asset = &actors[0].0;
+        let direct = asset.pose(0.37);
+        let plan = &asset.native.as_ref().unwrap().0;
+        let mut samples = plan.samples();
+        for i in 0..=37 {
+            plan.sample_into(i as f32 / 100., &mut samples);
+        }
+        let played = asset.pose_sampled(&samples);
+        assert!(
+            direct
+                .worlds
+                .iter()
+                .zip(&played.worlds)
+                .all(|(a, b)| a.abs_diff_eq(*b, 1e-5))
+        );
+        assert!(worst < 0.001, "{worst} m");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires VORK_UFBX_DATA with the Maya DQ weights fixture"]
+    fn dual_quaternion_animates_with_linear_weights() -> Result<()> {
+        let root = fixture_dir("VORK_UFBX_DATA", &["maya_dq_weights_7500_ascii.fbx"])?;
+        let fixture = std::fs::read_to_string(root.join("maya_dq_weights_7500_ascii.fbx"))?;
+        // Exercise both Maya skin modes on the same authored joints and motion.
+        assert!(fixture.contains("SkinningType: \"Blend\""));
+        for mode in ["Blend", "DualQuaternion"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("character.fbx");
+            std::fs::write(
+                &path,
+                fixture.replace(
+                    "SkinningType: \"Blend\"",
+                    &format!("SkinningType: \"{mode}\""),
+                ),
+            )?;
+            let source = crate::import::open(&path)?;
+            let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
+            let (asset, _) = actor(
+                &source.document,
+                &buffers,
+                serde_json::json!({"animation":[{"clip":{"target":"actor","name":"Take 001"}}]}),
+                &mut SourceCache::default(),
+            )?;
+            let points = |frame: f32| {
+                skinned_points(
+                    &source.document,
+                    &buffers,
+                    &asset,
+                    &asset.pose(frame / 24.0),
+                )
+            };
+            let start = points(10.0);
+            let end = points(18.0);
+            assert!(!start.is_empty());
+            // Changing a distance between vertices proves non-rigid deformation.
+            let delta = start
+                .iter()
+                .zip(&end)
+                .map(|(a, b)| (a.distance(start[0]) - b.distance(end[0])).abs())
+                .fold(0.0_f32, f32::max);
+            eprintln!("{mode} maximum change in vertex distance: {delta} m");
+            assert!(delta > 1e-4);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VORK_UFBX_DATA with the Maya FBX and OBJ morph fixtures"]
+    fn progressive_morph_matches_source_poses() -> Result<()> {
+        let root = fixture_dir("VORK_UFBX_DATA", &["maya_blend_inbetween_7500_ascii.fbx", "maya_blend_inbetween_1.obj", "maya_blend_inbetween_30.obj", "maya_blend_inbetween_60.obj", "maya_blend_inbetween_65.obj", "maya_blend_inbetween_71.obj", "maya_blend_inbetween_80.obj", "maya_blend_inbetween_89.obj", "maya_blend_inbetween_120.obj"])?;
+        let path = root.join("maya_blend_inbetween_7500_ascii.fbx");
+        let source = crate::import::open(&path)?;
+        let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
+        let (actor, _) = actor(
+            &source.document,
+            &buffers,
+            serde_json::json!({"animation":[{"clip":{"target":"actor","name":"Take 001"}}]}),
+            &mut SourceCache::default(),
+        )?;
+        let node = source
+            .document
+            .nodes()
+            .find(|n| n.mesh().is_some())
+            .unwrap();
+        for frame in [1, 30, 60, 65, 71, 80, 89, 120] {
+            let pose = actor.pose((frame - 1) as f32 / 24.);
+            let file =
+                std::fs::read_to_string(root.join(format!("maya_blend_inbetween_{frame}.obj")))?;
+            let expected: Vec<_> = file
+                .lines()
+                .filter_map(|l| l.strip_prefix("v "))
+                .map(|l| {
+                    let xyz: Vec<f32> = l.split_whitespace().map(|n| n.parse().unwrap()).collect();
+                    Vec3::new(xyz[0], xyz[1], xyz[2]) * 0.01
+                })
+                .collect();
+            let mut actual = Vec::new();
+            for primitive in node.mesh().unwrap().primitives() {
+                let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+                let mut positions: Vec<_> =
+                    reader.read_positions().unwrap().map(Vec3::from).collect();
+                for ((delta, _, _), &w) in
+                    reader.read_morph_targets().zip(&pose.weights[node.index()])
+                {
+                    for (p, d) in positions.iter_mut().zip(delta.unwrap()) {
+                        *p += w * Vec3::from(d);
+                    }
+                }
+                actual.extend(
+                    positions
+                        .iter()
+                        .map(|&p| pose.worlds[node.index()].transform_point3(p)),
+                );
+            }
+            for (a, b) in [(&actual, &expected), (&expected, &actual)] {
+                let worst = a
+                    .iter()
+                    .map(|p| {
+                        b.iter()
+                            .map(|q| p.distance(*q))
+                            .fold(f32::INFINITY, f32::min)
+                    })
+                    .fold(0.0_f32, f32::max);
+                eprintln!("frame {frame} maximum point distance {worst} m");
+                assert!(worst < 0.00001, "{worst} m");
+            }
+        }
         Ok(())
     }
 }

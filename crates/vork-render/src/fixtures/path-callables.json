@@ -98,10 +98,14 @@
     {
       "type": "light",
       "shape": "environment",
-      "medium": "fog",
       "material": {
         "program": "sky"
       }
+    },
+    {
+      "type": "mesh",
+      "geometry": {"std": "box", "size": [6, 6, 6]},
+      "materials": ["fog"]
     }
   ],
   "programs": {

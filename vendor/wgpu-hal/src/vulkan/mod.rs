@@ -478,6 +478,7 @@ struct DeviceShared {
     raw_queue: vk::Queue,
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
+    pipeline_creation_feedback: bool,
     enabled_extensions: Vec<&'static CStr>,
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,

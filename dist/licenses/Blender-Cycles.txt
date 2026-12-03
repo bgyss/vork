@@ -1,4 +1,6 @@
 Blender Cycles numerical fit data (v5.2.1)
+Spherical rectangle source: https://github.com/blender/blender/blob/9e2066aef7ef7e20c142ad7bd3303138a4304c93/intern/cycles/kernel/light/area.h
+Translated to Slang in emitter_rectangle.slang with an explicit area-proposal fallback.
 Copyright 2011-2022 Blender Foundation
 SPDX-License-Identifier: Apache-2.0
 Source: https://github.com/blender/blender/blob/v5.2.1/intern/cycles/kernel/tables.h

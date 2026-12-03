@@ -29,7 +29,9 @@ else:
     for line in sys.stdin:
         r = json.loads(line)
         reply = {'id':r['id'], 'ok':True}
-        if r['op'] == 'open': revision += 1; reply.update(revision=revision,reuse='updated',changed=[])
+        if r['op'] == 'open':
+            revision += 1
+            reply.update(revision=revision,reuse='updated',changed=[],_internal={'revision':revision})
         elif r['op'] == 'ask':
             try: reply.update(answers=answers(r['questions']),revision=revision)
             except ValueError as e: reply.update(ok=False,kind='scene',error=str(e))
@@ -39,6 +41,14 @@ else:
 
 
 class AskProtocol(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('VORK_ASK_TEST_BIN'), 'requires native vork')
+    def test_asset_info_matches_cli_fixture(self):
+        fixture = Path(__file__).resolve().parents[2] / 'crates/vork-cli/tests/fixtures/ask-asset'
+        expected = json.loads((fixture / 'expected.json').read_text())
+        expected['warnings'][0]['requested']['file'] = str(fixture / 'front.glb')
+        with patch.dict(os.environ, {'VORK_BIN': os.environ['VORK_ASK_TEST_BIN'], 'VORK_GPU': 'no-such-device'}):
+            self.assertEqual(ask(fixture / 'scene.json', [{'asset': 'front.glb', 'read': 'info'}]), [expected])
+
     def test_batch_and_session_order_times_and_refusal_recovery(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / 'vork'

@@ -6,18 +6,21 @@ import { checkOptions } from './validate.js';
 import type { RenderOptions, RenderResult } from './render.js';
 import type { AskQuestion } from './ask.js';
 
-/** What an open kept: nothing dropped (identical document), values written into the kept installation,
- * the installation dropped for the next render to install on the kept device, or dropped with a program to compile. */
-export type SessionReuse = 'reused' | 'updated' | 'reinstalled' | 'recompiled';
+/** Installation outcome for this request. A program edit reports recompiled
+ * if its open request ran Slang code generation. */
+export type SessionReuse = 'reused' | 'updated' | 'reinstalled' | 'reloaded' | 'replaced' | 'recompiled';
 /** The reply field carrying the reuse class; named once so a rename is one edit. */
 const REUSE_FIELD = 'reuse';
 /** An authored path that differed, in the animation-track grammar; a number is an unnamed list position. */
 export type ChangedPath = (string | number)[];
-export type SessionOpenResult = { revision: number; changed: ChangedPath[] } & Record<typeof REUSE_FIELD, SessionReuse>;
+export type SessionOpenResult = {
+  revision: number;
+  changed: ChangedPath[];
+} & Record<typeof REUSE_FIELD, SessionReuse>;
 export type SessionRenderResult = RenderResult & {
   /** The document revision that rendered. */
   revision: number;
-  /** Installations this session has performed. */
+  /** Cumulative installations drawn from in this session. */
   installs: number;
   /** True for an early picture that is not the final one; never delivery. */
   provisional: boolean;

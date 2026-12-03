@@ -21,11 +21,14 @@ export type Buffer = InlineBuffer | FileBuffer | DenseBuffer | DenseFileBuffer;
  * Inline numeric elements. Matrices contain 16 column-major components.
  */
 export type InlineDataSchema = number[] | number[][];
-export type BufferType = "f32" | "i32" | "u32" | "vec2" | "vec3" | "vec4" | "uvec4" | "mat4";
+export type BufferType =
+  "f32" | "i32" | "u32" | "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4" | "mat4";
 /**
  * A track path segment: a name, or a zero-based index (`["nodes", "title", "glyphs", 3, "opacity"]`).
  */
 export type PathSegment = string | number;
+export type Background = [number, number, number] | BackgroundMode | string;
+export type BackgroundMode = "environment" | "transparent";
 /**
  * An ordered image-graph step. Resource names remain shorthand for an unnamed step.
  */
@@ -42,6 +45,7 @@ export type Input =
   | number
   | number[]
   | boolean
+  | BufferBinding
   | GeometryBinding
   | TextureBinding
   | AttributeBinding
@@ -50,6 +54,8 @@ export type Input =
   | ChannelBinding
   | StepBinding
   | string;
+export type Channel = "r" | "g" | "b" | "a" | "rgb";
+export type Factor = number | number[];
 /**
  * A resource name or inline definition.
  */
@@ -66,12 +72,8 @@ export type MinFilter =
   | "linear_mipmap_nearest"
   | "nearest_mipmap_linear"
   | "linear_mipmap_linear";
-export type Background = [number, number, number] | BackgroundMode | string;
-export type BackgroundMode = "environment" | "transparent";
 export type Clock = number | string;
 export type Wrap = "repeat" | "clamp_to_edge" | "mirrored_repeat";
-export type Channel = "r" | "g" | "b" | "a" | "rgb";
-export type Factor = number | number[];
 export type KernelChannel = "color" | "depth" | "view_normal" | "object_index" | "motion" | "shadow_catcher";
 export type Opacity = "coverage" | "transmittance";
 /**
@@ -89,7 +91,8 @@ export type CompositeResolution = [number, number] | number;
  * `2d`: a canvas. `3d`: a closed world (on a node in a canvas).
  */
 export type Space = "2d" | "3d";
-export type Geometry = BufferGeometry | StdGeometry;
+export type Geometry = BufferGeometry | StdGeometry | TerrainGeometry;
+export type CurveBasis = "centripetal" | "linear";
 export type SubdivisionType = "catmull_clark" | "simple";
 export type Topology = ("triangles" | "points" | "curves") | "implicit";
 /**
@@ -142,10 +145,6 @@ export type Rotation =
  * Aiming references a node origin or a fixed point in world coordinates.
  */
 export type AimTarget = string | [number, number, number];
-/**
- * How sound follows this node's clock speed.
- */
-export type Pitch = "follow" | "keep";
 /**
  * A resource name or inline definition.
  */
@@ -231,6 +230,38 @@ export type AovType = "value" | "color";
  */
 export type Time = number | string;
 export type MotionBlurPosition = "start" | "center" | "end";
+export type ClayLighting =
+  | "scene"
+  | {
+      studio: StudioRig;
+    };
+export type PathFilmMethod = "blackman_harris";
+/**
+ * Spatial subsurface transport technique, independent of material programs.
+ */
+export type SubsurfaceMethod = "local" | "thickness" | "random_walk";
+export type FastGiMethod = "ray" | "auto";
+/**
+ * Filter used when a fast denoiser is admitted.
+ */
+export type RasterFiltering = "spatial_gather" | "whole_image_oidn";
+/**
+ * Indirect specular technique, independent of material roughness and metalness.
+ */
+export type Reflections = "auto" | "environment" | "ray";
+/**
+ * Raster transmission intersection technique, independent of reflections.
+ */
+export type Refraction = "environment" | "auto" | "screen" | "ray";
+export type ShadowMethod = "ray" | "auto";
+/**
+ * RGB encodings with pinned primaries and white points.
+ */
+export type WorkingColorSpace = "Linear Rec.709" | "Linear Rec.2020" | "ACEScg" | "sRGB" | "Display P3";
+/**
+ * Display encoding owned by a destination, resolved together with composition.view.
+ */
+export type OutputDisplay = "sRGB" | "Display P3" | "Rec.2100-PQ" | "Rec.2100-HLG";
 
 export interface Scene {
   /**
@@ -371,6 +402,14 @@ export interface Clip {
  */
 export interface Composition {
   /**
+   * Film background for a world placed in a canvas. Omission gives transparent film.
+   */
+  background?: Background | null;
+  /**
+   * Camera for a world placed in a canvas.
+   */
+  camera?: string | null;
+  /**
    * Working RGB encoding; omitted: Linear Rec.709 for worlds, sRGB for canvases.
    */
   color_space?: "Linear Rec.709" | "Linear Rec.2020" | "ACEScg" | "sRGB" | "Display P3";
@@ -382,7 +421,7 @@ export interface Composition {
    * SVG 2 `preserveAspectRatio`; omitted means `xMidYMid meet`; unsupported on a canvas inside a canvas.
    */
   preserveAspectRatio?: string | null;
-  space: Space;
+  space?: Space;
   /**
    * A resource name or inline definition.
    */
@@ -400,6 +439,10 @@ export interface Composition {
  */
 export interface Material {
   double_sided?: boolean;
+  /**
+   * Upper bound on absorption plus scattering over all positions, shutter times and channels.
+   */
+  extinction_majorant?: number | null;
   inputs?: {
     [k: string]: Input;
   };
@@ -415,15 +458,33 @@ export interface Material {
   program?: NameOr2;
 }
 /**
+ * A named scene buffer selected by this program instance.
+ */
+export interface BufferBinding {
+  buffer: NameOr3;
+}
+/**
  * Read-only evaluated geometry of a named mesh object, sampled by the compute clock.
  */
 export interface GeometryBinding {
   geometry: string;
 }
 /**
- * An image handle. Sampling and transformations belong to the receiving program.
+ * An image handle. Standard material inputs can multiply the sampled image by an attribute and a factor.
  */
 export interface TextureBinding {
+  /**
+   * Named geometry or instance attribute to multiply with the image.
+   */
+  attribute?: string | null;
+  /**
+   * Selects the sampled image channel, including when multiplied by an attribute.
+   */
+  channel?: Channel | null;
+  /**
+   * Linear multiplier, with the width of the destination input.
+   */
+  factor?: Factor | null;
   image: NameOr4;
 }
 export interface Image {
@@ -502,9 +563,6 @@ export interface StepBinding {
   step: string;
 }
 export interface FileProgram {
-  bindings?: {
-    [k: string]: NameOr3;
-  };
   dispatch?: ComputeDispatch | null;
   file: string;
   schedule?: ComputeSchedule | null;
@@ -512,9 +570,6 @@ export interface FileProgram {
   source_origin?: null;
 }
 export interface SourceProgram {
-  bindings?: {
-    [k: string]: NameOr3;
-  };
   dispatch?: ComputeDispatch | null;
   file?: null;
   schedule?: ComputeSchedule | null;
@@ -530,6 +585,7 @@ export interface BufferGeometry {
   attributes: {
     [k: string]: NameOr3;
   };
+  basis?: CurveBasis | null;
   /**
    * Live point prefix within the installed POSITION/width capacity.
    */
@@ -539,13 +595,17 @@ export interface BufferGeometry {
    */
   crease_edge?: EdgeCrease[];
   /**
-   * USD-style point counts, one u32 per polyline curve.
+   * Number of authored points in each strand, one u32 per strand.
    */
   curve_vertex_counts?: NameOr3 | null;
   /**
    * Corners per polygon in the index buffer (USD/OpenSubdiv cage); absent means triangles.
    */
   face_vertex_counts?: number[] | null;
+  /**
+   * Immutable publication identity.
+   */
+  generation?: string | null;
   /**
    * Temporal point identities; a changed identity is a birth, even when a row is reused.
    */
@@ -556,6 +616,10 @@ export interface BufferGeometry {
     [k: string]: Morph;
   };
   /**
+   * Named output within the published generation.
+   */
+  output?: string | null;
+  /**
    * Solver-owned sticky failure receipt, collected with evaluated geometry.
    */
   status?: GeometryStatus | null;
@@ -563,6 +627,10 @@ export interface BufferGeometry {
    * Blender Subdivision Surface, evaluated after deformation and before displacement.
    */
   subdivision?: SubdivisionSurface | null;
+  /**
+   * Published take file or interchange export directory.
+   */
+  take?: string | null;
   topology?: Topology;
   /**
    * USD-style diameter in metres, one f32 per control point.
@@ -609,6 +677,53 @@ export interface StdGeometry {
   font?: string | null;
   std: string;
   [k: string]: unknown;
+}
+export interface TerrainGeometry {
+  erode?: TerrainErode | null;
+  geo: "terrain";
+  height: number[][];
+  /**
+   * @minItems 2
+   * @maxItems 2
+   */
+  height_mask?: [number, number] | null;
+  noise?: TerrainNoise | null;
+  /**
+   * @minItems 2
+   * @maxItems 2
+   */
+  origin?: [number, number];
+  /**
+   * @minItems 2
+   * @maxItems 2
+   */
+  slope_mask?: [number, number] | null;
+  spacing: number;
+  strata?: TerrainStrata | null;
+}
+export interface TerrainErode {
+  rain: number;
+  repose?: number;
+  steps: number;
+}
+export interface TerrainNoise {
+  amplitude: number;
+  seed?: number;
+  wavelength: number;
+}
+export interface TerrainStrata {
+  beds: TerrainBed[];
+  datum?: number;
+  /**
+   * @minItems 2
+   * @maxItems 2
+   */
+  dip?: [number, number];
+  warp?: TerrainNoise | null;
+}
+export interface TerrainBed {
+  erodibility: number;
+  thickness: number;
 }
 export interface TransformNode {
   /**
@@ -727,7 +842,6 @@ export interface NodeClock {
   duration?: Clock | null;
   loop?: boolean;
   offset?: Clock;
-  pitch?: Pitch;
   speed?: Clock;
   /**
    * Parent seconds at which local time is `offset`; omitted: the window's start, else 0.
@@ -821,10 +935,11 @@ export interface MeshNode {
   visible_transmission?: boolean;
 }
 export interface Instances {
-  attributes: {
+  attributes?: {
     [k: string]: NameOr3;
   };
   count?: NameOr3 | null;
+  ids?: NameOr3 | null;
 }
 export interface Skin {
   inverse_bind_matrices: NameOr3;
@@ -1418,21 +1533,115 @@ export interface Simulation {
    */
   t0: number | string;
 }
-
 /**
  * Profile file contents.
  */
 export interface ProfileFile {
-  description?: string;
   /**
-   * Quality/cost level, independent of the profile's name: 0 draft, 1 final, 2 reference, 3 previs (a separate blocking look).
+   * Execution strategy. Choose std/previs, std/final or std/path.
    */
-  level: number;
+  base: "std/previs" | "std/final" | "std/path";
+  clay?: Clay | null;
+  description?: string;
+  path?: PathPicks | null;
+  raster?: RasterPicks | null;
   settings?: Settings;
   /**
    * The profile's own revision, recorded in output metadata.
    */
-  version: number;
+  version?: number;
+}
+/**
+ * Neutral diffuse surface look for raster transport.
+ */
+export interface Clay {
+  albedo?: number;
+  lighting?: ClayLighting;
+}
+/**
+ * Camera-relative diffuse lighting and finite screen-space contact shadows.
+ */
+export interface StudioRig {
+  ambient?: number;
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  background?: [number, number, number];
+  /**
+   * Reach as a fraction of the vertical field at the receiver.
+   */
+  contact_radius?: number;
+  contact_strength?: number;
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  fill_direction?: [number, number, number];
+  fill_weight?: number;
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  key_direction?: [number, number, number];
+  key_weight?: number;
+}
+export interface PathPicks {
+  adaptive?: AdaptiveSampling;
+  animated_seed?: boolean;
+  bounces?: PathBounces;
+  caustics?: Caustics;
+  film_filter?: PathFilmFilter;
+  light_sampling_threshold?: number;
+  sample_clamp?: SampleClamp;
+  /**
+   * Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve straight-through transmission on smooth thin glass.
+   */
+  specular_antialiasing?: boolean;
+  subsurface?: SubsurfaceMethod;
+}
+export interface AdaptiveSampling {
+  enabled?: boolean;
+  noise_threshold?: number;
+}
+export interface PathBounces {
+  diffuse?: number;
+  glossy?: number;
+  total?: number;
+  transmission?: number;
+  transparent?: number;
+  volume?: number;
+}
+export interface Caustics {
+  reflective?: boolean;
+  refractive?: boolean;
+}
+export interface PathFilmFilter {
+  method?: PathFilmMethod;
+  width?: number;
+}
+export interface SampleClamp {
+  direct?: number;
+  indirect?: number;
+}
+/**
+ * Optional raster technique overrides selected by the profile.
+ */
+export interface RasterPicks {
+  base_color_emission?: boolean;
+  diffuse_gi?: FastGiMethod | null;
+  emissive_ray_lighting?: boolean | null;
+  fallback_samples?: number | null;
+  filtering?: RasterFiltering | null;
+  max_direct_lights?: number | null;
+  /**
+   * Sample the shot camera at the nominal time through a pinhole.
+   */
+  pinhole_instant?: boolean;
+  reflections?: Reflections | null;
+  refraction?: Refraction | null;
+  scalar_coverage_only?: boolean | null;
+  shadows?: ShadowMethod | null;
 }
 /**
  * Sampling seed, sample budget and denoising intent.
@@ -1451,16 +1660,6 @@ export interface Settings {
    */
   seed?: number;
 }
-
-/**
- * RGB encodings with pinned primaries and white points.
- */
-export type WorkingColorSpace = "Linear Rec.709" | "Linear Rec.2020" | "ACEScg" | "sRGB" | "Display P3";
-/**
- * Display encoding owned by a destination, resolved together with composition.view.
- */
-export type OutputDisplay = "sRGB" | "Display P3" | "Rec.2100-PQ" | "Rec.2100-HLG";
-
 /**
  * A render-call destination. Raw destinations bypass the view and have no default display.
  */

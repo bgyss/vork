@@ -9,9 +9,14 @@ import os
 from pathlib import Path
 import subprocess
 import struct
+import sys
 import time
 
-RATES = Path(__file__).resolve().parents[2] / 'vork-encode/tests/fixtures/movie-rates.tsv'
+ENCODE_TESTS = Path(__file__).resolve().parents[2] / 'vork-encode/tests'
+sys.path.insert(0, str(ENCODE_TESTS))
+from movie_clock import check_packets, read_probe
+
+RATES = ENCODE_TESTS / 'fixtures/movie-rates.tsv'
 FIRST, COUNT = 7, 32
 
 
@@ -21,24 +26,15 @@ def sha256(path):
 
 
 def probe(path, rate):
-    result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-        'stream=avg_frame_rate,r_frame_rate,time_base,nb_frames,duration_ts:packet=pts,dts,duration',
-        '-of', 'json', str(path)], check=True, capture_output=True, text=True, timeout=60)
-    data = json.loads(result.stdout)
-    path.with_suffix(path.suffix + '.probe.json').write_text(result.stdout)
-    stream, = data['streams']
-    assert Fraction(stream['time_base']) == Fraction(1, rate.numerator), stream
-    for field in ('avg_frame_rate', 'r_frame_rate'):
-        assert Fraction(stream[field]) == rate, stream
-    assert int(stream['nb_frames']) == COUNT and stream['duration_ts'] == COUNT * rate.denominator, stream
-    assert len(data['packets']) == COUNT
-    for index, packet in enumerate(data['packets']):
-        assert packet['pts'] == packet['dts'] == index * rate.denominator, (index, packet)
-        assert packet['duration'] == rate.denominator, (index, packet)
+    raw = read_probe(path)
+    data = json.loads(raw)
+    path.with_suffix(path.suffix + '.probe.json').write_text(raw)
+    check_packets(data, rate, COUNT)
 
 
 def metadata(path, rate, directory):
-    meta = path / 'meta.json' if directory else path.with_name(path.name + '.meta.json')
+    # A frame range of a directory is a chunk: its sidecars name its frames.
+    meta = path / f'{FIRST:06}-{FIRST + COUNT - 1:06}.meta.json' if directory else path.with_name(path.name + '.meta.json')
     value = json.loads(meta.read_text(), parse_float=str)  # exact authored decimal identity
     assert Fraction(str(value['fps'])) == rate, value['fps']
     assert [f['index'] for f in value['frames']] == list(range(FIRST, FIRST + COUNT))
@@ -81,11 +77,13 @@ def run(binary, out):
                 stills = folder / 'stills'
                 stills.mkdir(exist_ok=True)
                 outputs.append(stills)
-                preserved = [output, output.with_name(output.name + '.meta.json'), stills / '000007.png', stills / 'meta.json']
+                preserved = [output, output.with_name(output.name + '.meta.json'), stills / '000007.png',
+                    stills / f'{FIRST:06}-{FIRST + COUNT - 1:06}.meta.json']
                 for path in preserved:
                     path.write_bytes(b'preserve existing output and metadata')
             command = [str(binary), 'render', str(scene), '--profile', 'std/previs',
-                '--set', 'samples=1', '--set', 'denoise=false', '--frame-start', str(FIRST), '--frame-end', str(FIRST + COUNT - 1)]
+                '--set', 'samples=1', '--set', 'denoise=false', '--set', 'fps=' + token,
+                '--set', 'resolution=64x32', '--frame-start', str(FIRST), '--frame-end', str(FIRST + COUNT - 1)]
             for path in outputs:
                 command += ['--out', str(path)]
             (folder / 'command.json').write_text(json.dumps(command, indent=2) + '\n')

@@ -4,6 +4,13 @@ use anyhow::{Context, Result, ensure};
 use glam::Vec2;
 use glam::{DVec2, DVec3, Vec3};
 
+pub(crate) fn validate_index_range(indices: &[u32], vertices: usize, kind: &str) -> Result<()> {
+    if let Some((slot, index)) = indices.iter().enumerate().find(|(_, index)| (**index as usize) >= vertices) {
+        anyhow::bail!("expected {kind} indices in 0..{vertices}, found index {index} at element {slot}");
+    }
+    Ok(())
+}
+
 pub(crate) fn triangulate(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -14,9 +21,7 @@ pub(crate) fn triangulate(
         corners == indices.len() as u64,
         "expected {corners} polygon indices from face_vertex_counts, found {}", indices.len()
     );
-    if let Some((slot, index)) = indices.iter().enumerate().find(|(_, index)| (**index as usize) >= positions.len()) {
-        anyhow::bail!("expected polygon indices in 0..{}, found index {index} at element {slot}", positions.len());
-    }
+    validate_index_range(indices, positions.len(), "polygon")?;
     let mut out = Vec::new();
     let mut offset = 0;
     for &size in sizes {

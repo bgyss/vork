@@ -204,6 +204,11 @@ impl<'a> AccelerationStructureEntries<'a, dyn DynBuffer> {
                         .collect(),
                 )
             }
+            AccelerationStructureEntries::Curves { controls, indices, control_count, segment_count } =>
+                AccelerationStructureEntries::Curves {
+                    controls: controls.expect_downcast_ref(), indices: indices.expect_downcast_ref(),
+                    control_count: *control_count, segment_count: *segment_count,
+                },
             AccelerationStructureEntries::AABBs(entries) => AccelerationStructureEntries::AABBs(
                 entries
                     .iter()

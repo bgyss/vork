@@ -3,29 +3,11 @@ bool begin_path_sample(bool adaptive,uint2 xy,uint width,uint height,uint index,
     let pixel=xy.y*width+xy.x;
     moment = {};
     if (!adaptive) return true;
-    if (index == 0u) {
-        path_moments[pixel].stopped = 0u;
-        return true;
-    }
+    if (index == 0u) return true;
     moment = path_moments[pixel];
-    if (moment.stopped == 0u) {
-        let cap = uint(frame.temporal.y);
-        let pilot = path_pilot_count(cap);
-        if (index < pilot) return true;
-        let tile = (xy.y / 8u) * ((width + 7u) / 8u) + xy.x / 8u;
-        let opposite = (xy.x + xy.y + 1u) & 1u;
-        let budget = path_moments[width * height + 1u + tile].variance;
-        let scale = path_moments[width * height].variance[opposite];
-        // Compare marginal RGB error with the frame scale at the cap.
-        // Coverage uses the least settled pixel of the same independent pilot tile.
-        let count = float(index);
-        let fraction = count * (count + 1.) / (float(cap) * (float(cap) + 1.));
-        let alpha_threshold = path_settings.adaptive.x;
-        let alpha_limit = alpha_threshold * alpha_threshold * count * float(pilot - 1u);
-        if (!(budget[opposite] <= scale * fraction && budget[2u + opposite] <= alpha_limit)) return true;
-        path_moments[pixel].stopped = 1u;
-    }
-    // Repeat the stopped mean so ordinary exposure accumulation keeps it fixed.
+    if (path_admitted(xy, moment.count, moment.required, uint(frame.temporal.y))) return true;
+    // Each skipped exposure plane contributes this pixel's own admitted mean.
+    // Monitor values influence future allocation only, never another pixel's film.
     path_output[xy] = moment.mean;
     if (path_settings.environment.w != 0u) {
         path_guides[pixel * 2u] *= float(index + 1u) / float(index);
@@ -37,13 +19,38 @@ void add_walk_count(uint word,uint count) {
     uint previous;InterlockedAdd(shader_errors[word],count,previous);
     if(previous>0xffffffffu-count) InterlockedAdd(shader_errors[word+1u],1u);
 }
-void finish_path_sample(uint pixel, uint index, float4 value, PathMoment moment) {
+float4 finish_path_sample(uint pixel, uint index, float4 value, PathMoment moment) {
     let delta = value - moment.mean;
-    moment.mean += delta / float(index + 1u);
-    if (index < path_pilot_count(uint(frame.temporal.y))) {
-        path_moments[pixel].variance = moment.variance + delta * (value - moment.mean);
+    moment.count++;
+    moment.mean += delta / float(moment.count);
+    path_moments[pixel].count = moment.count;
+    let pilot = path_pilot_count(uint(frame.temporal.y));
+    let width = path_image_size().x;
+    if (index < pilot || path_monitor(uint2(pixel % width, pixel / width))) {
+        let variance = moment.variance + delta * (value - moment.mean);
+        path_moments[pixel].variance = variance;
+        if (index + 1u >= pilot) {
+            let white = frame.params.z;
+            let mean = max(moment.mean.xyz, float3(0.));
+            let weighted = variance.xyz * white / (white + mean);
+            let intensity = dot(mean, float3(1.));
+            let rgb_noise = dot(max(weighted, float3(0.)), float3(1.)) /
+                (float(index) * white * max(intensity, white * 1e-4));
+            // A pilot whose squared mean is supported by fewer than four
+            // effective samples cannot establish the rate of its bright paths.
+            let power = dot(mean, mean);
+            let sum_variance = dot(max(variance.xyz, float3(0.)), float3(1.));
+            let unsupported = index + 1u == pilot &&
+                sum_variance > float(pilot) * (float(pilot) / 4. - 1.) * power;
+            path_moments[pixel].rgb_noise = unsupported ? -rgb_noise : rgb_noise;
+            let alpha = max(abs(moment.mean.w), .01);
+            path_moments[pixel].alpha_noise = max(variance.w, 0.) / (float(index) * alpha * alpha);
+        }
     }
     path_moments[pixel].mean = moment.mean;
+    // The exposure already contains index copies of the preceding mean.
+    // Add exactly the change needed to give every admitted sample equal weight.
+    return value + delta * (float(index + 1u - moment.count) / float(moment.count));
 }
 
 #ifdef VORK_TEST_POISON_PATH_SAMPLE

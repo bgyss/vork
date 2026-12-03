@@ -8,6 +8,11 @@ pub enum BufferType {
     Vec2,
     Vec3,
     Vec4,
+    Ivec2,
+    Ivec3,
+    Ivec4,
+    Uvec2,
+    Uvec3,
     Uvec4,
     Mat4,
 }
@@ -30,7 +35,7 @@ pub fn is_color_attribute(name: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Buffer {
     #[serde(rename = "type")]
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "buffer.type", "x-help" = "f32|i32|u32|vec2|vec3|vec4|uvec4|mat4"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "buffer.type", "x-help" = "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4"))]
     pub element_type: BufferType,
     #[schemars(with = "Option<InlineDataSchema>")]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "buffer.data", "x-help" = "number[]|number[][]; XOR file; one typed element per outer entry; vector/matrix entries contain 2/3/4/16 scalar components, not a flat scalar stream; mat4 column-major"))]
@@ -78,9 +83,28 @@ pub enum Topology {
     /// Zero surface of one scalar dense grid; negative values are inside.
     Implicit,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveBasis {
+    #[default]
+    Centripetal,
+    Linear,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Geometry {
+    /// Published take file or interchange export directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork", "x-help-path" = "geometry.take", "x-help" = "file path; play a published take on the node resource clock"))]
+    pub take: Option<String>,
+    /// Named output within the published generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork", "x-help-path" = "geometry.output", "x-help" = "named take output"))]
+    pub output: Option<String>,
+    /// Immutable publication identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork", "x-help-path" = "geometry.generation", "x-help" = "pinned take generation"))]
+    pub generation: Option<String>,
     #[serde(default)]
     #[schemars(extend("x-source" = "glTF 2.0", "x-help-path" = "geometry.topology", "x-help" = "triangles|points|curves|implicit; points render as spheres"))]
     pub topology: Topology,
@@ -100,8 +124,11 @@ pub struct Geometry {
     /// Blender Subdivision Surface, evaluated after deformation and before displacement.
     #[schemars(extend("x-source" = "Blender 5.2.1 (offline render subset)", "x-help-path" = "geometry.subdivision", "x-help" = "{subdivision_type?,render_levels?,use_limit_surface?}|null; Blender Subdivision Surface; one material range"))]
     pub subdivision: Option<SubdivisionSurface>,
-    /// USD-style point counts, one u32 per polyline curve.
-    #[schemars(extend("x-source" = "USD (polyline subset)", "x-help-path" = "geometry.curve_vertex_counts", "x-help" = "u32 buffer; points per curve, ≥2; curves only"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "USD BasisCurves (vork subset)", "x-help-path" = "geometry.basis", "x-help" = "centripetal (default)|linear; centreline interpolation for curves"))]
+    pub basis: Option<CurveBasis>,
+    /// Number of authored points in each strand, one u32 per strand.
+    #[schemars(extend("x-source" = "USD BasisCurves", "x-help-path" = "geometry.curve_vertex_counts", "x-help" = "u32 buffer; points per curve, ≥2; curves only"))]
     #[schemars(with = "Option<NameOr<Buffer>>")]
     pub curve_vertex_counts: Option<String>,
     /// USD-style diameter in metres, one f32 per control point.
@@ -127,6 +154,16 @@ pub struct Geometry {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "geometry.morphs", "x-help" = "{name:{POSITION,NORMAL?}}"))]
     pub morphs: Table<Morph>,
 }
+impl Geometry {
+    /// Payload shared by publication and playback. Point counts come from the
+    /// recorded array lengths, while fixed triangle indices identify topology.
+    pub fn take_columns(&self) -> impl Iterator<Item = (&str, &String)> {
+        self.attributes.iter().map(|(semantic, name)| (semantic.as_str(), name))
+            .chain(self.widths.iter().map(|name| ("widths", name)))
+            .chain(self.ids.iter().map(|name| ("ids", name)))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeometryStatus {
@@ -169,10 +206,14 @@ pub struct Morph {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Instances {
+    #[schemars(extend("x-source" = "vork", "x-help-path" = "node.mesh.instances.ids", "x-help" = "u32 identity buffer; one unique ID per live row; omitted matches by row"))]
+    #[schemars(with = "Option<NameOr<Buffer>>")]
+    pub ids: Option<String>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.mesh.instances.count", "x-help" = "one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure"))]
     #[schemars(with = "Option<NameOr<Buffer>>")]
     pub count: Option<String>,
-    #[schemars(extend("x-source" = "glTF EXT_mesh_gpu_instancing; vork time_offset/pass_index", "x-help-path" = "node.mesh.instances.attributes", "x-help" = "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32, pass_index u32, custom columns bind to material inputs"))]
+    #[schemars(extend("x-source" = "glTF EXT_mesh_gpu_instancing; vork time_offset/pass_index", "x-help-path" = "node.mesh.instances.attributes", "x-help" = "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs"))]
+    #[serde(default)]
     #[schemars(with = "Table<NameOr<Buffer>>")]
     pub attributes: Table<String>,
 }

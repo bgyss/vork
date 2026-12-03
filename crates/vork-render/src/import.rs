@@ -1,18 +1,51 @@
 //! glTF document compatibility and geometry conversion into static upload pages.
+pub(crate) mod fbx;
+pub(crate) mod identity;
 use anyhow::{Context, Result, bail, ensure};
 
 use std::path::Path;
 
+/// Imported glTF positions are already right-handed, Y-up and in meters.
+pub(crate) fn transform(parent: glam::Mat4, local: glam::Mat4) -> glam::Mat4 {
+    let mut transform = parent * local;
+    // Preserve exact collapse through hierarchy multiplication.
+    if crate::collapsed(parent) || crate::collapsed(local) {
+        transform.x_axis = glam::Vec4::ZERO;
+        transform.y_axis = glam::Vec4::ZERO;
+        transform.z_axis = glam::Vec4::ZERO;
+    }
+    transform
+}
+
 /// Reads a glTF or GLB file once and parses it from those bytes. gltf-json's
 /// validation can itself panic on malformed documents; that is reported as an error.
 pub(crate) fn open(path: &Path) -> Result<gltf::Gltf> {
+    open_with(path, || crate::source_file(path))
+}
+
+pub(crate) fn open_published(path: &Path, files: Option<&crate::asset_revision::SourceFiles>) -> Result<gltf::Gltf> {
+    open_for_install(path, files, true)
+}
+
+pub(crate) fn open_for_install(path: &Path, files: Option<&crate::asset_revision::SourceFiles>, animation: bool) -> Result<gltf::Gltf> {
+    if fbx::is_file(path) {
+        let authored = files.map(|files| files.authored_name(path));
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut crate::source_file(path)?, &mut bytes)?;
+        return fbx::open_resolved(&bytes, authored.as_deref().unwrap_or(path), files, animation);
+    }
+    open(path)
+}
+
+pub(crate) fn open_with(path: &Path, open: impl FnOnce() -> std::io::Result<std::fs::File>) -> Result<gltf::Gltf> {
     check_extension(path)?;
     let bytes = (|| -> Result<Vec<u8>> {
-        let mut file = crate::source_file(path)?;
+        let mut file = open()?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
         Ok(bytes)
     })().with_context(|| format!("read {}", path.display()))?;
+    if fbx::is_file(path) { return fbx::open(&bytes, path); }
     let gltf = crate::failure::contain("the glTF parser", || from_slice(&bytes))?;
     warn_instancing(&gltf.document,path);
     Ok(gltf)
@@ -20,8 +53,8 @@ pub(crate) fn open(path: &Path) -> Result<gltf::Gltf> {
 
 fn check_extension(path: &Path) -> Result<()> {
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
-        ensure!(extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb"),
-            "unsupported asset format .{extension}: {}; supported formats are glTF/GLB, SPZ and Gaussian PLY", path.display());
+        ensure!(extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") || fbx::is_file(path),
+            "unsupported asset format .{extension}: {}; supported formats are glTF/GLB, FBX, SPZ and Gaussian PLY", path.display());
     }
     Ok(())
 }
@@ -35,16 +68,27 @@ fn warn_instancing(document: &gltf::Document,path: &Path) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Dependencies {
+    pub(crate) required: Vec<std::path::PathBuf>,
+    pub(crate) optional_images: Vec<std::path::PathBuf>,
+}
+
 /// Source admission needs the GLB document and BIN extent, not the BIN payload.
 /// Installation still uses `open` and the original buffer loader.
-pub(crate) fn validate_file(path: &Path,base: &Path, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Vec<std::path::PathBuf>> {
+pub(crate) fn validate_file(path: &Path,base: &Path, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Dependencies> {
     check_extension(path)?;
     let mut file=open(path).with_context(||format!("read {}",path.display()))?;
+    if fbx::is_file(path) {
+        let mut bytes=Vec::new();
+        std::io::Read::read_to_end(&mut file,&mut bytes)?;
+        return Ok(Dependencies { optional_images: fbx::dependencies(&bytes, path, base)?, ..Default::default() });
+    }
     let length=file.metadata().with_context(||format!("read {}",path.display()))?.len();
     let (gltf,bin_length)=crate::failure::contain("the glTF parser",||source_document(&mut file,length))
         .map_err(|error|if error.is::<std::io::Error>() {error.context(format!("read {}",path.display()))} else {error})?;
     warn_instancing(&gltf.document,path);
-    validate_sources(&gltf.document,bin_length,base)
+    Ok(Dependencies { required: validate_sources(&gltf.document,bin_length,base)?, ..Default::default() })
 }
 
 fn source_document(reader: &mut (impl std::io::Read+std::io::Seek),length: u64) -> Result<(gltf::Gltf,Option<u64>)> {
@@ -258,7 +302,7 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
     let text = vork_scene::diagnostics::without_bom(bytes);
     ensure!(!bytes.starts_with(b"Kaydara FBX Binary")
         && !text.trim_ascii_start().starts_with(b"; FBX"),
-        "unsupported asset format FBX; supported formats are glTF/GLB, SPZ and Gaussian PLY");
+        "FBX content in a glTF asset. Use the .fbx file extension.");
     let glb = bytes.starts_with(b"glTF");
     let bytes = if glb { bytes } else { vork_scene::diagnostics::without_bom(bytes) };
     // gltf's parser detects GLB again; a BOM must not route binary past check_glb.
@@ -470,7 +514,39 @@ fn check_accessor_types(document: &gltf::Document) -> Result<()> {
 use super::*;
 use crate::install::Draw;
 
+pub(crate) struct TrianglePositions {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+impl TrianglePositions {
+    pub fn read(primitive: &gltf::Primitive<'_>, buffers: &[gltf::buffer::Data]) -> Result<Self> {
+        ensure!(
+            primitive.mode() == gltf::mesh::Mode::Triangles,
+            "only triangle primitives are supported"
+        );
+        let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
+        let positions: Vec<_> = reader
+            .read_positions()
+            .context("mesh missing POSITION")?
+            .collect();
+        let indices: Vec<_> = reader
+            .read_indices()
+            .map(|indices| indices.into_u32().collect())
+            .unwrap_or_else(|| (0..positions.len() as u32).collect());
+        ensure!(
+            indices.len() % 3 == 0
+                && indices
+                    .iter()
+                    .all(|&index| (index as usize) < positions.len()),
+            "invalid triangle indices"
+        );
+        Ok(Self { positions, indices })
+    }
+}
+
 pub(crate) struct GeometryUpload<'a> {
+    pub(crate) node_name: &'a str,
     pub(crate) attribute_names: &'a [String],
     pub(crate) evaluated_layout: bool,
     pub(crate) stream_layout: bool,
@@ -495,10 +571,11 @@ pub(crate) struct GeometryUpload<'a> {
 }
 /// Packed geometry is a storage binding for camera and ray-hit reconstruction,
 /// even when the same allocation also feeds vertex/index fetch.
-fn admit_geometry_streams(limits: &wgpu::Limits, bytes: [u64; 3]) -> Result<u64> {
+fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, bytes: [u64; 3]) -> Result<u64> {
     let limit = limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size));
     for (name, demand) in ["geometry vertices", "geometry attributes", "geometry indices"].into_iter().zip(bytes) {
-        crate::gpu_memory::storage_binding(limits, name, demand, "reduce the geometry buffer size")?;
+        crate::gpu_memory::storage_binding(limits, name, demand, "reduce the geometry buffer size")
+            .with_context(|| format!("node {node_name:?}, geometry upload"))?;
     }
     Ok(limit)
 }
@@ -548,7 +625,7 @@ impl GeometryUpload<'_> {
         }
 
         let byte_count = |count: usize, stride: u64| (count as u64).checked_mul(stride).context("geometry byte demand overflow");
-        let binding_limit = admit_geometry_streams(&self.r.device.limits(), [
+        let binding_limit = admit_geometry_streams(&self.r.device.limits(), self.node_name, [
             byte_count(vertices.len(), layout.vertex_stride())?,
             byte_count(vertices.len(), layout.attribute_stride())?,
             byte_count(indices.len(), std::mem::size_of::<u32>() as u64)?,
@@ -613,7 +690,9 @@ impl GeometryUpload<'_> {
         *self.min = self.min.min(bounds.0);
         *self.max = self.max.max(bounds.1);
         self.draws.push(Draw {
-            splats: None,
+            curves: None,
+            curve_attribute_stride: 0,
+            procedural_points: None,
             implicit: None,
             sort_order: 0,
             vertices: vertex_buffer,
@@ -663,6 +742,7 @@ impl GeometryUpload<'_> {
             bounds,
             deform,
             displacement: None,
+            final_stage: None,
             displacement_leader: None,
         });
         Ok(())
@@ -671,13 +751,7 @@ impl GeometryUpload<'_> {
     pub(crate) fn visit(&mut self, node: gltf::Node, parent: Mat4) -> Result<()> {
         self.path
             .push((node.index(), node.name().unwrap_or("").to_owned()));
-        let local = Mat4::from_cols_array_2d(&node.transform().matrix());
-        let mut transform = parent * local;
-        // Keep an exact collapse marker while traversing static imported geometry;
-        // multiplying a rank-deficient parent by rotations can round its determinant away from zero.
-        if crate::collapsed(parent) || crate::collapsed(local) {
-            transform.x_axis = glam::Vec4::ZERO; transform.y_axis = glam::Vec4::ZERO; transform.z_axis = glam::Vec4::ZERO;
-        }
+        let transform = transform(parent, Mat4::from_cols_array_2d(&node.transform().matrix()));
         if let Some(mesh) = node.mesh() {
             // Every rigid mesh retains its source object frame, including a
             // single-use mesh. Baking its node transform into vertices changes
@@ -702,25 +776,8 @@ impl GeometryUpload<'_> {
             }
             let draw_start = self.draws.len();
             for prim in mesh.primitives() {
-                ensure!(
-                    prim.mode() == gltf::mesh::Mode::Triangles,
-                    "only triangle primitives are supported"
-                );
-
+                let TrianglePositions { positions, indices } = TrianglePositions::read(&prim, self.buffers)?;
                 let reader = prim.reader(|b| Some(&self.buffers[b.index()]));
-                let positions: Vec<_> = reader
-                    .read_positions()
-                    .context("mesh missing POSITION")?
-                    .collect();
-                let indices: Vec<u32> = reader
-                    .read_indices()
-                    .map(|x| x.into_u32().collect())
-                    .unwrap_or_else(|| (0..positions.len() as u32).collect());
-                ensure!(
-                    indices.len() % 3 == 0
-                        && indices.iter().all(|i| (*i as usize) < positions.len()),
-                    "invalid triangle indices"
-                );
                 let supplied_normals = reader.read_normals();
                 let generate_flat = supplied_normals.is_none();
                 let normals = supplied_normals.map(|values|values.collect::<Vec<_>>())

@@ -17,6 +17,8 @@ import threading
 import time
 import urllib.request
 
+from release_platforms import NPM_NATIVE, TARGETS
+
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--dist', type=Path, required=True)
@@ -27,7 +29,12 @@ a = p.parse_args()
 a.dist = a.dist.resolve()
 a.work = a.work.resolve()
 a.work.mkdir(parents=True, exist_ok=False)
-target = {('Linux', 'x86_64'): 'linux-x64', ('Darwin', 'arm64'): 'darwin-arm64', ('Windows', 'AMD64'): 'windows-x64'}[(platform.system(), platform.machine())]
+machine = platform.machine().lower()
+cpu = {'amd64': 'x64', 'x86_64': 'x64'}.get(machine, machine)
+target = next((name for name, (os_name, arch, _) in TARGETS.items()
+               if (os_name, arch) == (sys.platform, cpu)), None)
+if target is None:
+    p.error(f'unsupported host platform {sys.platform}-{machine}')
 npm = shutil.which('npm')
 env = os.environ.copy()
 env.pop('VORK_BIN', None)
@@ -76,8 +83,10 @@ try:
     else:
         raise RuntimeError('Verdaccio did not start')
     auth = f'--//127.0.0.1:{port}/:_authToken=private-test'
-    patterns = [f'voyager-so-vork-{t}-*.tgz' for t in ['linux-x64', 'darwin-arm64', 'windows-x64'] if list(a.dist.glob(f'voyager-so-vork-{t}-*.tgz'))]
-    if f'voyager-so-vork-{target}-*.tgz' not in patterns:
+    native_patterns = {name: package.lstrip('@').replace('/', '-') + '-*.tgz'
+                       for name, package in NPM_NATIVE.items()}
+    patterns = [pattern for pattern in native_patterns.values() if list(a.dist.glob(pattern))]
+    if native_patterns[target] not in patterns:
         raise RuntimeError('host native artifact missing')
     for pattern in patterns + ['voyager-so-vork-[0-9]*.tgz', 'create-vork-*.tgz']:
         files = list(a.dist.glob(pattern))

@@ -1,3 +1,6 @@
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 // Irradiance volume update (probes.rs). `trace` shades one probe ray per thread
 // (spherical Fibonacci, fixed per-probe rotation) through the shared hit
 // evaluation (hit.slang, hit_lighting.slang); hits read the previous bounce's
@@ -41,7 +44,9 @@ import probes;
 struct ProbeBatch {uint4 rays;};
 [[vk::binding(17,0)]] ConstantBuffer<ProbeBatch> batch : register(b12);
 [[vk::binding(18,0)]] StructuredBuffer<float> probe_emitter_weights : register(t13);
-#ifdef VORK_METAL
+#if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+#define ray_hit_buffers staged_hit_buffers
+#elif defined(VORK_METAL)
 [[vk::binding(0,3)]] ParameterBlock<RayHitBuffersTable> ray_hit_buffers : register(VORK_HIT_REGISTER);
 #else
 [[vk::binding(0,3)]] StructuredBuffer<uint> ray_hit_buffers[REG_RAY_HIT_BUFFERS];
@@ -51,7 +56,7 @@ struct ProbeBatch {uint4 rays;};
 // quadrature. Each instantaneous field is normalized by its own ray count.
 // Zero policy reserves the full budget for an animated shutter. Its current
 // exposure selects the same ray count and dimensions as a fixed-width shutter.
-uint probe_strata() {let fixed=probe_grid().visibility_policy.x;return fixed==0u ? max(uint(frame.temporal.z),1u) : fixed;}
+uint probe_strata() {let fixed=probe_grid().visibility_policy.x;return fixed==0u ? max(uint(frame.temporal.y),1u) : fixed;}
 uint probe_ray_count() {let rays=probe_grid().counts.w;let strata=probe_strata();return probe_grid().visibility_policy.x==0u ? rays/strata+uint(rays%strata!=0u) : rays;}
 uint probe_sample_count() {return probe_ray_count()*probe_strata();}
 uint probe_sample_index(uint ray) {let strata=probe_strata();return ray*strata+uint(frame.temporal.x)%strata;}
@@ -65,6 +70,11 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 
 // Capture hits use the shared correlated source/BSDF visibility estimator.
 struct ProbeShadows<V:IVariant,P:IProgram> : IShadows {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
+        return curve_strand_origin(ray_scene,ProbeGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
+    }
+#endif
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
     static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}

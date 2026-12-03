@@ -483,15 +483,6 @@ pub struct ResidentScene {
     state: Option<Resident>,
     /// Advances whenever the resident content changes. Retained plan indexes record this generation.
     generation: u64,
-    /// rust-edit-incremental-z4 (incremental plan patching): the generation of the
-    /// most recent change that could alter the DISPLAY-LIST STRUCTURE (z-order,
-    /// membership, visibility) — a full `update`/`clear`, a `zIndex` edit, a
-    /// visibility flip (`visible`/`hidden`), an `opacity` crossing 0, or any page
-    /// patch. A cached plan index built at generation `g` is only incrementally
-    /// patchable when `last_structural_gen <= g` (otherwise the display list it
-    /// indexed may have changed shape → full rebuild). Conservative: over-bumping
-    /// only forces a (correct) full rebuild.
-    last_structural_gen: u64,
     /// rust-edit-incremental-z4: a rolling log of `(generation, node_id)` for every
     /// node a non-structural `apply_props` touched, newest at the back. Lets the
     /// render path compute "which nodes changed since generation g" without an O(n)
@@ -504,21 +495,9 @@ pub struct ResidentScene {
     /// `recent_edits` with its node ids (`dirty_detail`).
     last_hard_gen: u64,
     /// rust-edit-incremental-z4: the oldest generation `recent_edits` still fully
-    /// covers. A `dirty_since(g)` query with `g < dirty_window_start_gen` cannot be
-    /// answered precisely → treated as structural (full rebuild).
+    /// covers. A plan older than `dirty_window_start_gen` cannot be
+    /// patched from this log and is rebuilt.
     dirty_window_start_gen: u64,
-}
-
-/// rust-edit-incremental-z4: the answer to "what changed since generation g?".
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DirtySince {
-    /// Nothing changed since `g` — the cached plan is current as-is.
-    Unchanged,
-    /// A structural change occurred (or the window can't cover `g`) — the cached
-    /// plan index is unusable; do a full rebuild.
-    Structural,
-    /// Exactly these node ids had non-structural property edits since `g`.
-    Nodes(Vec<String>),
 }
 
 struct Resident {
@@ -534,7 +513,6 @@ impl Default for ResidentScene {
         ResidentScene {
             state: None,
             generation: 0,
-            last_structural_gen: 0,
             recent_edits: std::collections::VecDeque::new(),
             last_hard_gen: 0,
             dirty_window_start_gen: 0,
@@ -544,39 +522,12 @@ impl Default for ResidentScene {
 
 impl ResidentScene {
 
-    /// rust-edit-incremental-z4: which nodes changed since a plan index was built
-    /// at generation `since_gen` — the gate for the incremental patcher. Returns
-    /// `Structural` (→ full rebuild) on any display-list-shape change since then,
-    /// or when the log can't cover `since_gen`; `Unchanged` when nothing changed;
-    /// else the exact set of property-edited node ids.
-    pub(crate) fn dirty_since(&self, since_gen: u64) -> DirtySince {
-        if since_gen == self.generation {
-            return DirtySince::Unchanged;
-        }
-        if self.last_structural_gen > since_gen || since_gen < self.dirty_window_start_gen {
-            return DirtySince::Structural;
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut nodes = Vec::new();
-        for (g, id, _) in &self.recent_edits {
-            if *g > since_gen && seen.insert(id.as_str()) {
-                nodes.push(id.clone());
-            }
-        }
-        DirtySince::Nodes(nodes)
-    }
-
     pub(crate) fn scene(&self) -> Option<&Scene> {
         self.state.as_ref().map(|r| &r.scene)
     }
 
     pub(crate) fn hashes(&self) -> Option<&HashMap<String, NodeHashes>> {
         self.state.as_ref().map(|r| &r.hashes)
-    }
-
-    /// The current resident content generation.
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
     }
 
     #[cfg(test)]
@@ -590,7 +541,6 @@ impl ResidentScene {
 
         });
         r.generation = next_generation();
-        r.last_structural_gen = r.generation;
         r.last_hard_gen = r.generation;
         r.dirty_window_start_gen = r.generation;
         r
@@ -602,7 +552,6 @@ impl ResidentScene {
         // clear → rebuild cycle never collides with the pre-clear generation.
         self.generation = next_generation();
         // rust-edit-incremental-z4: a clear is structural; reset the dirty window.
-        self.last_structural_gen = self.generation;
         self.last_hard_gen = self.generation;
         self.recent_edits.clear();
         self.dirty_window_start_gen = self.generation;
@@ -701,14 +650,12 @@ struct PlanIndex {
     spans: span_pages::Spans,
     /// node_id → index into `spans`.
     by_node: SourceLookup,
-    page_index: usize,
     page_clip: [f32; 4],
     transparent: bool,
     /// Plan-relevant `RenderOptions` fingerprint the plan was built with — an opts
     /// change (scale/sample/text-engine/…) forces a full rebuild.
     opts_key: u64,
-    /// Resident generation the plan reflects. `dirty_since(built_at_generation)`
-    /// drives the fast path.
+    /// Resident generation the plan reflects, used by the incremental edit gate.
     built_at_generation: u64,
     /// Scene-wide bindings whose edits can change output outside the edited subtree.
     deps: Arc<ReverseDeps>,
@@ -3327,7 +3274,7 @@ impl FramePlanIndex {
                 bytes = input_bytes + size;
             }
             let page_effects = std::mem::take(&mut aux.page_effects);
-            let index = build_plan_index(scene, plan.page_index, opts, aux, generation, &mut caches.reverse_deps);
+            let index = build_plan_index(scene, opts, aux, generation, &mut caches.reverse_deps);
             let rows = (!index.spans.pages.is_empty()).then(|| PlacedRows::read(scene, &index, units.as_ref(), warnings, plan, need_units)).flatten();
             Patchable { page_effects, units, rows, index }
         });
@@ -3888,7 +3835,6 @@ impl FramePlanIndex {
 /// `PlanBuildAux` + a one-time reverse-dependency scan of the scene.
 fn build_plan_index(
     scene: &Scene,
-    page_index: usize,
     opts: &RenderOptions,
     aux: crate::frame::PlanBuildAux,
     generation: u64,
@@ -3916,7 +3862,6 @@ fn build_plan_index(
         culled_roots: aux.culled_roots.into_iter().collect(),
         spans: aux.spans.into(),
         by_node,
-        page_index,
         page_clip: aux.page_clip,
         transparent: aux.transparent,
         opts_key: render_options_key(opts),
@@ -4333,7 +4278,7 @@ impl EmittedRun {
 /// taken-out slot's `index` + `plan` + the seed build's warnings, applies
 /// the dirty-node patches IN PLACE (via `Arc::make_mut`) and reports whether the
 /// slot can serve this render. Callers do the slot-identity / opts / resource-key
-/// gate first; this handles only `dirty_since` → eligibility → splice + stats.
+/// gate first. This checks edit history before splicing and updating stats.
 #[allow(clippy::too_many_arguments)]
 fn apply_incremental_patch(
     index: &mut PlanIndex,

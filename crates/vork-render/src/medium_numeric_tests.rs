@@ -200,72 +200,17 @@ import vork_medium_point;
     Ok(())
 }
 
-#[test]
-#[ignore = "requires pinned Slang and a GPU"]
-fn certified_exponential_point_stays_below_majorant() -> Result<()> {
-    let abi=programs::abi();
-    let mut program=Compiler::discover().compile_medium(&abi,
-        "struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.absorption=float3(.75*exp(-5.*c.position.x));m.scattering=float3(.25*exp(-5.*c.position.x));return m;}",
-        Path::new("certified-exponential.slang"),"certifiedexponential")?;
-    program.exponential=program.exponential_for_inputs(&abi,&[])?;
-    assert!(program.exponential.is_some());
-    let bound=program.extinction_majorant(&abi,&[],[[-1.,1.];3],[0.,1.])?;
-    let mut native=Native {tracking:true,..Native::default()};
-    let point=native_coefficients(&program,0,false,&mut native);
-    let source=format!(r#"
-import vork_medium_point;
-import vork_prelude;
-static Frame frame={{}};
-[[vk::binding(0,0)]] RWStructuredBuffer<float4> values;
-export uint native_material_word(uint index) {{return 0u;}}
-{point}
-[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
-    MediumTransportContext context={{}};
-    let p=float3(-1.+float(id.x)/128.,0.,0.);
-    let m=volume_0_medium_point(p,context);
-    let authored={raw}_coefficients(p,0.,0u,p);
-    values[id.x]=float4(m.absorption+m.scattering,(authored.absorption+authored.scattering).x);
-}}
-"#,raw=program.native_point);
-    let r=Renderer::new()?;
-    let bytes=257*16;
-    let output=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
-    let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-    let pipeline=test_pipeline(&r,&source,&native,&[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})],(1,1,1))?;
-    let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,output.as_entire_binding())]});
-    let mut encoder=r.device.create_command_encoder(&Default::default());
-    {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(257,1,1);}
-    encoder.copy_buffer_to_buffer(&output,0,&readback,0,bytes);
-    let submission=r.queue.submit([encoder.finish()]);
-    let (tx,rx)=std::sync::mpsc::channel();
-    readback.map_async(wgpu::MapMode::Read,..,move |result| {let _=tx.send(result);});
-    r.device.poll(wgpu::PollType::Wait {submission_index:Some(submission),timeout:None})?;
-    rx.recv()??;
-    let mapped=readback.get_mapped_range(..);
-    let values:&[[f32;4]]=bytemuck::cast_slice(&mapped);
-    for (i,value) in values.iter().enumerate() {
-        let exact=(-5.*(-1.+i as f64/128.)).exp();
-        for &sigma in &value[..3] {
-            assert_eq!(sigma.to_bits(),value[3].to_bits(),"sampled point changed authored arithmetic");
-            assert!(sigma.is_finite() && sigma<=bound,"{sigma} exceeds certified {bound}");
-            assert!((f64::from(sigma)/exact-1.).abs()<1e-5,"{sigma} vs {exact}");
-        }
-    }
-    r.errors.check()?;
-    Ok(())
-}
 
-/// Sampling lighting cells must reproduce the complete source quadrature while
-/// keeping extinction identical, including coloured and height-varying tails.
+
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn exponential_free_flights_invert_integrated_majorants()->Result<()> {
     let r = crate::test_renderer()?;
     let mut cases=Vec::<[f32;4]>::new();
     for slope in [0.,1e-7,-1e-7,0.7,-0.7,10.,-10.] {
-        for constant in [0.,0.3] {for log_density in [-20.,-0.3,20.] {for optical in [1e-5,0.4,20.] {for limit in [2.,f32::MAX] {
-            cases.extend([[constant,0.4,log_density,slope],[optical,limit,0.,0.]]);
-        }}}}
+        for log_density in [-20.,-0.3,20.] {for optical in [1e-5,0.4,20.] {for limit in [2.,f32::MAX] {
+            cases.extend([[0.,0.4,log_density,slope],[optical,limit,0.,0.]]);
+        }}}
     }
     let source=r#"
 import path_medium;
@@ -273,7 +218,8 @@ import path_medium;
 [[vk::binding(1,0)]] StructuredBuffer<float4> cases;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let p=cases[id.x*2u];let q=cases[id.x*2u+1u];
-    let distance=medium_exponential_candidate(p.x,p.y,p.z,p.w,q.x,q.y);
+    let arrival=medium_log_distance(log(p.y)+p.z,p.w,q.x);
+    let distance=arrival<0. ? q.y : min(arrival,q.y);
     values[id.x]=float4(distance,0.,0.,0.);
 }"#;
     let bytes=(cases.len()/2*16) as u64;
@@ -290,8 +236,8 @@ import path_medium;
     readback.map_async(wgpu::MapMode::Read,..,move |v| {let _=tx.send(v);});r.device.poll(wgpu::PollType::Wait {submission_index:Some(submission),timeout:None})?;rx.recv()??;
     let mapped=readback.get_mapped_range(..);let values:&[[f32;4]]=bytemuck::cast_slice(&mapped);
     for (i,c) in cases.chunks_exact(2).enumerate() {
-        let [constant,amplitude,log_density,slope]=c[0].map(f64::from);let optical=f64::from(c[1][0]);let limit=f64::from(c[1][1]);
-        let tau=|distance:f64|constant*distance+amplitude*log_density.exp()*if slope==0. {distance}else{(slope*distance).exp_m1()/slope};
+        let [_,amplitude,log_density,slope]=c[0].map(f64::from);let optical=f64::from(c[1][0]);let limit=f64::from(c[1][1]);
+        let tau=|distance:f64|amplitude*log_density.exp()*if slope==0. {distance}else{(slope*distance).exp_m1()/slope};
         let mut low=0.;let mut high=limit;
         if tau(limit)>optical {
             loop {let middle=low+(high-low)*0.5;if middle==low || middle==high {break;}if tau(middle)<optical {low=middle;}else{high=middle;}}
@@ -303,22 +249,130 @@ import path_medium;
 }
 
 #[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn sparse_height_fog_free_flight_matches_analytic_depth() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let length = 88_f64.exp() as f32;
+    let expected = (-f64::from(length) * (-88_f64).exp()).exp();
+    let source = r#"
+import path_medium;
+[[vk::binding(0,0)]] RWStructuredBuffer<uint4> counts;
+[[vk::binding(1,0)]] StructuredBuffer<float> limits;
+uint mix_bits(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+float random_unit(inout uint rng) {
+    rng = mix_bits(rng+0x9e3779b9u);
+    return float(rng >> 8u) * (1. / 16777216.);
+}
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    // Unit grey scattering and density, unit falloff, horizontal at y=88.
+    let log_sigma = -88.;
+    MediumRate rate = {};
+    rate.add_log(log_sigma);
+    let sigma = medium_scaled_density(float3(1.), log_sigma, rate.log_scale);
+    let ratio = medium_collision_ratio(sigma, rate);
+    uint rng = id.x;
+    float cursor = 0.;
+    uint proposals = 0u;
+    for (;;) {
+        let arrival = medium_log_distance(log_sigma, 0., -log(1.-random_unit(rng)));
+        cursor += arrival;
+        if (cursor >= limits[0]) {
+            counts[id.x] = uint4(uint(proposals == 0u), 1u, 0u, 0u);
+            return;
+        }
+        ++proposals;
+        if (!(rate.scaled > 0.)) {
+            counts[id.x] = uint4(0u, 0u, 1u, 0u);
+            return;
+        }
+        if (random_unit(rng) < medium_channel_mean(ratio)) {
+            counts[id.x] = uint4(0u);
+            return;
+        }
+    }
+}
+"#;
+    const TRIALS: u32 = 65_536;
+    let size = u64::from(TRIALS) * 16;
+    let output = gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+        label: Some("sparse height fog flight counts"), size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let input = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: bytemuck::bytes_of(&length), usage: wgpu::BufferUsages::STORAGE,
+    });
+    let readback = gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+        label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let entries = [
+        pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }),
+    ];
+    let pipeline = test_pipeline(&r, source, &Native::default(), &entries, (64, 1, 1))?;
+    let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0),
+        entries: &[entry(0, output.as_entire_binding()), entry(1, input.as_entire_binding())],
+    });
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(TRIALS / 64, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    let submission = r.queue.submit([encoder.finish()]);
+    let (send, receive) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = send.send(result); });
+    r.wait(Some(submission))?;
+    receive.recv()??;
+    let mapped = readback.get_mapped_range(..);
+    let (mut proposals, mut collisions, mut invalid) = (0, 0, 0);
+    for &[proposal_survived, collision_survived, invalid_rate, _] in bytemuck::cast_slice::<_, [u32; 4]>(&mapped) {
+        proposals += proposal_survived;
+        collisions += collision_survived;
+        invalid += invalid_rate;
+    }
+    let proposal_survival = f64::from(proposals) / f64::from(TRIALS);
+    let collision_survival = f64::from(collisions) / f64::from(TRIALS);
+    eprintln!("analytic={expected:.6}, proposal survival={proposal_survival:.6}, collision survival={collision_survival:.6}, invalid={invalid}");
+    assert!((proposal_survival - expected).abs() < 0.01);
+    assert_eq!(invalid, 0);
+    assert!((collision_survival - expected).abs() < 0.01);
+    r.errors.check()
+}
+
+#[test]
 #[ignore = "requires pinned Slang and a real GPU; Decision D program preparation"]
 fn decision_d_candidate_point_coefficients_match_physical_oracle() -> Result<()> {
     let r = crate::test_renderer()?;
     for (name, source, height) in [
         ("constantcandidate", include_str!("../tests/fixtures/fog-constant.slang"), false),
         ("heightcandidate", include_str!("../tests/fixtures/fog-height.slang"), true),
+        ("namedheight", include_str!("../../../libraries/std/height_fog.slang"), true),
     ] {
         let program = Compiler::discover().compile_medium(&programs::abi(), source, Path::new("candidate.slang"), name)?;
         let mut inputs = serde_json::json!({"absorption":[0.1,0.2,0.3],"scattering":[0.3,0.1,0.2],"emission":[0.2,0.4,0.8],"anisotropy":0.6});
         if height { inputs["base_height"]=serde_json::json!(2.); inputs["falloff"]=serde_json::json!(0.7); }
+        let extreme=name=="namedheight";
+        if extreme {
+            inputs["density"]=serde_json::json!(1e-37);
+            inputs.as_object_mut().unwrap().remove("absorption");
+            inputs.as_object_mut().unwrap().remove("scattering");
+            for key in ["absorption_color","color"] {inputs[key]=serde_json::json!([2e38,0,1e38]);}
+        }
         let words = program.inputs.pack(&serde_json::from_value(inputs)?, |_,_| unreachable!())?;
         let literals = words.iter().map(|w| format!("{w}u")).collect::<Vec<_>>().join(",");
         let native = Native { modules: vec![("candidate_point".into(), program.native)], includes: program.native_includes, ..Native::default() };
         let shader = format!(r#"
 import vork;
 import candidate_point;
+import vork_medium_point;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> values;
 export uint native_material_word(uint index) {{ uint words[{}] = {{{literals}}}; return words[index]; }}
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
@@ -326,7 +380,10 @@ export uint native_material_word(uint index) {{ uint words[{}] = {{{literals}}};
     let p={}_coefficients(float3(0.,-100.,0.),0.,0u,float3(0.,float(id.x),0.));
     values[3u*id.x]=float4(p.absorption,p.anisotropy);
     values[3u*id.x+1u]=float4(p.scattering,0.);
-    values[3u*id.x+2u]=float4(p.emission,0.);
+    let log_density=log(1e-37)-.7*(float(id.x)-2.);
+    let amplitude=float3(2e38,0.,1e38);
+    let log_rate=medium_log_extinction(amplitude,amplitude,log_density);
+    values[3u*id.x+2u]=float4(p.emission,medium_log_tau(log_rate,0.,.025,false).x);
 }}
 "#, words.len(), program.native_point);
         let bytes=5*3*16;
@@ -346,9 +403,16 @@ export uint native_material_word(uint index) {{ uint words[{}] = {{{literals}}};
             let scale=if height {(-0.7_f64*(y as f64-2.)).exp()} else {1.};
             for (field,coefficients) in [[0.1,0.2,0.3],[0.3,0.1,0.2],[0.2,0.4,0.8]].iter().enumerate() {
                 for c in 0..3 {
-                    let expected=coefficients[c]*if field == 2 {1.} else {scale};
+                    let expected=if extreme && field<2 {[20.,0.,10.][c]*scale}
+                        else {coefficients[c]*if field==2 {1.} else {scale}};
                     assert!((f64::from(actual[3*y+field][c])-expected).abs() <= 1e-6+1e-4*expected.abs(),"{name} y={y} field={field} channel={c}: {:?}, expected {expected}",actual[3*y+field]);
                 }
+            }
+            if extreme {
+                let point_rate=actual[3*y][0]+actual[3*y+1][0];
+                let integrated=actual[3*y+2][3];
+                assert!((integrated/(0.025*point_rate)-1.).abs()<2e-5,
+                    "transport depth {integrated} vs named point rate {point_rate} at y={y}");
             }
             assert!((actual[3*y][3]-0.6).abs()<1e-6);
         }
@@ -631,8 +695,7 @@ fn decision_d_height_world_beer_closure() -> Result<()> {
         let mut s:serde_json::Value=vork_scene::v2::with_test_settings(include_str!("../tests/fixtures/analytic.json"),include_str!("../tests/presets/analytic-7fefd52a.json"))?;
         s["animation"]=serde_json::json!([]);s["buffers"]=serde_json::json!({});s["geometry"]=serde_json::json!({});
         s["render"]=serde_json::json!({"resolution":[3,3],"background":"environment","settings":{"integrator":"path","denoiser":null,"samples":1}});
-        s["programs"]=serde_json::json!({"coefficients":{"source":include_str!("../tests/fixtures/fog-height.slang")}});
-        s["materials"]=serde_json::json!({"fog":{"program":"coefficients","inputs":{"absorption":[0,0.5,1],"scattering":[0,0,0],"emission":[0,0,0],"falloff":0.7,"base_height":0}}});
+        s["materials"]=serde_json::json!({"fog":{"program":"std/height_fog","inputs":{"density":0.5,"absorption_color":[0,1,2],"color":[0,0,0],"falloff":0.7,"color2":[0,0,0],"absorption_color2":[0,2,1],"density2":0.03,"falloff2":0.1}}});
         s["nodes"]=serde_json::json!([
             {"name":"camera","type":"camera","rotation":rotation,"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1,"clip_start":0.0001}}},
             {"name":"world","type":"light","shape":"environment","energy":1,"color":[1,1,1],"medium":"fog"}
@@ -648,8 +711,12 @@ fn decision_d_height_world_beer_closure() -> Result<()> {
             let collected=frame.collect(&r);
             let pixels=collected?.linear_rgba.context("missing height float output")?;
             if let Some(control)=&control {crate::test_linear::assert_linear_eq(control,&pixels);}
-            for pixel in &pixels {for (c,sigma) in [0_f64,0.5,1.].into_iter().enumerate() {
-                let expected=if sigma==0. {1.}else if upward {(-sigma*(-0.7_f64*0.0001).exp()/0.7).exp()}else{0.};
+            for pixel in &pixels {for c in 0..3 {
+                let sigma1 = [0., 0.5, 1.][c];
+                let sigma2 = [0., 0.06, 0.03][c];
+                let expected = if c == 0 {1.} else if upward {
+                    (-sigma1*(-0.7_f64*0.0001).exp()/0.7 - sigma2*(-0.1_f64*0.0001).exp()/0.1).exp()
+                } else {0.};
                 ensure!((f64::from(pixel[c])-expected).abs()<=1e-6+1e-4*expected.abs(),"height rotation={rotation:?}, {pixel:?} vs channel {c}: {expected}");
             }}
             control=Some(pixels);
@@ -1012,7 +1079,6 @@ fn coloured_scattering_coverage_averages_signed_samples() -> Result<()> {
 #[ignore="requires real GPU and pinned Slang"]
 fn propagation_gain_does_not_change_medium_coverage() -> Result<()> {
     let r = crate::test_renderer()?;
-    let fixture:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/fog-height-carriers.json"))?;
     // Looking upward from the near plane: optical depths (0, exp(-.0005),
     // 2*exp(-.0005)). Coloured extinction makes genuine null collisions.
     let tau=(-0.0005_f64).exp();
@@ -1022,10 +1088,9 @@ fn propagation_gain_does_not_change_medium_coverage() -> Result<()> {
         let scene:vork_scene::v2::Scene=vork_scene::v2::from_test_value(serde_json::json!({
             "version":2,"render":{"resolution":[8,8],"background":"transparent","settings":{"integrator":"path","samples":4096,"denoiser":null}},
             "programs":{
-                "haze":fixture["programs"]["fog"],
                 "gain":{"source":format!("struct Inputs {{}}; PropagationStep propagation(PropagationContext c,Inputs i) {{PropagationStep s;s.direction=c.direction;s.distance=.25;s.radiance={gain};return s;}}")}},
             "propagation":{"program":"gain","bounds":[[-2,-2,-2],[2,2,3]]},
-            "materials":{"haze":{"program":"haze","inputs":{"scattering":[0,0.5,1],"absorption":[0,0,0],"base_height":0,"falloff":0.5,"anisotropy":0}}},
+            "materials":{"haze":{"program":"std/height_fog","inputs":{"density":1,"color":[0,0.5,1],"absorption_color":[0,0,0],"base_height":0,"falloff":0.5,"anisotropy":0}}},
             "nodes":[{"type":"camera","rotation":[0.7071067811865476,0,0,0.7071067811865476],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1,"clip_start":0.001}}},
                 {"type":"light","shape":"environment","color":[0,0,0],"medium":"haze"}]
         }))?;

@@ -17,6 +17,20 @@
       ],
       "description": "When the node exists, in parent seconds: always, never, or a half-open window."
     },
+    "AdaptiveSampling": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "noise_threshold": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "AimTarget": {
       "anyOf": [
         {
@@ -307,7 +321,7 @@
             },
             "type": {
               "$ref": "#/$defs/BufferType",
-              "x-help": "f32|i32|u32|vec2|vec3|vec4|uvec4|mat4",
+              "x-help": "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4",
               "x-help-path": "buffer.type",
               "x-source": "vork (explicit contract/technique choice)"
             }
@@ -368,7 +382,7 @@
             },
             "type": {
               "$ref": "#/$defs/BufferType",
-              "x-help": "f32|i32|u32|vec2|vec3|vec4|uvec4|mat4",
+              "x-help": "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4",
               "x-help-path": "buffer.type",
               "x-source": "vork (explicit contract/technique choice)"
             }
@@ -426,7 +440,7 @@
             },
             "type": {
               "$ref": "#/$defs/BufferType",
-              "x-help": "f32|i32|u32|vec2|vec3|vec4|uvec4|mat4",
+              "x-help": "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4",
               "x-help-path": "buffer.type",
               "x-source": "vork (explicit contract/technique choice)"
             }
@@ -491,7 +505,7 @@
             },
             "type": {
               "$ref": "#/$defs/BufferType",
-              "x-help": "f32|i32|u32|vec2|vec3|vec4|uvec4|mat4",
+              "x-help": "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4",
               "x-help-path": "buffer.type",
               "x-source": "vork (explicit contract/technique choice)"
             }
@@ -506,6 +520,22 @@
         }
       ]
     },
+    "BufferBinding": {
+      "additionalProperties": false,
+      "description": "A named scene buffer selected by this program instance.",
+      "properties": {
+        "buffer": {
+          "$ref": "#/$defs/NameOr3",
+          "x-help": "buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored",
+          "x-help-path": "material.buffer.buffer",
+          "x-source": "vork program buffer"
+        }
+      },
+      "required": [
+        "buffer"
+      ],
+      "type": "object"
+    },
     "BufferType": {
       "enum": [
         "f32",
@@ -514,10 +544,27 @@
         "vec2",
         "vec3",
         "vec4",
+        "ivec2",
+        "ivec3",
+        "ivec4",
+        "uvec2",
+        "uvec3",
         "uvec4",
         "mat4"
       ],
       "type": "string"
+    },
+    "Caustics": {
+      "additionalProperties": false,
+      "properties": {
+        "reflective": {
+          "type": "boolean"
+        },
+        "refractive": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "Channel": {
       "enum": [
@@ -544,6 +591,42 @@
         "channel"
       ],
       "type": "object"
+    },
+    "Clay": {
+      "additionalProperties": false,
+      "description": "Neutral diffuse surface look for raster transport.",
+      "properties": {
+        "albedo": {
+          "format": "float",
+          "type": "number"
+        },
+        "lighting": {
+          "$ref": "#/$defs/ClayLighting"
+        }
+      },
+      "type": "object"
+    },
+    "ClayLighting": {
+      "oneOf": [
+        {
+          "enum": [
+            "scene"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "studio": {
+              "$ref": "#/$defs/StudioRig"
+            }
+          },
+          "required": [
+            "studio"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Clip": {
       "additionalProperties": false,
@@ -677,6 +760,24 @@
       "additionalProperties": false,
       "description": "`composition`: on the scene, `{space: \"2d\"}` makes the document a canvas; on a node, a canvas or a world (compose.rs).",
       "properties": {
+        "background": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Background"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Film background for a world placed in a canvas. Omission gives transparent film."
+        },
+        "camera": {
+          "description": "Camera for a world placed in a canvas.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "color_space": {
           "$ref": "#/$defs/WorkingColorSpace",
           "description": "Working RGB encoding; omitted: Linear Rec.709 for worlds, sRGB for canvases.",
@@ -706,7 +807,8 @@
         },
         "space": {
           "$ref": "#/$defs/Space",
-          "x-help": "2d|3d; 2d: a canvas, top-left origin, y down, painted in node order; 3d: a standalone or nested closed world",
+          "default": "3d",
+          "x-help": "2d|3d; omitted: 3d",
           "x-help-path": "composition.space",
           "x-source": "END-STATE-API §7"
         },
@@ -734,9 +836,6 @@
           "x-source": "SVG 2 viewBox"
         }
       },
-      "required": [
-        "space"
-      ],
       "type": "object"
     },
     "ComputeDispatch": {
@@ -788,6 +887,13 @@
         }
       ],
       "description": "`content`: a string, or styled runs laid out as one text."
+    },
+    "CurveBasis": {
+      "enum": [
+        "centripetal",
+        "linear"
+      ],
+      "type": "string"
     },
     "DashArray": {
       "anyOf": [
@@ -855,6 +961,21 @@
             "type": "number"
           },
           "type": "array"
+        }
+      ]
+    },
+    "FastGiMethod": {
+      "oneOf": [
+        {
+          "enum": [
+            "ray"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Select supported retained diffuse lighting or scene queries; never replace\noffscreen indirect light with a screen-only estimator.",
+          "type": "string"
         }
       ]
     },
@@ -934,6 +1055,19 @@
               "x-help-path": "geometry.attributes",
               "x-source": "vork (explicit contract/technique choice)"
             },
+            "basis": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CurveBasis"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "centripetal (default)|linear; centreline interpolation for curves",
+              "x-help-path": "geometry.basis",
+              "x-source": "USD BasisCurves (vork subset)"
+            },
             "count": {
               "anyOf": [
                 {
@@ -967,10 +1101,10 @@
                   "type": "null"
                 }
               ],
-              "description": "USD-style point counts, one u32 per polyline curve.",
+              "description": "Number of authored points in each strand, one u32 per strand.",
               "x-help": "u32 buffer; points per curve, ≥2; curves only",
               "x-help-path": "geometry.curve_vertex_counts",
-              "x-source": "USD (polyline subset)"
+              "x-source": "USD BasisCurves"
             },
             "face_vertex_counts": {
               "description": "Corners per polygon in the index buffer (USD/OpenSubdiv cage); absent means triangles.",
@@ -986,6 +1120,16 @@
               "x-help": "u32[]|null; polygon corner counts; absent = triangles",
               "x-help-path": "geometry.face_vertex_counts",
               "x-source": "vork (explicit contract/technique choice)"
+            },
+            "generation": {
+              "description": "Immutable publication identity.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "pinned take generation",
+              "x-help-path": "geometry.generation",
+              "x-source": "vork"
             },
             "ids": {
               "anyOf": [
@@ -1034,6 +1178,16 @@
               "x-help-path": "geometry.morphs",
               "x-source": "vork (explicit contract/technique choice)"
             },
+            "output": {
+              "description": "Named output within the published generation.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "named take output",
+              "x-help-path": "geometry.output",
+              "x-source": "vork"
+            },
             "status": {
               "anyOf": [
                 {
@@ -1061,6 +1215,16 @@
               "x-help": "{subdivision_type?,render_levels?,use_limit_surface?}|null; Blender Subdivision Surface; one material range",
               "x-help-path": "geometry.subdivision",
               "x-source": "Blender 5.2.1 (offline render subset)"
+            },
+            "take": {
+              "description": "Published take file or interchange export directory.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "file path; play a published take on the node resource clock",
+              "x-help-path": "geometry.take",
+              "x-source": "vork"
             },
             "topology": {
               "$ref": "#/$defs/Topology",
@@ -1114,6 +1278,102 @@
             "std"
           ],
           "title": "StdGeometry",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "erode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainErode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "geo": {
+              "const": "terrain"
+            },
+            "height": {
+              "items": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "height_mask": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "noise": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainNoise"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "origin": {
+              "default": [
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "slope_mask": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "spacing": {
+              "format": "double",
+              "type": "number"
+            },
+            "strata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainStrata"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "geo",
+            "height",
+            "spacing"
+          ],
+          "title": "TerrainGeometry",
           "type": "object"
         }
       ]
@@ -1246,7 +1506,7 @@
             }
           ],
           "default": null,
-          "x-help": "ImageRender; renders a camera view into the texture; inherits integrator, fps, AOVs; sampling budget follows quality/cost level; closed shutter; scene-linear premultiplied RGBA",
+          "x-help": "ImageRender; renders a camera view into the texture; inherits the parent’s profile settings, including its sample budget and any --set samples override; inherits fps and AOVs; closed shutter; scene-linear premultiplied RGBA",
           "x-help-extra": "image.render restrictions: shared parent pose; aperture sampling is renderer-selected; geometry_opacity/alpha_cutoff/geometry_normal/environment image inputs unsupported",
           "x-help-path": "image.render",
           "x-source": "vork (nested scene-linear render)"
@@ -1418,6 +1678,9 @@
           "type": "boolean"
         },
         {
+          "$ref": "#/$defs/BufferBinding"
+        },
+        {
           "$ref": "#/$defs/GeometryBinding"
         },
         {
@@ -1452,8 +1715,9 @@
           "additionalProperties": {
             "$ref": "#/$defs/NameOr3"
           },
+          "default": {},
           "type": "object",
-          "x-help": "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32, pass_index u32, custom columns bind to material inputs",
+          "x-help": "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs",
           "x-help-path": "node.mesh.instances.attributes",
           "x-source": "glTF EXT_mesh_gpu_instancing; vork time_offset/pass_index"
         },
@@ -1469,11 +1733,21 @@
           "x-help": "one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure",
           "x-help-path": "node.mesh.instances.count",
           "x-source": "vork (explicit contract/technique choice)"
+        },
+        "ids": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameOr3"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-help": "u32 identity buffer; one unique ID per live row; omitted matches by row",
+          "x-help-path": "node.mesh.instances.ids",
+          "x-source": "vork"
         }
       },
-      "required": [
-        "attributes"
-      ],
       "type": "object"
     },
     "Interpolation": {
@@ -1759,14 +2033,25 @@
           "x-help-path": "material.double_sided",
           "x-source": "Blender renders both sides; imported glTF retains doubleSided"
         },
+        "extinction_majorant": {
+          "description": "Upper bound on absorption plus scattering over all positions, shutter times and channels.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ],
+          "x-help": "optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted",
+          "x-help-path": "material.extinction_majorant",
+          "x-source": "PBRT v4 extinction majorant"
+        },
         "inputs": {
           "additionalProperties": {
             "$ref": "#/$defs/Input"
           },
           "default": {},
           "type": "object",
-          "x-help": "{name: number|vector|bool|enum-token|{image}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}",
-          "x-help-extra": "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; transmission_scatter and transmission_scatter_anisotropy use Beer-only transmission; zero is neutral, other values warn per material\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy",
+          "x-help": "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}",
+          "x-help-extra": "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy",
           "x-help-path": "material.inputs",
           "x-source": "OpenPBR Surface 1.1.1 defaults (spec table)"
         },
@@ -2080,7 +2365,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -2218,7 +2503,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -2367,7 +2652,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -2558,7 +2843,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -2709,7 +2994,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -2786,7 +3071,7 @@
               },
               "default": {},
               "type": "object",
-              "x-help": "{imported-name|#index|*: material-name|inline material}; #index = glTF material index; specific beats *",
+              "x-help": "Imported material bindings (named or inline). See vork help nodes.",
               "x-help-path": "node.asset.materials",
               "x-source": "vork (explicit contract/technique choice)"
             },
@@ -2810,7 +3095,7 @@
               },
               "default": {},
               "type": "object",
-              "x-help": "{imported-name|#index: overrides}; #index = glTF node index",
+              "x-help": "Imported node overrides. See vork help nodes.",
               "x-help-path": "node.asset.nodes",
               "x-source": "vork (explicit contract/technique choice)"
             },
@@ -2873,7 +3158,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -3024,7 +3309,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -3186,7 +3471,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -3360,7 +3645,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -3621,7 +3906,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -3784,7 +4069,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -3820,7 +4105,7 @@
             },
             "font": {
               "$ref": "#/$defs/FontFiles",
-              "x-help": "file-path|file-path[]; .ttf/.otf; a list offers faces font-weight and font-style choose from",
+              "x-help": "file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family",
               "x-help-path": "node.font (text)",
               "x-source": "END-STATE-API §7 (a font file or a list of files)"
             },
@@ -4021,7 +4306,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -4213,7 +4498,7 @@
                 }
               ],
               "description": "`{space: \"2d\"}`: a canvas whose children paint to one picture; `{space: \"3d\"}`, in a canvas: a closed\n3D world rendered to one picture and placed in the canvas (END-STATE-API §7).",
-              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a closed world drawn through its one camera to one picture the size of the canvas's box",
+              "x-help": "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent",
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API §7"
             },
@@ -4457,7 +4742,7 @@
                   "type": "null"
                 }
               ],
-              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; structural, not animatable: aim at a named node and animate its translation",
+              "x-help": "node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation",
               "x-help-path": "node.target",
               "x-source": "Blender Track To constraint (vork target shorthand)"
             },
@@ -4579,13 +4864,6 @@
           "default": 0,
           "x-help": "number|rational string; content seconds where the clip begins; >= 0",
           "x-help-path": "node.time.offset",
-          "x-source": "vork (node clock)"
-        },
-        "pitch": {
-          "$ref": "#/$defs/Pitch",
-          "default": "follow",
-          "x-help": "follow|keep; keep holds sound pitch when speed changes; keep is not built yet",
-          "x-help-path": "node.time.pitch",
           "x-source": "vork (node clock)"
         },
         "speed": {
@@ -4837,6 +5115,104 @@
       ],
       "description": "Path or text fill or stroke. Material paints shade the existing coverage."
     },
+    "PathBounces": {
+      "additionalProperties": false,
+      "properties": {
+        "diffuse": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glossy": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "transmission": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "transparent": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "volume": {
+          "format": "uint32",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PathFilmFilter": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "$ref": "#/$defs/PathFilmMethod"
+        },
+        "width": {
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "PathFilmMethod": {
+      "enum": [
+        "blackman_harris"
+      ],
+      "type": "string"
+    },
+    "PathPicks": {
+      "additionalProperties": false,
+      "properties": {
+        "adaptive": {
+          "$ref": "#/$defs/AdaptiveSampling"
+        },
+        "animated_seed": {
+          "type": "boolean"
+        },
+        "bounces": {
+          "$ref": "#/$defs/PathBounces"
+        },
+        "caustics": {
+          "$ref": "#/$defs/Caustics"
+        },
+        "film_filter": {
+          "$ref": "#/$defs/PathFilmFilter"
+        },
+        "light_sampling_threshold": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "sample_clamp": {
+          "$ref": "#/$defs/SampleClamp"
+        },
+        "specular_antialiasing": {
+          "description": "Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve straight-through transmission on smooth thin glass.",
+          "type": "boolean"
+        },
+        "subsurface": {
+          "$ref": "#/$defs/SubsurfaceMethod"
+        }
+      },
+      "type": "object"
+    },
     "PathSegment": {
       "anyOf": [
         {
@@ -4850,18 +5226,32 @@
       ],
       "description": "A track path segment: a name, or a zero-based index (`[\"nodes\", \"title\", \"glyphs\", 3, \"opacity\"]`)."
     },
-    "Pitch": {
-      "description": "How sound follows this node's clock speed.",
-      "enum": [
-        "follow",
-        "keep"
-      ],
-      "type": "string"
-    },
     "Profile": {
       "additionalProperties": false,
       "description": "Profile file contents.",
       "properties": {
+        "base": {
+          "description": "Execution strategy. Choose std/previs, std/final or std/path.",
+          "enum": [
+            "std/previs",
+            "std/final",
+            "std/path"
+          ],
+          "type": "string",
+          "x-help": "std/previs|std/final|std/path",
+          "x-help-path": "profile.base",
+          "x-source": "vork"
+        },
+        "clay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Clay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "description": {
           "default": "",
           "type": "string",
@@ -4869,15 +5259,25 @@
           "x-help-path": "profile.description",
           "x-source": "vork render profile"
         },
-        "level": {
-          "description": "Quality/cost level, independent of the profile's name: 0 draft, 1 final, 2 reference, 3 previs (a separate blocking look).",
-          "format": "uint8",
-          "maximum": 3,
-          "minimum": 0,
-          "type": "integer",
-          "x-help": "u8; 0..3; quality/cost level; 3 is previs",
-          "x-help-path": "profile.level",
-          "x-source": "vork"
+        "path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PathPicks"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raster": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RasterPicks"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "settings": {
           "$ref": "#/$defs/Settings",
@@ -4898,8 +5298,7 @@
         }
       },
       "required": [
-        "version",
-        "level"
+        "base"
       ],
       "title": "ProfileFile",
       "type": "object"
@@ -4909,16 +5308,6 @@
         {
           "additionalProperties": false,
           "properties": {
-            "bindings": {
-              "additionalProperties": {
-                "$ref": "#/$defs/NameOr3"
-              },
-              "default": {},
-              "type": "object",
-              "x-help": "<binding>_load(i), _store(i,v), _count; dense grids also expose _dims; u32 _atomic_min(i,v) returns prior value (OOB: UINT_MAX); mat4 = VorkMat4 {c0..c3 columns}; out-of-range loads 0, stores ignored",
-              "x-help-path": "program.bindings",
-              "x-source": "vork (explicit contract/technique choice)"
-            },
             "dispatch": {
               "anyOf": [
                 {
@@ -4969,16 +5358,6 @@
         {
           "additionalProperties": false,
           "properties": {
-            "bindings": {
-              "additionalProperties": {
-                "$ref": "#/$defs/NameOr3"
-              },
-              "default": {},
-              "type": "object",
-              "x-help": "<binding>_load(i), _store(i,v), _count; dense grids also expose _dims; u32 _atomic_min(i,v) returns prior value (OOB: UINT_MAX); mat4 = VorkMat4 {c0..c3 columns}; out-of-range loads 0, stores ignored",
-              "x-help-path": "program.bindings",
-              "x-source": "vork (explicit contract/technique choice)"
-            },
             "dispatch": {
               "anyOf": [
                 {
@@ -5063,6 +5442,144 @@
         "bounds"
       ],
       "type": "object"
+    },
+    "RasterFiltering": {
+      "description": "Filter used when a fast denoiser is admitted.",
+      "oneOf": [
+        {
+          "const": "spatial_gather",
+          "description": "Gather lighting on eligible views, using whole-image OIDN on other views.",
+          "type": "string"
+        },
+        {
+          "const": "whole_image_oidn",
+          "description": "Apply whole-image OIDN, with film reconstruction when OIDN is unavailable.",
+          "type": "string"
+        }
+      ]
+    },
+    "RasterPicks": {
+      "additionalProperties": false,
+      "description": "Optional raster technique overrides selected by the profile.",
+      "properties": {
+        "base_color_emission": {
+          "default": false,
+          "type": "boolean"
+        },
+        "diffuse_gi": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FastGiMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "emissive_ray_lighting": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "fallback_samples": {
+          "default": null,
+          "format": "uint32",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "filtering": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RasterFiltering"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "max_direct_lights": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pinhole_instant": {
+          "default": false,
+          "description": "Sample the shot camera at the nominal time through a pinhole.",
+          "type": "boolean"
+        },
+        "reflections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Reflections"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "refraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Refraction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scalar_coverage_only": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shadows": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShadowMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "Reflections": {
+      "description": "Indirect specular technique, independent of material roughness and metalness.",
+      "enum": [
+        "auto",
+        "environment",
+        "ray"
+      ],
+      "type": "string"
+    },
+    "Refraction": {
+      "description": "Raster transmission intersection technique, independent of reflections.",
+      "enum": [
+        "environment",
+        "auto",
+        "screen",
+        "ray"
+      ],
+      "type": "string"
     },
     "Render": {
       "additionalProperties": false,
@@ -5306,6 +5823,22 @@
       ],
       "type": "object"
     },
+    "SampleClamp": {
+      "additionalProperties": false,
+      "properties": {
+        "direct": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "indirect": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "Settings": {
       "additionalProperties": false,
       "description": "User intent. Technique controls belong to the renderer.",
@@ -5340,6 +5873,21 @@
         }
       },
       "type": "object"
+    },
+    "ShadowMethod": {
+      "oneOf": [
+        {
+          "enum": [
+            "ray"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Renderer-owned triangle visibility for every shadowed local light.",
+          "type": "string"
+        }
+      ]
     },
     "Simulation": {
       "additionalProperties": false,
@@ -5458,6 +6006,61 @@
       ],
       "type": "object"
     },
+    "StudioRig": {
+      "additionalProperties": false,
+      "description": "Camera-relative diffuse lighting and finite screen-space contact shadows.",
+      "properties": {
+        "ambient": {
+          "format": "float",
+          "type": "number"
+        },
+        "background": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "contact_radius": {
+          "description": "Reach as a fraction of the vertical field at the receiver.",
+          "format": "float",
+          "type": "number"
+        },
+        "contact_strength": {
+          "format": "float",
+          "type": "number"
+        },
+        "fill_direction": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "fill_weight": {
+          "format": "float",
+          "type": "number"
+        },
+        "key_direction": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "key_weight": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "SubdivisionSurface": {
       "additionalProperties": false,
       "properties": {
@@ -5494,6 +6097,124 @@
       ],
       "type": "string"
     },
+    "SubsurfaceMethod": {
+      "description": "Spatial subsurface transport technique, independent of material programs.",
+      "enum": [
+        "local",
+        "thickness",
+        "random_walk"
+      ],
+      "type": "string"
+    },
+    "TerrainBed": {
+      "additionalProperties": false,
+      "properties": {
+        "erodibility": {
+          "format": "double",
+          "type": "number"
+        },
+        "thickness": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "thickness",
+        "erodibility"
+      ],
+      "type": "object"
+    },
+    "TerrainErode": {
+      "additionalProperties": false,
+      "properties": {
+        "rain": {
+          "format": "double",
+          "type": "number"
+        },
+        "repose": {
+          "default": 0.5934119456780721,
+          "format": "double",
+          "type": "number"
+        },
+        "steps": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "steps",
+        "rain"
+      ],
+      "type": "object"
+    },
+    "TerrainNoise": {
+      "additionalProperties": false,
+      "properties": {
+        "amplitude": {
+          "format": "double",
+          "type": "number"
+        },
+        "seed": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wavelength": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "amplitude",
+        "wavelength"
+      ],
+      "type": "object"
+    },
+    "TerrainStrata": {
+      "additionalProperties": false,
+      "properties": {
+        "beds": {
+          "items": {
+            "$ref": "#/$defs/TerrainBed"
+          },
+          "type": "array"
+        },
+        "datum": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "dip": {
+          "default": [
+            0.0,
+            0.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "warp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerrainNoise"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "beds"
+      ],
+      "type": "object"
+    },
     "TextAlign": {
       "description": "CSS `text-align`.",
       "enum": [
@@ -5508,8 +6229,39 @@
     },
     "TextureBinding": {
       "additionalProperties": false,
-      "description": "An image handle. Sampling and transformations belong to the receiving program.",
+      "description": "An image handle. Standard material inputs can multiply the sampled image by an attribute and a factor.",
       "properties": {
+        "attribute": {
+          "description": "Named geometry or instance attribute to multiply with the image.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Channel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Selects the sampled image channel, including when multiplied by an attribute.",
+          "x-help": "r|g|b|a|rgb; selects the sampled image channel before multiplication by an attribute",
+          "x-help-path": "material.texture.channel"
+        },
+        "factor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Factor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linear multiplier, with the width of the destination input."
+        },
         "image": {
           "$ref": "#/$defs/NameOr4",
           "x-help": "image-name|inline image; the program owns sampling and UV transforms",
@@ -5638,7 +6390,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.7.0/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.8.0/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

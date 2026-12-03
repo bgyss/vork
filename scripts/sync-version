@@ -7,6 +7,8 @@ import re
 import os
 import tomllib
 
+from release_version import STABLE_PATTERN, pep440
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--check', action='store_true')
 p.add_argument('--tag', help='require this release tag to equal v<workspace version>')
@@ -16,20 +18,16 @@ workspace = tomllib.loads((root / 'Cargo.toml').read_text())['workspace']
 version = workspace['package']['version']
 policy = json.loads((root / 'dist/release.json').read_text())
 windows_fallback = policy.get('windows_fallback_version', '')
-number = r'(?:0|[1-9][0-9]*)'
-match = re.fullmatch(rf'({number}\.{number}\.{number})(?:-(internal|alpha|beta|rc)\.({number}))?', version)
-if not match:
-    p.error('workspace version must be X.Y.Z or X.Y.Z-{internal,alpha,beta,rc}.N')
+try:
+    python_version = pep440(version)
+except ValueError as error:
+    p.error(str(error))
 if a.tag is not None and a.tag != 'v' + version:
     p.error(f'tag {a.tag!r} does not match Cargo version v{version}')
 if 'windows_fallback_version' in policy and (not isinstance(windows_fallback, str) or
-                         not re.fullmatch(rf'{number}\.{number}\.{number}', windows_fallback) or
-                         tuple(map(int, windows_fallback.split('.'))) >= tuple(map(int, match[1].split('.')))):
+                         not re.fullmatch(STABLE_PATTERN, windows_fallback) or
+                         tuple(map(int, windows_fallback.split('.'))) >= tuple(map(int, version.split('-')[0].split('.')))):
     p.error('windows_fallback_version must name an earlier stable release')
-# PyPI uses PEP 440 spellings of the same release identity.
-base, channel, serial = match.groups()
-python_version = base + ({'internal': '.dev', 'alpha': 'a', 'beta': 'b', 'rc': 'rc'}[channel] + serial if channel else '')
-
 def write(name, value):
     path = root / name
     if a.check:
@@ -49,10 +47,15 @@ updates = {}
 for name, pattern, replacement in [
     ('docs/help/index.md', r'https://raw\.githubusercontent\.com/voyager-so/vork/v[^/]+/packages/ts/scene\.schema\.json',
      f'https://raw.githubusercontent.com/voyager-so/vork/v{version}/packages/ts/scene.schema.json'),
+    ('packages/ts/scene.schema.json',
+     r'("\$id": "https://raw\.githubusercontent\.com/voyager-so/vork/v)[^/]+(/packages/ts/scene\.schema\.json")',
+     rf'\g<1>{version}\g<2>'),
     ('install.sh', r'version=\$\{VERSION:-[^}]+\}', 'version=${VERSION:-' + version + '}'),
     ('install.ps1', r"(\$version = .* else \{ ')[^']+(' \})", r'\g<1>' + version + r'\g<2>'),
     ('install.ps1', r"(?m)^\$windowsFallback = '[^']*'$", f"$windowsFallback = '{windows_fallback}'"),
     ('packages/python/pyproject.toml', r'(?m)^version = "[^"]+"', f'version = "{python_version}"'),
+    ('packages/python/uv.lock', r'(\[\[package\]\]\nname = "vork"\nversion = ")[^"]+("\nsource = \{ editable = "\." \})',
+     rf'\g<1>{python_version}\g<2>'),
 ]:
     path = root / name
     text = updates.get(name, path.read_text())
@@ -81,6 +84,10 @@ for pattern in workspace['members']:
 # archives without Git metadata. Ignore generated dependency/build directories.
 lockfiles = set()
 for directory, children, files in os.walk(root):
+    # Dist workflows can check out their own release tools beside the source.
+    if Path(directory) != root and '.git' in children + files:
+        children.clear()
+        continue
     children[:] = [name for name in children if name not in
                    {'.git', 'target', 'node_modules', '.venv', '__pycache__'}]
     if 'Cargo.lock' in files:

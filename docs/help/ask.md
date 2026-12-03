@@ -1,11 +1,30 @@
 ASK
-vork ask SCENE QUESTIONS|-
-JSON lists in/out (same order); '-' reads stdin. at: scene seconds or list (one answer per time).
+vork ask SCENE|- QUESTIONS|- [--set camera=NAME]
+JSON lists in/out (same order). Use '-' for either SCENE or QUESTIONS to read stdin.
+at gives scene seconds or a list with one answer per time.
 Canvas nodes support transform, bounds and screen in output pixels.
 node + read: transform|bounds|screen. Masks/clips/filters refuse dependent
 canvas bounds/screen. 3D: instance picks copy, camera picks view. screen returns
 projected bounds and inside (fraction in frame; ignores occlusion).
 image + read: info.
+{"asset":"model.glb","read":"info"} reads glTF/GLB, FBX, SPZ or Gaussian PLY on the CPU.
+Use an asset node's file path, or any path relative to SCENE (absolute paths work).
+For a bare file in a POSIX shell, run this from its directory.
+  printf '%s\n' '{"version":2,"nodes":[]}' | vork ask - '[{"asset":"model.glb","read":"info"}]'
+Read bounds.vork for imported geometry and bounds.asset for geometry in the asset frame.
+Each is [min,max] in the rest pose, or null for empty bounds.
+For FBX, both bounds are in vork's frame (metres, +Y up): the importer converts FBX units
+and axes on read, so source_to_vork is identity. Node bounds include descendants
+before scene placement and overrides. See vork help nodes for override keys.
+import_convention describes the import frame (+Y up, +Z front, metres), or null
+for Gaussian captures. source_to_vork is a column-major matrix. Check the model's
+actual facing in a previs render.
+Counts sum distinct imported meshes and their vertices
+after flat-normal generation. Instances count mesh placements (one per capture).
+Clip durations are in seconds from zero. Node rows include file and parent indices and
+a column-major transform from node-local coordinates to the vork import frame.
+Full totals and overall bounds are always returned. Lists show up to 1024 entries
+each. Long names and warning details are shortened.
 {"text":"title","read":"size"}: canvas layout box, line_count, lines with
 advance/baseline in local pixels.
 {"path":"curve","read":"length"}: canvas length in local units, ignores pathLength.

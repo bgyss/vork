@@ -2,13 +2,13 @@
 use super::*;
 use crate::install::{Draw, EvalNode, MeshRoot};
 use serde_json::json;
-use vork_limits::{MAX_INSTALL_TRIANGLE_INSTANCES, MAX_OBJECT_ID, MIN_OBJECT_ID};
+use vork_limits::{MAX_INSTALL_POINT_TRIANGLE_INSTANCES, MAX_OBJECT_ID, MIN_OBJECT_ID};
 
-pub(crate) fn admit_triangle_instances(triangles: u64, instances: u64, total: &mut u64) -> Result<()> {
+fn admit_point_triangle_instances(triangles: u64, instances: u64, total: &mut u64) -> Result<()> {
     let expanded = triangles.checked_mul(instances).context("expanded triangle instance count overflow")?;
     *total = total.checked_add(expanded).context("expanded triangle instance count overflow")?;
-    ensure!(*total <= MAX_INSTALL_TRIANGLE_INSTANCES,
-        "scene expands to {total} triangle instances, exceeding the install-time work limit of {MAX_INSTALL_TRIANGLE_INSTANCES}; reduce geometry density or instance count");
+    ensure!(*total <= MAX_INSTALL_POINT_TRIANGLE_INSTANCES,
+        "point spheres expand to {total} triangle instances, exceeding the install-time point work limit of {MAX_INSTALL_POINT_TRIANGLE_INSTANCES}; reduce geometry density or instance count");
     Ok(())
 }
 
@@ -22,8 +22,10 @@ pub(crate) fn admit_points(scene: &Scene, attributes: &SceneBuffers, sides: &std
                 if matches!(geometry.topology, vork_scene::v2::Topology::Points) {
                     let points = attributes.data[&geometry.attributes["POSITION"]].count() as u64;
                     let instances = instances.as_ref().map(|i| instance_count(i, attributes)).transpose()?.unwrap_or(1) as u64;
-                    admit_triangle_instances(points.checked_mul(crate::points::triangles_per_point(sides[name])?).context("point triangle count overflow")?, instances, total)
-                        .with_context(|| format!("node {:?}", node.name))?;
+                    let radial_sides = sides[name];
+                    let triangles = crate::points::triangles_per_point(radial_sides)?;
+                    admit_point_triangle_instances(points.checked_mul(triangles).context("point triangle count overflow")?, instances, total)
+                        .with_context(|| format!("node {:?}: {points} points, {radial_sides} sides per sphere, {instances} instances", node.name))?;
                 }
             }
             visit(scene, &node.children, attributes, sides, total)?;
@@ -34,7 +36,7 @@ pub(crate) fn admit_points(scene: &Scene, attributes: &SceneBuffers, sides: &std
 }
 
 pub(crate) fn instance_count(definition: &vork_scene::Instances, buffers: &SceneBuffers) -> Result<usize> {
-    let name = definition.attributes.values().next().context("instances.attributes must contain at least one column")?;
+    let name = definition.ids.iter().chain(definition.attributes.values()).next().context("instances.attributes must contain at least one column")?;
     let count = buffers.data.get(name).context("unknown instance buffer")?.count();
     for name in definition.attributes.values() {
         ensure!(buffers.data.get(name).context("unknown instance buffer")?.count() == count,
@@ -49,7 +51,9 @@ pub(crate) fn instance_transforms(definition: &vork_scene::Instances, buffers: &
     let translations = column("TRANSLATION").map(|b| b.floats::<3>()).transpose()?;
     let rotations = column("ROTATION").map(|b| b.floats::<4>()).transpose()?;
     let scales = column("SCALE").map(|b| b.floats::<3>()).transpose()?;
-    (0..count).map(|i| {
+    let mut matrices = Vec::new();
+    matrices.try_reserve_exact(count)?;
+    for i in 0..count {
         let translation = translations.as_ref().map_or(Vec3::ZERO, |v| Vec3::from_array(v[i]));
         let rotation = rotations.as_ref().map_or(glam::Quat::IDENTITY, |v| glam::Quat::from_array(v[i]));
         let scale = scales.as_ref().map_or(Vec3::ONE, |v| Vec3::from_array(v[i]));
@@ -58,8 +62,77 @@ pub(crate) fn instance_transforms(definition: &vork_scene::Instances, buffers: &
         let local = Mat4::from_scale_rotation_translation(scale, rotation.normalize(), translation);
         ensure!(translation.is_finite() && scale.is_finite() && local.is_finite(),
             "instance TRS must produce a finite affine matrix");
-        Ok(local)
-    }).collect()
+        matrices.push(local);
+    }
+    Ok(matrices)
+}
+
+/// Rigid point placements share the same unit-radius mesh and segmentation owner.
+pub(crate) fn point_placements(scene: &Scene, name: &str, source: &vork_scene::v2::Geometry, buffers: &SceneBuffers) -> Result<Vec<Mat4>> {
+    use vork_scene::v2::{BufferType, diagnostics::buffer_reference};
+    let positions_name = &source.attributes["POSITION"];
+    let widths_name = source.widths.as_ref().context("points require widths")?;
+    let positions = &buffers.data[positions_name];
+    let widths = &buffers.data[widths_name];
+    let decode = || -> Result<Vec<Mat4>> {
+        ensure!(positions.element_type == BufferType::Vec3, "POSITION requires vec3");
+        ensure!(widths.element_type == BufferType::F32, "point widths require f32");
+        ensure!(positions.count() > 0, "points require at least one position");
+        ensure!(widths.count() == positions.count(), "expected {} widths to match POSITION, found {}", positions.count(), widths.count());
+        for (attribute, buffer) in &source.attributes {
+            let count = buffers.data[buffer].count();
+            ensure!(count == positions.count(), "geometry {name:?}, {}: expected {} {attribute} elements, found {count}",
+                buffer_reference(buffer, &scene.buffers[buffer]), positions.count());
+        }
+        positions.words.chunks_exact(3).zip(widths.words.iter()).map(|(position, &width)| {
+            let center = Vec3::new(f32::from_bits(position[0]), f32::from_bits(position[1]), f32::from_bits(position[2]));
+            let diameter = f32::from_bits(width);
+            ensure!(diameter >= 0. && diameter.is_finite() && center.is_finite(), "point positions must be finite and widths finite and nonnegative");
+            let radius = diameter * 0.5;
+            ensure!((center + radius).is_finite() && (center - radius).is_finite(), "point sphere positions overflow");
+            Ok(Mat4::from_scale_rotation_translation(Vec3::splat(radius), glam::Quat::IDENTITY, center))
+        }).collect()
+    };
+    decode().with_context(|| format!("geometry {name:?}, widths {} (POSITION {})",
+        buffer_reference(widths_name, &scene.buffers[widths_name]),
+        buffer_reference(positions_name, &scene.buffers[positions_name])))
+}
+
+fn draw_storage_error() -> std::io::Error {
+    std::io::ErrorKind::OutOfMemory.into()
+}
+
+fn instance_draw_storage(shared: usize, deforming: usize, placements: usize, path_bytes: usize,
+    available: &mut u64) -> Result<usize> {
+    if placements == 0 { return Ok(0); }
+    let records = deforming.checked_mul(placements).and_then(|n| n.checked_add(shared))
+        .ok_or_else(draw_storage_error)?;
+    let bytes = records.checked_mul(std::mem::size_of::<Draw>())
+        .and_then(|n| n.checked_add(path_bytes.checked_mul(placements)?))
+        .and_then(|n| n.checked_add(placements.checked_mul(size_of::<Object>() + size_of::<MeshRoot>())?))
+        .ok_or_else(draw_storage_error)?;
+    if bytes as u64 > *available {
+        return Err(draw_storage_error().into());
+    }
+    *available -= bytes as u64;
+    Ok(records)
+}
+
+#[test]
+fn a_draw_only_budget_cannot_admit_deforming_placements() {
+    let mut available = (4 * std::mem::size_of::<Draw>()) as u64;
+    assert!(instance_draw_storage(0, 1, 4, 0, &mut available).is_err());
+}
+
+#[test]
+fn admission_counts_only_stored_instance_draws() {
+    let mut available = (size_of::<Draw>() * 8 + 103 * (size_of::<Object>() + size_of::<MeshRoot>())) as u64;
+    assert_eq!(instance_draw_storage(4, 0, 100, 0, &mut available).unwrap(), 4);
+    assert!(instance_draw_storage(1, 1, 4, 0, &mut available).is_err());
+    assert!(instance_draw_storage(1, 1, 3, 1, &mut available).is_err());
+    assert!(instance_draw_storage(0, usize::MAX, 2, 0, &mut available).is_err());
+    assert_eq!(instance_draw_storage(1, 1, 3, 0, &mut available).unwrap(), 4);
+    assert_eq!(available, 0);
 }
 
 pub(crate) fn instances(
@@ -68,23 +141,55 @@ pub(crate) fn instances(
     objects: &mut Vec<Object>,
     draws: &mut Vec<Draw>,
     attributes: &SceneBuffers,
+    mut point_placements: std::collections::HashMap<usize, Vec<Mat4>>,
 ) -> Result<()> {
-    // Preflight before deforming draws or object records expand in host memory.
-    let mut total = 0;
-    for draw in draws.iter() {
-        let node = &nodes[roots[draw.object as usize].node].node;
-        let instances = match &node.kind {
-            NodeKind::Mesh { instances: Some(instances), .. } => instance_count(instances, attributes)? as u64,
-            _ => 1,
-        };
-        admit_triangle_instances(u64::from(draw.count / 3), instances, &mut total)?;
-    }
     let old_roots = std::mem::take(roots);
     let mut grouped: Vec<Vec<Draw>> = (0..old_roots.len()).map(|_| Vec::new()).collect();
     for draw in std::mem::take(draws) {
         grouped[draw.object as usize].push(draw);
     }
     let old_objects = std::mem::take(objects);
+    if grouped.iter().flatten().any(|draw| draw.layout.deform) {
+        // When the OS has no estimate, rely on checked sizes and fallible reservations.
+        let observed = vork_slang::host_memory::Monitor::new().and_then(|monitor| monitor.sample());
+        let mut available = observed.map_or(u64::MAX, |sample| sample.available - sample.available / 8);
+        let mut total = 0usize;
+        let mut output_count = 0usize;
+        let mut scratch_peak = 0usize;
+        for (root, sources) in old_roots.iter().zip(&grouped) {
+            let placements = match &nodes[root.node].node.kind {
+                NodeKind::Mesh { instances: Some(instances), .. } => instance_count(instances, attributes)?,
+                _ => point_placements.get(&root.node).map_or(1, Vec::len),
+            };
+            output_count = output_count.checked_add(placements).ok_or_else(draw_storage_error)?;
+            if let NodeKind::Mesh { instances: Some(definition), .. } = &nodes[root.node].node.kind {
+                // Decoded TRS columns overlap the matrices. Offsets are decoded after TRS drops.
+                let columns: usize = [("TRANSLATION", 12), ("ROTATION", 16), ("SCALE", 12)]
+                    .iter().filter(|(name, _)| definition.attributes.contains_key(*name))
+                    .map(|(_, bytes)| *bytes).sum();
+                let offsets = usize::from(definition.attributes.contains_key("time_offset")) * size_of::<f32>();
+                let scratch = placements.checked_mul(size_of::<Mat4>() + columns.max(offsets))
+                    .ok_or_else(draw_storage_error)?;
+                scratch_peak = scratch_peak.max(scratch);
+            }
+            let mut deforming = 0;
+            let mut path_bytes = 0usize;
+            for draw in sources.iter().filter(|draw| draw.layout.deform) {
+                deforming += 1;
+                path_bytes = path_bytes.checked_add(draw.gltf_node.1.len())
+                    .ok_or_else(draw_storage_error)?;
+                path_bytes = draw.gltf_path.iter().try_fold(path_bytes, |bytes, (_, name)| {
+                    bytes.checked_add(std::mem::size_of::<(usize, String)>())?.checked_add(name.len())
+                }).ok_or_else(draw_storage_error)?;
+            }
+            let records = instance_draw_storage(sources.len() - deforming, deforming, placements, path_bytes, &mut available)?;
+            total = total.checked_add(records).ok_or_else(draw_storage_error)?;
+        }
+        if scratch_peak as u64 > available { return Err(draw_storage_error().into()); }
+        objects.try_reserve_exact(output_count)?;
+        roots.try_reserve_exact(output_count)?;
+        draws.try_reserve_exact(total)?;
+    }
     let mut sort_order = 0;
     for ((root, source_draws), old_object) in old_roots.into_iter().zip(grouped).zip(old_objects) {
         let node = &nodes[root.node];
@@ -92,7 +197,8 @@ pub(crate) fn instances(
             NodeKind::Mesh { instances, .. } => instances.as_ref(),
             _ => None,
         };
-        let Some(definition) = definition else {
+        let points = point_placements.remove(&root.node);
+        if definition.is_none() && points.is_none() {
             let id = objects.len() as u32;
             objects.push(old_object);
             roots.push(root);
@@ -104,11 +210,13 @@ pub(crate) fn instances(
                 d
             }));
             continue;
+        }
+        let data = match definition {
+            Some(definition) => instance_transforms(definition, attributes)?,
+            None => points.unwrap(),
         };
-        let data = instance_transforms(definition, attributes)?;
-        let offsets = definition
-            .attributes
-            .get("time_offset")
+        let data_count = data.len();
+        let offsets = definition.and_then(|d| d.attributes.get("time_offset"))
             .map(|name| -> Result<_> {
                 let data = &attributes.data[name];
                 ensure!(
@@ -116,7 +224,7 @@ pub(crate) fn instances(
                     "time_offset requires f32"
                 );
                 ensure!(
-                    data.count() == instance_count(definition, attributes)?,
+                    data.count() == data_count,
                     "time_offset count differs from instance columns"
                 );
                 data.floats::<1>()
@@ -132,7 +240,7 @@ pub(crate) fn instances(
                 node: root.node,
                 local,
                 time_offset: offset,
-                instance_index: Some(i as u32),
+                instance_index: definition.map(|_| i as u32),
                 imported_visibility: constants::RAY_VISIBILITY_ALL,
                 imported_pose: None,
                 closed_solid: false,
@@ -170,10 +278,26 @@ pub(crate) struct SceneBuffers {
 }
 pub(crate) struct AttributeData {
     pub(crate) element_type: ::vork_scene::v2::BufferType,
-    pub(crate) words: Vec<u32>,
+    pub(crate) words: std::sync::Arc<Vec<u32>>,
     pub(crate) width: usize,
 }
 impl AttributeData {
+    pub(crate) fn point_value(&self, index: usize) -> Option<[f32; 4]> {
+        let width = crate::attributes::arity(self.element_type).ok()? as usize;
+        let row = &self.words[index * width..(index + 1) * width];
+        Some(Self::decode_point_row(row))
+    }
+
+    fn decode_point_row(row: &[u32]) -> [f32; 4] {
+        let mut value = [0., 0., 0., 1.];
+        if row.len() == 1 {
+            value[..3].fill(f32::from_bits(row[0]));
+        } else {
+            for (out, word) in value.iter_mut().zip(row) { *out = f32::from_bits(*word); }
+        }
+        value
+    }
+
     pub(crate) fn file(buffer: &::vork_scene::v2::Buffer, base: &Path) -> Result<(std::fs::File, u64)> {
         let path = base.join(
             buffer
@@ -183,7 +307,11 @@ impl AttributeData {
         );
         let file = crate::source_file(&path)
             .with_context(|| format!("open buffer {}", path.display()))?;
-        let file_size = file.metadata()?.len();
+        let length = Self::file_range(buffer, file.metadata()?.len())?;
+        Ok((file, length))
+    }
+
+    pub(crate) fn file_range(buffer: &vork_scene::v2::Buffer, file_size: u64) -> Result<u64> {
         let available = file_size.checked_sub(buffer.offset)
             .with_context(|| format!("expected a byte offset at most {file_size}, found {}", buffer.offset))?;
         let stride = buffer.element_type.width()
@@ -200,9 +328,9 @@ impl AttributeData {
             );
             available
         };
-        ensure!(length <= available, "buffer file is too short: expected at least {length} bytes after the offset, found {available}");
+        ensure!(length <= available, "buffer file is too short: expected at least {length} bytes after the offset, found {available} bytes");
         ensure!(length > 0, "expected at least one {stride}-byte element, found zero elements");
-        Ok((file, length))
+        Ok(length)
     }
 
     pub(crate) fn decode(buffer: &::vork_scene::v2::Buffer, base: &Path) -> Result<Self> {
@@ -227,10 +355,10 @@ impl AttributeData {
                 ensure!(values.len() == width, "attribute element width mismatch");
                 for value in &values {
                     words.push(match buffer.element_type {
-                        BufferType::U32 | BufferType::Uvec4 => {
+                        BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4 => {
                             u32::try_from(value.as_u64().context("attribute requires u32")?)?
                         }
-                        BufferType::I32 => {
+                        BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 => {
                             i32::try_from(value.as_i64().context("attribute requires i32")?)? as u32
                         }
                         _ => {
@@ -248,17 +376,19 @@ impl AttributeData {
             let path = base.join(buffer.file.as_ref().context("expected inline data or a file, found neither")?);
             use std::io::{Read, Seek, SeekFrom};
             let (mut file, length) = Self::file(buffer, base)?;
-            let mut bytes = vec![0; usize::try_from(length)?];
             file.seek(SeekFrom::Start(buffer.offset))?;
-            file.read_exact(&mut bytes)
+            let mut bytes = Vec::with_capacity(usize::try_from(length)?);
+            file.take(length).read_to_end(&mut bytes)
                 .with_context(|| format!("read buffer {}", path.display()))?;
+            ensure!(bytes.len() as u64 == length,
+                "buffer file is too short: expected {length} bytes after the offset, read {} bytes", bytes.len());
             let words: Vec<_> = bytes
                 .chunks_exact(4)
                 .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
                 .collect();
             if !matches!(
                 buffer.element_type,
-                BufferType::U32 | BufferType::I32 | BufferType::Uvec4
+                BufferType::U32 | BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4
             ) {
                 ensure!(
                     words.iter().all(|v| f32::from_bits(*v).is_finite()),
@@ -270,7 +400,7 @@ impl AttributeData {
         ensure!(!words.is_empty(), "buffer is empty");
         Ok(Self {
             element_type: buffer.element_type.clone(),
-            words,
+            words: words.into(),
             width,
         })
     }
@@ -292,10 +422,7 @@ pub(crate) fn validate_attributes(scene: &::vork_scene::v2::Scene) -> Result<()>
         for node in nodes {
             if let NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {
                 for (name, buffer) in &instances.attributes {
-                    if name != "pass_index" {
-                        crate::attributes::arity(scene.buffers[buffer].element_type)
-                            .with_context(|| format!("node {:?}: instance attribute {name}", node.name))?;
-                    }
+                    ensure!(scene.buffers[buffer].element_type.width() <= 4, "node {:?}: instance attribute {name} requires one to four components", node.name);
                 }
             }
             visit(scene, &node.children)?;
@@ -303,6 +430,11 @@ pub(crate) fn validate_attributes(scene: &::vork_scene::v2::Scene) -> Result<()>
         Ok(())
     }
     visit(scene, &scene.nodes)
+}
+
+fn duplicate_id(words: &[u32]) -> Option<u32> {
+    let mut seen = std::collections::HashSet::with_capacity(words.len());
+    words.iter().copied().find(|id| !seen.insert(*id))
 }
 
 impl SceneBuffers {
@@ -319,30 +451,105 @@ impl SceneBuffers {
                 grids.insert(name.clone(), crate::vdb::Grid::load(buffer, base)?);
                 return Ok(());
             }
-            data.insert(
-                name.clone(),
-                AttributeData::decode(buffer, base)?,
-            );
+            let column = if let Some(words) = scene.generated_buffer_words.get(name) {
+                AttributeData { element_type: buffer.element_type, width: buffer.element_type.width(), words: words.clone() }
+            } else {
+                AttributeData::decode(buffer, base)?
+            };
+            data.insert(name.clone(), column);
             Ok(())
             })();
             if let Err(error) = result {
+                if error.is::<crate::vdb::OverrideLaunch>() {
+                    let reference = vork_scene::v2::diagnostics::scene_buffer_reference(scene, name);
+                    errors.push(format!("{reference}: {error:#}"));
+                    continue;
+                }
                 let error = buffer_source_error(scene, name, base, error);
                 errors.push(format!("{error:#}; restore the buffer/grid file or correct its data, offset and count"));
             }
         }
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
         for (name, geometry) in &scene.geometry {
+            if let Err(error) = validate_geometry_buffers(scene, name, geometry, &data) {
+                errors.push(format!("{error:#}"));
+                continue;
+            }
             if !crate::computed_geometry::dynamic(scene, geometry) {
                 if let Some(ids) = &geometry.ids {
-                    let mut seen = std::collections::HashSet::new();
-                    for &id in &data[ids].words {
-                        ensure!(seen.insert(id), "geometry {name}: duplicate point identity {id} in immutable ids buffer {ids}");
+                    if let Some(id) = duplicate_id(&data[ids].words) {
+                        errors.push(format!("geometry {name}: duplicate point identity {id} in immutable ids buffer {ids}"));
                     }
                 }
             }
         }
+        let mut nodes: Vec<_> = scene.nodes.iter().collect();
+        while let Some(node) = nodes.pop() {
+            nodes.extend(&node.children);
+            if let NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {
+                if let Some(ids) = &instances.ids {
+                    if instances.count.is_none() && !crate::compute::writes_buffer(scene, ids) {
+                        if let Some(id) = duplicate_id(&data[ids].words) {
+                            errors.push(format!("node {:?}: duplicate instance identity {id} in buffer {ids}", node.name));
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(Self { data, grids })
     }
+}
+
+/// Check source values before projection or tessellation derives geometry counts.
+pub(crate) fn validate_geometry_buffers(
+    scene: &Scene,
+    geometry_name: &str,
+    geometry: &vork_scene::v2::Geometry,
+    data: &std::collections::BTreeMap<String, AttributeData>,
+) -> Result<()> {
+    use vork_scene::v2::{Topology, diagnostics::buffer_reference};
+    if matches!(geometry.topology, Topology::Implicit | Topology::Volume) {
+        return Ok(());
+    }
+    let position = &geometry.attributes["POSITION"];
+    let vertices = data[position].count();
+    let reference = |name: &str| buffer_reference(name, &scene.buffers[name]);
+    if let Some(name) = &geometry.widths {
+        let widths = &data[name].words;
+        let context = || format!("geometry {geometry_name:?}, widths {} (POSITION {})",
+            reference(name), reference(position));
+        ensure!(widths.len() == vertices,
+            "{}: expected {} bytes for {vertices} widths to match POSITION, found {} bytes",
+            context(), vertices * 4, std::mem::size_of_val(widths.as_slice()));
+        if let Some((slot, width)) = widths.iter().copied().map(f32::from_bits)
+            .enumerate().find(|&(_, width)| !width.is_finite() || width < 0.)
+        {
+            bail!("{}: expected finite, nonnegative widths, found {width} at element {slot}; check the source data and byte offset", context());
+        }
+        if let Some(counts) = &geometry.curve_vertex_counts {
+            let total: u64 = data[counts].words.iter().map(|&count| u64::from(count)).sum();
+            ensure!(total == vertices as u64,
+                "geometry {geometry_name:?}, curve_vertex_counts {}, widths {} (POSITION {}): expected curve vertex counts and width count to match {vertices} positions, found {total} curve vertices and {} widths",
+                reference(counts), reference(name), reference(position), widths.len());
+        }
+    }
+    if let Some(name) = &geometry.indices {
+        let indices = &data[name].words;
+        if geometry.face_vertex_counts.is_some() {
+            crate::polygon::validate_index_range(indices, vertices, "polygon")
+                .with_context(|| format!("geometry {geometry_name:?}, {} (POSITION {})",
+                    reference(name), reference(position)))?;
+        } else {
+            ensure!(indices.len() % 3 == 0,
+                "geometry {geometry_name:?}, {}: expected an index count divisible by 3, found {}",
+                reference(name), indices.len());
+            crate::polygon::validate_index_range(indices, vertices, "triangle")
+                .with_context(|| format!("geometry {geometry_name:?}, {} (POSITION {})",
+                    reference(name), reference(position)))?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn buffer_source_error(scene: &Scene, name: &str, base: &Path, error: anyhow::Error) -> anyhow::Error {
@@ -358,6 +565,24 @@ pub(crate) fn buffer_source_error(scene: &Scene, name: &str, base: &Path, error:
             |error| error.context(reference.clone())),
         None => error.context(reference),
     }
+}
+
+/// Decode the authored diameter exactly once when packing cubic controls.
+pub(crate) fn curve_geometry(
+    source: &vork_scene::v2::Geometry,
+    buffers: &SceneBuffers,
+) -> Result<crate::curves::BezierGeometry> {
+    use vork_scene::v2::BufferType;
+    let positions = &buffers.data[&source.attributes["POSITION"]];
+    let widths = &buffers.data[source.widths.as_ref().context("curves require widths")?];
+    let counts = &buffers.data[source.curve_vertex_counts.as_ref().context("curves require curve_vertex_counts")?];
+    ensure!(positions.element_type == BufferType::Vec3 && widths.element_type == BufferType::F32 &&
+        counts.element_type == BufferType::U32, "curves require vec3 positions, f32 widths and u32 counts");
+    ensure!(positions.count() == widths.count(), "curve width count differs from positions");
+    let keys: Vec<_> = positions.words.chunks_exact(3).zip(widths.words.iter()).map(|(p, &w)| [
+        f32::from_bits(p[0]), f32::from_bits(p[1]), f32::from_bits(p[2]), f32::from_bits(w) * 0.5,
+    ]).collect();
+    crate::curves::BezierGeometry::new(&keys, &counts.words, source.basis == Some(vork_scene::v2::CurveBasis::Linear)).map_err(anyhow::Error::msg)
 }
 
 /// Install standard vertex channels directly from the v2 geometry table.
@@ -417,23 +642,10 @@ pub(crate) fn geometry_v2(
         apply_point_attributes(scene, geometry_name, attributes, names, positions.len(), point_vertices, &mut geometry)?;
         return Ok(geometry);
     }
-    if matches!(source.topology, ::vork_scene::v2::Topology::Curves) {
-        let counts_name = source.curve_vertex_counts.as_ref().context("curves require curve_vertex_counts")?;
-        let widths_name = source.widths.as_ref().context("curves require widths")?;
-        let counts = &attributes.data[counts_name];
-        let widths = &attributes.data[widths_name];
-        ensure!(counts.element_type == BufferType::U32 && widths.element_type == BufferType::F32,
-            "curves require u32 counts and f32 widths");
-        let widths: Vec<_> = widths.floats::<1>()?.into_iter().map(|v| v[0]).collect();
-        // Each control point gets one octagonal ring, shared by every view.
-        let curve_sides = 8;
-        let mut geometry = crate::curves::cached_tubes(&positions, &widths, &counts.words, curve_sides, cache)
-            .with_context(|| format!("geometry {geometry_name:?}, curve_vertex_counts {}, widths {} (POSITION {})",
-                reference(counts_name), reference(widths_name), position_reference()))?;
-        geometry.primitive_ids=geometry.indices.chunks_exact(3).map(|tri|geometry.vertices[tri[0] as usize].TEXCOORD_1[0] as u32).collect();
-        apply_point_attributes(scene, geometry_name, attributes, names, positions.len(), curve_sides + 1, &mut geometry)?;
-        return Ok(geometry);
-    }
+    ensure!(
+        !matches!(source.topology, ::vork_scene::v2::Topology::Curves),
+        "geometry {geometry_name:?} requires the curve control-point loader"
+    );
     let indices = if let Some(name) = &source.indices {
         let data = attributes
             .data
@@ -443,7 +655,7 @@ pub(crate) fn geometry_v2(
             matches!(data.element_type, BufferType::U32),
             "indices require u32"
         );
-        data.words.clone()
+        data.words.to_vec()
     } else {
         (0..u32::try_from(positions.len())?).collect()
     };
@@ -459,12 +671,6 @@ pub(crate) fn geometry_v2(
         "geometry {geometry_name:?}, {}: expected an index count divisible by 3, found {}",
         index_reference(), indices.len()
     );
-    if let Some((slot, index)) = indices.iter().enumerate().find(|(_, index)| (**index as usize) >= positions.len()) {
-        anyhow::bail!(
-            "geometry {geometry_name:?}, {}: expected triangle indices in 0..{} from POSITION {}, found index {index} at element {slot}",
-            index_reference(), positions.len(), position_reference()
-        );
-    }
     for (name, buffer) in &source.attributes {
         let found = attributes.data[buffer].count();
         ensure!(
@@ -517,6 +723,53 @@ pub(crate) fn geometry_v2(
     Ok(geometry)
 }
 
+fn point_attribute_columns(
+    scene: &Scene,
+    geometry_name: &str,
+    attributes: &SceneBuffers,
+    names: &[String],
+    point_count: usize,
+    repeats: usize,
+) -> Result<std::collections::BTreeMap<String, Vec<[f32; 4]>>> {
+    let mut values_by_name = std::collections::BTreeMap::new();
+    use ::vork_scene::v2::diagnostics::buffer_reference;
+    for (name, buffer) in &scene.geometry[geometry_name].attributes {
+        let data = &attributes.data[buffer];
+        ensure!(data.count() == point_count,
+            "geometry {geometry_name:?}, {}: expected {point_count} {name} elements, found {}",
+            buffer_reference(buffer, &scene.buffers[buffer]), data.count());
+        if (crate::attributes::instance_name(scene, geometry_name, name) != name)
+            || (!names.contains(name) && name != "COLOR_0") {
+            continue;
+        }
+        let Ok(width) = crate::attributes::arity(data.element_type) else { continue };
+        let values = data.words.chunks_exact(width as usize)
+            .map(AttributeData::decode_point_row)
+            .flat_map(|value| std::iter::repeat_n(value, repeats))
+            .collect();
+        values_by_name.insert(name.clone(), values);
+    }
+    Ok(values_by_name)
+}
+
+pub(crate) fn curve_attribute_rows(
+    scene: &Scene, name: &str, data: &SceneBuffers, names: &[String], count: usize,
+) -> Result<(Vec<[f32; 4]>, u32)> {
+    let columns = point_attribute_columns(scene, name, data, names, count, 1)?;
+    if columns.is_empty() {
+        return Ok((vec![[1.; 4]], 0));
+    }
+    let color = columns.get("COLOR_0");
+    let slots: Vec<_> = names.iter().map(|n| columns.get(n)).collect();
+    let stride = 1 + slots.len();
+    let mut rows = Vec::with_capacity(count.checked_mul(stride).context("curve attribute count overflow")?);
+    for i in 0..count {
+        rows.push(color.map_or([1.; 4], |values| values[i]));
+        rows.extend(slots.iter().map(|column| column.map_or([0.; 4], |values| values[i])));
+    }
+    Ok((rows, u32::try_from(stride * 4)?))
+}
+
 pub(crate) fn apply_point_attributes(
     scene: &Scene,
     geometry_name: &str,
@@ -526,44 +779,7 @@ pub(crate) fn apply_point_attributes(
     repeats: usize,
     geometry: &mut crate::geometry::Geometry,
 ) -> Result<()> {
-    use ::vork_scene::v2::{BufferType, diagnostics::buffer_reference};
-    for (name, buffer) in &scene.geometry[geometry_name].attributes {
-        let data = &attributes.data[buffer];
-        ensure!(data.count() == point_count,
-            "geometry {geometry_name:?}, {}: expected {point_count} {name} elements, found {}",
-            buffer_reference(buffer, &scene.buffers[buffer]), data.count());
-        if !names.contains(name) && name != "COLOR_0" {
-            continue;
-        }
-        let width = match data.element_type {
-            BufferType::F32 => 1,
-            BufferType::Vec2 => 2,
-            BufferType::Vec3 => 3,
-            BufferType::Vec4 => 4,
-            _ => continue,
-        };
-        let values = data
-            .words
-            .chunks_exact(width)
-            .map(|row| {
-                let mut value = [0.; 4];
-                if width == 1 {
-                    value.fill(f32::from_bits(row[0]));
-                    value[3] = 1.;
-                } else {
-                    for (i, word) in row.iter().enumerate() {
-                        value[i] = f32::from_bits(*word);
-                    }
-                    if width < 4 {
-                        value[3] = 1.;
-                    }
-                }
-                value
-            })
-            .flat_map(|value| std::iter::repeat_n(value, repeats))
-            .collect();
-        geometry.attributes.insert(name.clone(), values);
-    }
+    geometry.attributes.extend(point_attribute_columns(scene, geometry_name, attributes, names, point_count, repeats)?);
     if let Some(colors) = geometry.attributes.get("COLOR_0") {
         for (v, c) in geometry.vertices.iter_mut().zip(colors) {
             v.COLOR_0 = *c;
@@ -718,7 +934,7 @@ impl SegmentationIds {
                                 ids.count() == instance_count(instances, attributes)?,
                                 "instance ID count differs from instance columns"
                             );
-                            for &id in &ids.words {
+                            for &id in ids.words.iter() {
                                 reserve(reserved, id)?;
                             }
                         }
@@ -808,7 +1024,7 @@ impl SegmentationIds {
                     .context("unknown instance ID buffer")?
                     .words;
                 let mut counts = std::collections::BTreeMap::new();
-                for &id in ids {
+                for &id in ids.iter() {
                     *counts.entry(id).or_insert(0usize) += 1;
                 }
                 for (id, count) in counts {
@@ -1080,10 +1296,8 @@ impl ProgramBuffers {
     }
     pub(crate) fn install_with_page_limit(r: &Renderer, scene: &Scene, decoded: &SceneBuffers, page_bytes: usize) -> Result<Self> {
         let mut names: std::collections::BTreeSet<String> = scene
-            .programs
-            .values()
-            .filter(|p| p.is_compute())
-            .flat_map(|p| p.bindings.values().cloned())
+            .compute_materials()
+            .flat_map(|(_, m, _)| m.buffer_inputs().map(|(_, name)| name.clone()))
             .collect();
         names.extend(scene.buffers.iter().filter(|(_,b)|b.dims.is_some()).map(|(n,_)|n.clone()));
         names.extend(scene.simulation.iter().flat_map(|s| s.state.iter().cloned()));
@@ -1100,22 +1314,32 @@ impl ProgramBuffers {
                 } = &node.kind
                 {
                     if crate::compute::places_instances(scene, node) {
-                        names.extend(inst.attributes.values().cloned());
+                        names.extend(inst.ids.iter().chain(inst.attributes.values()).cloned());
                     }
                 }
                 instances(scene, &node.children, names);
             }
         }
         instances(scene, &scene.nodes, &mut names);
+        let separate_state = scene.frame_reads_simulation();
+        // A frame pass may bind state for reads and its own output for writes.
+        // Keep them on separate GPU pages so state is read-only even on a mixed dispatch.
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|name| separate_state && scene.is_simulation_state(name));
         let limit = (r.device.limits().max_storage_buffer_binding_size as usize / 4)
             .min(r.device.limits().max_buffer_size as usize / 4)
             .min(page_bytes / 4);
         let mut pages: Vec<Vec<u32>> = vec![vec![]];
         let mut bindings = std::collections::BTreeMap::new();
         let mut initial_identity = std::collections::BTreeMap::new();
+        let mut state_pages = false;
         for name in names {
             let data = &decoded.data[&name];
-            if scene.simulation.as_ref().is_some_and(|sim| sim.state.contains(&name)) {
+            if scene.is_simulation_state(&name) {
+                if separate_state && !state_pages {
+                    if !pages.last().unwrap().is_empty() { pages.push(vec![]); }
+                    state_pages = true;
+                }
                 let mut identity = blake3::Hasher::new();
                 identity.update(&serde_json::to_vec(&data.element_type)?);
                 identity.update(&(data.words.len() as u64).to_le_bytes());

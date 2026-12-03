@@ -265,7 +265,7 @@ fn pipelines_for_receiver(
         module: &module,
         entry_point: Some(compute.entry),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
     let composite_layout = layout(true);
     let vs = &native::SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_VS;
@@ -313,7 +313,7 @@ fn pipelines_for_receiver(
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
     (pipeline, composite)
 }

@@ -10,6 +10,7 @@ pub(crate) struct Registry {
     pub(crate) environment_reduce: OnceLock<wgpu::ComputePipeline>,
     pub(crate) display_stats: OnceLock<[wgpu::ComputePipeline; 2]>,
     pub(crate) light_temperature: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) aov_resolve: OnceLock<wgpu::ComputePipeline>,
     pub(crate) path_variance: OnceLock<wgpu::ComputePipeline>,
     pub(crate) fragment_clear: OnceLock<wgpu::RenderPipeline>,
     pub(crate) camera_indirect_args: OnceLock<wgpu::ComputePipeline>,
@@ -84,6 +85,56 @@ fn joined<'scope>(jobs: impl IntoIterator<Item = Option<Job<'scope>>>) -> Result
     jobs.into_iter().flatten().try_for_each(join)
 }
 
+/// A single loader owns the driver cache until admission and its ledger are complete.
+pub(crate) struct CacheLoad<T> {
+    ready: OnceLock<T>,
+    worker: Mutex<Option<std::thread::JoinHandle<T>>>,
+    family: &'static str,
+}
+
+impl<T: Send + 'static> CacheLoad<T> {
+    fn ready(value: T) -> Self {
+        Self { ready: OnceLock::from(value), worker: Mutex::new(None), family: "" }
+    }
+
+    pub(crate) fn start(family: &'static str, open: impl FnOnce() -> T + Send + 'static) -> Self {
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            let value = open();
+            if std::env::var_os("VORK_TRACE_OPEN").is_some() {
+                eprintln!("native pipeline cache {family}: open {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+            }
+            value
+        });
+        Self { ready: OnceLock::new(), worker: Mutex::new(Some(worker)), family }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn opened(&self) -> Option<&T> {
+        self.ready.get()
+    }
+
+    pub(crate) fn get(&self) -> &T {
+        self.ready.get_or_init(|| {
+            let start = Instant::now();
+            let worker = self.worker.lock().unwrap().take().expect("native cache loader");
+            let value = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if std::env::var_os("VORK_TRACE_OPEN").is_some() {
+                eprintln!("native pipeline cache {}: join {:.3} ms", self.family, start.elapsed().as_secs_f64() * 1000.);
+            }
+            value
+        })
+    }
+}
+
+impl<T> Drop for CacheLoad<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get_mut().unwrap().take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Owned pipeline-creation handle: background variant workers outlive the install
 /// call that started them, so they cannot borrow the Renderer.
 #[derive(Clone)]
@@ -99,30 +150,32 @@ pub(crate) struct CompilerState {
     #[cfg(test)]
     pub(crate) hit_selections: Mutex<Vec<(ProgramKernel, ProgramKernel)>>,
     device: wgpu::Device,
-    cache: Option<wgpu::PipelineCache>,
+    cache: CacheLoad<CacheState>,
     /// Wall time per driver pipeline creation call; concurrent times overlap. On Metal a call
     /// includes its wait for the process's compile admission (wgpu-hal metal/compile_admission.rs).
     pub(crate) timings: Mutex<std::collections::BTreeMap<String, f64>>,
-    known: Mutex<Known>,
     pending: std::sync::Arc<(Mutex<Pending>, std::sync::Condvar)>,
     schedule: (Mutex<Schedule>, std::sync::Condvar),
     /// Driver creations so far; unchanged since the last save means nothing to persist.
     created: std::sync::atomic::AtomicUsize,
-    persistence: std::sync::Arc<Persistence>,
 }
-/// How many pipelines the device's driver cache has gained, where the backend counts them. A
-/// creation through the cache is a hit or an addition, and only an addition changes what a
-/// serialization would write. Metal counts the additions to a device's binary archives, and a
-/// device here has the one pipeline cache; Vulkan does not say, so there every save after a
-/// creation serializes and compares the bytes.
-fn cache_additions(device: &wgpu::Device) -> Option<usize> {
+
+struct CacheState {
     #[cfg(target_os = "macos")]
-    // SAFETY: only reads a counter of the backend device.
-    if let Some(metal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-        return Some(metal.archive_additions());
-    }
-    let _ = device;
-    None
+    archive_recipes: Option<Mutex<Vec<ArchiveRecipe>>>,
+    cache: Option<wgpu::PipelineCache>,
+    known: Mutex<Known>,
+    persistence: std::sync::Arc<Persistence>,
+    report: CacheReport,
+    // Keeps the generation's writer alive until its last compiler drops.
+    _store: Option<disk_cache::Store>,
+}
+
+pub(crate) struct CacheReport {
+    pub(crate) path: PathBuf,
+    pub(crate) status: &'static str,
+    pub(crate) input_bytes: usize,
+    pub(crate) rejection: Option<String>,
 }
 /// Native blobs and ledgers must be published by the compiler generation
 /// that produced them. Ledger-only backends use ordinary cache entries.
@@ -168,6 +221,8 @@ pub(crate) struct NativeCache {
     pub(crate) rejection: Option<String>,
     target: PipelineTarget,
     loaded: Option<blake3::Hash>,
+    pub(crate) donor: bool,
+    pub(crate) covers_packaged_seed: bool,
 }
 
 impl NativeCache {
@@ -176,13 +231,14 @@ impl NativeCache {
         device: &wgpu::Device,
         adapter: &wgpu::AdapterInfo,
         family: disk_cache::PipelineFamily,
+        probe: bool,
     ) -> Option<Self> {
         let (path, writer, mut input) = store.open_pipeline(device, adapter, family)?;
         let target = PipelineTarget::Native(writer);
         let mut retry_input = true;
         let health = crate::gpu_memory::device_health(device);
         loop {
-            if health.session.is_lost() { return None; }
+            if health.session.is_lost() || (probe && input.is_none()) { return None; }
             let input_bytes = input.as_ref().map_or(0, |data| data.len());
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             // SAFETY: the store verified the identity, the blob and its bound ledger.
@@ -194,13 +250,16 @@ impl NativeCache {
                 })
             };
             let Some(error) = pollster::block_on(scope.pop()) else {
-                if let Some(accepted) = &input {
+                let donor = input.as_ref().is_some_and(disk_cache::PipelineInput::is_populated_donor);
+                if !probe && let Some(accepted) = &input {
                     store.accepted_pipeline(accepted);
                 }
                 return Some(Self {
                     cache, path, target, input_bytes, rejection: None,
                     status: if input.is_some() { "accepted" } else { "empty" },
-                    loaded: input.as_deref().map(blake3::hash),
+                    loaded: if probe { None } else { input.as_deref().map(blake3::hash) },
+                    donor,
+                    covers_packaged_seed: input.as_ref().is_some_and(disk_cache::PipelineInput::covers_packaged_seed),
                 });
             };
             health.observe_source(&error);
@@ -215,12 +274,13 @@ impl NativeCache {
                 Some(wgpu::wgc::pipeline::CreatePipelineCacheError::Rejected(_))
             ));
             input = input.as_ref().and_then(|failed| {
-                store.rejected_pipeline(failed, permanent, retry_input)
+                store.rejected_pipeline(failed, permanent && !probe, retry_input)
             });
             if input.is_some() {
                 retry_input = false;
                 continue;
             }
+            if probe { return None; }
             // SAFETY: no opaque data supplied to this empty cache.
             let cache = unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
@@ -231,19 +291,24 @@ impl NativeCache {
             };
             return Some(Self {
                 cache, path, target, input_bytes, rejection: Some(error.to_string()),
-                status: "rejected", loaded: None,
+                status: "rejected", loaded: None, donor: false, covers_packaged_seed: false,
             });
         }
     }
 
-    pub(crate) fn compiler(&self, device: &wgpu::Device) -> Compiler {
+    fn state(self, store: disk_cache::Store) -> CacheState {
         let known = Known::load(self.target.clone(), self.status == "accepted");
-        Compiler::new(device, Some(&self.cache), known, Blob {
+        let mut state = CacheState::new(Some(&self.cache), known, Blob {
             target: self.target.clone(),
             marker: None,
             loaded: self.loaded,
             save: true,
-        })
+        });
+        state.report = CacheReport {
+            path: self.path, status: self.status, input_bytes: self.input_bytes, rejection: self.rejection,
+        };
+        state._store = Some(store);
+        state
     }
 }
 
@@ -272,14 +337,57 @@ struct Persistence {
     blob: Blob,
     /// Driver creations counted at the last save, and the blob content on disk. Held for a whole
     /// save, so saves never interleave.
-    saved: Mutex<Option<(usize, Option<blake3::Hash>)>>, // None after renderer teardown.
-    /// The driver cache's additions (`cache_additions`) covered by the last serialization.
-    /// Written only while `saved` is held.
-    serialized_additions: std::sync::atomic::AtomicUsize,
+    saved: Mutex<Option<Saved>>, // None after renderer teardown.
     /// A background save waits for the cache persistence worker. Set until that save holds `saved`,
     /// so a save asked for is never neither queued nor running.
     queued: std::sync::atomic::AtomicBool,
+    save_at_finish: std::sync::atomic::AtomicBool,
 }
+struct Saved {
+    created: usize,
+    hash: Option<blake3::Hash>,
+    #[cfg(target_os = "macos")]
+    archive: Option<SavedArchive>,
+    #[cfg(target_os = "macos")]
+    first_archive_error: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+struct SavedArchive {
+    all_excluded: bool,
+    coverage: wgpu::hal::metal::ArchiveCoverage,
+}
+
+#[cfg(target_os = "macos")]
+fn archive_checkpoint_error(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("Metal pipeline cache checkpoint failed: {error}")
+}
+
+#[cfg(target_os = "macos")]
+struct ArchiveRecipe {
+    key: blake3::Hash,
+    pipelines: Vec<wgpu::hal::metal::ArchivePipeline>,
+}
+
+#[cfg(target_os = "macos")]
+fn acknowledge_archive_recipes(recipes: &mut Vec<ArchiveRecipe>, known: &mut Known) {
+    use wgpu::hal::metal::ArchiveAdmission;
+    recipes.retain(|recipe| {
+        let mut pending = false;
+        for pipeline in &recipe.pipelines {
+            match pipeline.admission() {
+                ArchiveAdmission::Excluded => return false,
+                ArchiveAdmission::Pending => pending = true,
+                ArchiveAdmission::Archived => {}
+            }
+        }
+        if !pending {
+            known.remember(recipe.key);
+        }
+        pending
+    });
+}
+
 /// Background variant workers still compiling, and the first one that failed.
 #[derive(Default)]
 struct Pending {
@@ -312,33 +420,106 @@ impl<'a> Permit<'a> {
         Self { schedule, background }
     }
 }
-impl Compiler {
-    pub(crate) fn new(
-        device: &wgpu::Device,
+impl CacheState {
+    fn new(
         cache: Option<&wgpu::PipelineCache>,
         known: Known,
         blob: Blob,
     ) -> Self {
+        let report = CacheReport {
+            path: blob.marker.clone().unwrap_or_default(),
+            status: "unsupported", input_bytes: 0, rejection: None,
+        };
         let persistence = std::sync::Arc::new(Persistence {
-            saved: Mutex::new(Some((0, blob.loaded))),
+            saved: Mutex::new(Some(Saved {
+                created: 0,
+                hash: blob.loaded,
+                #[cfg(target_os = "macos")]
+                archive: None,
+                #[cfg(target_os = "macos")]
+                first_archive_error: None,
+            })),
             blob,
-            // The loaded blob is the cache as it stands: only additions from here on are new.
-            serialized_additions: cache_additions(device).unwrap_or(0).into(),
             queued: Default::default(),
+            save_at_finish: Default::default(),
         });
+        Self {
+            #[cfg(target_os = "macos")]
+            archive_recipes: cache.and_then(|cache|
+                cache.with_hal_cache::<wgpu::hal::api::Metal, _>(|_| Mutex::default())),
+            cache: cache.cloned(), known: Mutex::new(known), persistence, report, _store: None,
+        }
+    }
+}
+
+impl Compiler {
+    #[cfg(test)]
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, known: Known, blob: Blob) -> Self {
+        Self::with_cache(device, CacheLoad::ready(CacheState::new(cache, known, blob)))
+    }
+
+    pub(crate) fn general(
+        device: &wgpu::Device,
+        store: &disk_cache::Store,
+        adapter: &wgpu::AdapterInfo,
+        native: bool,
+        prepare_release: bool,
+    ) -> Self {
+        let metal = adapter.backend == wgpu::Backend::Metal;
+        let fallback = move |store: &disk_cache::Store| {
+            let marker = store.path("shader-warm", 1, blake3::hash(b""));
+            let ledger = store.path("pipeline-keys", 1, blake3::hash(b""));
+            let warm = !native && metal && disk_cache::read(&marker).is_some();
+            let mut state = CacheState::new(None, Known::load(ledger, warm), Blob {
+                target: marker.clone().into(),
+                marker: (!native).then(|| marker.clone()),
+                loaded: None,
+                save: !prepare_release && !native,
+            });
+            state.report.path = marker;
+            state.report.status = if native { "empty" } else { "unsupported" };
+            state
+        };
+        let cache = if native {
+            let (device, mut store, adapter) = (device.clone(), store.clone(), adapter.clone());
+            CacheLoad::start("general", move || {
+                match NativeCache::open(&mut store, &device, &adapter, disk_cache::PipelineFamily::General, false) {
+                    Some(native) => native.state(store),
+                    None => fallback(&store),
+                }
+            })
+        } else {
+            CacheLoad::ready(fallback(store))
+        };
+        Self::with_cache(device, cache)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn queued_path(device: wgpu::Device, mut store: disk_cache::Store, adapter: wgpu::AdapterInfo) -> Option<Self> {
+        let native = NativeCache::open(&mut store, &device, &adapter, disk_cache::PipelineFamily::QueuedPath, false)?;
+        Some(Self::with_cache(&device, CacheLoad::ready(native.state(store))))
+    }
+
+    fn with_cache(device: &wgpu::Device, cache: CacheLoad<CacheState>) -> Self {
         Self(std::sync::Arc::new(CompilerState {
             loss: crate::gpu_memory::session_loss(device),
             #[cfg(test)]
             hit_selections: Default::default(),
             device: device.clone(),
-            cache: cache.cloned(),
+            cache,
             timings: Default::default(),
-            known: Mutex::new(known),
             pending: Default::default(),
             schedule: Default::default(),
             created: Default::default(),
-            persistence,
         }))
+    }
+
+    pub(crate) fn cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.cache.get().cache.as_ref()
+    }
+
+    pub(crate) fn cache_report(&self) -> &CacheReport {
+        &self.cache.get().report
     }
     /// Record each raw Vulkan creation in this compiler's save generation.
     #[cfg(not(target_os = "macos"))]
@@ -347,17 +528,17 @@ impl Compiler {
         recipe: Option<blake3::Hash>,
         create: impl FnOnce(Option<&wgpu::PipelineCache>) -> Result<T>,
     ) -> Result<T> {
-        let pipeline = create(self.cache.as_ref())?;
+        let pipeline = create(self.cache())?;
         // A save snapshots the counter and ledger together. Publish the recipe
         // only after the driver has completed the creation.
         {
-            let mut known = self.known.lock().unwrap();
+            let mut known = self.cache.get().known.lock().unwrap();
             self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(recipe) = recipe {
                 known.remember(recipe);
             }
         }
-        self.checkpoint(self.cache.as_ref());
+        self.checkpoint(self.cache());
         Ok(pipeline)
     }
     pub(crate) fn created(&self) -> usize {
@@ -388,7 +569,7 @@ impl Compiler {
     /// serialization is deferred instead of waiting). A pipeline that finishes during the save is
     /// in the next one.
     pub(crate) fn save(&self) -> Result<()> {
-        let persistence = &*self.persistence;
+        let persistence = &*self.cache.get().persistence;
         if self.loss.is_lost() || !persistence.blob.save {
             return Ok(());
         }
@@ -403,49 +584,95 @@ impl Compiler {
 
     /// Wait for an active save to release its device and disarm queued saves.
     pub(crate) fn close_saves(&self) {
-        *self.persistence.saved.lock().unwrap() = None;
+        *self.cache.get().persistence.saved.lock().unwrap() = None;
     }
-    fn save_holding(&self, saved: &mut (usize, Option<blake3::Hash>)) -> Result<()> {
+    fn save_holding(&self, saved: &mut Saved) -> Result<()> {
         if self.loss.is_lost() { return Ok(()); }
-        let persistence = &*self.persistence;
+        #[cfg(target_os = "macos")]
+        if let Some(recipes) = &self.cache.get().archive_recipes {
+            return self.save_archive(saved, recipes);
+        }
+        let persistence = &*self.cache.get().persistence;
         // Snapshot the keys before the blob: a variant finishing during serialization must not
         // be recorded as warm unless its binary is in the saved blob.
         let (known, created) = {
-            let known = self.known.lock().unwrap();
+            let known = self.cache.get().known.lock().unwrap();
             (known.snapshot(), self.created())
         };
-        // Serialize only after new driver work, and rewrite only changed bytes: a
-        // warm process (all cache hits) leaves the blob untouched.
-        if created != saved.0 {
+        if created != saved.created {
             if let Some(marker) = &persistence.blob.marker {
                 if !self.publish("shader-warm", 4, || disk_cache::write_entry(marker, b"warm"))? {
                     return Ok(());
                 }
             }
-            // Read before serializing: the serialization writes every addition this count includes
-            // (`metal::Device::archive_additions`), and one made during it is new again next time.
-            let gained = cache_additions(&self.device);
-            let unchanged = gained.is_some_and(|gained| gained == persistence.serialized_additions.load(std::sync::atomic::Ordering::Acquire));
-            // Every creation since the last serialization was a hit: the cache on disk is the cache.
-            if let (Some(cache), false) = (&self.cache, unchanged) {
+            if let Some(cache) = self.cache() {
                 let step = crate::timing::begin_cache_save(&self.device, "serialize", "pipeline");
                 if self.loss.is_lost() { return Ok(()); }
                 let data = cache.get_data();
                 step.finish(data.as_ref().map_or(0, Vec::len), data.is_some());
                 let Some(data) = data else { return Ok(()); };
-                let hash = blake3::hash(&data);
-                if saved.1 != Some(hash) {
-                    if !self.publish("pipeline", data.len(), || persistence.blob.target.publish_blob(&data))? {
-                        return Ok(());
-                    }
-                    saved.1 = Some(hash);
-                }
-                if let Some(gained) = gained {
-                    persistence.serialized_additions.store(gained, std::sync::atomic::Ordering::Release);
-                }
+                if !self.save_blob(saved, &data)? { return Ok(()); }
             }
-            saved.0 = created;
+            saved.created = created;
         }
+        self.publish_known(known)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save_archive(&self, saved: &mut Saved, recipes: &Mutex<Vec<ArchiveRecipe>>) -> Result<()> {
+        use wgpu::hal::metal::ArchiveData;
+
+        let created = self.created();
+        if created != saved.created {
+            let published = saved.hash.map(|_| saved.archive.as_ref().map_or(0, |archive| archive.coverage.archived));
+            let step = crate::timing::begin_cache_save(&self.device, "serialize", "pipeline");
+            let checkpoint = self.cache().unwrap().metal_archive_checkpoint(published);
+            let bytes = match &checkpoint {
+                Ok(checkpoint) => match &checkpoint.data {
+                    ArchiveData::Archived(data) => data.len(),
+                    ArchiveData::Empty | ArchiveData::AllExcluded | ArchiveData::Unchanged => 0,
+                },
+                Err(_) => 0,
+            };
+            step.finish(bytes, checkpoint.is_ok());
+            let checkpoint = checkpoint.map_err(|error| {
+                // Setup also verifies after background checkpoints. Preserve a
+                // failure for that check even if a later save seals the batch.
+                saved.first_archive_error.get_or_insert_with(|| error.clone());
+                archive_checkpoint_error(error)
+            })?;
+
+            let all_excluded = matches!(checkpoint.data, ArchiveData::AllExcluded);
+            if let ArchiveData::Archived(data) = &checkpoint.data {
+                if !self.save_blob(saved, data)? { return Ok(()); }
+            }
+            saved.archive = Some(SavedArchive { all_excluded, coverage: checkpoint.coverage });
+            saved.created = created;
+        }
+        // Only admit hints after their sealed generation has reached disk.
+        // Excluded recipes never enter the dirty ledger.
+        let known = {
+            let mut recipes = recipes.lock().unwrap();
+            let mut known = self.cache.get().known.lock().unwrap();
+            acknowledge_archive_recipes(&mut recipes, &mut known);
+            known.snapshot()
+        };
+        self.publish_known(known)
+    }
+
+    fn save_blob(&self, saved: &mut Saved, data: &[u8]) -> Result<bool> {
+        let hash = blake3::hash(data);
+        if saved.hash != Some(hash) {
+            let target = &self.cache.get().persistence.blob.target;
+            if !self.publish("pipeline", data.len(), || target.publish_blob(data))? {
+                return Ok(false);
+            }
+            saved.hash = Some(hash);
+        }
+        Ok(true)
+    }
+
+    fn publish_known(&self, known: Option<Known>) -> Result<()> {
         if let Some(known) = known {
             let (step, bytes) = (crate::timing::begin_cache_save(&self.device, "publish", "pipeline-keys"), known.keys.len() * 32);
             let written = self.save_known(known);
@@ -454,6 +681,7 @@ impl Compiler {
         }
         Ok(())
     }
+
     /// Write one entry of a save; false when the store's budget refused it.
     fn publish(&self, entry: &'static str, bytes: usize, write: impl FnOnce() -> std::io::Result<bool>) -> Result<bool> {
         let step = crate::timing::begin_cache_save(&self.device, "publish", entry);
@@ -461,6 +689,14 @@ impl Compiler {
         step.finish(bytes, matches!(written, Ok(true)));
         Ok(written?)
     }
+    /// A dedicated setup compiler publishes its complete Metal descriptor batch
+    /// once. Subsequent additions to an already serialized writable archive
+    /// can make the driver refuse to serialize the remaining render pipelines.
+    pub(crate) fn save_batch_at_finish(&self) {
+        let _saved = self.cache.get().persistence.saved.lock().unwrap();
+        self.cache.get().persistence.save_at_finish.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Save in the background, on the cache persistence worker: the caller never waits for the
     /// driver's serialization or for the filesystem. Requests coalesce, and one made when no driver
     /// work is new does nothing. Pipeline completions request a save immediately, so a long creation
@@ -468,14 +704,15 @@ impl Compiler {
     /// valid: entries are published by atomic rename, and the next writer removes an abandoned
     /// temporary file. A failed save is retried by the next request, as its dirty state is kept.
     pub(crate) fn save_soon(&self) {
-        let persistence = &*self.persistence;
-        if self.loss.is_lost() || !persistence.blob.save {
+        let persistence = &*self.cache.get().persistence;
+        if self.loss.is_lost() || !persistence.blob.save
+            || persistence.save_at_finish.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         // A save in flight holds `saved`: work finished since it began needs the save queued behind it.
         if let Ok(saved) = persistence.saved.try_lock() {
             let Some(saved) = saved.as_ref() else { return; };
-            if saved.0 == self.created() && !self.known.lock().unwrap().added {
+            if saved.created == self.created() && !self.cache.get().known.lock().unwrap().added {
                 return;
             }
         }
@@ -485,12 +722,13 @@ impl Compiler {
         // A queued save owns only CPU state. Borrow the live compiler under the save
         // lock, so close_saves can wait for exactly this device even on a shared worker.
         let compiler = std::sync::Arc::downgrade(&self.0);
-        let persistence = self.persistence.clone();
+        let persistence = self.cache.get().persistence.clone();
         crate::disk_cache::persist(move || {
             // Queued until this save holds `saved`: a request is always visible as one or the other
             // (`save_pending`), and one made from here on queues the save after this one.
             let mut saved = persistence.saved.lock().unwrap();
             persistence.queued.store(false, std::sync::atomic::Ordering::Release);
+            if persistence.save_at_finish.load(std::sync::atomic::Ordering::Acquire) { return; }
             // Cache availability never controls rendering; the save's receipts say what was written.
             if let Some(saved) = saved.as_mut() {
                 if let Some(compiler) = compiler.upgrade() {
@@ -509,25 +747,60 @@ impl Compiler {
     }
     /// Whether a background save is queued or running.
     pub(crate) fn save_pending(&self) -> bool {
-        self.persistence.queued.load(std::sync::atomic::Ordering::Acquire) || self.persistence.saved.try_lock().is_err()
+        self.cache.get().persistence.queued.load(std::sync::atomic::Ordering::Acquire) || self.cache.get().persistence.saved.try_lock().is_err()
     }
     /// Driver creations counted at the last save and the blob content on disk, once any save in
     /// flight has finished.
+    #[cfg(test)]
     pub(crate) fn saved(&self) -> (usize, Option<blake3::Hash>) {
-        self.persistence.saved.lock().unwrap().expect("live compiler")
+        let saved = self.cache.get().persistence.saved.lock().unwrap();
+        let saved = saved.as_ref().expect("live compiler");
+        (saved.created, saved.hash)
     }
+
     pub(crate) fn verify_saved(&self, path: &std::path::Path) -> Result<()> {
-        let (created, hash) = self.saved();
-        anyhow::ensure!(created == self.created()
-            && disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == hash),
+        let saved = self.cache.get().persistence.saved.lock().unwrap();
+        let saved = saved.as_ref().expect("live compiler");
+        #[cfg(target_os = "macos")]
+        if let Some(error) = &saved.first_archive_error {
+            return Err(archive_checkpoint_error(error));
+        }
+        #[cfg(target_os = "macos")]
+        let only_exclusions = saved.archive.as_ref().is_some_and(|archive| archive.all_excluded);
+        #[cfg(not(target_os = "macos"))]
+        let only_exclusions = false;
+        #[cfg(target_os = "macos")]
+        let opaque_cache = self.cache.get().archive_recipes.is_none();
+        #[cfg(not(target_os = "macos"))]
+        let opaque_cache = true;
+        if opaque_cache && saved.created != self.created() && self.cache().is_some_and(|cache| cache.get_data().is_none()) {
+            anyhow::bail!("driver refused to serialize the pipeline cache ({} of {} creations persisted)", saved.created, self.created());
+        }
+        anyhow::ensure!(saved.created == self.created()
+            && (only_exclusions
+                || disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == saved.hash)),
             "setup could not persist the complete driver cache; increase VORK_CACHE_BYTES or free disk space");
+        #[cfg(target_os = "macos")]
+        if let Some(archive) = &saved.archive {
+            let coverage = archive.coverage;
+            if coverage.archived != 0 || coverage.excluded != 0 {
+                eprintln!("Metal pipeline cache archived {} new pipelines and excluded {}.", coverage.archived, coverage.excluded);
+                if coverage.excluded != 0 {
+                    eprintln!("Rendering will compile excluded pipelines on demand.");
+                }
+            }
+        }
         Ok(())
     }
-    /// This compiler's place in the store, with what is on disk now: a replacement compiler on the
-    /// same device keeps saving there.
+    /// Replace the recipe hints for a test and keep the current native generation.
     #[cfg(test)]
-    pub(crate) fn blob(&self) -> Blob {
-        Blob { loaded: self.saved().1, ..self.persistence.blob.clone() }
+    pub(crate) fn with_known(&self, known: Known) -> Self {
+        let mut state = CacheState::new(self.cache(), known, Blob {
+            loaded: self.saved().1,
+            ..self.cache.get().persistence.blob.clone()
+        });
+        state._store = self.cache.get()._store.clone();
+        Self::with_cache(&self.device, CacheLoad::ready(state))
     }
     /// Block until every background variant has finished; a failed worker is an error.
     pub(crate) fn settle(&self) -> Result<()> {
@@ -550,6 +823,7 @@ impl Compiler {
         self.pending.0.lock().unwrap().workers += 1;
         let c = self.clone();
         std::thread::spawn(move || {
+            vork_slang::progress::background_worker();
             if let VariantCompile::Gated(gate) = &mode {
                 let (open, signal) = &**gate;
                 let _open = signal.wait_while(open.lock().unwrap(), |open| !*open);
@@ -585,7 +859,7 @@ impl Compiler {
     /// A private specialization cache is published by its owner. Only a creation through
     /// this compiler's cache can have added data to its checkpoint.
     fn checkpoint(&self, cache: Option<&wgpu::PipelineCache>) {
-        if cache.is_some() && cache == self.cache.as_ref() {
+        if cache.is_some() && cache == self.cache() {
             self.save_soon();
         }
     }
@@ -606,13 +880,41 @@ impl Compiler {
     /// background work: the latter enters the driver only while no critical-path
     /// work is in flight.
     fn compute_admitted(&self, descriptor: &wgpu::ComputePipelineDescriptor<'_>, background: bool) -> wgpu::ComputePipeline {
+        self.compute_with_recipe(descriptor, background, None)
+    }
+
+    pub(super) fn compute_with_recipe(&self, descriptor: &wgpu::ComputePipelineDescriptor<'_>, background: bool,
+        recipe: Option<blake3::Hash>) -> wgpu::ComputePipeline {
         let _permit = self.permit(background);
         let start = std::time::Instant::now();
-        let pipeline = crate::gpu_memory::compute_pipeline(&self.device, descriptor);
-        self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let pipeline = self.record_creation(recipe, || Ok(crate::gpu_memory::compute_pipeline(&self.device, descriptor)))
+            .expect("unscoped compute pipeline creation");
         self.time(descriptor.label, start);
         self.checkpoint(descriptor.cache);
         pipeline
+    }
+
+    fn record_creation<T>(&self, recipe: Option<blake3::Hash>, create: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(target_os = "macos")]
+        if let (Some(key), Some(recipes)) = (recipe, &self.cache.get().archive_recipes) {
+            let (result, pipelines) = wgpu::hal::metal::capture_archive_recipe(create);
+            let result = result?;
+            if !pipelines.is_empty() {
+                recipes.lock().unwrap().push(ArchiveRecipe { key, pipelines });
+            }
+            self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            return Ok(result);
+        }
+
+        let result = create()?;
+        if let Some(recipe) = recipe {
+            let mut known = self.cache.get().known.lock().unwrap();
+            known.remember(recipe);
+            self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(result)
     }
     /// Publish an optional pipeline through the same retained slot for every install.
     pub(crate) fn install_variant<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,fallback:Option<P>,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Result<Drawn<P>> {
@@ -622,44 +924,72 @@ impl Compiler {
             let (worker,target)=(self.clone(),slot.clone());
             self.spawn_variant(mode.clone(),move || try_init(&target,||build(&worker)).map(drop));
         } else {try_init(&slot,||build(self))?;}
-        Ok(Drawn {variant:slot,fallback,deferred})
+        Ok(Drawn {variant:slot,fallback,deferred, after_submit:None})
     }
     /// A render pipeline whose descriptor names no cache, created through the persistent one.
     pub(crate) fn render_cached(&self, descriptor: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
-        self.render(&wgpu::RenderPipelineDescriptor { cache: self.cache.as_ref(), ..descriptor.clone() })
+        self.render(&wgpu::RenderPipelineDescriptor { cache: self.cache(), ..descriptor.clone() })
     }
     /// A compute pipeline whose descriptor names no cache, created through the persistent one.
     pub(crate) fn compute_cached(&self, descriptor: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
-        self.compute(&wgpu::ComputePipelineDescriptor { cache: self.cache.as_ref(), ..descriptor.clone() })
+        self.compute(&wgpu::ComputePipelineDescriptor { cache: self.cache(), ..descriptor.clone() })
     }
     pub(crate) fn compute_entry(&self, layout:&wgpu::PipelineLayout, module:&wgpu::ShaderModule, entry:&str, label:&str)->wgpu::ComputePipeline {
-        self.compute(&wgpu::ComputePipelineDescriptor {label:Some(label),layout:Some(layout),module,entry_point:Some(entry),compilation_options:Default::default(),cache:self.cache.as_ref()})
+        self.compute(&wgpu::ComputePipelineDescriptor {label:Some(label),layout:Some(layout),module,entry_point:Some(entry),compilation_options:Default::default(),cache:self.cache()})
+    }
+    #[cfg(target_os="macos")]
+    pub(crate) fn background_path_stage(
+        &self,
+        layout: &wgpu::PipelineLayout,
+        source: &str,
+        threads: u32,
+    ) -> Result<wgpu::ComputePipeline> {
+        let label = "specialized path stage";
+        let start = std::time::Instant::now();
+        let _driver = vork_slang::progress::driver_guard();
+        let _progress = vork_slang::progress::Job::pipeline(label);
+        let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::Validation].map(|filter| self.device.push_error_scope(filter));
+        let module = crate::native::module(&self.device, label, None, Some(source), (threads, 1, 1));
+        let descriptor = wgpu::ComputePipelineDescriptor {
+            label: Some(label), layout: Some(layout), module: &module, entry_point: Some("path_raygen"),
+            compilation_options: Default::default(), cache: self.cache(),
+        };
+        let pipeline = self.device.create_compute_pipeline(&descriptor);
+        let errors: Vec<_> = scopes.into_iter().rev()
+            .filter_map(|scope| pollster::block_on(scope.pop())).collect();
+        if let Some(error) = errors.into_iter().next() { return Err(error.into()); }
+        self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.time(descriptor.label, start);
+        self.checkpoint(descriptor.cache);
+        Ok(pipeline)
     }
     pub(crate) fn is_known(&self, key: &blake3::Hash) -> bool {
-        self.known.lock().unwrap().keys.contains(key.as_bytes())
+        self.cache.get().known.lock().unwrap().keys.contains(key.as_bytes())
     }
     pub(crate) fn is_known_input(&self,key:Option<blake3::Hash>)->bool {
         key.is_some_and(|key|self.is_known(&key))
     }
+    #[cfg(test)]
     pub(crate) fn remember(&self, key: impl Into<Option<blake3::Hash>>) {
         let Some(key)=key.into() else {return;};
-        self.known.lock().unwrap().remember(key);
+        self.cache.get().known.lock().unwrap().remember(key);
         // A checkpoint may already have taken its key snapshot by the time a
         // builder computes the recipe. Publish that key in the next save.
-        self.checkpoint(self.cache.as_ref());
+        self.checkpoint(self.cache());
     }
     /// Snapshot without consuming dirty state: every unsuccessful save can retry.
     /// The renderer serializes saves before taking this snapshot.
     #[cfg(test)]
     pub(crate) fn known_snapshot(&self) -> Option<Known> {
-        self.known.lock().unwrap().snapshot()
+        self.cache.get().known.lock().unwrap().snapshot()
     }
     /// Acknowledge only a published ledger, after its blob or system-cache marker.
     /// False when the store's budget refused it.
     pub(crate) fn save_known(&self, snapshot: Known) -> Result<bool> {
         let written = snapshot.save()?;
         if written {
-            let mut known = self.known.lock().unwrap();
+            let mut known = self.cache.get().known.lock().unwrap();
             // Keys only accumulate. A later insertion still needs another save;
             // remembering an existing key does not dirty a committed snapshot.
             known.added = known.keys.len() != snapshot.keys.len();
@@ -671,8 +1001,9 @@ impl Compiler {
 /// on macOS), admitted, timed and counted, so a save after new canvas pipelines writes them to disk.
 impl moda_text_draw::device::PipelineHost for Compiler {
     fn gpu_lost(&self) -> bool { self.loss.is_lost() }
-    fn wait_for_gpu(&self, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>) -> Option<Result<()>> {
-        Some(crate::gpu_memory::wait_for_device(&self.device, queue, submission))
+    fn wait_for_gpu(&self, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>,
+        completion_timeout: Option<std::time::Duration>) -> Option<Result<()>> {
+        Some(crate::gpu_memory::wait_for_device(&self.device, queue, submission, completion_timeout))
     }
     fn creation_failed(&self, error: &wgpu::Error) {
         crate::gpu_memory::device_health(&self.device).observe_source(error);
@@ -681,15 +1012,14 @@ impl moda_text_draw::device::PipelineHost for Compiler {
         crate::gpu_memory::observe_poll(&self.device, error);
     }
     fn has_capture_hint(&self, hint: &str) -> bool { self.is_known(&blake3::hash(hint.as_bytes())) }
-    fn remember_capture_hint(&self, hint: &str) { self.remember(blake3::hash(hint.as_bytes())); }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn optional(&self, family: &'static str, build: moda_text_draw::device::OptionalBuild<'_>) -> Result<()> {
+    fn optional(&self, family: &'static str, hint: Option<&str>, build: moda_text_draw::device::OptionalBuild<'_>) -> Result<()> {
         // The device host serializes canvas variants on its own worker. Scene preparation
         // and required driver compiles can proceed throughout a canvas compile.
         let start = std::time::Instant::now();
-        moda_text_draw::device::scoped_creation(&self.device, || build(self.cache.as_ref()))?;
-        self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.record_creation(hint.map(|hint| blake3::hash(hint.as_bytes())), ||
+            moda_text_draw::device::scoped_creation(&self.device, || build(self.cache())))?;
         self.time(Some(family), start);
         self.save_soon();
         Ok(())
@@ -761,6 +1091,83 @@ impl Known {
 #[cfg(test)]
 mod known_persistence_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a Metal GPU with binary archives"]
+    fn metal_recipe_ledger_persists_only_archived_pipelines() -> Result<()> {
+        let renderer = Renderer::new()?;
+        assert_eq!(renderer.adapter_info.backend, wgpu::Backend::Metal);
+        let device = &renderer.device;
+        let cache = unsafe {
+            // A fresh archive takes no opaque input.
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: None, data: None, fallback: false,
+            })
+        };
+        let root = tempfile::tempdir()?;
+        let ledger = root.path().join("keys.entry");
+        let blob = root.path().join("pipeline.entry");
+        let compiler = Compiler::new(device, Some(&cache), Known::load(ledger.clone(), false), Blob {
+            target: blob.clone().into(), marker: None, loaded: None, save: true,
+        });
+        compiler.save_batch_at_finish();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vertex() -> @builtin(position) vec4f { return vec4f(0.0); }
+                 @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+                 @compute @workgroup_size(1) fn compute() { out[0] = 37u; }".into(),
+            ),
+        });
+        let excluded = blake3::hash(b"vertex-only recipe");
+        let survivor = blake3::hash(b"compute recipe");
+        let skip = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vertex-only recipe"), layout: None,
+            vertex: wgpu::VertexState {
+                module: &module, entry_point: Some("vertex"),
+                compilation_options: Default::default(), buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: Default::default(), fragment: None, multiview_mask: None, cache: Some(&cache),
+        });
+        compiler.record_creation(Some(excluded), || Ok(skip()))?;
+        for _ in 0..3 {
+            compiler.save()?;
+            compiler.verify_saved(&blob)?;
+            assert!(!blob.exists());
+            assert!(!ledger.exists());
+            assert!(compiler.known_snapshot().is_none());
+            assert!(compiler.cache.get().archive_recipes.as_ref().unwrap().lock().unwrap().is_empty());
+        }
+
+        // Put another excluded recipe in the same checkpoint as a compute recipe.
+        compiler.record_creation(Some(excluded), || Ok(skip()))?;
+        compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
+            label: Some("compute recipe"), layout: None, module: &module, entry_point: Some("compute"),
+            compilation_options: Default::default(), cache: Some(&cache),
+        }, false, Some(survivor));
+        compiler.save()?;
+        compiler.verify_saved(&blob)?;
+        let data = disk_cache::read_pipeline(&blob).unwrap();
+        let reopened = unsafe {
+            // The bytes came from the cache for this device.
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: None, data: Some(&data), fallback: false,
+            })
+        };
+        assert!(reopened.with_hal_cache::<wgpu::hal::api::Metal, _>(|_| ()).is_some());
+        let known = Known::load(ledger, true);
+        assert_eq!(known.keys, [*survivor.as_bytes()].into_iter().collect());
+        assert!(compiler.known_snapshot().is_none());
+        renderer.errors.check()
+    }
 
     #[test]
     fn committed_snapshot_preserves_later_keys() -> Result<()> {
@@ -871,11 +1278,11 @@ mod known_persistence_tests {
         // saved state: wherever the worker is, the save still counts as pending.
         let later = blake3::hash(b"later pipeline");
         compiler.remember(later);
-        let saved = compiler.persistence.saved.lock().unwrap();
+        let saved = compiler.cache.get().persistence.saved.lock().unwrap();
         compiler.save_soon();
         release.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(compiler.persistence.queued.load(std::sync::atomic::Ordering::Acquire));
+        assert!(compiler.cache.get().persistence.queued.load(std::sync::atomic::Ordering::Acquire));
         drop(saved);
         compiler.finish_save();
         assert!(Known::load(path.clone(), true).keys.contains(later.as_bytes()));
@@ -905,8 +1312,8 @@ pub(crate) enum VariantCompile {
     Background,
     /// Draw only the generic; one-frame shots have no use for a later variant.
     Fallback,
-    /// One-frame choices for nested worlds.
-    Page,
+    /// Commit to the install-time choices for a whole clip or embedded world.
+    Pinned,
     /// `vork setup`: Fallback's choices, and the hit kernels compile the superset
     /// key a later Fallback install draws with (CachedPipelines::drawn_kernel).
     Setup,
@@ -919,6 +1326,23 @@ pub(crate) enum VariantCompile {
     Gated(std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>),
 }
 impl VariantCompile {
+    pub(crate) fn delivery(single_frame: bool) -> Self {
+        if single_frame { Self::Fallback } else { Self::Pinned }
+    }
+
+    /// A retained callable bank can specialize after a still's first submission.
+    pub(crate) fn specialize_path_calls(&self, keep_bank: bool) -> bool {
+        !matches!(self, Self::Pinned) && (keep_bank || !self.fallback())
+    }
+
+    fn prefer_remembered_hit(&self) -> bool {
+        matches!(self, Self::Background | Self::Fallback | Self::Pinned | Self::Gated(_))
+    }
+
+    fn use_warm_hit_superset(&self) -> bool {
+        matches!(self, Self::Fallback | Self::Pinned)
+    }
+
     /// The caller admits a generic only when it is suitable for foreground use.
     /// Camera generics need a warm driver cache, otherwise their larger JIT
     /// loses to direct specialization.
@@ -926,22 +1350,82 @@ impl VariantCompile {
         match self {
             Self::Inline=>false,
             Self::Gated(_)=>true,
-            Self::Background|Self::Fallback|Self::Page|Self::Setup|Self::SetupPlain=>!warm && generic_ready,
+            Self::Background|Self::Fallback|Self::Pinned|Self::Setup|Self::SetupPlain=>!warm && generic_ready,
         }
     }
     /// One-frame choices: draw generics and compile no later variant.
-    pub(crate) fn fallback(&self)->bool {matches!(self,Self::Fallback|Self::Page|Self::Setup|Self::SetupPlain)}
+    pub(crate) fn fallback(&self)->bool {matches!(self,Self::Fallback|Self::Pinned|Self::Setup|Self::SetupPlain)}
+
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self, Self::Pinned)
+    }
 }
+type AfterSubmit = std::sync::Arc<Mutex<Option<Box<dyn FnOnce(vork_slang::compile_memory::PathWorker) + Send>>>>;
+
 /// A retained variant; the caller supplies a pipeline fallback or keeps its existing passes.
 #[derive(Clone)]
 pub(crate) struct Drawn<P = wgpu::RenderPipeline> {
     variant: std::sync::Arc<OnceLock<P>>,
     fallback: Option<P>,
     deferred: bool,
+    after_submit: Option<AfterSubmit>,
 }
 impl<P> Drawn<P> {
     pub(crate) fn inline(pipeline:P)->Self {
-        Self {variant:std::sync::Arc::new(OnceLock::from(pipeline)),fallback:None,deferred:false}
+        Self {variant:std::sync::Arc::new(OnceLock::from(pipeline)),fallback:None,deferred:false, after_submit:None}
+    }
+    pub(crate) fn after_first_submit(
+        fallback: P,
+        compiler: &Compiler,
+        mode: u32,
+        build: impl FnOnce(&Compiler, vork_slang::compile_memory::PathWorker) -> Result<P> + Send + 'static,
+    ) -> Self
+    where P: Clone + Send + Sync + 'static {
+        let variant = std::sync::Arc::new(OnceLock::new());
+        let target = std::sync::Arc::downgrade(&variant);
+        let generic = fallback.clone();
+        let compiler = compiler.clone();
+        let job = Box::new(move |permit| {
+            let worker = compiler.clone();
+            compiler.spawn_variant(VariantCompile::Background, move || {
+                if target.strong_count() == 0 { return Ok(()); }
+                let start = std::time::Instant::now();
+                let result = build(&worker, permit);
+                if let Some(target) = target.upgrade() {
+                    let pipeline = match result {
+                        Ok(pipeline) => {
+                            if std::env::var_os("VORK_TRACE_OPEN").is_some() {
+                                eprintln!("specialized path stage {mode} ready in {:.3}s", start.elapsed().as_secs_f64());
+                            }
+                            pipeline
+                        }
+                        Err(error) => {
+                            eprintln!("path stage {mode} kept its generic pipeline: {error:#}");
+                            generic
+                        }
+                    };
+                    let _ = target.set(pipeline);
+                }
+                Ok(())
+            });
+        });
+        Self { variant, fallback: Some(fallback), deferred: true,
+            after_submit: Some(std::sync::Arc::new(Mutex::new(Some(job)))) }
+    }
+    pub(crate) fn submitted(&self) where P: Clone {
+        use vork_slang::compile_memory::PathAdmission;
+        if let Some(pending) = &self.after_submit {
+            let mut pending = pending.lock().unwrap();
+            if pending.is_none() { return; }
+            match vork_slang::compile_memory::try_path_driver() {
+                PathAdmission::Start(permit) => pending.take().unwrap()(permit),
+                PathAdmission::Retry => {}
+                PathAdmission::KeepGeneric => {
+                    pending.take();
+                    let _ = self.variant.set(self.fallback.as_ref().expect("optional path fallback").clone());
+                }
+            }
+        }
     }
     pub(crate) fn current(&self, prefer_variant:bool) -> &P {
         if prefer_variant {self.variant.get().or(self.fallback.as_ref())} else {self.fallback.as_ref().or(self.variant.get())}.expect("installed variant or fallback")
@@ -957,14 +1441,14 @@ impl crate::InstalledScene {
     pub(crate) fn variants_ready(&self) -> bool {
         self.decoupled.as_ref().is_none_or(|d|d.variants_ready())
             && self.gi.as_ref().is_none_or(Drawn::ready) && self.reflections.as_ref().is_none_or(Drawn::ready)
-            && self.path.as_ref().map(|path|path.trace_variant()).is_none_or(|p|p.ready())
+            && self.path.as_ref().is_none_or(|path| path.variants_ready())
     }
     /// Drawn pipelines installed behind a superset fallback (cold variants).
     pub(crate) fn deferred_variants(&self) -> usize {
         self.decoupled.as_ref().map_or(0,|d|d.deferred_variants())
             + usize::from(self.gi.as_ref().is_some_and(Drawn::deferred))
             + usize::from(self.reflections.as_ref().is_some_and(Drawn::deferred))
-            + usize::from(self.path.as_ref().map(|path|path.trace_variant()).is_some_and(|p|p.deferred()))
+            + self.path.as_ref().map_or(0, |path| path.deferred_variants())
     }
 }
 
@@ -1089,11 +1573,10 @@ impl Role {
         }
         role
     }
-    /// `hashed`: table entries that declare SV_PrimitiveID (forward_variant::FEATURE_DITHERED).
+    /// `hashed` selects the masked depth entry that reads SV_PrimitiveID.
     fn of_capabilities(kind: crate::bundles::Kind, flags: &crate::plan::DrawFlags,
         double_sided: bool, hashed: bool, features: FeatureMask) -> Self {
         use crate::bundles::Kind;
-        let features = features | if hashed {crate::forward_variant::FEATURE_DITHERED} else {0};
         match kind {
             Kind::Fibre(stage,_) => Self::Fibre(stage),
             Kind::Depth if flags.alpha_mask => Self::MaskedDepth {hashed},
@@ -1184,14 +1667,11 @@ impl<'a> ComputePipeline<'a> {
     pub(crate) fn build(&self, compiler: &Compiler, layout: &wgpu::PipelineLayout,
         label: &str, private_cache: Option<&wgpu::PipelineCache>) -> Result<wgpu::ComputePipeline> {
         let (module, entry) = self.module.build()?;
-        let pipeline = compiler.compute(&wgpu::ComputePipelineDescriptor {
+        let recipe = private_cache.is_none().then(|| self.key(true).ok()).flatten();
+        let pipeline = compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
             label: Some(label), layout: Some(layout), module: &module, entry_point: Some(entry),
-            compilation_options: Default::default(), cache: private_cache.or(compiler.cache.as_ref()),
-        });
-        // Only a pipeline created in the shared driver cache warms its ledger.
-        if private_cache.is_none() {
-            compiler.remember(self.key(true).ok());
-        }
+            compilation_options: Default::default(), cache: private_cache.or_else(|| compiler.cache()),
+        }, false, recipe);
         Ok(pipeline)
     }
 }
@@ -1526,7 +2006,7 @@ impl CachedPipelines {
                 .get_or_init(|| native::shader_module(&r.device, &native::CLUSTERS_CULL)),
             entry_point: Some("cull"),
             compilation_options: Default::default(),
-            cache: r.cache.as_ref(),
+            cache: r.compiler.cache(),
         })
     }
     fn build_deform_pipeline(&self, r: &Renderer) -> wgpu::ComputePipeline {
@@ -1555,22 +2035,11 @@ impl CachedPipelines {
         self.compute_pipeline(kernel).build(compiler, layout, label, private_cache)
     }
 
-    /// The kernel an install draws for `kernel`. Kernels specialized to the scene's
-    /// material features have a superset key that shades every material the same way
-    /// and stores the scene's evaluation record;
-    /// a one-frame install draws with the superset when `vork setup` stored it and the
-    /// specialization is not stored, instead of compiling (a still has no later frame
-    /// to use the specialization). Setup compiles the superset. Every other install
-    /// specializes: a cold specialization compiles faster than the superset. The
-    /// lookups are content-addressed, so a superset of a scene setup never saw
-    /// (other programs or inputs) is simply absent.
-    /// Shipped late-specialization artifacts exist for every capability key;
-    /// prefer a remembered device superset before consulting artifact presence.
-    /// Hit consumers retain a Drawn slot so multi-frame installs can promote
-    /// this fallback after their exact pipeline compiles in the background.
+    /// Prefer a remembered device pipeline before consulting the stored shader
+    /// artifacts. A delivery can draw a setup superset when its exact hit kernel
+    /// is cold. Its install policy decides whether that choice can later change.
     pub(crate) fn drawn_kernel(&self, kernel: ProgramKernel, mode: &VariantCompile, compiler: &Compiler) -> ProgramKernel {
-        if matches!(mode, VariantCompile::Background | VariantCompile::Fallback | VariantCompile::Page | VariantCompile::Gated(_))
-            && !compiler.is_known_input(self.kernel_content_key(kernel))
+        if mode.prefer_remembered_hit() && !compiler.is_known_input(self.kernel_content_key(kernel))
         {
             if let Some(plain) = kernel.plain_hit().filter(|plain| compiler.is_known_input(self.kernel_content_key(*plain))) {
                 return plain;
@@ -1581,15 +2050,14 @@ impl CachedPipelines {
         match mode {
             VariantCompile::Setup => superset,
             VariantCompile::SetupPlain => kernel.plain_hit().unwrap_or(superset),
-            VariantCompile::Fallback | VariantCompile::Page if !compiler.is_known_input(self.kernel_content_key(kernel))
+            _ if mode.use_warm_hit_superset() && !compiler.is_known_input(self.kernel_content_key(kernel))
                 && compiler.is_known_input(self.kernel_content_key(superset)) => superset,
-            VariantCompile::Fallback | VariantCompile::Page if !stored(kernel) && stored(superset) => superset,
+            _ if mode.use_warm_hit_superset() && !stored(kernel) && stored(superset) => superset,
             _ => kernel,
         }
     }
     /// Hit keys use the existing deferred compiler and
     /// retained compute slots.
-    /// A warm setup fallback must not permanently select the movie's evaluator.
     pub(crate) fn install_hit(
         self: &std::sync::Arc<Self>, r: &Renderer, requested: ProgramKernel,
         mode: &VariantCompile, layout: wgpu::PipelineLayout, label: &'static str,
@@ -1723,7 +2191,7 @@ impl CachedPipelines {
                     module,
                     entry_point: Some(shader.entry),
                     compilation_options: Default::default(),
-                    cache: r.cache.as_ref(),
+                    cache: r.compiler.cache(),
                 }))
                 }),
             ];
@@ -1752,7 +2220,7 @@ impl CachedPipelines {
                             constants: if label == "fused control and output resolve" { &[("FUSED_CONTROLS", 1.)] } else { &[] },
                             ..Default::default()
                         },
-                        cache: r.cache.as_ref(),
+                        cache: r.compiler.cache(),
                     }))
                 })
             });
@@ -2178,7 +2646,7 @@ fn packed_geometry_pipeline(
             },
         ),
         multiview_mask: None,
-        cache: c.cache.as_ref(),
+        cache: c.cache(),
     })
 }
 
@@ -2207,6 +2675,10 @@ mod control_resolve_tests {
 
 #[cfg(all(test, vork_private_tests))]
 include!("pipelines_tests_private.rs");
+
+#[cfg(test)]
+#[path = "studio_contact_tests.rs"]
+mod studio_contact_tests;
 
 /// Control resolve for the raster coverage sample count (msaa4 or single-sample jitter).
 
@@ -2343,60 +2815,87 @@ mod variant_worker_tests {
 
 /// Populate shipped pipeline descriptors through the same constructors used at
 /// install and frame-slot creation. No scene-keyed material variants are needed.
-pub(crate) fn warm_builtin(r: &Renderer) -> Result<()> {
+pub(crate) fn warm_common_stages(r: &Renderer) -> Result<()> {
+    if r.adapter_info.backend == wgpu::Backend::Vulkan {
+        let pipelines = r.cached_pipelines(1);
+        pipelines.cluster_pipeline.get_or_init(|| pipelines.build_cluster_pipeline(r));
+    }
     materials::mip_resources(r);
+    crate::instance_poses::pipeline(r);
     if crate::gpu_bc7::supported(r, 4, 4, 64) {
         crate::gpu_bc7::Context::new(r)?;
     }
     environment::Environment::pipeline(r);
-    environment::reduce_pipeline(r);
-    render_images::publication_pipeline(r);
-    for samples in [1, crate::constants::RASTER_MSAA_SAMPLES] {
+    environment::warm_evaluation(r);
+    crate::display_stats::prepare(r);
+    crate::denoise::gpu::Stage::new(r);
+    if r.path_unavailable.is_none() {
+        #[cfg(target_os = "macos")]
+        if !r.release_preparation { passes::path::metal::Indirect::new(r); }
+        crate::shadow_containment::refit_pipeline(r);
+        passes::path::variance_pipeline(r);
+        crate::emitter_weights::Plan::new(r, 0, 1, Vec::new())?;
+    }
+    r.errors.check()
+}
+
+pub(crate) fn warm_builtin(r: &Renderer) -> Result<()> {
+    for (samples, attributes) in builtin_geometry_batches() {
+        warm_builtin_batch(r, samples, attributes)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn builtin_geometry_batches() -> impl Iterator<Item = (u32, u32)> {
+    [1, crate::constants::RASTER_MSAA_SAMPLES].into_iter().flat_map(|samples| {
+        (0..=crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS as u32).map(move |attributes| (samples, attributes))
+    })
+}
+
+pub(crate) fn warm_builtin_batch(r: &Renderer, samples: u32, attributes: u32) -> Result<()> {
+    if attributes == 0 {
+        if samples == 1 { render_images::publication_pipeline(r); }
         passes::subsurface::pipelines(r, samples);
-        // Geometry layouts do not depend on device ray-query support. Camera
-        // shadow resources are warmed separately with their actual ray axis.
-        for attributes in 0..=crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS as u32 {
-            for denoise in [false, true] {
-                let p = if denoise || attributes>0 {
-                    std::sync::Arc::new(CachedPipelines::with_sources(r, RESOLVE,
-                        samples, false, crate::slang_forward::SlangScene { denoise, attributes, ..Default::default() }))
-                } else { r.cached_pipelines(samples) };
-                if attributes == 0 {
-                    p.ensure_effects(r, EffectPlan::default())?;
-                    let effects = EffectPlan { indirect:true, reflections:true,
-                        compositor:true, ..Default::default() };
-                    p.ensure_effects(r, effects)?;
-                    passes::camera_cull::pipelines(r, &p);
-                    passes::decoupled::merge_pipeline(&p, r);
-                    p.deform_pipeline.get_or_init(|| p.build_deform_pipeline(r));
-                    p.cluster_pipeline.get_or_init(|| p.build_cluster_pipeline(r));
-                    if r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && !denoise && samples == 1 {
-                        crate::probes::pipelines(r, &p, 0, &VariantCompile::Inline)?;
-                    }
-                }
-                let all = crate::forward_variant::ForwardKey::generic(crate::forward_variant::Stage::Controls,false).features;
-                let mut roles = std::collections::HashSet::new();
-                for transparent in [false,true] { for alpha_mask in [false,true] {
-                    for double_sided in [false,true] { for dithered in [false,true] {
-                        let flags = crate::plan::DrawFlags { transparent, alpha_mask,
-                            casts_shadows:true, hair:false, moving:false };
-                        for &kind in Role::kinds(&flags, true) {
-                            roles.insert(Role::of_capabilities(kind, &flags, double_sided, dithered, all));
-                        }
-                    }}
-                }}
-                let mut keys = Vec::new();
-                for layout in crate::geometry::VertexLayout::builtin_layouts(attributes as u8) {
-                    for &role in &roles {
-                        if denoise && !matches!(role, Role::Controls(_) | Role::TransparentControls(_) | Role::ProgramControls {..}) { continue; }
-                        if samples > 1 && matches!(role,
-                            Role::Visibility | Role::VisibilitySingle | Role::VisibilityMasked | Role::TransparentFragments) { continue; }
-                        keys.push((layout,role));
-                    }
-                }
-                warm_geometry(r,&p,keys)?;
+    }
+    for denoise in [false, true] {
+        let p = if denoise || attributes>0 {
+            std::sync::Arc::new(CachedPipelines::with_sources(r, RESOLVE,
+                samples, false, crate::slang_forward::SlangScene { denoise, attributes, ..Default::default() }))
+        } else { r.cached_pipelines(samples) };
+        if attributes == 0 {
+            p.ensure_effects(r, EffectPlan::default())?;
+            let effects = EffectPlan { indirect:true, reflections:true,
+                compositor:true, ..Default::default() };
+            p.ensure_effects(r, effects)?;
+            passes::camera_cull::pipelines(r, &p);
+            passes::decoupled::merge_pipeline(&p, r);
+            p.deform_pipeline.get_or_init(|| p.build_deform_pipeline(r));
+            p.cluster_pipeline.get_or_init(|| p.build_cluster_pipeline(r));
+            if r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && !denoise && samples == 1 {
+                crate::probes::pipelines(r, &p, 0, &VariantCompile::Inline)?;
             }
         }
+        let all = crate::forward_variant::ForwardKey::generic(crate::forward_variant::Stage::Controls).features;
+        let mut roles = std::collections::HashSet::new();
+        for transparent in [false,true] { for alpha_mask in [false,true] {
+            for double_sided in [false,true] { for dithered in [false,true] {
+                let flags = crate::plan::DrawFlags { transparent, alpha_mask,
+                    casts_shadows:true, hair:false, moving:false };
+                for &kind in Role::kinds(&flags, true) {
+                    roles.insert(Role::of_capabilities(kind, &flags, double_sided, dithered, all));
+                }
+            }}
+        }}
+        let mut keys = Vec::new();
+        for layout in crate::geometry::VertexLayout::builtin_layouts(attributes as u8) {
+            for &role in &roles {
+                if denoise && !matches!(role, Role::Controls(_) | Role::TransparentControls(_) | Role::ProgramControls {..}) { continue; }
+                if samples > 1 && matches!(role,
+                    Role::Visibility | Role::VisibilitySingle | Role::VisibilityMasked | Role::TransparentFragments) { continue; }
+                keys.push((layout,role));
+            }
+        }
+        warm_geometry(r,&p,keys)?;
     }
     r.errors.check()
 }
@@ -2407,12 +2906,12 @@ fn warm_geometry(r:&Renderer, p:&CachedPipelines, keys:Vec<GeometryKey>) -> Resu
     // can reuse them. Without a pipeline cache, Vulkan drivers such as lavapipe
     // repeat this entire matrix at startup; library programs are still compiled
     // by their frame-slot constructors. Metal retains pipelines in its system cache.
-    if !r.release_preparation && r.cache.is_none() && r.adapter_info.backend != wgpu::Backend::Metal {
+    if !r.release_preparation && !r.pipeline_cache_supported() && r.adapter_info.backend != wgpu::Backend::Metal {
         return Ok(());
     }
     let next=std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        (0..std::thread::available_parallelism().map_or(1,usize::from).min(8)).map(|_| {
+        (0..crate::programs::preparation_workers().min(keys.len())).map(|_| {
             let (keys,next)=(&keys,&next);
             scope.spawn(move || {
                 while let Some(&key)=keys.get(next.fetch_add(1,std::sync::atomic::Ordering::Relaxed)) {
@@ -2488,7 +2987,7 @@ mod registry_identity_tests {
             let options=||InstallOptions {variants:VariantCompile::Inline,..Default::default()};
             let first=r.install_with_options(scene.clone(),&root,options())?;
             r.compiler.settle()?;
-            let known=r.compiler.known.lock().unwrap().keys.clone();
+            let known=r.compiler.cache.get().known.lock().unwrap().keys.clone();
             let creation_start=crate::timing::creations(&r.device).len();
             scene.nodes.push(serde_json::from_value(serde_json::json!({
                 "type":"asset","file":"triangle.gltf","translation":[2,0,0]}))?);
@@ -2496,7 +2995,7 @@ mod registry_identity_tests {
             r.compiler.settle()?;
             assert!(std::sync::Arc::ptr_eq(&first.pipelines,&edited.pipelines),
                 "first opaque glTF invalidated scene shaders (programmed={programmed})");
-            assert_eq!(r.compiler.known.lock().unwrap().keys,known,
+            assert_eq!(r.compiler.cache.get().known.lock().unwrap().keys,known,
                 "first opaque glTF admitted new shader keys (programmed={programmed})");
             let creations=crate::timing::creations(&r.device);
             assert!(creations[creation_start..].iter().all(|c|c.kind!="Slang"),

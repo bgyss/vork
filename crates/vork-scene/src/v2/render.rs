@@ -142,8 +142,29 @@ pub struct Settings {
     /// Raster profiles use owning-cell admission instead of incident-neighborhood search.
     #[serde(skip)]
     pub approximate_field_boundaries: bool,
-    /// Internal blocking-look policy, retained when an effect needs ray camera visibility.
-    pub previs: bool,
+    /// Sample each light at its center and shade once per exposure.
+    pub center_lighting: bool,
+    /// Trace emissive lighting only when the scene has sources and receivers.
+    pub emissive_ray_lighting: bool,
+    /// Limit raster coverage to static scalar opacity.
+    pub scalar_coverage_only: bool,
+    /// Draw path-only look features approximately in raster views.
+    pub approximate_path_looks: bool,
+    pub object_grey: bool,
+    #[serde(skip)]
+    pub studio_clay: Option<StudioRig>,
+    #[serde(skip)]
+    pub clay_albedo: f32,
+    pub pinhole_instant: bool,
+    #[serde(default)]
+    pub base_color_emission: bool,
+    pub max_direct_lights: Option<u32>,
+    /// Omit diffuse and glossy path continuations.
+    pub direct_only: bool,
+    /// Budget to use if the device cannot denoise the default look quickly.
+    #[serde(skip)]
+    pub fallback_samples: Option<u32>,
+    pub filtering: RasterFiltering,
     /// Internal scene-linear film normalization; independent of optional OIDN.
     pub reconstruct: bool,
     /// Camera integration budget shared with render-image captures.
@@ -159,33 +180,6 @@ impl Default for Settings {
     fn default() -> Self { Self::with_integrator(Integrator::default()) }
 }
 impl Settings {
-    /// Resolve quality/cost data into internal defaults; profile identity is irrelevant.
-    pub fn for_level(level: u8, intent: RenderSettings) -> Self {
-        let mut settings = Self::with_integrator(if level == 2 {
-            Integrator::Path(PathIntegrator::default())
-        } else { Integrator::Raster(RasterIntegrator::default()) });
-        settings.samples = match level { 3 => constants::PREVIS_SAMPLES, 0 => constants::DRAFT_SAMPLES, 1 => constants::FINAL_SAMPLES, _ => constants::PATH_SAMPLES };
-        if let Some(samples) = intent.samples { settings.samples = samples.get(); }
-        settings.explicit_denoise = Some(intent.denoise);
-        settings.seed = intent.seed;
-        settings.bounded_secondary_compilation = level == 0;
-        settings.approximate_field_boundaries = matches!(level,0|1|3);
-        settings.previs = level == 3;
-        settings.reconstruct = level == 1 && !intent.denoise;
-        match &mut settings.integrator {
-            Integrator::Path(path) => { path.denoiser = intent.denoise.then(Denoiser::default); }
-            Integrator::Raster(raster) => {
-                // Previs changes transport policy; camera optics, alpha and
-                // scene refraction retain their existing providers.
-                raster.fast_gi = (level != 3).then(|| FastGi { method: FastGiMethod::Auto, ..Default::default() });
-                raster.reflections = if level == 3 { Reflections::Environment } else { Reflections::Auto };
-                raster.refraction = Refraction::Auto;
-                raster.probes = None;
-                raster.denoiser = intent.denoise.then(Denoiser::default);
-            }
-        }
-        settings
-    }
     /// Stop denoising: retain film-filtered camera samples.
     pub fn disable_denoiser(&mut self) {
         self.explicit_denoise = Some(false);
@@ -194,19 +188,38 @@ impl Settings {
             Integrator::Path(path) => path.denoiser = None,
         }
     }
-    /// The default look for a machine without a fast GPU denoiser: draft and final
-    /// spend more samples instead. Authored sample budgets stay as they are.
-    pub fn without_fast_denoiser(&mut self, level: u8, keep_samples: bool) {
+    /// Select the raster filter’s unavailable-device route and preserve explicit sample budgets.
+    pub fn without_fast_denoiser(&mut self, fallback_samples: u32, keep_samples: bool) {
         let explicit_denoise = self.explicit_denoise;
         self.disable_denoiser();
         self.explicit_denoise = explicit_denoise;
         if !keep_samples {
-            self.samples = if level == 0 { constants::DRAFT_SAMPLES_WITHOUT_DENOISER } else { constants::FINAL_SAMPLES_WITHOUT_DENOISER };
+            self.samples = fallback_samples;
         }
     }
     /// An integrator's settings with its default sample budget and aperture sampling.
     pub fn with_integrator(integrator: Integrator) -> Self {
-        Self { explicit_denoise: None, bounded_secondary_compilation: false, approximate_field_boundaries: false, previs: false, reconstruct: false, seed: 0, samples: integrator.default_samples(), integrator }
+        Self {
+            explicit_denoise: None,
+            bounded_secondary_compilation: false,
+            approximate_field_boundaries: false,
+            center_lighting: false,
+            emissive_ray_lighting: false,
+            scalar_coverage_only: false,
+            approximate_path_looks: false,
+            direct_only: false,
+            object_grey: false,
+            studio_clay: None, clay_albedo: 0.5,
+            pinhole_instant: false,
+            base_color_emission: false,
+            max_direct_lights: None,
+            filtering: RasterFiltering::SpatialGather,
+            fallback_samples: None,
+            reconstruct: false,
+            seed: 0,
+            samples: integrator.default_samples(),
+            integrator,
+        }
     }
 }
 // Omitted `integrator` is raster; samples and aperture sampling default by integrator.
@@ -216,8 +229,19 @@ impl<'de> Deserialize<'de> for Settings {
         use serde::de::Error;
         let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
         let field = |map: &mut serde_json::Map<String, serde_json::Value>, name: &str| map.remove(name);
-        let previs = field(&mut map, "previs").map(bool::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(false);
-        let reconstruct = field(&mut map, "reconstruct").map(bool::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(false);
+        let mut flag = |name| field(&mut map, name).map(bool::deserialize).transpose()
+            .map(|value| value.unwrap_or(false)).map_err(D::Error::custom);
+        let center_lighting = flag("center_lighting")?;
+        let emissive_ray_lighting = flag("emissive_ray_lighting")?;
+        let scalar_coverage_only = flag("scalar_coverage_only")?;
+        let approximate_path_looks = flag("approximate_path_looks")?;
+        let direct_only = flag("direct_only")?;
+        let object_grey = flag("object_grey")?;
+        let pinhole_instant = flag("pinhole_instant")?;
+        let base_color_emission = flag("base_color_emission")?;
+        let reconstruct = flag("reconstruct")?;
+        let max_direct_lights = field(&mut map, "max_direct_lights").map(Option::<u32>::deserialize).transpose().map_err(D::Error::custom)?.flatten();
+        let filtering = field(&mut map, "filtering").map(RasterFiltering::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(RasterFiltering::SpatialGather);
         let seed = field(&mut map, "seed").map(u32::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(0);
         let samples = field(&mut map, "samples").map(u32::deserialize).transpose().map_err(D::Error::custom)?;
         map.entry("integrator").or_insert_with(|| "raster".into());
@@ -228,7 +252,7 @@ impl<'de> Deserialize<'de> for Settings {
         Ok(Self {
             explicit_denoise: Some(defaults.integrator.denoiser().is_some()),
             bounded_secondary_compilation: false, approximate_field_boundaries: false,
-            previs,
+            center_lighting, emissive_ray_lighting, scalar_coverage_only, approximate_path_looks, direct_only, object_grey, studio_clay: None, clay_albedo: 0.5, pinhole_instant, base_color_emission, max_direct_lights, filtering, fallback_samples: None,
             reconstruct,
             seed,
             samples: samples.unwrap_or(defaults.samples),
@@ -259,8 +283,7 @@ impl Background {
     }
 }
 /// Indirect specular technique, independent of material roughness and metalness.
-#[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Reflections {
     // Resolve scene reflection requirements before installation.
@@ -271,8 +294,7 @@ pub enum Reflections {
     Ray,
 }
 /// Raster transmission intersection technique, independent of reflections.
-#[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Refraction {
     // Prefiltered world lighting without scene tracing, as EEVEE with ray tracing disabled.
@@ -347,6 +369,7 @@ impl Default for Integrator {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PathIntegrator {
+    pub quality: PathQuality,
     /// Path defaults to a spatial homogeneous random walk with an index-matched
     /// diffuse boundary. Null retains local path reflection; raster promotes solid scattering to thickness.
     /// Thickness is a direct two-flux slab; random walks require closed solids.
@@ -390,7 +413,8 @@ pub struct RasterIntegrator {
 impl Default for PathIntegrator {
     fn default() -> Self { Self {
 
-            subsurface_method: Some(SubsurfaceMethod::RandomWalk),
+            quality: bundled_path().0.quality,
+            subsurface_method: bundled_path().0.subsurface.transport(),
             denoiser: Some(Denoiser::default()),
         } }
 }
@@ -406,12 +430,15 @@ impl Default for RasterIntegrator {
         } }
 }
 /// Spatial subsurface transport technique, independent of material programs.
-#[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum SubsurfaceMethod { Thickness, RandomWalk }
+pub enum SubsurfaceMethod { Local, Thickness, RandomWalk }
+
+impl SubsurfaceMethod {
+    pub(crate) fn transport(self) -> Option<Self> { (self != Self::Local).then_some(self) }
+}
 impl Integrator {
-    pub fn default_samples(&self) -> u32 { if self.is_path() {constants::PATH_SAMPLES} else {constants::RENDER_SAMPLES} }
+    pub fn default_samples(&self) -> u32 { if self.is_path() {bundled_path().1} else {constants::RENDER_SAMPLES} }
     pub fn is_path(&self) -> bool {
         matches!(self, Self::Path(_))
     }
@@ -448,7 +475,7 @@ impl Integrator {
     // Path transport still uses native raster coverage for control outputs. Its
     // beauty samples lenses and shutters directly; it has no screen techniques.
     pub fn aa(&self) -> Antialiasing {
-        if self.is_path() {Antialiasing::Msaa4} else {Antialiasing::Jitter}
+        Antialiasing::Jitter
     }
     pub fn fast_gi(&self) -> Option<&FastGi> {
         self.raster().and_then(|r| r.fast_gi.as_ref())
@@ -475,8 +502,7 @@ pub enum Antialiasing {
     Jitter,
 }
 
-#[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ShadowMethod {
     /// Renderer-owned triangle visibility for every shadowed local light.
@@ -499,8 +525,7 @@ impl Default for FastGi {
         }
     }
 }
-#[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
-#[derive(Clone, Copy, Debug, Serialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FastGiMethod {
     /// Select supported retained diffuse lighting or scene queries; never replace

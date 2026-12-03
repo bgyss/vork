@@ -210,7 +210,7 @@ fn pipelines(r: &Renderer) -> &[wgpu::ComputePipeline; 2] {
                 module: &module,
                 entry_point: Some(shader.entry),
                 compilation_options: Default::default(),
-                cache: r.cache.as_ref(),
+                cache: r.compiler.cache(),
             })
         };
         [

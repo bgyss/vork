@@ -1112,10 +1112,9 @@ fn repainted_text(node: &v2::Node, kept: &TextItem, images: &v2::Table<v2::Image
 /// The files a canvas reads that the scene's other sources do not list: its font files and the files of the
 /// images its paints name, authored or keyed. Record a numbered pattern as a dependency on the
 /// sequence reader. Its observation supplies the ordered members and their rate.
-pub(crate) fn sources(scene: &Scene, base: &Path, inputs: &mut crate::InputSources, opened: &crate::footage::Opened) -> bool {
-    let mut complete = true;
+pub(crate) fn sources(scene: &Scene, base: &Path, inputs: &mut crate::InputSources, opened: &crate::footage::Opened) -> Result<()> {
     let reads = scene.paint_reads();
-    complete &= reads.check().is_ok();
+    let mut result = reads.check().map_err(anyhow::Error::from);
     let mut painted = BTreeSet::new();
     for read in reads.all() {
         match &read.input {
@@ -1127,26 +1126,25 @@ pub(crate) fn sources(scene: &Scene, base: &Path, inputs: &mut crate::InputSourc
     for name in painted {
         // An unknown name is the document's error to report.
         let Some(image) = scene.images.get(name) else { continue };
-        if image.render.is_some() { complete = false; }
+        if image.render.is_some() && result.is_ok() {
+            result = Err(anyhow::anyhow!("cannot enumerate inputs for rendered paint image {name:?}"));
+        }
         let Some(file) = image.file.as_deref() else { continue };
         let path = base.join(file);
         if crate::footage::is_sequence(&path) {
             inputs.painted_sequences.insert(path);
         } else {
             if crate::footage::is_media(&path) {
-                if opened.revision(&path).is_err() { complete = false; }
+                if let Err(error) = opened.revision(&path) && result.is_ok() {
+                    result = Err(error.context(format!("open painted media {}", path.display())));
+                }
             } else {
                 inputs.optional_stills.insert(path.clone());
             }
             inputs.paths.insert(path);
         }
     }
-    complete
-}
-
-/// Whether any of `nodes` or their descendants is a 3D world (`composition: {space: "3d"}`).
-pub(crate) fn has_worlds(nodes: &[v2::Node]) -> bool {
-    nodes.iter().any(|node| node.composition.as_ref().is_some_and(|c| c.space == v2::Space::World) || has_worlds(&node.children))
+    result
 }
 
 impl Document {
@@ -1515,7 +1513,7 @@ impl Document {
     fn draw_picture(&self, engine: &crate::canvas_draw::Engine, worlds: &Pictures, renderer: &Renderer,
         request: &vork_time::Request, errors: Option<&wgpu::Buffer>, paints: &mut Vec<PaintRead>) -> Result<wgpu::Texture> {
         let frame = self.frame(request)?;
-        let (drawn, _) = worlds.draw(renderer, self, &frame, None, engine, errors, Some(paints), None, || {})?;
+        let (drawn, _) = worlds.draw(renderer, self, &frame, None, engine, errors, Some(paints), None, None, || {})?;
         if let Some(e) = &worlds.paint_errors { paints.push(e.read.clone()); }
         if errors.is_none() {
             if let Some(word) = &worlds.group_errors { word.check(renderer)?; }
@@ -3200,7 +3198,7 @@ impl OutputCommand {
 /// straight-alpha frame the outputs read: video encoders on the GPU, the exposure report reduced on the GPU
 /// (`display_stats`), PNG files through a readback.
 struct Target {
-    engine: crate::canvas_draw::Engine,
+    engine: std::rc::Rc<crate::canvas_draw::Engine>,
     device: wgpu::Device,
     size: [u32; 2],
     /// The last frame Moda drew: associated (premultiplied) colour, Rgba8Unorm or (`Document::float`) Rgba16Float.
@@ -3365,7 +3363,20 @@ enum EmbeddedPicture {
     Group(Box<Group>),
 }
 
+#[derive(Clone)]
+struct InstalledPicture {
+    picture: std::rc::Rc<RefCell<EmbeddedPicture>>,
+    notices: crate::warnings::Notices,
+}
+
+impl InstalledPicture {
+    fn borrow(&self) -> std::cell::Ref<'_, EmbeddedPicture> { self.picture.borrow() }
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, EmbeddedPicture> { self.picture.borrow_mut() }
+}
+
 pub(crate) struct Pictures {
+    sample_window: Option<crate::shot::SampleWindow>,
+    stop_still: Option<Arc<dyn crate::shot::StopSignal>>,
     plans: RefCell<PicturePlans>,
     /// Count from the producer plan whose publications a replica can borrow.
     snapshot_readers: std::cell::Cell<usize>,
@@ -3376,7 +3387,8 @@ pub(crate) struct Pictures {
     /// picture. A root canvas's stage belongs to its `Target`, which builds it for the display a render
     /// encodes for.
     view: Option<crate::display_program::PictureStage>,
-    worlds: Vec<RefCell<EmbeddedPicture>>,
+    worlds: Vec<InstalledPicture>,
+    pending_world_edits: Vec<(usize, crate::shot::worker::Updates)>,
     group_errors: Option<crate::display_program::ErrorWord>,
     convert: crate::canvas_world::Convert,
 }
@@ -3388,6 +3400,7 @@ struct FramePictures<'a> {
     index: Option<u32>,
     errors: Option<&'a wgpu::Buffer>,
     paints: RefCell<Option<&'a mut Vec<PaintRead>>>,
+    world_samples: RefCell<Option<&'a mut Vec<serde_json::Value>>>,
     root_engine: &'a crate::canvas_draw::Engine,
     engines: Vec<Option<std::rc::Rc<crate::canvas_draw::Engine>>>,
     scopes: Arc<[ScopeInputs]>,
@@ -3401,7 +3414,7 @@ struct FramePictures<'a> {
 impl<'a> FramePictures<'a> {
     fn new(installed: &'a Pictures, renderer: &'a Renderer, document: &'a Document, frame: &'a Frame,
         root_engine: &'a crate::canvas_draw::Engine, index: Option<u32>, errors: Option<&'a wgpu::Buffer>,
-        paints: Option<&'a mut Vec<PaintRead>>, previous: &[Option<Picture>]) -> Self {
+        paints: Option<&'a mut Vec<PaintRead>>, world_samples: Option<&'a mut Vec<serde_json::Value>>, previous: &[Option<Picture>]) -> Self {
         let count = installed.worlds.len();
         let scopes = document.evaluated.borrow().as_ref().expect("evaluated frame").state.scopes.clone();
         let mut engines = Vec::with_capacity(count);
@@ -3423,7 +3436,7 @@ impl<'a> FramePictures<'a> {
                 slot
             }));
         }
-        Self { installed, renderer, document, frame, index, errors, paints: RefCell::new(paints), root_engine,
+        Self { installed, renderer, document, frame, index, errors, paints: RefCell::new(paints), world_samples: RefCell::new(world_samples), root_engine,
             engines, scopes, slots, pending, text: vec![None; count + 1], started: vec![Default::default(); count + 1],
             paint_reported: vec![Default::default(); count] }
     }
@@ -3599,7 +3612,23 @@ impl PictureHost for FramePictures<'_> {
         }
         let request = self.frame.worlds[p].as_ref().context("picture input has no local instant")?;
         match &mut *self.installed.worlds[p].borrow_mut() {
-            EmbeddedPicture::World(world) => world.draw(self.renderer, request).map_err(device),
+            EmbeddedPicture::World(world) => {
+                let (picture, timing) = world.draw(
+                    self.renderer, request, self.installed.stop_still.as_ref(), self.installed.sample_window,
+                ).map_err(device)?;
+                if let Some(samples) = self.world_samples.borrow_mut().as_deref_mut() {
+                    samples.push(serde_json::json!({
+                        "composition_index": p,
+                        "time": request.numeric()?,
+                        "sample_count": timing.sample_count,
+                        "timing_source": timing.timing_source,
+                        "gpu_ms": timing.gpu_work_ms(),
+                        "gpu_elapsed_ms": timing.gpu_elapsed_ms,
+                        "gpu_spans_ms": (!timing.gpu_spans_ms.is_empty()).then_some(&timing.gpu_spans_ms),
+                    }));
+                }
+                Ok(picture)
+            },
             EmbeddedPicture::Group(group) => {
                 let capture = capture.context("group has no capture")?;
                 let local = request.exact()?;
@@ -3627,15 +3656,68 @@ impl Drop for FramePictures<'_> {
 impl Pictures {
     /// `floating`: the picture is read by a world, so an authored view delivers it floating point.
     pub(crate) fn new(renderer: &Renderer, document: &Document, base: &Path, floating: bool) -> Result<Self> {
+        Self::with_previous(renderer, document, base, floating, None)
+    }
+
+    fn with_previous(renderer: &Renderer, document: &Document, base: &Path, floating: bool,
+        previous: Option<(&Kept, bool)>) -> Result<Self> {
         document.media.borrow_mut().prepare_gpu(renderer)?;
         let mut engines = Vec::new();
         let mut graphs = HashMap::new();
         let mut worlds = Vec::new();
-        for part in &document.worlds {
-            let installed = (|| -> Result<_> {
+        let mut pending_world_edits = Vec::new();
+        for (index, part) in document.worlds.iter().enumerate() {
+            // A parent revision may change the text or paint around a placed world.
+            // Compare its resolved child scene, including inherited resources and
+            // pixel dimensions, after the worker has proved the external inputs.
+            if let Some((before, delivery)) = previous
+                && let Some(prior) = before.document.worlds.get(index)
+                && let (PictureSource::World(old), PictureSource::World(new)) = (&prior.source, &part.source)
+                // Placement keys can change the resolved loop span without changing
+                // the child's serialized tracks. Both reuse and value edits need a fresh plan then.
+                && old.animation.iter().map(|layer| &layer.partition_span)
+                    .eq(new.animation.iter().map(|layer| &layer.partition_span))
+            {
+                let handle = &before.target.pictures.worlds[index];
+                if delivery {
+                    // The session proved the same authored document and source files.
+                    // Render takes ownership of its previous target. A revision candidate
+                    // must leave that target drawable if preparing the revision fails.
+                    if handle.notices.is_empty() && same_delivery_settings(&old.render.settings, &new.render.settings) && let EmbeddedPicture::World(world) = &mut *handle.borrow_mut()
+                        && world.resize_view(renderer, new)? && world.set_request_denoise(renderer, &new.render.settings)? {
+                        world.set_sample_budget(renderer, new.render.settings.samples)?;
+                        world.include_inputs()?;
+                        worlds.push(handle.clone());
+                        continue;
+                    }
+                } else if old.render.settings == new.render.settings && Kept::identity(old, base)? == Kept::identity(new, base)? {
+                    if let EmbeddedPicture::World(world) = &*handle.borrow() { world.include_inputs()?; }
+                    handle.notices.replay();
+                    worlds.push(handle.clone());
+                    continue;
+                } else if old.render.settings == new.render.settings
+                    && let EmbeddedPicture::World(world) = &*handle.borrow()
+                {
+                    match world.plan_edit(old, new)? {
+                        crate::shot::worker::ValueEdit::Write(plan) => {
+                            world.include_inputs()?;
+                            let mut candidate = handle.clone();
+                            crate::InstalledScene::edit_notices(&plan, new, &mut candidate.notices);
+                            candidate.notices.replay();
+                            pending_world_edits.push((index, plan));
+                            worlds.push(candidate);
+                            continue;
+                        }
+                        crate::shot::worker::ValueEdit::Reinstall(reason) => {
+                            if std::env::var_os("VORK_TRACE_OPEN").is_some() { eprintln!("embedded world reinstall: {reason}"); }
+                        }
+                    }
+                }
+            }
+            let (installed, notices) = crate::warnings::Notices::capture(|| -> Result<_> {
                 let group = match &part.source {
                     PictureSource::World(scene) => return Ok(EmbeddedPicture::World(Box::new(
-                        crate::canvas_world::World::install(renderer, scene.clone(), base, &document.opened)?))),
+                        crate::canvas_world::World::install(renderer, scene, base, &document.opened)?))),
                     PictureSource::Group(group) => group,
                 };
                 let scene = document.view.as_ref().expect("group graph resources");
@@ -3667,14 +3749,14 @@ impl Pictures {
                     crate::display_program::PictureStage::for_composition(renderer, scene, Some(group), base, reader, true, &document.opened)).transpose()?;
                 Ok(EmbeddedPicture::Group(Box::new(Group { working, engine, page, graph, view, retained: None, convert: crate::canvas_world::Convert::into_canvas(working),
                     paints: PaintErrors::new(renderer, &document.prepared) })))
-            })().with_context(|| format!("node {:?}", document.items[part.item].name))?;
-            worlds.push(installed);
+            }).with_context(|| format!("node {:?}", document.items[part.item].name))?;
+            worlds.push(InstalledPicture { picture: std::rc::Rc::new(RefCell::new(installed)), notices });
         }
-        let group_errors = worlds.iter().any(|p| matches!(p, EmbeddedPicture::Group(_)))
+        let group_errors = worlds.iter().any(|p| matches!(&*p.borrow(), EmbeddedPicture::Group(_)))
             .then(|| crate::display_program::ErrorWord::new(renderer, "group compositor errors"));
         let view = if floating { Self::reader_stage(renderer, document, base)? } else { None };
         let graph = document.view.as_ref().map(|scene| crate::compositor::CanvasGraph::new(renderer, scene, base, &document.opened)).transpose()?.flatten();
-        Ok(Self { plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, &document.prepared), graph, view, group_errors, worlds: worlds.into_iter().map(RefCell::new).collect(),
+        Ok(Self { sample_window: None, stop_still: None, plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, &document.prepared), graph, view, group_errors, worlds, pending_world_edits,
             convert: crate::canvas_world::Convert::into_canvas(document.working) })
     }
     pub(crate) fn set_sample_budget(&self, renderer: &Renderer, samples: u32) -> Result<()> {
@@ -3705,7 +3787,7 @@ impl Pictures {
         programs: Option<Arc<crate::compositor::CanvasGraphPrograms>>) -> Result<Self> {
         let graph = programs.map(|programs| crate::compositor::CanvasGraph::from_programs(renderer,
             document.view.as_ref().expect("a graph has an installed scene"), programs)).transpose()?;
-        Ok(Self { plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, document), graph, view: None, group_errors: None, worlds: Default::default(),
+        Ok(Self { sample_window: None, stop_still: None, plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, document), graph, view: None, group_errors: None, worlds: Default::default(), pending_world_edits: Vec::new(),
             convert: crate::canvas_world::Convert::into_canvas(document.working) })
     }
 
@@ -3723,7 +3805,7 @@ impl Pictures {
     /// `errors`: the shader diagnostics of the frame the picture is drawn for, where the graph records a result
     /// that is not finite; without them the graph's own word (`CanvasGraph::errors`).
     fn draw(&self, renderer: &Renderer, document: &Document, frame: &Frame, output_index: Option<u32>, engine: &crate::canvas_draw::Engine, errors: Option<&wgpu::Buffer>,
-        paints: Option<&mut Vec<PaintRead>>, recording: Option<moda_engine::scratch::OutputRecording<'_>>, planned: impl FnOnce()) -> Result<(wgpu::Texture, Option<moda_engine::scratch::FramePrefix>)> {
+        paints: Option<&mut Vec<PaintRead>>, recording: Option<moda_engine::scratch::OutputRecording<'_>>, world_samples: Option<&mut Vec<serde_json::Value>>, planned: impl FnOnce()) -> Result<(wgpu::Texture, Option<moda_engine::scratch::FramePrefix>)> {
         let _gpu = moda_engine::prof::capturing().then(moda_engine::gpu_profile::resume);
         // All descendant graph and view diagnostics share this frame's word.
         let errors = errors.or_else(|| self.group_errors.as_ref().map(|word| {
@@ -3731,7 +3813,7 @@ impl Pictures {
             word.buffer()
         }));
         self.snapshot_readers.set(0);
-        let mut parts = FramePictures::new(self, renderer, document, frame, engine, output_index, errors, paints, &[]);
+        let mut parts = FramePictures::new(self, renderer, document, frame, engine, output_index, errors, paints, world_samples, &[]);
         let root = parts.root();
         let pictures = parts.root_slots();
         let has_inputs = !parts.scopes[root].pictures.is_empty();
@@ -3798,7 +3880,7 @@ impl Pictures {
             document.worlds.iter().map(|part| state.values[part.item].world.clone()).collect()
         };
         let mut reads = Vec::new();
-        let mut parts = FramePictures::new(self, renderer, document, frame, engine, Some(index), Some(&errors), Some(&mut reads), &previous);
+        let mut parts = FramePictures::new(self, renderer, document, frame, engine, Some(index), Some(&errors), Some(&mut reads), None, &previous);
         let slots = parts.root_slots();
         if slots.iter().zip(&previous).any(|(now, old)| now.is_some() != old.is_some()) {
             return Err(crate::canvas_host_memory::SerialGrowth.into());
@@ -3872,6 +3954,7 @@ struct Slot {
     diagnostic_gpu: Option<moda_engine::gpu_profile::PendingFrame>,
     diagnostic_time: Option<moda_engine::gpu_profile::GpuTime>,
     diagnostic_host: moda_engine::prof::HostTimings,
+    world_samples: Vec<serde_json::Value>,
 }
 /// A slot's read of the canvas's picture after its view, as a reader takes it: associated sRGB code values,
 /// RGBA16F or (an 8-bit sRGB canvas, whose drawn picture it is) RGBA8.
@@ -3933,14 +4016,58 @@ fn stop_canvas_workers(pool: CanvasWorkers, joins: Vec<std::thread::ScopedJoinHa
 
 impl Target {
     fn new(renderer: &Renderer, size: [u32; 2], document: &Document, base: &Path) -> Result<Self> {
+        Self::with_previous(renderer, size, document, base, None)
+    }
+
+    fn with_previous(renderer: &Renderer, size: [u32; 2], document: &Document, base: &Path,
+        previous: Option<(&Kept, bool)>) -> Result<Self> {
         let limit = renderer.device.limits().max_texture_dimension_2d;
         ensure!(size[0] <= limit && size[1] <= limit,
             crate::gpu_memory::device_limit("render resolution", format_args!("{}x{} pixels", size[0], size[1]), format_args!("max_texture_dimension_2d={limit} pixels per axis"), "reduce render.resolution"));
-        let engine = crate::canvas_draw::Engine::new(renderer, document.float, document.working).map_err(device)?;
-        Ok(Self::with_pictures(renderer, size, document.float, Pictures::new(renderer, document, base, false)?, engine))
+        // Filter captures on the engine are keyed by document-local revisions.
+        // A new authored document starts those revisions over. Only an unchanged
+        // document at a different delivery can share this engine.
+        let engine = match previous {
+            Some((kept, true)) if kept.document.float == document.float && kept.document.working == document.working => kept.target.engine.clone(),
+            _ => std::rc::Rc::new(crate::canvas_draw::Engine::new(renderer, document.float, document.working).map_err(device)?),
+        };
+        Ok(Self::with_pictures(renderer, size, document.float, Pictures::with_previous(renderer, document, base, false, previous)?, engine))
     }
 
-    fn with_pictures(renderer: &Renderer, size: [u32; 2], float: bool, pictures: Pictures, engine: crate::canvas_draw::Engine) -> Self {
+    /// Rebind the delivery extent on an unchanged canvas. A fresh Document
+    /// supplies layout at the new density. The target keeps its GPU pipelines
+    /// and installed children, and releases only the old size's backing.
+    fn rebind_delivery(&mut self, renderer: &Renderer, document: &Document) -> Result<bool> {
+        let size = document.page.size;
+        if self.float != document.float || self.pictures.graph.is_some() || self.pictures.paint_errors.is_some()
+            || self.pictures.worlds.len() != document.worlds.len()
+            || self.pictures.worlds.iter().any(|part| !part.notices.is_empty())
+            || document.worlds.iter().any(PicturePart::is_group) {
+            return Ok(false);
+        }
+        if size.iter().any(|&side| side > renderer.device.limits().max_texture_dimension_2d) { return Ok(false); }
+        for (installed, part) in self.pictures.worlds.iter().zip(&document.worlds) {
+            let PictureSource::World(scene) = &part.source else { return Ok(false) };
+            let mut picture = installed.borrow_mut();
+            let EmbeddedPicture::World(world) = &mut *picture else { return Ok(false) };
+            if !world.resize_view(renderer, scene)? || !world.set_request_denoise(renderer, &scene.render.settings)? {
+                return Ok(false);
+            }
+            world.set_sample_budget(renderer, scene.render.settings.samples)?;
+        }
+        document.media.borrow_mut().prepare_gpu(renderer).map_err(scene_error)?;
+        self.pictures.plans = Default::default();
+        self.pictures.snapshot_readers.set(0);
+        if self.size != size {
+            self.drawn.get_mut().take();
+            self.png_pixels.get_mut().take();
+            self.stride = (size[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            self.size = size;
+        }
+        Ok(true)
+    }
+
+    fn with_pictures(renderer: &Renderer, size: [u32; 2], float: bool, pictures: Pictures, engine: std::rc::Rc<crate::canvas_draw::Engine>) -> Self {
         let stride = (size[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         Self { engine, device: renderer.device.clone(), size, drawn: RefCell::new(None), frame_format: renderer.output_format(), finish: Default::default(), compiler: renderer.compiler.clone(), stride,
             png_pixels: Default::default(), pictures, display: Default::default(), float, picture: Default::default() }
@@ -4026,7 +4153,7 @@ impl Target {
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
                 })),
             raw,
-            diagnostic_gpu: None, diagnostic_time: None, diagnostic_host: Default::default(),
+            diagnostic_gpu: None, diagnostic_time: None, diagnostic_host: Default::default(), world_samples: Vec::new(),
         }
     }
 
@@ -4035,7 +4162,7 @@ impl Target {
     fn encode(&self, renderer: &Renderer, document: &Document, frame: &Frame, index: u32, slot: &mut Slot, planned: impl FnOnce()) -> Result<OutputCommand> {
         let recording = self.engine.record_for_output();
         let mut reads = Vec::new();
-        let (picture, prefix) = self.pictures.draw(renderer, document, frame, Some(index), &self.engine, None, Some(&mut reads), Some(recording), planned)?;
+        let (picture, prefix) = self.pictures.draw(renderer, document, frame, Some(index), &self.engine, None, Some(&mut reads), Some(recording), Some(&mut slot.world_samples), planned)?;
         let mut command = self.encode_drawn(renderer, picture, frame, slot, prefix)?;
         slot.group_paints = FramePaintErrors::record(renderer, &mut command, reads);
         Ok(command)
@@ -4230,7 +4357,12 @@ fn check_document(scene: &Scene, base: &Path, renderer: &Renderer, opened: &crat
         crate::display_program::PictureStage::new(renderer, scene, base, Default::default(), false, &document.opened)?;
     }
     if !document.worlds.is_empty() {
-        Pictures::new(renderer, &document, base, true)?;
+        let pictures = Pictures::new(renderer, &document, base, true)?;
+        for part in &pictures.worlds {
+            if let EmbeddedPicture::World(world) = &*part.borrow() {
+                world.warn_enclosing_lights(&vork_time::Request::Numeric(0.));
+            }
+        }
     }
     Ok(())
 }
@@ -4292,10 +4424,24 @@ pub(crate) struct LookOverrides {
     resolution: Option<[u32; 2]>,
     fps: Option<vork_scene::Time>,
     delivery_resolution: Option<[u32; 2]>,
+    defaults: vork_scene::v2::DeliveryDefaults,
 }
+fn same_delivery_settings(old: &vork_scene::Settings, new: &vork_scene::Settings) -> bool {
+    let mut comparable = old.clone();
+    comparable.samples = new.samples;
+    match (&mut comparable.integrator, &new.integrator) {
+        (vork_scene::Integrator::Path(before), vork_scene::Integrator::Path(after)) => before.denoiser.clone_from(&after.denoiser),
+        (vork_scene::Integrator::Raster(before), vork_scene::Integrator::Raster(after)) => before.denoiser.clone_from(&after.denoiser),
+        _ => return false,
+    }
+    comparable.reconstruct = new.reconstruct;
+    comparable.explicit_denoise = new.explicit_denoise;
+    comparable == *new
+}
+
 impl LookOverrides {
-    pub(crate) fn new(call: &vork_scene::CallOverrides, delivery_resolution: Option<[u32; 2]>) -> Self {
-        Self { resolution: call.resolution, fps: call.fps, delivery_resolution }
+    pub(crate) fn new(call: &vork_scene::CallOverrides, defaults: vork_scene::v2::DeliveryDefaults, delivery_resolution: Option<[u32; 2]>) -> Self {
+        Self { resolution: call.resolution, fps: call.fps, delivery_resolution, defaults }
     }
 }
 
@@ -4321,6 +4467,11 @@ impl Kept {
         })
     }
     pub(crate) fn opened(&self) -> &crate::footage::Opened { &self.document.opened }
+    #[cfg(test)]
+    pub(crate) fn assert_movie_prepared(&self, renderer: &Renderer) -> Result<()> {
+        self.document.media.borrow().assert_movie_prepared(renderer)
+    }
+
     /// The resolved scene and the directory its files resolve against: everything the document and the target are
     /// built from. Outputs, frame ranges and destinations are each render's own. The scene's content is hashed
     /// as the typed scene is walked, once (`crate::identity`).
@@ -4477,11 +4628,26 @@ impl Kept {
     /// plan the first frame as `check` does: a session proves a candidate document this way before it publishes
     /// it. A canvas with worlds is planned by its first render instead, when the worlds' pictures exist; their
     /// scenes are installed here, in the target.
+    #[cfg(test)]
     pub(crate) fn prepare(renderer: &Renderer, scene: Arc<Scene>, base: &Path, call: LookOverrides, display: crate::output_device::Target, opened: &crate::footage::Opened) -> Result<Self> {
+        Self::prepare_revision(renderer, scene, base, call, display, opened, None)
+    }
+
+    pub(crate) fn retains_worlds_of(&self, previous: &Self) -> bool {
+        let worlds = &self.target.pictures.worlds;
+        !worlds.is_empty() && worlds.len() == previous.target.pictures.worlds.len()
+            && worlds.iter().zip(&previous.target.pictures.worlds)
+                .all(|(after, before)| std::rc::Rc::ptr_eq(&after.picture, &before.picture))
+    }
+
+    pub(crate) fn prepare_revision(renderer: &Renderer, scene: Arc<Scene>, base: &Path, call: LookOverrides,
+        display: crate::output_device::Target, opened: &crate::footage::Opened, previous: Option<&Kept>) -> Result<Self> {
+        let previous = previous.filter(|kept| !kept.document.worlds.is_empty())
+            .map(|kept| (kept, false));
         let (document, document_warnings) = crate::warnings::Notices::capture(||
             Document::new_with_paints(&scene, base, None, opened)).map_err(scene_error)?;
-        let (target, target_warnings) = crate::warnings::Notices::capture(||
-            Target::new(renderer, scene.render.resolution, &document, base)).map_err(scene_error)?;
+        let (mut target, target_warnings) = crate::warnings::Notices::capture(||
+            Target::with_previous(renderer, scene.render.resolution, &document, base, previous)).map_err(scene_error)?;
         // The view stage for the display the session's renders encode for: an authored view's program, inputs
         // and images are proved here, and the render finds the stage built.
         target.set_display(renderer, &document, &scene, base, display).map_err(scene_error)?;
@@ -4490,6 +4656,13 @@ impl Kept {
         if document.worlds.is_empty() {
             document.plan(&[]).map_err(scene_error)?;
         }
+        // All fallible candidate work is complete. Publish the planned writes together.
+        for (index, plan) in target.pictures.pending_world_edits.drain(..) {
+            let PictureSource::World(next) = &document.worlds[index].source else { unreachable!() };
+            let mut picture = target.pictures.worlds[index].borrow_mut();
+            let EmbeddedPicture::World(world) = &mut *picture else { unreachable!() };
+            world.publish_edit(renderer, plan, next);
+        }
         Ok(Self { scene, base: base.to_owned(), call, document, target, document_warnings, target_warnings,
             image_warnings, admission_warnings: Default::default() })
     }
@@ -4497,6 +4670,8 @@ impl Kept {
 
 /// What the shot entry hands over for a canvas.
 pub(crate) struct Request {
+    pub sample_window: Option<crate::shot::SampleWindow>,
+    pub reply_pixels: Option<Arc<std::sync::OnceLock<Vec<u8>>>>,
     pub sound: Option<crate::audio::MovieSound>,
     pub opened: crate::footage::Opened,
     pub scene: Arc<Scene>,
@@ -4517,24 +4692,25 @@ pub(crate) struct Request {
     pub no_write: bool,
     pub gpu_only: bool,
     pub diagnostics: bool,
-    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub stop: Option<Arc<dyn crate::shot::StopSignal>>,
     pub profile_record: serde_json::Value,
     pub export_identity: Option<String>,
     pub device_reused: bool,
     /// A session's document and GPU side from an earlier render on the same renderer, reused when this render
     /// resolves to the same scene.
     pub kept: Option<Box<Kept>>,
+    pub published_canvas: bool,
     pub admission_warnings: crate::warnings::Notices,
 }
 
 /// Render a canvas to the destinations a 3D shot writes: a PNG still, a directory of frames, EXR frames, MP4 or MOV.
-pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHandle<'_, Result<Renderer>>, warnings: &crate::warnings::Collector, wall: Instant) -> Result<RenderedShot> {
-    let Request { scene, call, base, out, outputs, still, first_frame, last_frame, selected, png_depth, exr_codec, raw_colors, display, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused, sound, kept, opened, admission_warnings } = request;
+pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHandle<'_, Result<Arc<Renderer>>>, warnings: &crate::warnings::Collector, wall: Instant) -> Result<RenderedShot> {
+    let Request { reply_pixels, sample_window, scene, call, base, out, outputs, still, first_frame, last_frame, selected, png_depth, exr_codec, raw_colors, display, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused, sound, kept, published_canvas, opened, admission_warnings } = request;
     let _capture = diagnostics.then(|| moda_engine::prof::capture(crate::canvas_timing::category));
     let parse_start = Instant::now();
     let [w, h] = scene.render.resolution;
     let fps = scene.render.fps;
-    ensure_usage!(!out.is_empty(), "at least one output destination is required");
+    ensure_usage!(!out.is_empty() || reply_pixels.is_some(), "at least one output destination is required");
     ensure_usage!(outputs.iter().all(|o| *o == Output::Color), "a 2D canvas has one channel, color; depth, motion, object IDs and AOVs are 3D outputs");
     ensure_usage!(png_depth == crate::PngDepth::Eight, "--png-depth 16: a 2D canvas is 8-bit");
     let is_video = |path: &PathBuf| shot::video_destination(path);
@@ -4582,18 +4758,21 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     }
     // The worker can hand us the very scene this device installed. A public
     // retained shot with independently supplied input still proves equivalence.
+    let mut previous_delivery = None;
     let kept = match kept {
         Some(kept) if kept.base == base && (Arc::ptr_eq(&kept.scene, &scene)
             || (kept.scene.render.settings == scene.render.settings
                 && Kept::identity(&kept.scene, &base)? == Kept::identity(&scene, &base)?)) => Some(kept),
+        Some(kept) if published_canvas && kept.base == base
+            && kept.scene.render.fps == scene.render.fps && same_delivery_settings(&kept.scene.render.settings, &scene.render.settings) => { previous_delivery = Some(kept); None }
         _ => None,
     };
-    let install_reused = kept.is_some();
+    let mut install_reused = kept.is_some();
     let (kept_document, kept_target, kept_images) = kept.map_or((None, None, None), |kept| (
         Some((kept.document, kept.document_warnings)), Some((kept.target, kept.target_warnings)), Some(kept.image_warnings),
     ));
     // Prepare the encoders while the text is laid out.
-    let (document, prepared) = std::thread::scope(|scope| {
+    let (document, document_install_ms, prepared) = std::thread::scope(|scope| {
         let prepared = vork_scene::scene_thread().spawn_scoped(scope, || {
             let start = diagnostics.then(Instant::now);
             let prepared = video_paths.iter().map(|path| {
@@ -4602,6 +4781,8 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             let encoder_prepare_ms = start.map_or(0., |s| s.elapsed().as_secs_f64() * 1000.);
             (prepared, encoder_prepare_ms)
         }).expect("start the encoder preparation worker");
+        let document_start = Instant::now();
+        let document_is_new = kept_document.is_none();
         let document = match kept_document {
             Some((document, notices)) => {
                 notices.replay();
@@ -4609,13 +4790,17 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             }
             None => crate::warnings::Notices::capture(|| Document::new_with_paints(&scene, &base, None, &opened)).map_err(scene_error),
         };
-        (document, prepared.join().map_err(|panic| panicked("encoder preparation worker", panic)))
+        let document_install_ms = if document_is_new { document_start.elapsed().as_secs_f64() * 1000. } else { 0. };
+        (document, document_install_ms, prepared.join().map_err(|panic| panicked("encoder preparation worker", panic)))
     });
     let (document, document_warnings) = document?;
     let scene_parse_ms = parse_start.elapsed().as_secs_f64() * 1000.;
     let (prepared, encoder_prepare_ms) = prepared?;
     let prepared = prepared?;
     let renderer = device_worker.join().map_err(|panic| panicked("device creation worker", panic))??;
+    if diagnostics {
+        shot::report_adapter(&renderer.adapter_info);
+    }
     // Receipts describe this request: timings from earlier renders on a retained device are excluded.
     let pipeline_timings_before: std::collections::BTreeMap<String, f64> =
         if device_reused { renderer.pipeline_timings().into_iter().collect() } else { Default::default() };
@@ -4627,14 +4812,22 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     }
     for prepared in &prepared { prepared.validate_fallback_with_health(frames as u64, Some(&renderer.device), renderer.errors.health()).map_err(device)?; }
     let install_start = Instant::now();
-    let (target, target_warnings) = match kept_target {
+    let retained_delivery = if let Some(prior) = previous_delivery.as_mut()
+        && prior.target_warnings.is_empty() && prior.target.rebind_delivery(&renderer, &document)? {
+        let prior = previous_delivery.take().expect("rebound canvas");
+        install_reused = true;
+        Some((prior.target, prior.target_warnings))
+    } else { None };
+    let (mut target, target_warnings) = match kept_target.or(retained_delivery) {
         Some((target, notices)) => {
             notices.replay();
             (target, notices)
         }
         None => crate::warnings::Notices::capture(||
-            Target::new(&renderer, [w, h], &document, &base)).map_err(scene_error)?,
+            Target::with_previous(&renderer, [w, h], &document, &base,
+                previous_delivery.as_deref().map(|kept| (kept, true)))).map_err(scene_error)?,
     };
+    drop(previous_delivery);
     target.set_display(&renderer, &document, &scene, &base, display).map_err(scene_error)?;
     // An 8-bit canvas shows its authored display colours as they are, or (sRGB code values on a wider display)
     // re-expressed with nothing lost. Display P3 code values shown as sRGB are not: the view clips the colours
@@ -4656,7 +4849,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let pngs = !no_write && !gpu_only && directory_paths.iter().any(|path| !is_exr(path));
     let raws = !no_write && !gpu_only && directory_paths.iter().any(|path| is_exr(path));
     if raws { target.set_raw(&renderer, &document, &base)?; }
-    let target_install_ms = install_start.elapsed().as_secs_f64() * 1000.;
+    let install_ms = if install_reused { 0. } else {
+        document_install_ms + install_start.elapsed().as_secs_f64() * 1000.
+    };
     // Frames in flight: the CPU builds the next frames while the GPU draws and the encoders take the earlier ones.
     // A frame lends immutable group publications to the workers,
     // including their colour conversions. World cameras and footage paint readers
@@ -4686,9 +4881,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     // Native encoders keep the serial ring. Optional output slots and histories
     // are reserved only when main's existing policy admits parallel rendering.
     let mut in_flight = serial_capacity;
+    // A range of a sequence is a chunk: it names its own sidecars. A still keeps the output's.
+    let chunk = selected.clone().filter(|_| still.is_none());
     // Replace the previous export only once the new picture and encoder settings are admitted.
     let output_run = if no_write || gpu_only { None } else {
-        Some(crate::output_run::OutputRun::begin(&out, selected)?)
+        Some(crate::output_run::OutputRun::begin(&out, selected.clone(), chunk.is_some())?)
     };
     let before_encoder = host_memory.as_ref().filter(|_| video).and_then(|host| host.sample(None));
     let encoder_open_start = diagnostics.then(Instant::now);
@@ -4698,19 +4895,32 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     // Each slot's ring entry on every encoder, installed in frame order so entry indices match the slots.
     let surfaces = (0..in_flight).map(|_| encoders.iter_mut().map(|encoder| encoder.create_surface().map_err(setup)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
     let encoder_start_ms = if video { encoder_prepare_ms + encoder_open_start.map_or(0., |s| s.elapsed().as_secs_f64() * 1000.) } else { 0. };
-    let slot_start = Instant::now();
     let native_frames = RefCell::new(surfaces.into_iter().map(|surfaces| NativeCanvasFrame { surfaces, frame: None, diagnostic_gpu: None }).collect::<Vec<_>>());
-    let mut slots: Vec<Option<Slot>> = (0..in_flight).map(|_| Some(target.slot(&renderer, pngs, raws, Vec::new()))).collect();
+    target.pictures.sample_window = sample_window;
+    let cancellable_still = reply_pixels.is_some() || (at.is_some() && !video && stop.as_ref().is_some_and(|s| s.superseding()));
+    target.pictures.stop_still = stop.clone().filter(|_| cancellable_still);
+    let mut slots: Vec<Option<Slot>> = (0..in_flight).map(|_| Some(target.slot(&renderer, pngs || reply_pixels.is_some(), raws, Vec::new()))).collect();
     let png_writers: Vec<_> = directory_paths.iter().filter(|path| pngs && !is_exr(path)).map(|path|
         crate::png_output::FrameOutputWriter::canvas(path.clone(), w, h, in_flight, output_index(0) as usize, display.display)).collect();
     let raw_writers: Vec<_> = directory_paths.iter().filter(|path| raws && is_exr(path)).map(|path|
         crate::png_output::FrameOutputWriter::canvas_exr(path.clone(), w, h, exr_codec, in_flight, output_index(0) as usize,
             (fps.numerator() as i32, fps.denominator() as u32), raw_colors[path])).collect();
-    let install_ms = target_install_ms + slot_start.elapsed().as_secs_f64() * 1000.;
     let groups = document.worlds.iter().filter(|part| part.is_group()).count();
     let group_count = if groups > 0 { format!(", {groups} group compositor(s)") } else { String::new() };
     eprintln!("render: canvas {w}x{h}; {frames} frames; {} text and {} path node(s), {} world(s){group_count}", document.texts.len(),
         document.items.iter().filter(|item| matches!(item.node.kind, crate::canvas_draw::Kind::Path(_))).count(), document.worlds.len() - groups);
+    let world_settings: Vec<_> = target.pictures.worlds.iter().enumerate().filter_map(|(index, picture)| {
+        let mut settings = match &*picture.borrow() {
+            EmbeddedPicture::World(world) => world.render_settings(&profile_record, frames),
+            EmbeddedPicture::Group(_) => return None,
+        };
+        let name = document.items[document.worlds[index].item].name.as_str();
+        eprintln!("render: canvas world {index} {name:?}; {}; {}",
+            profile_record["name"].as_str().unwrap_or_default(), shot::world_settings_summary(&settings));
+        settings["composition_index"] = index.into();
+        settings["composition"] = (!name.is_empty()).then_some(name).into();
+        Some(settings)
+    }).collect();
     vork_slang::progress::phase("Rendering frames", frames);
     let setup_host = diagnostics.then(moda_engine::prof::take_capture);
     let loop_start = Instant::now();
@@ -4759,9 +4969,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 let run = || -> Result<()> {
                     let pictures = Pictures::worker(renderer, &prepared, programs).map_err(scene_error)?;
                     let engine = moda_engine::Engine::from_draw_resources(draw).map_err(device)?;
-                    let mut target = Target::with_pictures(renderer, [w, h], prepared.float, pictures,
-                        crate::canvas_draw::Engine::with_engine(renderer, engine));
-                    target.engine.share_images(shared_images);
+                    let mut engine = crate::canvas_draw::Engine::with_engine(renderer, engine);
+                    engine.share_images(shared_images);
+                    let mut target = Target::with_pictures(renderer, [w, h], prepared.float, pictures, std::rc::Rc::new(engine));
                     *target.finish.get_mut() = finish;
                     *target.picture.get_mut() = raw_stage.map(|stage| InstalledStage { stage, warnings: Default::default() });
                     if let Some(stage) = display_stage {
@@ -4967,6 +5177,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 Ok(collected) => collected,
                 // A video cannot skip a frame; per-frame files can, so the rest of the range renders.
                 Err(error) if encoders.is_empty() && refused.skip(output_index(frame), &error) => {
+                    slot.world_samples.clear();
                     for writer in png_writers.iter().chain(&raw_writers) { writer.skip(output_index(frame) as usize)?; }
                     vork_slang::progress::completed(rendered_frames + refused.count());
                     accepted.set(frame + 1);
@@ -4993,8 +5204,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             }
             let handoff_profile = moda_engine::prof::span("canvas.output.handoff");
             if let Some(rgba) = rgba {
-                let lease = png_lease.as_ref().expect("PNG readback has a writer credit");
+                if let Some(sink) = &reply_pixels {
+                    sink.set(rgba.rgba().to_vec()).map_err(|_| anyhow::anyhow!("pixel destination received multiple stills"))?;
+                }
                 for writer in &png_writers {
+                    let lease = png_lease.as_ref().expect("PNG readback has a writer credit");
                     writer.push_canvas(output_index(frame) as usize, rgba.clone(), lease.clone())?;
                 }
             }
@@ -5021,9 +5235,12 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             let mut sample = serde_json::json!({"frame": output_index(frame), "time": time, "frame_wall_ms": frame_start.elapsed().as_secs_f64() * 1000.});
             if diagnostics {
                 for (name, ms) in moda_engine::prof::take_capture() { *slot.diagnostic_host.entry(name).or_default() += ms; }
-                sample["breakdown"] = crate::canvas_timing::frame(&slot.diagnostic_host, slot.diagnostic_time);
+                sample["breakdown"] = crate::canvas_timing::frame(&mut slot.diagnostic_host, slot.diagnostic_time);
                 sample["host_spans_inclusive_ms"] = serde_json::to_value(&slot.diagnostic_host)?;
                 slot.diagnostic_host.clear();
+            }
+            if !world_settings.is_empty() {
+                sample["worlds"] = serde_json::Value::Array(std::mem::take(&mut slot.world_samples));
             }
             samples.push(sample);
             rendered_frames += 1;
@@ -5040,7 +5257,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         // its valid prefix before retrying. A failed collection exits at once.
         let mut producer_result = Ok(());
         for frame in retry_from..frames {
-            if stop.as_ref().is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) && frame > 0 { interrupted = true; break; }
+            if (frame > 0 || cancellable_still) && stop.as_ref().is_some_and(|stop| stop.requested()) { interrupted = true; break; }
             let mut wanted = workers;
             let host = host_memory.as_deref();
             if let Some((stable, captures)) = &mut stable_after_refresh {
@@ -5133,7 +5350,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                         if workers == 1 { target.engine.publish_images(&shared_images); }
                         let extra = crate::canvas_parallel::extra_slots(in_flight, capacity, count);
                         slots.extend(optional_budget.as_ref().unwrap().run(|| (0..extra)
-                            .map(|_| Some(target.slot(&renderer, pngs, raws, Vec::new()))).collect::<Vec<_>>())?);
+                            .map(|_| Some(target.slot(&renderer, pngs || reply_pixels.is_some(), raws, Vec::new()))).collect::<Vec<_>>())?);
                         for _ in workers..count {
                             let (worker, join) = match spawn_worker() {
                                 Ok(started) => started,
@@ -5223,6 +5440,12 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 Some((instant, plan)) => (instant, Some(plan)),
                 None => (document.frame(&request).map_err(scene_error)?, None),
             };
+            // Evaluation can take long enough for the still to be superseded. No
+            // canvas draw commands have been recorded for this frame yet.
+            if cancellable_still && stop.as_ref().is_some_and(|flag| flag.requested()) {
+                interrupted = true;
+                break;
+            }
             let slot = slots[frame % in_flight].as_mut().expect("frame owns its ring entry");
             // Record the draw before waiting for the previous encoder payload in this ring entry.
             #[cfg(test)]
@@ -5335,7 +5558,14 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     target.engine.publish_masks(false);
     // Join all output workers even when a render or another destination failed.
     let png_finished: Vec<_> = png_writers.into_iter().chain(raw_writers).map(|writer| writer.finish()).collect();
-    result?;
+    match result {
+        Err(error) if crate::failure::cause::<crate::canvas_world::InterruptedWorld>(&error).is_some() => {
+            interrupted = true;
+        }
+        other => other?,
+    }
+    target.pictures.sample_window = None;
+    target.pictures.stop_still = None;
     png_finished.into_iter().collect::<Result<()>>()?;
     let finish_profile = moda_engine::prof::span("canvas.output.finish");
     let finish_start = Instant::now();
@@ -5370,9 +5600,19 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let mut sidecars = Vec::new();
     let mut exposures = Vec::new();
     let mut pending_metadata = Vec::new();
-    let render_settings = serde_json::json!({"profile": profile_record, "resolution": [w, h], "frames": frames, "canvas": true});
+    let mut render_settings = serde_json::json!({
+        "profile": profile_record, "resolution": [w, h], "frames": frames, "canvas": true,
+    });
+    if world_settings.is_empty() {
+        render_settings["samples"] = serde_json::Value::Null;
+        render_settings["adaptive"] = false.into();
+        render_settings["denoise"] = false.into();
+        render_settings["seed"] = serde_json::Value::Null;
+    } else {
+        render_settings["worlds"] = world_settings.into();
+    }
     for path in out.iter().filter(|_| output_run.is_some()) {
-        let meta_path = shot::sidecar_path(path, "meta.json");
+        let meta_path = shot::sidecar_path(path, "meta.json", chunk.as_ref());
         // The exposure report and the display's name describe the frame encoded for the display: PNG and video.
         // An EXR holds the picture a reader takes, unclamped, and names its colour itself.
         let viewed = !is_exr(path);
@@ -5408,8 +5648,8 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let stages_end = Instant::now();
     let mut report = serde_json::json!({
         "version": 4, "device": renderer.adapter_info.name, "backend": format!("{:?}", renderer.adapter_info.backend),
-        "pipeline_cache_supported": renderer.pipeline_cache_supported(), "pipeline_cache_status": renderer.pipeline_cache_status,
-        "pipeline_cache_input_bytes": renderer.pipeline_cache_input_bytes, "pipeline_cache_rejection": renderer.pipeline_cache_rejection,
+        "pipeline_cache_supported": renderer.pipeline_cache_supported(), "pipeline_cache_status": renderer.compiler.cache_report().status,
+        "pipeline_cache_input_bytes": renderer.compiler.cache_report().input_bytes, "pipeline_cache_rejection": renderer.compiler.cache_report().rejection,
         "pipeline_creation_ms": pipeline_creation_ms,
         "frames": frames, "frame_start": at.is_none().then_some(first_frame), "still_time": at, "resolution": [w, h], "canvas": true,
         "png_write": pngs, "exr_write": raws, "video_write": video, "output": out,
@@ -5443,21 +5683,13 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     report["warnings"] = serde_json::to_value(warnings.snapshot())?;
     report["sidecars"] = serde_json::to_value(sidecars)?;
     report["exposure"] = exposures.into();
-    // Every written render reports where its time went, beside its metadata.
-    if output_run.is_some() {
-        let mut timing_paths = Vec::new();
-        for path in &out {
-            let timing_path = shot::write_sidecar(path, "timings.json", &serde_json::value_to_vec_pretty(&report)?)?;
-            timing_paths.push(timing_path);
-        }
-        if let Some(sidecars) = report["sidecars"].as_array_mut() {
-            sidecars.extend(timing_paths.iter().map(|path| serde_json::json!(path)));
-        }
+    if let Some(run) = &output_run {
+        shot::write_picture_timings(&out, chunk.as_ref(), &mut report)?;
+        run.complete(&pending_metadata)?;
     }
-    if let Some(run) = &output_run { run.complete(&pending_metadata)?; }
     #[cfg(feature = "frame-profile")]
     crate::frame_profile::report(&report);
-    Ok(RenderedShot::canvas(report, encoders, renderer, Kept { scene, base, call, document, target,
+    Ok(RenderedShot::canvas(report, install_reused, encoders, renderer, Kept { scene, base, call, document, target,
         admission_warnings, document_warnings, target_warnings, image_warnings }))
 }
 
@@ -6127,6 +6359,51 @@ mod canvas_regressions {
         assert_eq!(outer["children"], json!(["n0.alpha-group"]));
         assert_eq!(nodes.iter().filter(|n| n.get("blendMode").is_some_and(|mode| mode != "normal")).count(), 1);
         assert!(nodes.iter().any(|n| n["maskType"] == "alpha"));
+    }
+
+    #[test]
+    #[ignore = "requires the Vulkan wait-injection layer and a GPU"]
+    fn hosted_canvas_readback_completes_after_nine_healthy_probes() -> Result<()> {
+        hosted_canvas_readback_wait("inject-wait-slow", false)
+    }
+
+    #[test]
+    #[ignore = "requires the Vulkan wait-injection layer and a GPU"]
+    fn hosted_canvas_readback_expires_at_completion_deadline() -> Result<()> {
+        hosted_canvas_readback_wait("inject-wait-pending", true)
+    }
+
+    fn hosted_canvas_readback_wait(injection: &str, expires: bool) -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas readback timeout test"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let read = || moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, 4, 4);
+        std::fs::File::create(injection)?;
+        let start = std::time::Instant::now();
+        let result = read();
+        let elapsed = start.elapsed();
+        if std::path::Path::new(injection).exists() {
+            std::fs::remove_file(injection)?;
+        }
+        eprintln!("{injection}: hosted readback waited {elapsed:?}");
+        if expires {
+            let error = result.expect_err("hosted readback must expire at the completion deadline");
+            assert!(matches!(error.downcast_ref::<wgpu::PollError>(), Some(wgpu::PollError::Timeout)), "{error:#}");
+            assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+        } else {
+            assert_eq!(result?.len(), 4 * 4 * 4);
+            assert!(elapsed >= std::time::Duration::from_secs(9), "{elapsed:?}");
+        }
+        assert_eq!(read()?.len(), 4 * 4 * 4);
+        Ok(())
     }
 
     #[test]

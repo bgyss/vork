@@ -50,7 +50,6 @@ pub(crate) mod paint_order;
 pub mod path_arrows;
 pub mod shape_paths;
 pub mod stroke_param;
-pub(crate) mod stroke_coverage;
 mod tessellator;
 pub mod trim_axis;
 

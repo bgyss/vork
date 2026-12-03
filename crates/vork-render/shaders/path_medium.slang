@@ -28,6 +28,7 @@ float medium_channel_mean(float3 density) {
 }
 struct PathFreeFlight {
     float distance;
+    float pdf;
     float3 weight; // RGB transmittance divided by the sampled distance measure.
     bool event;
 };
@@ -35,23 +36,50 @@ PathFreeFlight medium_free_flight(float3 extinction,float limit,float2 u,bool in
     let channel=min(uint(u.x*3.),2u);
     let sigma=extinction[channel];
     let distance=sigma>0. ? -log(1.-u.y)/sigma : REG_FP32_MAX;
-    PathFreeFlight result;result.event=infinite ? sigma>0. : distance<limit;
+    PathFreeFlight result={};result.event=infinite ? sigma>0. : distance<limit;
     result.distance=result.event ? distance : limit;
     if(result.event && !isfinite(distance)) {result.weight=float3(0.);return result;}
     let transmission=infinite && !result.event ? medium_infinite_transmittance(extinction) : exp(-extinction*result.distance);
     // Uniform spectral-channel mixture, including zero-extinction channels.
     // Collision density and boundary survival are different measures.
     let density=result.event ? extinction*transmission : transmission;
-    let pdf=medium_channel_mean(density);
-    result.weight=pdf>0. ? transmission/pdf : float3(0.);
+    result.pdf=medium_channel_mean(density);
+    result.weight=result.pdf>0. ? transmission/result.pdf : float3(0.);
     return result;
+}
+
+// A collision rate and its point coefficients share a logarithmic unit.
+float3 medium_rescale(float3 value, float log_scale) {
+    return log_scale == 0. ? value : sign(value)*exp(log(abs(value))-log_scale);
+}
+float3 medium_scaled_density(float3 amplitude, float log_density, float log_scale) {
+    return exp(log(amplitude)+(log_density-log_scale));
+}
+struct MediumRate {
+    float scaled;
+    float log_scale;
+    [mutating] void add_log(float log_rate) {
+        if (log_rate == asfloat(0xff800000u)) return;
+        if (scaled == 0.) {
+            scaled=1.;log_scale=log_rate;
+        } else if (log_rate > log_scale) {
+            scaled=1.+scaled*exp(log_scale-log_rate);log_scale=log_rate;
+        } else {
+            scaled+=exp(log_rate-log_scale);
+        }
+    }
+};
+float3 medium_collision_ratio(float3 extinction, MediumRate rate) {
+    // A channel cannot exceed the proposal bound. Clamp arithmetic noise at 1.
+    return min(extinction/rate.scaled,float3(1.));
 }
 
 // Inverse integrated exponential extinction, in world metres. The small-ratio
 // expansion uses a precision-derived switch, not a transport distance cutoff.
-float medium_exponential_distance(float amplitude,float log_density,float slope,float optical) {
-    if(amplitude==0.) {return REG_FP32_MAX;}
-    let log_sigma=log(amplitude)+log_density;
+// Negative means the process survives forever. Positive infinity is a real
+// event outside the representable coordinate range.
+float medium_log_distance(float log_sigma,float slope,float optical) {
+    if(log_sigma==asfloat(0xff800000u)) {return -1.;}
     let log_distance=log(optical)-log_sigma;
     if(slope==0.) {return exp(log_distance);}
     let log_ratio=log(abs(slope))+log_distance;
@@ -60,28 +88,8 @@ float medium_exponential_distance(float amplitude,float log_density,float slope,
         return exp(log_distance)*(1.-sign(slope)*ratio*.5);
     }
     if(slope<0.) {
-        if(log_ratio>=0.) {return REG_FP32_MAX;}
+        if(log_ratio>=0.) {return -1.;}
         return log(1.-exp(log_ratio))/slope;
     }
     return (max(log_ratio,0.)+log(1.+exp(-abs(log_ratio))))/slope;
-}
-// A constant certified finite-domain majorant plus a compiler-proven world
-// exponential. Invert the summed optical depth to sample the full domain;
-// no global density bound or finite enclosure is needed for the world.
-float medium_exponential_candidate(float constant,float amplitude,float log_density,float slope,float optical,float limit) {
-    let world=medium_exponential_distance(amplitude,log_density,slope,optical);
-    let uniform=constant>0. ? optical/constant : REG_FP32_MAX;
-    if(constant==0.) {return min(world,limit);}
-    if(amplitude==0.) {return min(uniform,limit);}
-    let total=constant*limit+medium_exponential_tau(amplitude,log_density,slope,limit,limit==REG_FP32_MAX);
-    if(total<=optical) {return limit;}
-    var low=0.;var high=min(min(world,uniform),limit);
-    // The positive float interval strictly shrinks. Stop only when its endpoints
-    // are adjacent at FP32 precision, not after a fixed iteration count.
-    for(;;) {
-        let middle=low+(high-low)*.5;
-        if(middle==low || middle==high) {return high;}
-        let tau=constant*middle+medium_exponential_tau(amplitude,log_density,slope,middle,false);
-        if(tau<optical) {low=middle;} else {high=middle;}
-    }
 }

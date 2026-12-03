@@ -11,7 +11,6 @@ public float surface_reflection_payload(float encoded) {
     return surface_visibility_payload(encoded)%REG_VISIBILITY_DIFFUSE_OFFSET;
 }
 // The resolved ambient target uses its payload for source-colour composition state.
-public bool surface_composited(float encoded) {return surface_reflection_payload(encoded)!=0.;}
 public bool surface_visible_specular(float encoded) {return encoded>=0.;}
 public bool surface_visible_diffuse(float encoded) {return surface_visibility_payload(encoded)<REG_VISIBILITY_DIFFUSE_OFFSET;}
 public float surface_encode_visibility(float payload, uint mask) {

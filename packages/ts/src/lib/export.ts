@@ -45,3 +45,18 @@ export function exportAsset(scene: string, options: ExportOptions): ExportReport
   const path = parse(options.out);
   return JSON.parse(readFileSync(join(path.dir, `${path.name}.export.json`), 'utf8'));
 }
+
+/** Publish simulated outputs and return the immutable generation. */
+export function publishTake(scene: string, output: string): string {
+  try {
+    const result = execFileSync(engine(), ['take', 'publish', scene, '--output', output],
+      {encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']});
+    return JSON.parse(result).generation;
+  } catch (error) { throw launchError(error); }
+}
+
+/** Export Alembic geometry and OpenVDB fields into a new directory. */
+export function exportTake(take: string, output: string): void {
+  try { execFileSync(engine(), ['take', 'export', take, '--output', output], {stdio: 'inherit'}); }
+  catch (error) { launchError(error); }
+}

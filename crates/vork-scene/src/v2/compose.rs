@@ -26,7 +26,7 @@ impl Scene {
     /// Visit the document's own nodes. A node starting another space is reported
     /// as a part, whose children belong to that part's document.
     pub fn visit_space_nodes<'a>(&'a self, mut visit: impl FnMut(&'a Node, bool)) {
-        walk_space(&self.nodes, self.own_space(), &mut visit);
+        walk_space(&self.nodes, self.own_space(), false, &mut |node, boundary, _| visit(node, boundary));
     }
     /// Whether some part still holds its nodes (a part emptied by `without_compositions` holds none).
     pub fn has_composition_parts(&self) -> bool {
@@ -74,30 +74,30 @@ impl Scene {
         if self.composition_parts().is_empty() && self.materials.values().all(reads_held_images) {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        let mut out = self.clone();
         let mut inside = BTreeSet::new();
-        let space = self.own_space();
-        fn hollow(nodes: &mut [Node], space: Space, inside: &mut BTreeSet<String>) {
-            for node in nodes {
-                match &node.composition {
-                    Some(c) if c.space != space => {
-                        descendants(&node.children, inside);
-                        node.children.clear();
-                        for layer in &mut node.animation {
-                            if layer.clip.is_some() { continue; }
-                            if let Some(tracks) = &mut layer.tracks {
-                                tracks.retain(|track| track.path.first().map(String::as_str) != Some("children"));
-                            }
-                        }
-                        node.animation.retain(|layer| layer.clip.is_none() && layer.tracks.as_ref().is_some_and(|t| !t.is_empty()));
-                    }
-                    _ => hollow(&mut node.children, space, inside),
-                }
-            }
+        let readers = self.media_readers();
+        let mut boundaries = Vec::new();
+        walk_space(&self.nodes, self.own_space(), false, &mut |node, boundary, clocked| {
+            if boundary { boundaries.push(Boundary::new(self, &readers, node, clocked)); }
+        });
+        let (animation, parts) = self.partition(boundaries, Projection::Parent)?;
+        let mut placement = BTreeMap::new();
+        let mut canvases = BTreeSet::new();
+        for part in parts {
+            inside.extend(part.inside);
+            if part.node.composition.as_ref().unwrap().space == Space::Canvas { canvases.insert(part.node.name.clone()); }
+            placement.insert(part.node.name.as_str(), part.placement);
         }
-        let canvases: Vec<String> = self.composition_parts().iter().filter(|n| n.composition.as_ref().is_some_and(|c| c.space == Space::Canvas))
-            .map(|n| n.name.clone()).collect();
-        hollow(&mut out.nodes, space, &mut inside);
+        fn hollow(nodes: &[Node], placement: &mut BTreeMap<&str, Vec<NodeLayer>>) -> Vec<Node> {
+            nodes.iter().map(|node| {
+                if let Some(layers) = placement.remove(node.name.as_str()) {
+                    node.clone_with(Vec::new(), layers)
+                } else {
+                    node.clone_with(hollow(&node.children, placement), node.animation.clone())
+                }
+            }).collect()
+        }
+        let mut out = self.clone_with(hollow(&self.nodes, &mut placement), animation);
         for image in out.images.values_mut() {
             if let Some(root) = image.render.as_ref().and_then(|r| r.root.clone()).filter(|root| canvases.contains(root)) {
                 image.render = None;
@@ -109,105 +109,52 @@ impl Scene {
         let fields = out.fields_mut();
         let images = &fields.images;
         fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
-        for layer in &mut out.animation {
-            if let Some(tracks) = &mut layer.tracks {
-                tracks.retain(|track| !keys_node_in(&track.path, &inside));
-            }
-        }
-        out.animation.retain(|layer| layer.clip.as_ref().is_none_or(|clip| !inside.contains(&clip.target)));
         Ok(std::borrow::Cow::Owned(out))
     }
 
     /// The part that starts at node `name`, as a document of its own: the node's children as its nodes, drawn at
     /// `resolution` px. A canvas keeps the node's `viewBox`; a world is drawn with the document's render
-    /// settings through its one camera, transparent where it shows no surface. Its tracks are the document's
+    /// settings through its selected camera, with transparent film by default. Its tracks are the document's
     /// tracks on its nodes and the part node's own layers that key them (paths from the node become paths from
     /// the scene). A part under a node clock reads that clock, so the document's tracks on its nodes, in scene
     /// seconds, are refused there.
     pub fn composition_scene(&self, name: &str, resolution: [u32; 2]) -> Result<Scene> {
         let (node, ancestors) = self.node_with_ancestors(name).with_context(|| format!("no node {name:?}"))?;
         let composition = node.composition.as_ref().with_context(|| format!("node {name:?} has no composition"))?;
-        let mut inside = BTreeSet::new();
-        descendants(&node.children, &mut inside);
         let clocked = node.has_clock() || ancestors.iter().any(|a| a.has_clock());
-        let media_readers = self.media_readers();
-        let mut resources = BTreeMap::<&str, BTreeSet<String>>::new();
-        let mut reads_any = composition.space == Space::World;
-        media_readers.visit_pixels(node, |drawing| {
-            let boundary = drawing.composition.as_ref().is_some_and(|c| c.space != composition.space);
-            // A descendant world can use any material or image in this document.
-            reads_any |= boundary;
-            media_readers.drawing_reads(drawing, |read| {
-                let (table, name) = read.resource();
-                resources.entry(table).or_default().insert(name.to_owned());
-            });
-            !boundary
-        });
-        let mut animation = Vec::new();
-        for layer in &self.animation {
-            let moved_clip = layer.clip.as_ref().is_some_and(|clip| inside.contains(&clip.target));
-            let tracks: Vec<Track> = layer.tracks.iter().flatten().filter(|track| keys_node_in(&track.path, &inside)
-                || matches!(track.path.as_slice(), [table, name, ..] if resources.get(table.as_str()).is_some_and(|names| names.contains(name)))
-                || (reads_any && matches!(track.path.first().map(String::as_str), Some("materials" | "images")))).cloned().collect();
-            if tracks.is_empty() && !moved_clip { continue; }
-            if clocked {
-                let path = tracks.first().map_or_else(|| "a clip".to_string(), |t| display_path(&t.path));
-                if tracks.first().is_some_and(|t| !keys_node_in(&t.path, &inside)) {
-                    bail!("track {path}: a material or image keyed in scene seconds inside node {name:?}, which has its own clock, is not built yet");
-                }
-                bail!("track {path}: node {name:?} has its own clock, which everything in its composition reads; key this from the node's animation");
-            }
-            let mut moved = layer.clone();
-            if !moved_clip { moved.tracks = Some(tracks); moved.clip = None; }
-            animation.push(moved);
-        }
-        for layer in &node.animation {
-            let clip = layer.clip.as_ref().filter(|clip| inside.contains(&clip.target)).cloned();
-            let tracks = layer.tracks.iter().flatten().filter(|track| track.path.first().map(String::as_str) == Some("children"))
-                .map(|track| -> Result<Track> {
-                    let mut at = node;
-                    let mut index = 0;
-                    while track.path.get(index).map(String::as_str) == Some("children") {
-                        let child = track.path.get(index + 1).with_context(|| format!("track {}: name a child node", display_path(&track.path)))?;
-                        at = at.children.iter().find(|c| &c.name == child)
-                            .with_context(|| format!("track {}: node {:?} has no child {child:?}", display_path(&track.path), at.name))?;
-                        index += 2;
-                    }
-                    let mut moved = track.clone();
-                    moved.path = ["nodes".to_string(), at.name.clone()].into_iter().chain(track.path[index..].iter().cloned()).collect();
-                    Ok(moved)
-                }).collect::<Result<Vec<_>>>()?;
-            if tracks.is_empty() && clip.is_none() { continue; }
-            animation.push(Layer {
-                source_span: None, source_clock_span: Vec::new(), name: layer.name.clone(),
-                tracks: if clip.is_some() { None } else { Some(tracks) }, clip,
-                weight: layer.weight, blend: layer.blend, offset: layer.offset, speed: layer.speed, looping: layer.looping,
-            });
-        }
-        let mut part = self.clone();
-        part.nodes = node.children.clone();
+        let (_, mut parts) = self.partition(vec![Boundary::new(self, &self.media_readers(), node, clocked)], Projection::Child)?;
+        let Boundary { inside, animation, uses_world_render, .. } = parts.pop().unwrap();
+        let mut part = self.clone_with(node.children.clone(), animation);
         // Pictures of nodes outside the part, and what reads them, stay outside.
         part.images.retain(|_, image| image.render.as_ref().and_then(|r| r.root.as_ref()).is_none_or(|root| inside.contains(root)));
         let fields = part.fields_mut();
         let images = &fields.images;
         fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
-        part.animation = animation;
         part.render = Render {
             resolution, fps: self.render.fps, duration: self.render.duration.clone(),
-            background: Background::Mode(BackgroundMode::Transparent), settings: self.render.settings.clone(), ..Render::default()
+            camera: composition.camera.clone(), background: composition.background.clone().unwrap_or(Background::Mode(BackgroundMode::Transparent)), settings: self.render.settings.clone(), ..Render::default()
         };
+        if uses_world_render {
+            part.render.motion_blur = self.render.motion_blur.clone();
+            part.render.aovs.clone_from(&self.render.aovs);
+        }
         match composition.space {
             Space::Canvas => {
                 part.composition = Some(composition.clone());
                 part.simulation = None;
             }
-            Space::World => part.composition = Some(composition.clone()),
+            Space::World => {
+                let mut local = composition.clone();
+                local.camera = None;
+                local.background = None;
+                part.composition = Some(local);
+            }
         }
         Ok(part)
     }
 
     /// The checks of a document with parts: node names are unique across all of it, the document around the parts
-    /// is checked as a document, and so is every part. A world in a canvas has one camera; a canvas in a world
+    /// is checked as a document, and so is every part. A world in a canvas selects its own camera; a canvas in a world
     /// is seen through a picture of it.
     pub(super) fn validate_parts(&self, require_camera: bool) -> Result<()> {
         fn names<'a>(nodes: &'a [Node], seen: &mut BTreeSet<&'a str>) -> Result<()> {
@@ -240,24 +187,262 @@ impl Scene {
         Ok(())
     }
     /// The world that starts at node `name` (a node with `composition: {space: "3d"}` in a canvas), drawn at
-    /// `resolution` px through its one camera.
+    /// `resolution` px through its selected camera.
     pub fn world_part(&self, name: &str, resolution: [u32; 2]) -> Result<Scene> {
         let part = self.composition_scene(name, resolution)?;
-        fn cameras(nodes: &[Node]) -> usize {
-            nodes.iter().map(|n| usize::from(matches!(n.kind, NodeKind::Camera { .. })) + cameras(&n.children)).sum()
+        let count = part.unselected_camera_count(&part.render);
+        ensure!(count != Some(0), "node {name:?}: the world picture needs a camera in this world");
+        if let Some(count) = count {
+            ensure!(count <= 1,
+            "node {name:?}: this world has {count} cameras; choose composition.camera or key it on the world node");
         }
-        let count = cameras(&part.without_compositions()?.nodes);
-        ensure!(count == 1, "node {name:?}: a world in a canvas is drawn through its one camera; it has {count}");
         Ok(part)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Parent,
+    Child,
+}
+
+/// A projection borrows the source tracks so routing never clones keys that belong
+/// exclusively to another destination. Capture the loop domain once, before filtering.
+struct AuthoredLayer<'a> {
+    settings: Layer,
+    tracks: &'a [Track],
+    span: PartitionSpan,
+}
+
+impl<'a> AuthoredLayer<'a> {
+    fn new(settings: Layer, tracks: &'a [Track]) -> Result<Self> {
+        let mut span = settings.partition_span.clone();
+        if settings.looping && tracks.len() > 1 && span.endpoints.is_empty() && span.buffers.is_empty() {
+            for track in tracks {
+                match &track.keys {
+                    Keys::Inline(keys) => {
+                        for key in keys.first().into_iter().chain(keys.last()) {
+                            span.endpoints.push(serde_json::from_value(key[0].clone())?);
+                        }
+                    }
+                    Keys::Buffers { times, .. } => { span.buffers.insert(times.clone()); }
+                }
+            }
+        }
+        Ok(Self { settings, tracks, span })
+    }
+
+    fn project(&self, tracks: Vec<Track>, keep_clip: bool) -> Option<Layer> {
+        let clip = self.settings.clip.is_some() && keep_clip;
+        if tracks.is_empty() && !clip { return None; }
+        let mut layer = self.settings.clone();
+        if tracks.len() != self.tracks.len() { layer.partition_span = self.span.clone(); }
+        layer.tracks = (!clip).then_some(tracks);
+        Some(layer)
+    }
+}
+
+/// Track destinations and lowered paths are decided together. Both projections of
+/// a document use this operation, including the placement layers left on its nodes.
+struct Boundary<'a> {
+    node: &'a Node,
+    inside: BTreeSet<String>,
+    resources: BTreeMap<&'static str, BTreeSet<String>>,
+    reads_any: bool,
+    uses_world_render: bool,
+    clocked: bool,
+    animation: Vec<Layer>,
+    placement: Vec<NodeLayer>,
+    scene_targets: BTreeSet<Vec<String>>,
+}
+
+impl<'a> Boundary<'a> {
+    fn new(scene: &Scene, readers: &MediaReaders<'_>, node: &'a Node, clocked: bool) -> Self {
+        let space = node.composition.as_ref().unwrap().space;
+        let mut inside = BTreeSet::new();
+        descendants(&node.children, &mut inside);
+        let mut resources = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut reads_any = space == Space::World;
+        readers.visit_pixels(node, |drawing| {
+            let boundary = drawing.composition.as_ref().is_some_and(|c| c.space != space);
+            reads_any |= boundary;
+            readers.drawing_reads(drawing, |read| {
+                let (table, name) = read.resource();
+                resources.entry(table).or_default().insert(name.to_owned());
+            });
+            !boundary
+        });
+        let mut uses_world_render = space == Space::World;
+        if !uses_world_render && (scene.render.motion_blur.is_some() || !scene.render.aovs.is_empty()) {
+            walk_space(&node.children, space, false, &mut |_, boundary, _| uses_world_render |= boundary);
+        }
+        Self { node, inside, resources, reads_any, uses_world_render, clocked, animation: vec![], placement: vec![], scene_targets: Default::default() }
+    }
+
+    fn camera(&self, path: &[String]) -> bool {
+        self.node.composition.as_ref().unwrap().space == Space::World && path == ["composition","camera"]
+    }
+
+    fn relative_path(&self, path: &[String]) -> Result<Option<Vec<String>>> {
+        if self.camera(path) { return Ok(Some(vec!["render".into(),"camera".into()])); }
+        let mut remaining = path;
+        let mut at = self.node;
+        while remaining.first().is_some_and(|s| s == "children") {
+            let name = remaining.get(1).with_context(|| format!("track {}: name a child node", display_path(path)))?;
+            at = at.children.iter().find(|n| n.name == *name)
+                .with_context(|| format!("track {}: node {:?} has no child {name:?}", display_path(path), at.name))?;
+            remaining = &remaining[2..];
+        }
+        Ok((remaining.len() != path.len()).then(|| ["nodes".into(),at.name.clone()].into_iter().chain(remaining.iter().cloned()).collect()))
+    }
+
+    fn owned_layers(&mut self, scene: &Scene, projection: Projection) -> Result<()> {
+        for layer in &self.node.animation {
+            scene.validate_owned_layer(self.node, layer)?;
+            let source = AuthoredLayer::new(Layer::from_node(layer), layer.tracks.as_deref().unwrap_or_default())?;
+            let mut child = Vec::new();
+            let mut parent = Vec::new();
+            for track in source.tracks {
+                if let Some(path) = self.relative_path(&track.path)? {
+                    if self.scene_targets.contains(&path) { return Err(targets::owner_conflict(display_path(&path))); }
+                    if projection == Projection::Child {
+                        let mut moved = track.clone();
+                        moved.path = path;
+                        child.push(moved);
+                    }
+                } else if projection == Projection::Parent {
+                    parent.push(track.clone());
+                }
+            }
+            let moved_clip = layer.clip.as_ref().is_some_and(|clip| self.inside.contains(&clip.target));
+            if let Some(clip) = &layer.clip {
+                if self.scene_targets.contains(&vec!["clip".into(),clip.target.clone()]) {
+                    return Err(targets::owner_conflict(format!("clip {:?}",clip.target)));
+                }
+            }
+            match projection {
+                Projection::Child => {
+                    if let Some(mut part) = source.project(child, moved_clip) {
+                        // Node layer names are local to their authored owner.
+                        part.name = None;
+                        self.animation.push(part);
+                    }
+                }
+                Projection::Parent => {
+                    if let Some(part) = source.project(parent, !moved_clip) {
+                        self.placement.push(NodeLayer {
+                            partition_span: part.partition_span, name: part.name, tracks: part.tracks,
+                            clip: part.clip, weight: part.weight, blend: part.blend, offset: part.offset,
+                            speed: part.speed, looping: part.looping,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scene {
+    fn partition<'a>(
+        &'a self, mut parts: Vec<Boundary<'a>>, projection: Projection,
+    ) -> Result<(Vec<Layer>, Vec<Boundary<'a>>)> {
+        let mut parent = Vec::new();
+        let mut named = BTreeMap::<&str, Vec<bool>>::new();
+        // Weight controls can only refer forward. Walking backwards gives each
+        // controller all destinations of its target, including transitive controls.
+        for layer in self.animation.iter().rev() {
+            ensure!(layer.tracks.is_some() != layer.clip.is_some(), "layer requires exactly one of tracks or clip");
+            let settings = Layer {
+                tracks: None, name: layer.name.clone(), clip: layer.clip.clone(), blend: layer.blend,
+                weight: layer.weight, offset: layer.offset, speed: layer.speed, looping: layer.looping,
+                source_span: layer.source_span, source_clock_span: layer.source_clock_span.clone(),
+                partition_span: layer.partition_span.clone(),
+            };
+            let source = AuthoredLayer::new(settings, layer.tracks.as_deref().unwrap_or_default())?;
+            if let Some(name) = &layer.name { validate_name(name)?; }
+            let mut outer = Vec::new();
+            let mut children = vec![Vec::new(); parts.len()];
+            let mut destinations = vec![false; parts.len() + 1];
+            let mut keep_outer = false;
+            for track in source.tracks {
+                let weights = match track.path.as_slice() {
+                    [a,name,w] if a == "animation" && w == "weight" => {
+                        let destinations = named.get(name.as_str());
+                        ensure!(destinations.is_some() || !self.animation.iter().any(|l| l.name.as_ref() == Some(name)),
+                            "track {}: layer weight must be keyed from a lower layer (earlier in animation)", display_path(&track.path));
+                        destinations
+                    }
+                    _ => None,
+                };
+                let mut keep = weights.is_none_or(|dest| dest[parts.len()]);
+                for (i, part) in parts.iter_mut().enumerate() {
+                    let path = &track.path;
+                    let name = &part.node.name;
+                    let camera = matches!(path.as_slice(), [table,n,tail @ ..] if table == "nodes" && n == name && part.camera(tail));
+                    let local = camera || keys_node_in(path, &part.inside);
+                    let shared = matches!(path.as_slice(), [table,n,..] if part.resources.get(table.as_str()).is_some_and(|s| s.contains(n)))
+                        || (part.reads_any && matches!(path.first().map(String::as_str),Some("materials" | "images")));
+                    let shutter = part.uses_world_render && keys_shutter(track);
+                    if !local && !shared && !shutter && !weights.is_some_and(|dest| dest[i]) { continue; }
+                    if part.clocked {
+                        let path = display_path(path);
+                        if shutter { bail!("track {path}: node {name:?} has its own clock; use a static shutter for worlds in this composition"); }
+                        if shared { bail!("track {path}: a material or image keyed in scene seconds inside node {name:?}, which has its own clock, is not built yet"); }
+                        bail!("track {path}: node {name:?} has its own clock, which everything in its composition reads; key this from the node's animation");
+                    }
+                    let target = if camera { vec!["render".into(),"camera".into()] } else { path.clone() };
+                    if projection == Projection::Child {
+                        let mut moved = track.clone();
+                        moved.path = target.clone();
+                        children[i].push(moved);
+                    }
+                    part.scene_targets.insert(target);
+                    destinations[i] = true;
+                    if local || (shutter && self.is_canvas()) { keep = false; }
+                }
+                keep_outer |= keep;
+                if keep && projection == Projection::Parent { outer.push(track.clone()); }
+            }
+            let mut outer_clip = true;
+            for (i, (part, tracks)) in parts.iter_mut().zip(children).enumerate() {
+                let clip = layer.clip.as_ref().filter(|c| part.inside.contains(&c.target));
+                if let Some(c) = clip {
+                    let name = &part.node.name;
+                    ensure!(!part.clocked, "track a clip: node {name:?} has its own clock, which everything in its composition reads; key this from the node's animation");
+                    part.scene_targets.insert(vec!["clip".into(),c.target.clone()]);
+                    outer_clip = false;
+                }
+                destinations[i] |= clip.is_some();
+                if projection == Projection::Child {
+                    part.animation.extend(source.project(tracks, clip.is_some()));
+                }
+            }
+            let empty = layer.tracks.as_ref().is_some_and(Vec::is_empty);
+            destinations[parts.len()] = keep_outer || empty || (outer_clip && layer.clip.is_some());
+            if projection == Projection::Parent {
+                parent.extend(source.project(outer, outer_clip).or_else(|| empty.then(|| layer.clone())));
+            }
+            if let Some(name) = &layer.name {
+                ensure!(named.insert(name, destinations).is_none(), "duplicate animation layer name {name:?}; layer names must be unique");
+            }
+        }
+        parent.reverse();
+        for part in &mut parts {
+            part.animation.reverse();
+            part.owned_layers(self, projection)?;
+        }
+        Ok((parent, parts))
+    }
+}
+
 /// Visit each drawing node, stopping at a crossing to a different space.
-fn walk_space<'a>(nodes: &'a [Node], space: Space, visit: &mut impl FnMut(&'a Node, bool)) {
+fn walk_space<'a>(nodes: &'a [Node], space: Space, parent_clock: bool, visit: &mut impl FnMut(&'a Node, bool, bool)) {
     for node in nodes {
         let boundary = node.composition.as_ref().is_some_and(|c| c.space != space);
-        visit(node, boundary);
-        if !boundary { walk_space(&node.children, space, visit); }
+        let clocked = parent_clock || node.has_clock();
+        visit(node, boundary, clocked);
+        if !boundary { walk_space(&node.children, space, clocked, visit); }
     }
 }
 
@@ -271,6 +456,9 @@ fn descendants(nodes: &[Node], out: &mut BTreeSet<String>) {
 /// Whether a scene track path keys a node in `names`.
 fn keys_node_in(path: &[String], names: &BTreeSet<String>) -> bool {
     path.first().map(String::as_str) == Some("nodes") && path.get(1).is_some_and(|name| names.contains(name))
+}
+fn keys_shutter(track: &Track) -> bool {
+    track.path == ["render", "motion_blur", "shutter"]
 }
 
 #[cfg(test)]
@@ -286,9 +474,92 @@ mod tests {
             "animation":[{"tracks":[{"path":["children","spin","rotation"],"keys":[[0,{"euler":[0,0,0]}],[1,{"euler":[0,1,0]}]]},
                 {"path":["opacity"],"keys":[[0,0],[1,1]]}]}]})
     }
+    #[test]
+    fn extraction_only_copies_keys_for_the_retained_destination() {
+        use super::super::animation::CLONED_INLINE_KEYS;
+        use serde_json::json;
+        const KEYS: usize = 4096;
+        for worlds in [32, 1] {
+            let nodes: Vec<_> = (0..worlds).map(|i| json!({
+                "name":format!("shot{i}"), "composition":{"space":"3d"},
+                "children":[{"type":"camera","name":format!("camera{i}")}]
+            })).collect();
+            let keys: Vec<_> = (0..KEYS).map(|i| json!([i, i as f32 / KEYS as f32])).collect();
+            let doc = scene(json!({
+                "version":2, "composition":{"space":"2d"}, "nodes":nodes,
+                "materials":{"shared":{"inputs":{"specular_roughness":0.5}}},
+                "animation":[{"tracks":[{"path":["materials","shared","inputs","specular_roughness"],"keys":keys}]}]
+            })).unwrap();
+            CLONED_INLINE_KEYS.set(0);
+            let parent = doc.without_compositions().unwrap();
+            let parent_copies = CLONED_INLINE_KEYS.get();
+            CLONED_INLINE_KEYS.set(0);
+            let child = doc.composition_scene("shot0", [64, 32]).unwrap();
+            let child_copies = CLONED_INLINE_KEYS.get();
+            assert_eq!(parent.animation.len(), 1);
+            assert_eq!(child.animation.len(), 1);
+            println!("{worlds} worlds: {parent_copies} parent keys copied, {child_copies} child keys copied");
+            assert!(parent_copies <= KEYS && child_copies <= KEYS, "{worlds} worlds: {parent_copies} parent keys copied, {child_copies} child keys copied");
+        }
+    }
+
     fn geometry() -> serde_json::Value {
         serde_json::json!({"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}})
     }
+    #[test]
+    fn canvas_worlds_keep_the_scene_shutter_aovs_and_resolved_profile() {
+        let mut document = serde_json::json!({
+            "version": 2, "composition": {"space": "2d"},
+            "render": {"motion_blur": {"shutter": 0.75, "position": "end"},
+                "aovs": [{"name": "mask", "type": "value"}]},
+            "animation": [
+                {"tracks": [{"path": ["animation", "shutter", "weight"], "keys": [[0, 1], [1, 0.5]]}]},
+                {"name": "shutter", "tracks": [{"path": ["render", "motion_blur", "shutter"],
+                    "keys": [[0, 0.75], [1, 0.25]]}]}
+            ],
+            "nodes": [{"name": "shot", "composition": {"space": "3d"},
+                "children": [{"name": "cam", "type": "camera"}]}]
+        });
+        let mut canvas = scene(document.clone()).unwrap();
+        let mut profile = Profile::load("std/path").unwrap();
+        profile.path.as_mut().unwrap().quality.adaptive.enabled = false;
+        let settings = profile.resolve(&Default::default()).unwrap();
+        canvas.apply_settings(settings.clone(), &profile.name).unwrap();
+
+        let world = canvas.world_part("shot", [64, 32]).unwrap();
+        assert_eq!(world.render.motion_blur, canvas.render.motion_blur);
+        assert_eq!(world.render.aovs, canvas.render.aovs);
+        assert_eq!(world.render.settings, settings);
+        assert!(!world.render.settings.integrator.path().unwrap().quality.adaptive.enabled);
+        assert_eq!(world.animation[0].tracks.as_ref().unwrap()[0].path, ["animation", "shutter", "weight"]);
+        assert!(keys_shutter(&world.animation[1].tracks.as_ref().unwrap()[0]));
+        assert!(canvas.without_compositions().unwrap().animation.is_empty());
+        let previs = Profile::load("std/previs").unwrap();
+        let settings = previs.resolve(&Default::default()).unwrap();
+        for keys in [None, Some(serde_json::json!([[0, 0], [1, 0]])), Some(document["animation"][1]["tracks"][0]["keys"].clone())] {
+            let mut document = document.clone();
+            if let Some(keys) = keys {
+                document["render"]["motion_blur"]["shutter"] = serde_json::json!(0);
+                document["animation"][1]["tracks"][0]["keys"] = keys;
+            } else {
+                document.as_object_mut().unwrap().remove("animation");
+            }
+            let mut canvas = scene(document).unwrap();
+            canvas.apply_settings(settings.clone(), &previs.name).unwrap();
+            let world = canvas.world_part("shot", [64, 32]).unwrap();
+            assert!(world.render.settings.pinhole_instant);
+            assert_eq!(world.render.motion_blur, canvas.render.motion_blur);
+        }
+
+        document["nodes"][0]["time"] = serde_json::json!({"speed": 2});
+        assert!(scene(document.clone()).unwrap_err().contains("use a static shutter for worlds in this composition"));
+        document["nodes"] = serde_json::json!([]);
+        assert!(scene(document.clone()).unwrap_err().contains("the 2D canvas has no shutter"));
+        document.as_object_mut().unwrap().remove("animation");
+        document["render"].as_object_mut().unwrap().remove("motion_blur");
+        assert!(scene(document).unwrap_err().contains("the 2D canvas has only a color channel"));
+    }
+
     #[test]
     fn composition_view_named_inline_and_default_on_root_and_nested_worlds() {
         for view in [serde_json::Value::Null, serde_json::json!("grade"),
@@ -381,7 +652,7 @@ mod tests {
         }
         for field in ["display", "view"] {
             let error = scene(serde_json::json!({"version":2,"render":{field:null}})).unwrap_err();
-            assert!(error.contains("use composition.view; composition.space is required too: write \"3d\"") && error.ends_with("; see vork help upgrade"), "{error}");
+            assert!(error.ends_with("use composition.view; see vork help upgrade"), "{error}");
         }
         let error = scene(serde_json::json!({"version":2,"composition":{"space":"2d","view":null}})).unwrap_err();
         assert!(error.contains("null is not a view"));
@@ -407,7 +678,25 @@ mod tests {
         assert!(error.contains("node \"shot\" has its own clock") && error.lines().count() == 1, "{error}");
         let mut two = doc.clone();
         two["nodes"][0]["children"].as_array_mut().unwrap().push(serde_json::json!({"type":"camera","name":"cam2"}));
-        assert!(scene(two).unwrap_err().contains("drawn through its one camera; it has 2"));
+        assert!(scene(two).unwrap_err().contains("this world has 2 cameras; choose composition.camera"));
+    }
+    #[test]
+    fn world_pictures_select_cameras_in_their_own_scope() {
+        let mut document = serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[
+            {"name":"first","composition":{"space":"3d","background":"environment"},"children":[
+                {"type":"camera","name":"a"},{"type":"camera","name":"b"}],
+             "animation":[{"tracks":[{"path":["composition","camera"],"keys":[[0,"a"],[1,"b"]]}]}]},
+            {"name":"second","composition":{"space":"3d","camera":"c","background":[0.1,0.2,0.3]},
+             "children":[{"type":"camera","name":"c"}]}]});
+        let canvas = scene(document.clone()).unwrap();
+        let first = canvas.world_part("first", [64,32]).unwrap();
+        assert_eq!(first.render.background, Background::Mode(BackgroundMode::Environment));
+        assert_eq!(first.animation[0].tracks.as_ref().unwrap()[0].path, ["render","camera"]);
+        let second = canvas.world_part("second", [64,32]).unwrap();
+        assert_eq!(second.render.camera.as_deref(), Some("c"));
+        assert_eq!(second.render.background, Background::Color([0.1,0.2,0.3]));
+        document["nodes"][1]["composition"]["camera"] = "a".into();
+        assert!(scene(document).unwrap_err().contains("camera node"));
     }
     #[test]
     fn a_canvas_in_a_world_is_seen_through_a_picture() {
@@ -434,6 +723,8 @@ mod tests {
     #[test]
     fn nested_pictures_belong_to_their_own_world() {
         let doc = serde_json::json!({"version":2,
+            "render":{"motion_blur":{"shutter":0.75},"aovs":[{"name":"mask","type":"value"}]},
+            "animation":[{"tracks":[{"path":["render","motion_blur","shutter"],"keys":[[0,0.75],[1,0.25]]}]}],
             "images":{"outer":{"render":{"root":"panel","resolution":[64,32]}},
                       "inner":{"render":{"root":"inner_panel","resolution":[64,32]}}},
             "materials":{"inner_material":{"inputs":{"emission_color":{"image":"inner"}}}},
@@ -452,6 +743,11 @@ mod tests {
         let canvas = world.composition_scene("panel", [64,32]).unwrap();
         let inner = canvas.world_part("world", [64,32]).unwrap();
         assert_eq!(inner.canvas_pictures(), vec![("inner", "inner_panel")]);
+        let panel = inner.composition_scene("inner_panel", [64, 32]).unwrap();
+        let deep = panel.world_part("another_world", [64, 32]).unwrap();
+        assert_eq!(deep.render.motion_blur, world.render.motion_blur);
+        assert_eq!(deep.render.aovs, world.render.aovs);
+        assert!(keys_shutter(&deep.animation[0].tracks.as_ref().unwrap()[0]));
     }
 
     #[test]

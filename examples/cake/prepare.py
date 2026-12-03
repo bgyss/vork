@@ -24,5 +24,7 @@ for item in json.loads((ROOT / 'assets.lock.json').read_text()):
         raise RuntimeError('Asset hash mismatch: ' + item['path'])
     target.write_bytes(data)
 shutil.copyfile(ROOT / 'scene.json.in', a.out / 'scene.json')
+# Stage the std/path preset beside the scene for the export smoke runner.
+shutil.copyfile(ROOT.parents[1] / 'libraries/std/profiles/path.json', a.out / 'scene.profile.json')
 shutil.copyfile(ROOT / 'CREDITS.md', a.out / 'CREDITS.md')
 print(a.out / 'scene.json')

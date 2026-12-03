@@ -181,13 +181,17 @@ pub struct TessellatedGeometry {
     /// A stroke that exceeds available memory, precision, or address space keeps
     /// its fill and reports the reason through `PlanWarnings::dropped`.
     pub stroke_dropped: Option<String>,
-    /// The stroke rendered with approximate coverage when overlap resolution ran out of budget.
-    pub(crate) stroke_warning: Option<&'static str>,
     /// Encoded stroke coordinates (`tess::stroke_param`): two floats per vertex,
     /// `(along, across)`, for gradients and paint programs that need them.
     /// Closed seam triangles carry negative along values. Fill vertices carry
     /// zeros. Empty when the paint does not use stroke coordinates.
     pub stroke_uv: Vec<f32>,
+}
+
+impl TessellatedGeometry {
+    pub(crate) fn fill_vertices(&self) -> u32 {
+        self.vertex_types.partition_point(|&kind| kind < 0.5) as u32
+    }
 }
 
 /// The derived format, with `stroke_dropped` only when set: plans are compared by their `Debug` text
@@ -327,11 +331,21 @@ impl MaskType {
 
 /// One coverage draw: `count` vertices of `MaskPlan::positions` from
 /// `first`, painted with `paint`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MaskDraw {
     pub first: u32,
     pub count: u32,
+    pub(crate) stroke_once: bool,
     pub paint: MaskPaint,
+}
+
+impl std::fmt::Debug for MaskDraw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut draw = f.debug_struct("MaskDraw");
+        draw.field("first", &self.first).field("count", &self.count).field("paint", &self.paint);
+        if self.stroke_once { draw.field("stroke_once", &true); }
+        draw.finish()
+    }
 }
 
 /// What a coverage draw paints. The coverage shader turns the straight RGBA
@@ -722,9 +736,7 @@ pub struct ProgramBody {
 }
 
 /// M3b interface-change note (SEAMS.md change log): `Gradient` and `Pattern`
-/// now CARRY their packed instance payloads (`PathGradientData` 1312 B /
-/// `PathPatternData` 432 B mirrors of the extracted WGSL structs, plus the
-/// decoded pattern texture). Payloads are GPU-free, so `CoveragePlan` remains
+/// carry their packed WGSL instance payloads and the decoded pattern texture. Payloads are GPU-free, so `CoveragePlan` remains
 /// consumable by a CPU backend. `instance.path_info[0..2]`
 /// (vertexOffset/vertexCount) are executor-time values fixed up at upload.
 #[derive(Debug, Clone, PartialEq)]

@@ -1,13 +1,13 @@
 //! The medium stage's physical coefficients (linear Rec.709 scene space, per metre).
 use super::*;
 fn transport_fields() -> Vec<Field> {
-    let names = ["absorption", "scattering", "emission", "anisotropy"];
+    let names = ["absorption", "scattering", "emission", "anisotropy", "diameter"];
     names
         .iter()
         .map(|name| {
             Field::new(
                 name,
-                if *name == "anisotropy" {
+                if matches!(*name, "anisotropy" | "diameter") {
                     Type::Float
                 } else {
                     Type::Vector(3)

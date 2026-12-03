@@ -187,7 +187,7 @@ pub fn check_shader_shape(code: &[u8]) -> anyhow::Result<()> {
         if let Some(words) = entry { sizes.insert(operand(1), words); }
     }
     if let Some(error) = oversized { return Err(error.into()); }
-    graph.check()
+    graph.check(code)
 }
 
 mod callable_loops;

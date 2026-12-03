@@ -264,7 +264,7 @@ existing installed-asset reader to validate and materialize only the entries
 used by that run. Export reads its fresh mutable store, so obsolete entries do
 not accumulate in the shipped bundle. The manifest is regenerated for the actual
 packaged binary. Neither store contains driver caches. Dist jobs restore/save
-these stores with Actions cache; the postmerge service retains them across commit builds.
+these stores with Actions cache.
 Each build-only store bounds completed shader payloads to 2 GiB, removing the
 oldest entries after a successful run; eviction only causes recompilation.
 Lock files and the fixed-compiler event log are separate metadata.
@@ -307,3 +307,24 @@ The NVIDIA driver exposes per-picture decode status for H.264, HEVC and JPEG.
 Vork requires status for H.264. HEVC and JPEG can decode without status when
 the runtime reports that the query is unavailable. AV1, VP8, VP9, MPEG-1/2/4
 and VC-1 use the native decoder without a per-picture corruption check.
+
+### Qualifying a setup cache
+
+Use a packaged build with its matching portable shaders. Point `VORK_CACHE_DIR`
+at an empty directory and run `vork setup` or `vork setup --all`. Give each
+first render a fresh copy of the post-setup cache. Run
+`scripts/check-setup-stages BINARY SCENE --profile PROFILE --at 0 --out frame.png`
+to require driver cache hits and print the stages that missed. The common set
+covers straight-ray path transport, the final and previs starters, and opaque table materials with the implicit camera in those raster profiles.
+Run `scripts/check-setup-stages --common BINARY` from a checkout to audit the
+starter at final and previs and the Courier and Glassworks agent stills at path.
+Each render gets its own copy of the plain setup cache in `VORK_CACHE_DIR`.
+After exhaustive setup, run `scripts/check-setup-stages --all BINARY SCENE [SCENE ...]`
+with the Greenlight, scoreboard, agent or film checkout's scene paths. The check
+opens each scene in path, previs and final with an independent copy of the seed.
+
+To bake one build and adapter, run `scripts/setup-cache export BINARY ARCHIVE`.
+It runs exhaustive setup in a temporary cache. To export an existing isolated
+setup cache, use `scripts/setup-cache export BINARY CACHE ARCHIVE`. On the receiving image run
+`scripts/setup-cache import BINARY ARCHIVE`. The executable must match exactly.
+During rendering the driver selects seeds compatible with its adapter and driver.

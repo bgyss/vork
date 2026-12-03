@@ -1,3 +1,7 @@
+import vork_material_table;
+import point_sphere;
+import vork_ray_alpha;
+import curve_candidate;
 import catcher;
 // Scene boundary services; callers supply the shared ray table and hit geometry.
 import vork_constants;
@@ -6,7 +10,13 @@ import material;
 import hit;
 import implicit_scene;
 import hit_geometry;
-#ifndef VORK_NO_GAUSSIANS
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#ifdef VORK_METAL_CURVES
+import curve_query;
+#endif
+#endif
+#ifndef VORK_NO_PROCEDURAL_HITS
 import gaussian_geometry;
 #endif
 import variant;
@@ -16,7 +26,7 @@ import closure;
 import path_boundary;
 #include "path_work_arguments.slang"
 struct DielectricHit { float t; uint instance; uint primitive; uint object; float2 barycentrics; float3x4 world_to_object; bool field; FieldHit field_hit;
-#ifndef VORK_NO_GAUSSIANS
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
     float3 gaussian_point;
 #endif
 };
@@ -68,7 +78,7 @@ DielectricHit merge_field_hits<P:IProgram,G:IHitGeometry>(G g,DielectricHit h,ui
     }
     return h;
 }
-#ifndef VORK_NO_GAUSSIANS
+#ifndef VORK_NO_PROCEDURAL_HITS
 bool dielectric_gaussian<G:IHitGeometry>(G g,DielectricHit h) {
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
     return h.barycentrics.x<0.;
@@ -77,12 +87,25 @@ bool dielectric_gaussian<G:IHitGeometry>(G g,DielectricHit h) {
 #endif
 }
 #endif
+#ifdef VORK_NATIVE_CURVES
+HitTriangle dielectric_curve<G:IHitGeometry>(G g,DielectricHit h,float3 direction,out float2 bary) {
+    let local=mul(h.world_to_object,float4(h.gaussian_point,1.));
+    return curve_surface_plane<G>(g,h.instance,h.object,h.primitive,h.barycentrics.y,local,direction,h.world_to_object,bary);
+}
+#endif
 // Gather the shading coordinates before evaluating a queued hit's material.
 HitSurface dielectric_point<P:IProgram,G:IHitGeometry>(G g,DielectricHit h,float3 direction,float2 pixel) {
     let gradient=P.gradient_material(h.object);
     if(h.field) return field_point(h.object,h.field_hit,direction,pixel,gradient);
     HitTriangle triangle;
-#ifndef VORK_NO_GAUSSIANS
+#ifdef VORK_NATIVE_CURVES
+    if(h.barycentrics.x == -2.) {
+        float2 weights;
+        triangle=dielectric_curve<G>(g,h,direction,weights);
+        h.barycentrics=weights;
+    } else
+#endif
+#ifndef VORK_NO_PROCEDURAL_HITS
     if(dielectric_gaussian<G>(g,h)) {
         triangle=gaussian_triangle<G>(g,h.instance,h.primitive,h.object,h.world_to_object,h.gaussian_point);
         h.barycentrics=float2(0.);
@@ -103,12 +126,17 @@ HitSurface dielectric_surface<V:IVariant,P:IProgram,G:IHitGeometry,let decode_ta
     } else {
         HitTriangle triangle;
         var bary=h.barycentrics;
-#ifndef VORK_NO_GAUSSIANS
+#ifndef VORK_NO_PROCEDURAL_HITS
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
         let gaussian=bary.x<0.;
 #else
         let gaussian=gaussian_geometry<G>(g,h.instance);
 #endif
+#endif
+#ifdef VORK_NATIVE_CURVES
+        if(bary.x == -2.) triangle=dielectric_curve<G>(g,h,direction,bary); else
+#endif
+#ifndef VORK_NO_PROCEDURAL_HITS
         if(gaussian) {
             triangle=gaussian_triangle<G>(g,h.instance,h.primitive,h.object,h.world_to_object,h.gaussian_point);
             bary=float2(0.);
@@ -123,6 +151,46 @@ HitSurface dielectric_surface<V:IVariant,P:IProgram,G:IHitGeometry,let decode_ta
     if(!point.entering) point.face=-point.face;
     return point;
 }
+#ifdef VORK_NATIVE_CURVES
+DielectricHit merge_curve_hits<V:IVariant,P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,
+        DielectricHit closest,RayDesc ray,uint mask,uint only_object,float2 footprint) {
+    if(closest.t>=0.) ray.TMax=min(ray.TMax,closest.t);
+#ifdef VORK_METAL_CURVES
+    MetalCurveQuery query;
+#else
+    RayQuery<RAY_FLAG_NONE> query;
+#endif
+    query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_TRIANGLES,mask,ray);
+    float pending=-1.;
+    uint span=0u;float far_parameter=0.;
+    while(pending>=0. || query.Proceed()) {
+        if(query.CandidateType()!=CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
+        DielectricHit h={};
+        h.object=query.CandidateInstanceID();
+        if((only_object!=~0u && h.object!=only_object) || !catcher_keeps(h.object)) continue;
+        h.instance=query.CandidateInstanceIndex();h.primitive=query.CandidatePrimitiveIndex();
+        uint record;
+        if(!curve_geometry_record<G>(g,h.instance,record)) continue;
+#ifdef VORK_METAL_CURVES
+        let parameter=query.candidate_parameter();
+        h.t=ribbon_distance(g,record,query,parameter,ray);
+#else
+        let shape=next_curve_hit<G>(g,record,h.primitive,query.CandidateObjectRayOrigin(),
+            query.CandidateObjectRayDirection(),ray.TMin,ray.TMax,pending,far_parameter,span);
+        let parameter=shape.parameter;
+        h.t=shape.distance;h.primitive=span;
+#endif
+        if(h.t>=ray.TMax) continue;
+        h.barycentrics=float2(-2.,parameter);
+        h.gaussian_point=ray.Origin+h.t*ray.Direction;
+        h.world_to_object=query.CandidateWorldToObject3x4();
+        let point=dielectric_surface<V,P,G>(g,h,ray.Direction,footprint,Lobe(0u,0.));
+        if(point.s.discarded || point.s.closure.geometry_opacity<=0.) continue;
+        closest=h;ray.TMax=h.t;pending=-1.;
+    }
+    return closest;
+}
+#endif
 void path_boundary_error(uint code, uint object) {
     InterlockedMax(shader_errors[0],code);InterlockedMin(shader_errors[1],object);
 }
@@ -194,7 +262,10 @@ void validate_boundary<V:IVariant,P:IProgram,let first_known:bool=false>(Varying
 }
 PathBoundary boundary_descriptor<V:IVariant,P:IProgram,G:IHitGeometry,let first_known:bool=false>(G g,DielectricHit hit, float3 direction, HitSurface h,uint2 tables,float2 pixel,bool sampled=false) {
     if (!sampled) validate_boundary<V,P,first_known>(h.v,h.entering,h.k,h.s);
-    return path_boundary(instance_solid<G>(g,hit.instance,tables),h.s.closure,g.word(hit.instance*REG_RAY_SLOT_WORDS+1u));
+    let material = g.word(hit.instance*REG_RAY_SLOT_WORDS+1u);
+    var boundary = path_boundary(instance_solid<G>(g,hit.instance,tables),h.s.closure,material);
+    if(material_records[material].tag.x==0u && material_has_interior_medium(material)) boundary.attenuation.depth=0.;
+    return boundary;
 }
 // A transaction in the existing set: retain exited descriptors until the BSDF
 // decides, and provisionally insert entries. Only interiors and contacts at
@@ -283,6 +354,25 @@ bool boundary_contact_possible<G:IHitGeometry>(G g,uint solid,float3 world,float
     }
     return false;
 }
+// Containment and coincident contacts resolve the first geometric boundary
+// in the interval. Gaussian captures have no solid interior.
+bool dielectric_candidate<G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,inout SurfaceQuery query,
+        uint mask,RayDesc ray,out RayIntersection candidate,out float distance) {
+#ifndef VORK_NO_PROCEDURAL_HITS
+    if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE) {
+        let instance=query.CandidateInstanceIndex();
+        let record=instance_hit_record<G>(g,instance);
+        if(hit_geometry_kind<G>(g,record)==REG_HIT_KIND_SPHERE) {
+            let primitive=query.CandidatePrimitiveIndex();
+            candidate=RayIntersection(instance,query.CandidateInstanceID(),primitive,float2(-1.,0.));
+            let pose=point_pose<G>(g,record,primitive);
+            return intersect_point_sphere(pose.xyz,pose.w,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
+                ray.TMin,ray.TMax,distance);
+        }
+    }
+#endif
+    return decode_surface_candidate(g,scene,query,mask,ray,candidate,distance);
+}
 BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,let defer_single:bool=false>(G g,
     RaytracingAccelerationStructure scene,float3 origin,float3 direction,DielectricHit first,float3 world,float3 error,float3 face,
     PathBoundary boundary,bool entering,inout PathOccupancy<N> state,uint2 tables,float2 pixel,uint mask VORK_WORK_PARAMETER, Lobe contact_lobe=Lobe(0u,0.)) {
@@ -296,20 +386,25 @@ BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,
     let maximum=min(REG_FP32_MAX,first.t+distance_error);
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=minimum;
     ray.TMax=asfloat(min(asuint(REG_FP32_MAX),asuint(maximum)+1u));
-    RayQuery<RAY_FLAG_NONE> query;
+    SurfaceQuery query;
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,mask,ray);
     while(query.Proceed()) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_work_step(medium_work)) {break;}
 #endif
-        if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE || query.CandidateTriangleRayT()<minimum || query.CandidateTriangleRayT()>maximum) continue;
-        let instance=query.CandidateInstanceIndex();let primitive=query.CandidatePrimitiveIndex();
+        RayIntersection candidate;
+        float distance;
+        if(!dielectric_candidate(g,scene,query,mask,ray,candidate,distance) || distance>maximum) continue;
+        let instance=candidate.instance_index;let primitive=candidate.primitive_index;
         if(instance==first.instance && primitive==first.primitive) continue;
         let identity=instance_solid<G>(g,instance,tables);
         if(identity==0xffffffffu || !catcher_keeps(query.CandidateInstanceID())) continue;
         if(identity==boundary.object || (event.count!=0u && event.contains(state,identity)) || !solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),world,tables)) continue;
         DielectricHit hit={};hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=query.CandidateInstanceID();
-        hit.barycentrics=query.CandidateTriangleBarycentrics();hit.world_to_object=query.CandidateWorldToObject3x4();
+        hit.barycentrics=candidate.barycentrics;hit.world_to_object=query.CandidateWorldToObject3x4();
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+        hit.gaussian_point=origin+direction*distance;
+#endif
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_work_step(medium_work)) {break;}
 #endif
@@ -358,23 +453,28 @@ PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uin
         // retaining a scene-sized candidate set.
         var selected=0xffffffffu;
         RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-        RayQuery<RAY_FLAG_NONE> query;
+        SurfaceQuery query;
         query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,255u,ray);
         DielectricHit nearest={};nearest.t=-1.;
         while(query.Proceed()) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
             if(!medium_work_step(medium_work)) break;
 #endif
-            if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE || !catcher_keeps(query.CandidateInstanceID())) continue;
+            if(!catcher_keeps(query.CandidateInstanceID())) continue;
             let instance=query.CandidateInstanceIndex();
             let identity=instance_solid<G>(g,instance,tables);
             if(identity==0xffffffffu || identity<first_identity || identity>selected) continue;
             if(!solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),origin,tables)) continue;
-            let distance=query.CandidateTriangleRayT();
+            RayIntersection candidate;
+            float distance;
+            if(!dielectric_candidate(g,scene,query,255u,ray,candidate,distance)) continue;
             if(identity==selected && nearest.t>=0. && distance>=nearest.t) continue;
             selected=identity;
             nearest.t=distance;nearest.instance=instance;nearest.object=query.CandidateInstanceID();
-            nearest.primitive=query.CandidatePrimitiveIndex();nearest.barycentrics=query.CandidateTriangleBarycentrics();
+            nearest.primitive=candidate.primitive_index;nearest.barycentrics=candidate.barycentrics;
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+            nearest.gaussian_point=origin+direction*distance;
+#endif
             nearest.world_to_object=query.CandidateWorldToObject3x4();
         }
         if(nearest.t<0.) break;

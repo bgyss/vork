@@ -1,23 +1,25 @@
 //! A short admission gate protects the directory's live filename claims.
 //! Each claim carries its own kernel lock for the lifetime of the writers.
-use super::{Token, intersects};
+use super::{Name, Token, overlaps};
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
+use vork_limits::OUTPUT_FRAME_DIGITS;
 
 const PREFIX: &str = ".vork-output-";
 const SUFFIX: &str = ".claim";
-const OWNER: &str = "vork output claim v1";
-type Names = Vec<Vec<Token>>;
+const CURRENT: &str = "vork output claim v2";
+const LEGACY: &str = "vork output claim v1";
+type Names = Vec<Name>;
 
-fn header(name: &str) -> String {
-    format!("{OWNER} {name}\n")
+fn header(owner: &str, name: &str) -> String {
+    format!("{owner} {name}\n")
 }
 
-fn open_claim(path: &Path) -> io::Result<Option<(File, Names)>> {
+fn open_claim(path: &Path) -> io::Result<Option<(File, Option<Names>, bool)>> {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
     };
@@ -38,25 +40,95 @@ fn open_claim(path: &Path) -> io::Result<Option<(File, Names)>> {
         Ok(file) if file.metadata()?.is_file() => file,
         _ => return Ok(None),
     };
-    let expected = header(name);
     let mut reader = BufReader::new(&file);
-    let mut actual = vec![0; expected.len()];
-    match reader.read_exact(&mut actual) {
-        Ok(()) if actual == expected.as_bytes() => {}
-        Ok(()) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let names = match serde_json::from_reader::<_, Names>(reader) {
-        Ok(names) if !names.is_empty() => names,
-        _ => return Ok(None),
+    let mut actual = Vec::new();
+    // Bound the read even for an unrelated file with a claim-like name.
+    (&mut reader).take(512).read_until(b'\n', &mut actual)?;
+    let mut legacy = true;
+    let names = if actual == header(CURRENT, name).as_bytes() {
+        match serde_json::from_reader::<_, Names>(reader) {
+            Ok(mut names) if !names.is_empty() => {
+                // A v2 reader reserves the entire list. An identity-aware
+                // reader only needs the precise claims before the separator.
+                if let Some(i) = names.iter().position(|n| n.tokens == [Token::Byte(0)]) {
+                    legacy = false;
+                    names.truncate(i);
+                }
+                names
+            }
+            _ => return Ok(None),
+        }
+    } else if actual == header(LEGACY, name).as_bytes() {
+        let Ok(mut tokens) = serde_json::from_reader::<_, Vec<Vec<Token>>>(reader) else {
+            return Ok(None);
+        };
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        // A native basename cannot contain NUL. This sentinel marks our v1
+        // reservation, whose precise ranges are in the accompanying v2 claim.
+        if tokens.last().is_some_and(|last| last == &[Token::Byte(0)]) {
+            legacy = false;
+            Vec::new()
+        } else {
+            tokens.drain(..).map(Name::new).collect()
+        }
+    } else {
+        let version = std::str::from_utf8(&actual)
+            .ok()
+            .and_then(|line| line.strip_prefix("vork output claim v"))
+            .and_then(|tail| tail.strip_suffix(&format!(" {name}\n")));
+        if version.is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())) {
+            return Ok(Some((file, None, true)));
+        }
+        return Ok(None);
     };
-    Ok(Some((file, names)))
+    Ok(Some((file, Some(names), legacy)))
+}
+
+// An older v2 writer can withdraw a wider range by spelling alone. Its own
+// chunk sidecar has the same literals with different numbers. Reserve that
+// language for old readers, including when our whole-clip name looks ranged.
+fn legacy_range(name: &Name) -> Option<Name> {
+    if name.shared {
+        return None;
+    }
+    let bytes = name
+        .tokens
+        .iter()
+        .map(|token| match token {
+            Token::Byte(byte) => Some(*byte),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !bytes.ends_with(b".meta.json") {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut ranged = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if n >= OUTPUT_FRAME_DIGITS {
+            tokens.extend(std::iter::repeat_n(Token::Digit, OUTPUT_FRAME_DIGITS));
+            tokens.push(Token::DigitTail);
+            i += n;
+            ranged |= bytes.get(i) == Some(&b'-')
+                && bytes[i + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count()
+                    >= OUTPUT_FRAME_DIGITS;
+        } else {
+            tokens.push(Token::Byte(bytes[i]));
+            i += 1;
+        }
+    }
+    ranged.then(|| Name::new(tokens))
 }
 
 pub(super) struct Claim {
-    file: File,
-    path: PathBuf,
+    records: Vec<(File, PathBuf)>,
 }
 
 impl Claim {
@@ -75,7 +147,7 @@ impl Claim {
                 continue;
             }
             let path = entry.path();
-            let Some((file, live)) = open_claim(&path)
+            let Some((file, live, legacy)) = open_claim(&path)
                 .with_context(|| format!("read output claim {}", path.display()))?
             else {
                 continue;
@@ -83,14 +155,24 @@ impl Claim {
             match file.try_lock() {
                 Ok(()) => {
                     // An abandoned claim has a valid record but no live owner lock.
-                    super::remove(&path)?;
+                    if live.is_some() {
+                        super::remove(&path)?;
+                    }
                     file.unlock()?;
                 }
                 Err(TryLockError::WouldBlock) => {
+                    let Some(live) = live else {
+                        bail!("output already in use: {}", requests[0].0.display());
+                    };
                     for (destination, requested) in requests {
                         if requested
                             .iter()
-                            .any(|a| live.iter().any(|b| intersects(a, b)))
+                            .any(|a| live.iter().any(|b| overlaps(a, b)))
+                            || (legacy
+                                && requested
+                                    .iter()
+                                    .filter_map(legacy_range)
+                                    .any(|a| live.iter().any(|b| overlaps(&a, b))))
                         {
                             bail!("output already in use: {}", destination.display());
                         }
@@ -100,19 +182,36 @@ impl Claim {
             }
         }
 
-        let mut claim = tempfile::Builder::new()
-            .prefix(PREFIX)
-            .suffix(SUFFIX)
-            .tempfile_in(directory)?;
-        let names: Vec<_> = requests.iter().flat_map(|(_, names)| names).collect();
-        let mut record = header(claim.path().file_name().unwrap().to_str().unwrap()).into_bytes();
-        serde_json::to_writer(&mut record, &names)?;
-        claim.write_all(&record)?;
-        // Shared locking permits admission to read the claim on Windows.
-        // An exclusive lock can only succeed after its owner releases it.
-        claim.as_file().lock_shared()?;
-        let (file, path) = claim.keep()?;
-        Ok(Self { file, path })
+        let mut names: Vec<_> = requests
+            .iter()
+            .flat_map(|(_, names)| names.iter().cloned())
+            .collect();
+        let broad: Vec<_> = names.iter().filter_map(legacy_range).collect();
+        names.push(Name::new(vec![Token::Byte(0)]));
+        names.extend(broad);
+        let mut legacy: Vec<_> = names.iter().map(|name| name.tokens.as_slice()).collect();
+        legacy.push(&[Token::Byte(0)]);
+        let mut records = Vec::new();
+        for (owner, payload) in [
+            (LEGACY, serde_json::to_vec(&legacy)?),
+            (CURRENT, serde_json::to_vec(&names)?),
+        ] {
+            let mut claim = tempfile::Builder::new()
+                .prefix(PREFIX)
+                .suffix(SUFFIX)
+                .tempfile_in(directory)?;
+            let heading = header(owner, claim.path().file_name().unwrap().to_str().unwrap());
+            claim.write_all(heading.as_bytes())?;
+            claim.write_all(&payload)?;
+            claim.as_file().lock_shared()?;
+            records.push(claim);
+        }
+        Ok(Self {
+            records: records
+                .into_iter()
+                .map(|file| file.keep())
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -120,24 +219,25 @@ impl Drop for Claim {
     fn drop(&mut self) {
         // Hold the gate through unlinking and closing the name. This also
         // prevents an admission from opening a delete-pending claim on Windows.
-        let gate = Gate::open(self.path.parent().unwrap());
-        if gate.is_ok()
-            && let Ok(Some((file, _))) = open_claim(&self.path)
-        {
-            drop(file);
-            let _ = fs::remove_file(&self.path);
+        let gate = Gate::open(self.records[0].1.parent().unwrap());
+        for (owner, path) in &self.records {
+            if gate.is_ok()
+                && let Ok(Some((file, _, _))) = open_claim(path)
+            {
+                drop(file);
+                let _ = fs::remove_file(path);
+            }
+            let _ = owner.unlock();
         }
-        // A child spawned concurrently could briefly inherit the descriptor.
-        let _ = self.file.unlock();
     }
 }
 
 #[cfg(unix)]
-struct Gate(File);
+pub(super) struct Gate(File);
 
 #[cfg(unix)]
 impl Gate {
-    fn open(directory: &Path) -> io::Result<Self> {
+    pub(super) fn open(directory: &Path) -> io::Result<Self> {
         let file = File::open(directory)?;
         file.lock()?;
         Ok(Self(file))
@@ -152,13 +252,13 @@ impl Drop for Gate {
 }
 
 #[cfg(windows)]
-struct Gate {
+pub(super) struct Gate {
     _file: File,
 }
 
 #[cfg(windows)]
 impl Gate {
-    fn open(directory: &Path) -> io::Result<Self> {
+    pub(super) fn open(directory: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::{
             Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE},

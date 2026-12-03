@@ -561,10 +561,9 @@ impl DiscreteKeys {
 }
 
 impl Plan {
-    /// Include discrete ownership in pose reuse without keying on raw exact
-    /// time: continuous tracks retain their numeric identity and reuse cost.
-    pub fn append_discrete_key(&self,request:&vork_time::Request,out:&mut Vec<u8>)->Result<()> {
-        if self.has_clocks() {self.append_clock_key(&request.exact()?,out)?;}
+    /// Add clock readings and discrete choices to the numeric scene-time key.
+    pub fn append_pose_key(&self, request: &vork_time::Request, time: f32, out: &mut Vec<u8>) -> Result<()> {
+        if self.has_clocks() { self.append_clock_key(&request.exact()?, time, out)?; }
         if !self.discrete_tracks {return Ok(());}
         let exact = OnceLock::new();
         let times = ExactTimes::new(self);
@@ -592,19 +591,38 @@ impl Plan {
 
 impl Plan {
     fn offset_request(&self,request:&vork_time::Request,offset:f32)->Result<Option<vork_time::Request>> {
-        Ok(if self.discrete_tracks && offset!=0. {
+        // Node clocks read the exact request even when every track is continuous.
+        Ok(if offset != 0. && (self.discrete_tracks || self.has_clocks()) {
             Some(vork_time::Request::Exact(request.exact()?.add(&Germ::point(ieee(offset)?))))
         }else{None})
     }
-    pub fn append_discrete_offset_key(&self,request:&vork_time::Request,offset:f32,out:&mut Vec<u8>)->Result<()> {
-        let shifted=self.offset_request(request,offset)?;
-        self.append_discrete_key(shifted.as_ref().unwrap_or(request),out)
+    pub(crate) fn node_present_at_offset(
+        &self,
+        request: &vork_time::Request,
+        node: usize,
+        offset: f32,
+    ) -> Result<bool> {
+        if !self.has_clocks() {
+            return Ok(true);
+        }
+        let shifted = self.offset_request(request, offset)?;
+        Ok(self.node_instant(shifted.as_ref().unwrap_or(request), node)?.is_some())
+    }
+
+    pub fn append_pose_offset_key(&self, request: &vork_time::Request, time: f32, offset: f32, out: &mut Vec<u8>) -> Result<()> {
+        let shifted = self.offset_request(request, offset)?;
+        self.append_pose_key(shifted.as_ref().unwrap_or(request), time + offset, out)
     }
     pub fn sample_material_request(&self,request:&vork_time::Request,time:f32,offset:f32,samples:&mut Samples)->Result<()> {
         let shifted=self.offset_request(request,offset)?;
         self.sample_where_request(time+offset,Some(shifted.as_ref().unwrap_or(request)),samples,|track| {
             track.material_targets.iter().flatten().any(|&t|self.material_bindings[t].offset==offset)
         })
+    }
+    pub(crate) fn sample_selected_nodes_request(&self, request: &vork_time::Request, time: f32, offset: f32,
+        samples: &mut Samples, tracks: &NodeTracks) -> Result<()> {
+        let shifted = self.offset_request(request, offset)?;
+        self.sample_selected_request(time + offset, Some(shifted.as_ref().unwrap_or(request)), samples, |_| true, Some(tracks))
     }
     pub fn sample_nodes_request(&self,request:&vork_time::Request,time:f32,offset:f32,samples:&mut Samples,nodes:&[usize],assets:&[usize])->Result<()> {
         let shifted=self.offset_request(request,offset)?;
@@ -646,7 +664,7 @@ mod discrete_tests {
             assert_eq!(samples.values[1],Sample::String(if old {"old"}else{"new"}.into()));
             assert_eq!(samples.values[2],Sample::numeric(if old {vec![1.,0.,0.]}else{vec![0.,0.,1.]}));
             assert_eq!(samples.values[3],Sample::numeric(vec![1.,0.,0.]));
-            let mut identity=Vec::new();plan.append_discrete_key(&request,&mut identity)?;identities.push(identity);
+            let mut identity=Vec::new();plan.append_pose_key(&request,request.numeric()?,&mut identity)?;identities.push(identity);
         }
         assert_ne!(identities[0],identities[1]);assert_eq!(identities[1],identities[2]);
         Ok(())

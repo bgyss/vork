@@ -128,29 +128,17 @@ pub(crate) const READBACK_POLL_TIMEOUT_RETRIES: u32 = 8;
 #[cfg(test)]
 pub(crate) const READBACK_POLL_TIMEOUT_RETRIES_FIRST: u32 = 24;
 
-/// Wait using the host's completion policy when installed. On a standalone
-/// device, tolerate a bounded number (`retries`) of watchdog timeouts. Any
-/// non-timeout error or exhausted retry budget propagates.
+/// Maximum time a hosted transfer can wait for its fence, including earlier
+/// queued work. The host sends device-loss probes throughout this window.
+pub(crate) const HOSTED_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hosted transfers use a wall-clock deadline. Standalone waits retry watchdog interruptions.
 /// The first cold readback passes `READBACK_POLL_TIMEOUT_RETRIES_FIRST`;
 /// steady state passes [`READBACK_POLL_TIMEOUT_RETRIES`].
 pub(crate) fn poll_until_complete_with_budget(
     device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>, retries: u32,
 ) -> Result<()> {
-    let mut timeouts = 0u32;
-    loop {
-        match moda_text_draw::device::wait(device, submission.clone()) {
-            Ok(_) => return Ok(()),
-            Err(error) if timeouts < retries
-                && matches!(error.downcast_ref::<wgpu::PollError>(), Some(wgpu::PollError::Timeout)) => {
-                timeouts += 1;
-                eprintln!(
-                    "moda-engine: warn: readback poll timed out (slow frame); \
-                     retry {timeouts}/{retries}"
-                );
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    moda_text_draw::device::wait_with_retries(device, submission, retries, Some(HOSTED_TRANSFER_TIMEOUT))
 }
 
 /// Copy `texture` (rgba8unorm or bgra8unorm, sample_count 1) into a mappable

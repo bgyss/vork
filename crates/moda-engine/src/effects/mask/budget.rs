@@ -14,6 +14,7 @@ pub(crate) struct CoverageRequest {
     pub(super) feather: f64,
     pub(super) filtered: bool,
     pub(super) draws: usize,
+    pub(super) stroke_draws: usize,
 }
 
 impl CoverageRequest {
@@ -23,6 +24,7 @@ impl CoverageRequest {
             feather: mask.feather,
             filtered: mask.needs_coverage_filter(),
             draws: mask.draws.len(),
+            stroke_draws: mask.draws.iter().filter(|d| d.stroke_once).count(),
         }
     }
 }
@@ -40,12 +42,14 @@ pub(crate) fn device_coverage_budget(
     device: &wgpu::Device,
     scratch: &crate::scratch::ScratchPool,
     headroom: Option<u64>,
+    samples: crate::device::MaskSampleCounts,
 ) -> Result<CoverageBudget> {
     coverage_budget(
         inputs,
         device.limits().max_texture_dimension_2d,
         headroom,
-        |[w, h], samples, usage| {
+        samples,
+        |[w, h], samples, format, usage| {
             scratch.texture_price(
                 device,
                 crate::scratch::TexKey::capture(
@@ -53,7 +57,7 @@ pub(crate) fn device_coverage_budget(
                     h,
                     1,
                     samples,
-                    wgpu::TextureFormat::R8Unorm,
+                    format,
                     usage,
                 ),
             )
@@ -65,7 +69,8 @@ pub(super) fn coverage_budget(
     inputs: &[CoverageRequest],
     device_side: u32,
     headroom: Option<u64>,
-    price: impl Fn([u32; 2], u32, wgpu::TextureUsages) -> u64,
+    samples: crate::device::MaskSampleCounts,
+    price: impl Fn([u32; 2], u32, wgpu::TextureFormat, wgpu::TextureUsages) -> u64,
 ) -> Result<CoverageBudget> {
     if inputs.is_empty() {
         return Ok(CoverageBudget {
@@ -94,7 +99,7 @@ pub(super) fn coverage_budget(
             let count = t.len() as u64;
             total_records = total_records.saturating_add(count.saturating_mul(input.draws as u64));
             let operations =
-                1 + input.draws as u64 + u64::from(count > 1) + 2 * u64::from(input.filtered);
+                1 + (input.draws + input.stroke_draws) as u64 + u64::from(count > 1) + 2 * u64::from(input.filtered);
             work = work.saturating_add(
                 count
                     .saturating_mul(operations)
@@ -108,7 +113,8 @@ pub(super) fn coverage_budget(
             return (false, None);
         }
         let attachments = mandatory_coverage_bytes(
-            tiles.iter().zip(inputs).map(|(&t, input)| (t, input.filtered)),
+            tiles.iter().zip(inputs).map(|(&t, input)| (t, input.filtered, input.stroke_draws != 0)),
+            samples,
             &price,
         );
         let fixed = attachments.saturating_add(work);

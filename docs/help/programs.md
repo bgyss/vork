@@ -4,11 +4,16 @@ Geometry builders (box, sphere, grid, cylinder, cone, torus, capsule, revolve,
 sweep): vork help std --all. For data-only surfaces use std/openpbr (vork help
 materials). Data bindings share shipped code; custom surfaces can add first-render compilation.
 For custom Slang stages, bindings and ABI use vork help programs --all.
+For procedural noise, hash integer cell coordinates with an integer hash. Small
+rounding differences in sine-based hashes can change the pattern.
 Medium coefficients and admission: vork help fog.
 <!-- all -->
 PROGRAM REFERENCE
 Imported Blender node semantics: vork help blender --all.
 Use `import vork;` and one `struct Inputs {...}` with initializers as defaults.
+Put values you intend to edit in Inputs. For example, declare `float phase = 0.;`,
+read `inputs.phase` in the program, and set `"inputs": {"phase": 0.037}` on the
+material. Materials with different phases can all name the same program.
 Surface meshes need surface (lit/displace supplement it); medium-only carriers
 need medium (vork help fog).
   Closure|Blend|Hair surface(ShadingContext, Inputs)
@@ -27,7 +32,8 @@ need medium (vork help fog).
   ViewResult view(ViewContext, Inputs)               view_from_xyz(XYZ D65 cd/m²) or view_from_codes(codes, ctx.display)
   void compute(ComputeContext, Inputs)               buffers: <binding>_load/_store/_count; dense grids also <binding>_dims (uint3)
 Initialized read-only global tables (including static const arrays) are allowed.
-Global resources and mutable globals are refused; use Inputs or compute buffers.
+Bind material.inputs.NAME = {"buffer":"..."} for NAME_load(i) and NAME_count in surface, lit and compute. Compute can also write its writable buffers.
+Global resources and mutable globals are refused; use material inputs.
 Compiler names beginning vork_ or __ and ## token pasting are unavailable to authored
 programs. The VORK_ prefix is reserved except for VORK_ABI and the compute binding flag
 VORK_FLUID_STATUS_BOUND. Supplied helper modules vork_sampling and vork_openpbr_constants remain importable.
@@ -112,6 +118,7 @@ cycles. Use one separately named native triangle object per collider instance;
 imported, subdivided and compute-produced collider streams report their supported
 proxy alternative. Static trace() queries retain their separate snapshot contract.
 
+Binding counts and grid dimensions are runtime values and cannot be used as constant expressions.
 Every compute binding also has previous_<binding>_load(index) and _count, with its
 ordinary element type. These read the state before the whole scheduled tick, including
 when several ordered simulation steps write that binding. Initialization reads the initial

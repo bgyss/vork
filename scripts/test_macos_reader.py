@@ -48,13 +48,13 @@ static void *dlopen(const char *path, int flags) {
     seen++;
     return &seen;
 }
-#include "mac_avformat.h"
-int main(void) { open_mac_avformat(); return seen != EXPECTED; }
+#include "avformat_library.h"
+int main(void) { open_avformat(); return seen != EXPECTED; }
 ''')
-            include = ROOT / "crates/vork-render/native/hwdecode"
+            include = ROOT / "crates/vork-media/native"
             for flags in [["-DEXPECTED=1"], ["-DEXPECTED=0", "-DVORK_DIST_AVFORMAT_MAJOR=63"]]:
                 exe = root / "loader"
-                subprocess.run(["cc", "-Werror", "-I", include, *flags, test, "-o", exe], check=True)
+                subprocess.run(["cc", "-Werror", "-D__APPLE__", "-I", include, *flags, test, "-o", exe], check=True)
                 subprocess.run([exe], check=True)
 
 

@@ -1,7 +1,39 @@
 //! Identity shared by independently rendered MP4 ranges and the full WAV.
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
+use anyhow::{Context, Result};
 use vork_scene::Scene;
-use crate::{asset_revision::file_versions, identity::digest};
+use crate::{identity::digest, programs::{self, session_inputs}};
+
+/// Resolve imports on the CPU with the same compiler receipts as installation.
+fn resolve_programs(scene: &Scene, base: &Path, inputs: &session_inputs::Capture) -> Result<()> {
+    if scene.programs.is_empty() { return Ok(()); }
+    let store = crate::disk_cache::Store::host();
+    let compiler = vork_slang::Compiler::discover();
+    let abi = programs::abi();
+    for (name, program) in &scene.programs {
+        let mut headers = BTreeSet::new();
+        for material in scene.materials.values().filter(|m| &m.program == name) {
+            let header = if program.is_compute() {
+                crate::compute::stage_declarations(scene, material)?
+            } else {
+                programs::SurfaceSource::material(material).buffer_header(scene)?
+            };
+            headers.insert(header);
+        }
+        if headers.is_empty() { headers.insert(String::new()); }
+        let (source, origin) = if program.is_compute() {
+            programs::program_source(base, name, program)?
+        } else {
+            programs::material_source(scene, base, name)?
+        };
+        for header in headers {
+            let receipt = programs::bound_program_identity(&store, &compiler, &abi, &source, &origin, &header)
+                .with_context(|| format!("resolve inputs for program {name:?}"))?;
+            inputs.lock().unwrap().record(&receipt)?;
+        }
+    }
+    Ok(())
+}
 
 /// Publish a proof only when admission can enumerate and read all inputs.
 /// Relative source names keep copies staged in different worker directories
@@ -14,15 +46,16 @@ pub(super) fn identify(
     default_denoise_keep_samples: Option<bool>,
     build_version: Option<&str>,
     opened: &crate::footage::Opened,
-) -> Option<String> {
-    let base = std::path::absolute(if base.as_os_str().is_empty() { Path::new(".") } else { base }).ok()?;
-    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let (package, source) = crate::display_program::library_roots(&executable).ok()?;
+    inputs: &session_inputs::Capture,
+) -> Result<String> {
+    resolve_programs(scene, base, inputs)?;
+    let base = std::path::absolute(if base.as_os_str().is_empty() { Path::new(".") } else { base })?;
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let (package, source) = crate::display_program::library_roots(&executable)?;
     let library = package.join("libraries");
     let source_library = source.map(|root| root.join("libraries"));
-    let mut assets = Vec::with_capacity(files.len());
-    for (path, version) in file_versions(files, opened)? {
-        let path = std::path::absolute(path).ok()?;
+    let key = |path: &Path, content: blake3::Hash| -> Result<_> {
+        let path = std::path::absolute(path)?;
         let library_relative = path.strip_prefix(&library).ok()
             .or_else(|| path.strip_prefix(source_library.as_ref()?).ok());
         let (scope, key) = if let Some(relative) = library_relative {
@@ -32,25 +65,35 @@ pub(super) fn identify(
         } else {
             ("absolute", path.as_path())
         };
-        assets.push((scope, key.to_str()?.to_owned(), version.content.to_hex().to_string()));
+        Ok((scope, key.to_str().with_context(|| format!("input path {key:?} is not UTF-8"))?.to_owned(),
+            content.to_hex().to_string()))
+    };
+    let mut assets = Vec::with_capacity(files.len());
+    for path in files {
+        let version = opened.file_version(&path).with_context(|| format!("hash input {}", path.display()))?;
+        assets.push(key(&path, version.content)?);
     }
     assets.sort_unstable();
+    let mut programs = inputs.lock().unwrap().seal_sources()
+        .map(|(path, content)| key(path, content)).collect::<Result<Vec<_>>>()?;
+    programs.sort_unstable();
 
     let identity = digest(&(
         "vork-export-v2",
         scene,
         assets,
-        (vork_scene::libraries::profile(&profile.name).map(|_| &profile.name), profile.level, profile.version),
+        programs,
+        (vork_scene::libraries::profile(&profile.name).map(|_| &profile.name), profile.base, profile.version),
         (scene.render.settings.explicit_denoise, scene.render.settings.bounded_secondary_compilation,
             scene.render.settings.approximate_field_boundaries),
-        default_denoise_keep_samples,
+        (default_denoise_keep_samples, scene.render.settings.fallback_samples),
         env!("VORK_EXPORT_BUILD_ID"),
         env!("CARGO_PKG_VERSION"),
         env!("VORK_BUILD_PROFILE"),
         option_env!("VORK_NATIVE_FOOTAGE_READER"),
         build_version,
-    )).ok()?;
-    Some(format!("v2:{identity}"))
+    ))?;
+    Ok(format!("v2:{identity}"))
 }
 
 /// Called after finalization (including mux), while this run owns the destination.
@@ -71,11 +114,11 @@ mod tests {
     fn proof_tracks_the_embedded_build_and_effective_profile() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut scene = Scene::from_json(br#"{"version":2,"composition":{"space":"2d"},"nodes":[]}"#)?;
-        let profile = |name| vork_scene::Profile::parse(name, br#"{"version":1,"level":1}"#);
+        let profile = |name| vork_scene::Profile::parse(name, br#"{"version":1,"base":"std/final"}"#);
         let local = profile("/worker/a.json")?;
         scene.render.settings = local.resolve(&Default::default())?;
         let proof = |scene: &Scene, profile: &vork_scene::Profile, keep_samples, build_version: Option<&str>| {
-            identify(scene, dir.path(), Default::default(), profile, keep_samples, build_version, &Default::default()).unwrap()
+            identify(scene, dir.path(), Default::default(), profile, keep_samples, build_version, &Default::default(), &Default::default()).unwrap()
         };
         let original = proof(&scene, &local, None, Some("build-a"));
         assert_eq!(original, proof(&scene, &profile("/other/b.json")?, None, Some("build-a")));
@@ -120,7 +163,7 @@ mod held_revision_tests {
             .context("complete export closure")?;
         let proof = |media: &crate::footage::Opened| -> Result<_> {
             identify(&scene, base, files.clone(), &vork_scene::Profile::load("std/final")?,
-                None, None, media).context("export proof")
+                None, None, media, &Default::default()).context("export proof")
         };
         let mix = |media: &crate::footage::Opened|
             crate::audio::Mix::new_in(&scene, base, media)?.render(0., 0.25, None);

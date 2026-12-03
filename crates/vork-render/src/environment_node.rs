@@ -38,7 +38,7 @@ impl Settings {
                         *found = Some(Settings {
                             source: Some(index),
                             material: material.clone(),
-                            medium: medium.clone(),
+                            medium: medium.clone().filter(|_| !scene.render.settings.approximate_path_looks || scene.render.settings.integrator.is_path()),
                         });
                     }
                 }
@@ -186,7 +186,7 @@ mod boundary_tests {
                 embedded: None,
             },
         ];
-        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false)?;
+        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false, &Default::default(), None)?;
         let lights = plan.evaluate(
             &nodes,
             &worlds,

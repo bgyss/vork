@@ -88,6 +88,18 @@ impl PipelineCache {
         cache.context.0.with_hal_cache::<A, T>(cache.id, use_cache)
     }
 
+    /// Checkpoint a Metal binary archive while preserving driver errors and
+    /// leaving already-published generations untouched.
+    #[cfg(metal)]
+    pub fn metal_archive_checkpoint(
+        &self,
+        published: Option<usize>,
+    ) -> Result<crate::hal::metal::ArchiveCheckpoint, alloc::string::String> {
+        let cache = self.inner.as_core_opt()
+            .ok_or_else(|| alloc::string::String::from("the pipeline cache has no native backend"))?;
+        cache.context.0.metal_archive_checkpoint(cache.id, published)
+    }
+
     /// Get the data associated with this pipeline cache.
     /// The data format is an implementation detail of `wgpu`.
     /// The only defined operation on this data setting it as the `data` field

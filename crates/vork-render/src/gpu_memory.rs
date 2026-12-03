@@ -3,6 +3,7 @@ use anyhow::Result;
 use std::{
     cell::RefCell,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 /// Shared diagnostic for resource and dispatch admission against a known device limit.
@@ -69,7 +70,7 @@ pub(crate) fn frame_bindings<const N: usize>(
 }
 
 /// How often a wait gives the driver a chance to report a hung GPU.
-const LOSS_PROBE: std::time::Duration = std::time::Duration::from_secs(1);
+const LOSS_PROBE: Duration = Duration::from_secs(1);
 
 /// Wait for `submission` (all work submitted so far when `None`), however
 /// long it takes, then report any device error. NVIDIA reports a timed-out
@@ -78,13 +79,22 @@ const LOSS_PROBE: std::time::Duration = std::time::Duration::from_secs(1);
 /// an L4). Each slice therefore submits an empty batch, and the loss arrives as
 /// an error within a few slices. The target is fixed before the first slice.
 pub(crate) fn wait(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
-        profile_span!(_profile, "gpu_wait");
+    wait_with_deadline(device, queue, errors, submission, None)
+}
+
+fn wait_with_deadline(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors,
+    submission: Option<wgpu::SubmissionIndex>, completion_timeout: Option<Duration>) -> Result<()> {
+    profile_span!(_profile, "gpu_wait");
     #[cfg(feature = "frame-profile")]
     crate::frame_profile::count("gpu_wait_calls", 1);
+    let deadline = completion_timeout.map(|timeout| Instant::now() + timeout);
     errors.check()?;
     let target = submission.unwrap_or_else(|| crate::command_finish::Segments::flush(queue));
     loop {
-        match device.poll(wgpu::PollType::Wait { submission_index: Some(target.clone()), timeout: Some(LOSS_PROBE) }) {
+        let slice = deadline.map_or(LOSS_PROBE, |end| {
+            LOSS_PROBE.min(end.saturating_duration_since(Instant::now()))
+        });
+        match device.poll(wgpu::PollType::Wait { submission_index: Some(target.clone()), timeout: Some(slice) }) {
             Ok(_) => return errors.check(),
             Err(wgpu::PollError::Timeout) => {
                 errors.check()?;
@@ -92,6 +102,9 @@ pub(crate) fn wait(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors, 
                 #[cfg(test)]
                 WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
                 errors.check()?;
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(wgpu::PollError::Timeout.into());
+                }
             }
             Err(error) => return errors.poll_failed(error),
         }
@@ -158,8 +171,9 @@ pub(crate) fn poll(device: &wgpu::Device) -> Result<wgpu::PollStatus, wgpu::Poll
 }
 
 /// Interop and canvas workers can hold the device and queue without a Renderer.
-pub(crate) fn wait_for_device(device: &wgpu::Device, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
-    wait(device, queue, &device_errors(device).unwrap_or_default(), submission)
+pub(crate) fn wait_for_device(device: &wgpu::Device, queue: &wgpu::Queue,
+    submission: Option<wgpu::SubmissionIndex>, completion_timeout: Option<Duration>) -> Result<()> {
+    wait_with_deadline(device, queue, &device_errors(device).unwrap_or_default(), submission, completion_timeout)
 }
 
 pub(crate) fn observe_poll(device: &wgpu::Device, error: &wgpu::PollError) {
@@ -226,6 +240,8 @@ pub(crate) fn optional_pages<T>(count: usize, allocate: impl FnMut(usize) -> Opt
 /// Speculative snapshots do not displace other caches. Unknown telemetry still
 /// attempts the native allocation, with OOM contained by the error scope.
 pub(crate) fn retention_buffer(device: &wgpu::Device, desc: &wgpu::BufferDescriptor<'_>) -> Option<wgpu::Buffer> {
+    #[cfg(test)]
+    if !test_retention_admitted(desc) { return None; }
     if is_lost(device) { return None; }
     let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let value = device.create_buffer(desc);
@@ -453,7 +469,9 @@ pub(crate) fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipeline
     );
     let _driver = vork_slang::progress::driver_guard();
     let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
-    creating(format!("render pipeline {:?}", desc.label.unwrap_or("unnamed")), || allocation(device, 0, ||device.create_render_pipeline(desc)))
+    creating(format!("render pipeline {:?}", desc.label.unwrap_or("unnamed")), || crate::setup_audit::pipeline(device, desc.label,
+        std::iter::once(desc.vertex.module).chain(desc.fragment.iter().map(|stage| stage.module)),
+        || allocation(device, 0, || device.create_render_pipeline(desc))))
 }
 
 pub(crate) fn compute_pipeline(device: &wgpu::Device, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
@@ -463,7 +481,52 @@ pub(crate) fn compute_pipeline(device: &wgpu::Device, desc: &wgpu::ComputePipeli
     );
     let _driver = vork_slang::progress::driver_guard();
     let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
-    creating(format!("compute pipeline {:?}", desc.label.unwrap_or("unnamed")), || allocation(device, 0, ||device.create_compute_pipeline(desc)))
+    creating(format!("compute pipeline {:?}", desc.label.unwrap_or("unnamed")), || crate::setup_audit::pipeline(device, desc.label, [desc.module],
+        || allocation(device, 0, || device.create_compute_pipeline(desc))))
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPOSURE_BUDGET: RefCell<Option<ExposureBudget>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ExposureBudget {
+    remaining: u64,
+    pub(crate) refused_optional: u64,
+    pub(crate) overcommitted_history: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn test_exposure_budget<T>(bytes: u64, run: impl FnOnce() -> T) -> (T, ExposureBudget) {
+    EXPOSURE_BUDGET.with(|budget| {
+        assert!(budget.borrow().is_none());
+        *budget.borrow_mut() = Some(ExposureBudget { remaining: bytes, ..Default::default() });
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { EXPOSURE_BUDGET.with(|budget| { budget.borrow_mut().take(); }); }
+    }
+    let _reset = Reset;
+    let result = run();
+    let budget = EXPOSURE_BUDGET.with(|budget| budget.borrow_mut().take().unwrap());
+    (result, budget)
+}
+
+#[cfg(test)]
+fn test_retention_admitted(desc: &wgpu::BufferDescriptor<'_>) -> bool {
+    if desc.label != Some("exposure producer columns") { return true; }
+    EXPOSURE_BUDGET.with(|budget| {
+        let mut budget = budget.borrow_mut();
+        let Some(budget) = budget.as_mut() else { return true; };
+        if let Some(remaining) = budget.remaining.checked_sub(desc.size) {
+            budget.remaining = remaining;
+            return true;
+        }
+        budget.refused_optional += desc.size;
+        false
+    })
 }
 
 #[cfg(test)]
@@ -482,7 +545,18 @@ pub(crate) fn test_buffer_allocations<T>(run:impl FnOnce()->T) -> (T,Vec<String>
 fn trace_buffer(label:&str) {BUFFER_ALLOCATIONS.with(|trace| {if let Some(labels)=trace.borrow_mut().as_mut() {labels.push(label.to_owned());}});}
 
 pub(crate) fn buffer(device: &wgpu::Device, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
-    #[cfg(test)] trace_buffer(desc.label.unwrap_or("unnamed"));
+    #[cfg(test)]
+    {
+        trace_buffer(desc.label.unwrap_or("unnamed"));
+        if desc.label == Some("historical geometry columns") {
+            EXPOSURE_BUDGET.with(|budget| {
+                if let Some(budget) = budget.borrow_mut().as_mut() {
+                    budget.overcommitted_history += desc.size.saturating_sub(budget.remaining);
+                    budget.remaining = budget.remaining.saturating_sub(desc.size);
+                }
+            });
+        }
+    }
     creating(
         format!(
             "buffer {:?} ({} bytes)",

@@ -89,33 +89,7 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
-    /// The largest MSAA sample count the adapter advertises as supported for
-    /// ALL render-attachment formats the engine multisamples — the MSAA color
-    /// (`Rgba8Unorm`, the default frame format) AND the depth (`Depth24Plus`) —
-    /// intersected (a count is usable only if every multisampled attachment
-    /// supports it, since they share one render pass). The frame planner clamps
-    /// its requested `sample_count` to this so the color texture, depth
-    /// texture, and every pipeline `MultisampleState.count` always agree on a
-    /// value the device actually allows. Desktop/sim adapters advertise 4 (the
-    /// parity path is unchanged); some Adreno/Android-Vulkan tiers do NOT
-    /// advertise 4× for `Depth24Plus`, where this drops to 1 instead of failing
-    /// the whole pass.
-    ///
-    /// This field is the `Rgba8Unorm`-frame count; an engine
-    /// constructed with a `Bgra8Unorm` frame format must use
-    /// [`GpuContext::max_sample_count_for`] instead, which consults
-    /// [`GpuContext::max_sample_count_bgra`] — the same intersection computed
-    /// for a BGRA color attachment.
-    pub max_sample_count: u32,
-    /// The [`GpuContext::max_sample_count`] intersection computed for
-    /// a `Bgra8Unorm` MSAA color attachment (still ∩ `Depth24Plus`). Consumed
-    /// by engines whose immutable frame format is BGRA (the live browser lane
-    /// on preferred-`bgra8unorm` devices); read via
-    /// [`GpuContext::max_sample_count_for`].
-    pub max_sample_count_bgra: u32,
-    /// The [`GpuContext::max_sample_count`] intersection computed for an `Rgba16Float` MSAA color attachment
-    /// with `Depth24Plus` for float captures.
-    pub max_sample_count_f16: u32,
+    pub sample_counts: SampleCounts,
     /// Whether the PRESENTATION surface can be a `COPY_SRC` source.
     /// NOT a raw capability read — it's forced on for wasm32 (browsers back
     /// COPY_SRC for canvas textures even though wgpu's webgpu backend doesn't
@@ -131,43 +105,89 @@ pub struct GpuContext {
     pub surface_copy_src: bool,
 }
 
-/// The depth format every multisampled engine pass attaches alongside its
-/// color target — the color format is per-engine (`Rgba8Unorm` by default,
-/// `Bgra8Unorm` for a preferred-BGRA live browser engine), so the
-/// intersection is computed once per candidate color format. Keep in sync with
-/// `frame.rs` `frame_targets` (MSAA color + depth) and `text_draw.rs` (depth).
-const MULTISAMPLED_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+/// Supported resolves for the color and depth/stencil attachments drawn in one pass.
+#[derive(Clone, Copy)]
+pub struct SampleCounts {
+    rgba: wgpu::TextureFormatFeatureFlags,
+    bgra: wgpu::TextureFormatFeatureFlags,
+    float: wgpu::TextureFormatFeatureFlags,
+    masks: MaskSampleCounts,
+}
 
-/// The largest sample count from the candidate set the adapter supports for
-/// EVERY multisampled attachment format (`color_format` ∩ the shared depth).
-/// Always ≥ 1 (single-sample is universal). Candidates are the engine-relevant
-/// powers of two; we never request more than the planner's max (4), but probe
-/// up so the intersection is honest if a future plan raises it.
-///
-/// The color format must also advertise `MULTISAMPLE_RESOLVE`: every engine
-/// MSAA pass RESOLVES its color (into the offscreen target or, on the direct
-/// path, straight into the swapchain view), so a count that can be sampled but
-/// not resolved would still fail validation. Both frame formats carry
-/// guaranteed `msaa_resolve` on the browser webgpu backend (no behavior change
-/// there); this guards the native lanes, where advertised caps are real.
-fn compute_max_sample_count(adapter: &wgpu::Adapter, color_format: wgpu::TextureFormat) -> u32 {
-    let color_flags = adapter.get_texture_format_features(color_format).flags;
-    if !color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE) {
-        return 1;
+#[derive(Clone, Copy)]
+pub(crate) struct MaskSampleCounts {
+    pub(crate) color: u32,
+    pub(crate) stencil: u32,
+}
+
+impl MaskSampleCounts {
+    pub(crate) fn for_pass(self, stencil: bool) -> u32 {
+        if stencil { self.stencil } else { self.color }
     }
-    let depth_flags = adapter
-        .get_texture_format_features(MULTISAMPLED_DEPTH_FORMAT)
-        .flags;
-    // Descending so the first all-supported count wins.
-    for &count in &[8u32, 4, 2] {
-        if [color_flags, depth_flags]
-            .iter()
-            .all(|f| f.sample_count_supported(count))
-        {
-            return count;
+}
+
+impl SampleCounts {
+    pub fn query(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+        let downlevel = adapter.get_downlevel_capabilities().flags;
+        let features = device.features();
+        let flags = |format: wgpu::TextureFormat| {
+            let advertised = adapter.get_texture_format_features(format).flags;
+            if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                || !downlevel.contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
+            {
+                advertised
+            } else {
+                advertised & format.guaranteed_format_features(features).flags
+            }
+        };
+        Self::from_format_flags(flags)
+    }
+
+    pub(crate) fn from_format_flags(flags: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatureFlags) -> Self {
+        use wgpu::TextureFormat as F;
+        let depth = flags(crate::depth::FORMAT);
+        let frame = |format| resolve_counts(flags(format), depth);
+        let mask_color = flags(F::R8Unorm);
+        let requested = crate::effects::mask::MASK_SAMPLE_COUNT;
+        Self {
+            rgba: frame(F::Rgba8Unorm),
+            bgra: frame(F::Bgra8Unorm),
+            float: frame(F::Rgba16Float),
+            masks: MaskSampleCounts {
+                color: choose_samples(resolve_counts(mask_color, mask_color), requested),
+                stencil: choose_samples(resolve_counts(mask_color, flags(F::Stencil8)), requested),
+            },
         }
     }
-    1
+
+    pub fn frame(self, format: wgpu::TextureFormat, requested: u32) -> u32 {
+        let flags = match format {
+            wgpu::TextureFormat::Bgra8Unorm => self.bgra,
+            wgpu::TextureFormat::Rgba16Float => self.float,
+            _ => self.rgba,
+        };
+        choose_samples(flags, requested)
+    }
+
+    pub(crate) fn masks(self) -> MaskSampleCounts { self.masks }
+
+    #[cfg(test)]
+    pub(crate) fn limit_mask_stencil_to_single_sample(&mut self) {
+        self.masks.stencil = 1;
+    }
+}
+
+fn resolve_counts(color: wgpu::TextureFormatFeatureFlags, stencil: wgpu::TextureFormatFeatureFlags)
+    -> wgpu::TextureFormatFeatureFlags {
+    if color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE) {
+        color & stencil
+    } else {
+        wgpu::TextureFormatFeatureFlags::empty()
+    }
+}
+
+fn choose_samples(flags: wgpu::TextureFormatFeatureFlags, requested: u32) -> u32 {
+    [8, 4, 2].into_iter().find(|&count| count <= requested && flags.sample_count_supported(count)).unwrap_or(1)
 }
 
 /// True when `err`'s chain shows the wgpu device is genuinely LOST — a state
@@ -291,11 +311,7 @@ impl GpuContext {
             eprintln!("moda-engine: ERROR: GPU device lost ({reason:?}): {message}");
         });
 
-        let max_sample_count = compute_max_sample_count(&adapter, wgpu::TextureFormat::Rgba8Unorm);
-        let max_sample_count_bgra =
-            compute_max_sample_count(&adapter, wgpu::TextureFormat::Bgra8Unorm);
-        let max_sample_count_f16 =
-            compute_max_sample_count(&adapter, wgpu::TextureFormat::Rgba16Float);
+        let sample_counts = SampleCounts::query(&adapter, &device);
 
         Ok(GpuContext {
             #[cfg(not(target_arch = "wasm32"))]
@@ -303,26 +319,10 @@ impl GpuContext {
             device,
             queue,
             adapter_info,
-            max_sample_count,
-            max_sample_count_bgra,
-            max_sample_count_f16,
+            sample_counts,
             // No presentation surface on the blocking/native path.
             surface_copy_src: false,
         })
-    }
-
-    /// The adapter's MSAA ceiling for an engine whose frame color
-    /// attachment is `frame_format` (∩ the shared `Depth24Plus` depth). Only
-    /// `Bgra8Unorm` has its own precomputed ceiling; every other format maps
-    /// to the `Rgba8Unorm` (default frame format) count. `Engine` construction
-    /// rejects non-frame formats, so engine callers only ever pass the two —
-    /// but the method itself is total and answers for any input.
-    pub fn max_sample_count_for(&self, frame_format: wgpu::TextureFormat) -> u32 {
-        match frame_format {
-            wgpu::TextureFormat::Bgra8Unorm => self.max_sample_count_bgra,
-            wgpu::TextureFormat::Rgba16Float => self.max_sample_count_f16,
-            _ => self.max_sample_count,
-        }
     }
 
     /// Mirror `WebGPUDevice.requestDeviceForAdapter`
@@ -461,11 +461,7 @@ impl GpuContext {
         moda_assets::constants::set_live_max_texture_dimension(
             device.limits().max_texture_dimension_2d,
         );
-        let max_sample_count = compute_max_sample_count(&adapter, wgpu::TextureFormat::Rgba8Unorm);
-        let max_sample_count_bgra =
-            compute_max_sample_count(&adapter, wgpu::TextureFormat::Bgra8Unorm);
-        let max_sample_count_f16 =
-            compute_max_sample_count(&adapter, wgpu::TextureFormat::Rgba16Float);
+        let sample_counts = SampleCounts::query(&adapter, &device);
         // Can the presentation surface be a copy SOURCE? Backdrop
         // frames then present direct and copy only their region back out of the
         // swapchain; otherwise they keep the offscreen + blit path.
@@ -494,9 +490,7 @@ impl GpuContext {
             device,
             queue,
             adapter_info,
-            max_sample_count,
-            max_sample_count_bgra,
-            max_sample_count_f16,
+            sample_counts,
             surface_copy_src,
         })
     }
@@ -528,56 +522,44 @@ mod tests {
     #[test]
     #[ignore = "requires a working GPU adapter"]
     fn max_sample_count_is_supported_and_clamps() {
-        // Device-resilience clamp (Adreno/Android-Vulkan tiers lacking 4×
-        // Depth24Plus): max_sample_count is always a real, adapter-supported
-        // count for EVERY multisampled attachment format, and never exceeds the
-        // engine's 4× ceiling. Desktop/sim adapters keep 4 (parity). Skips when
-        // no GPU adapter exists (headless CI).
         let gpu = GpuContext::new(BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let n = gpu.max_sample_count;
-        assert!(
-            matches!(n, 1 | 2 | 4 | 8),
-            "must be a real power-of-two MSAA count from the candidate set, got {n}"
-        );
-        // The render_plan clamp is `min(plan.sample_count, max).max(1)`; verify
-        // it behaves on this adapter for the planner's default request of 4.
-        let clamped = 4u32.min(n).max(1);
-        assert!(
-            clamped >= 1 && clamped <= n,
-            "clamp must land at a supported count"
-        );
-        // Desktop/sim (macOS Metal, where this test runs locally) advertise 4;
-        // a degraded mobile tier would report less. Either way the clamp never
-        // exceeds the request.
-        assert!(clamped <= 4, "clamp never raises above the requested 4");
+        let counts = gpu.sample_counts;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        for requested in [1, 2, 4] {
+            let selected = counts.frame(format, requested);
+            assert!(matches!(selected, 1 | 2 | 4) && selected <= requested);
+            assert_eq!(counts.frame(format, selected), selected);
+        }
     }
 
     #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn max_sample_count_for_selects_per_frame_format() {
-        // A BGRA-frame engine must clamp its MSAA request against the
-        // BGRA intersection, not the RGBA one — a mismatched clamp would create
-        // MSAA color textures / pipelines at a count the adapter rejects for
-        // that format. Any other (non-frame) format conservatively maps to the
-        // default RGBA count.
-        let gpu = GpuContext::new(BackendChoice::Auto).expect("GPU test requires a working adapter");
-        assert_eq!(
-            gpu.max_sample_count_for(wgpu::TextureFormat::Rgba8Unorm),
-            gpu.max_sample_count
-        );
-        assert_eq!(
-            gpu.max_sample_count_for(wgpu::TextureFormat::Bgra8Unorm),
-            gpu.max_sample_count_bgra
-        );
-        assert_eq!(
-            gpu.max_sample_count_for(wgpu::TextureFormat::R8Unorm),
-            gpu.max_sample_count
-        );
-        for n in [gpu.max_sample_count, gpu.max_sample_count_bgra] {
-            assert!(
-                matches!(n, 1 | 2 | 4 | 8),
-                "must be a real power-of-two MSAA count from the candidate set, got {n}"
-            );
+    fn samples_require_color_resolve_and_the_actual_stencil_format() {
+        use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as C};
+        let color = C::MULTISAMPLE_X2 | C::MULTISAMPLE_X4 | C::MULTISAMPLE_RESOLVE;
+        let counts = SampleCounts::from_format_flags(|format| match format {
+            F::Rgba8Unorm | F::R8Unorm => color,
+            F::Rgba16Float => color - C::MULTISAMPLE_X2,
+            F::Bgra8Unorm => color - C::MULTISAMPLE_RESOLVE,
+            F::Depth24PlusStencil8 => C::MULTISAMPLE_X4,
+            F::Stencil8 => C::empty(),
+            unexpected => panic!("unexpected attachment format {unexpected:?}"),
+        });
+        assert_eq!(counts.frame(F::Rgba8Unorm, 4), 4);
+        assert_eq!(counts.frame(F::Rgba8Unorm, 2), 1);
+        assert_eq!(counts.frame(F::Bgra8Unorm, 4), 1);
+        assert_eq!(counts.frame(F::Rgba16Float, 4), 4);
+        assert_eq!(counts.masks().color, 4);
+        assert_eq!(counts.masks().stencil, 1);
+    }
+
+    #[test]
+    fn mask_samples_require_r8_multisampling_and_resolve() {
+        use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as C};
+        let full = C::MULTISAMPLE_X4 | C::MULTISAMPLE_RESOLVE;
+        for r8 in [C::MULTISAMPLE_RESOLVE, C::MULTISAMPLE_X4] {
+            let counts = SampleCounts::from_format_flags(|f| if f == F::R8Unorm { r8 } else { full });
+            assert_eq!(counts.masks().color, 1, "{r8:?}");
+            assert_eq!(counts.masks().stencil, 1, "{r8:?}");
         }
     }
 
@@ -710,9 +692,8 @@ impl<T: Send + Sync + 'static> OptionalPipeline<T> {
         let compiler = moda_text_draw::device::OptionalCompiler::new(device);
         let worker = compiler.clone();
         if compiler.enqueue(move || {
-            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.compile(family, build)));
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.compile(family, hint().as_deref(), build)));
             if let Ok(Ok(pipeline)) = built {
-                if let Some(hint) = hint() { worker.remember_capture_hint(&hint); }
                 let _ = result.ready.set(pipeline);
             }
             else { *result.attempt.lock().unwrap() = Attempt::Failed(std::time::Instant::now()); }

@@ -8,9 +8,9 @@ use std::{
     sync::Arc,
 };
 
-type Pipelines = HashMap<(u32, u32, BlendMode), wgpu::RenderPipeline>;
+type Pipelines = HashMap<(u32, u32, BlendMode, StrokeStencil), wgpu::RenderPipeline>;
 
-type CoveragePipelines = HashMap<(u32, u32), wgpu::RenderPipeline>;
+type CoveragePipelines = HashMap<(u32, u32, bool), wgpu::RenderPipeline>;
 
 #[derive(Default)]
 pub(super) struct Installed {
@@ -18,7 +18,8 @@ pub(super) struct Installed {
     modules: HashMap<u32, wgpu::ShaderModule>,
     pipelines: Arc<Pipelines>,
     coverage: Arc<CoveragePipelines>,
-    mask_pipelines: Arc<HashMap<(u32, bool), wgpu::RenderPipeline>>,
+    stroke_reporters: HashMap<u32, wgpu::RenderPipeline>,
+    mask_pipelines: Arc<HashMap<crate::effects::mask::MaskProgramKey, wgpu::RenderPipeline>>,
     inputs: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     words: Vec<u32>,
     images: Arc<[ImageSlot]>,
@@ -92,7 +93,211 @@ impl Installed {
 pub(super) struct MaskCoverage {
     pub streams: VertexStreams,
     pub group: wgpu::BindGroup,
-    pub draws: Vec<(u32, u32, u32)>, // unit, first vertex, vertex count
+    pub draws: Vec<(u32, u32, u32, bool)>, // unit, first vertex, vertex count, stroke
+}
+
+pub(super) struct CoverageDraw<'a> {
+    pub unit: u32,
+    pub stroke: bool,
+    pub streams: &'a VertexStreams,
+    pub group: &'a wgpu::BindGroup,
+    pub first: u32,
+    pub count: u32,
+    pub instance: u32,
+}
+
+impl MaskCoverage {
+    pub(super) fn coverage_draws(&self) -> impl Iterator<Item = CoverageDraw<'_>> + Clone {
+        self.draws.iter().enumerate().map(|(index, &(unit, first, count, stroke))| CoverageDraw {
+            unit, first, count, stroke, streams: &self.streams, group: &self.group, instance: index as u32,
+        })
+    }
+}
+
+impl<'a> CoverageDraw<'a> {
+    pub(super) fn record(&self, pass: &mut crate::gpu_profile::CountedPass<'a>,
+        pipeline: &'a wgpu::RenderPipeline, frame: &'a wgpu::BindGroup,
+        mask: &'a wgpu::BindGroup, inputs: &'a wgpu::BindGroup) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, self.group, &[]);
+        pass.set_bind_group(2, mask, &[]);
+        pass.set_bind_group(3, inputs, &[]);
+        self.streams.draw(pass, &mut None, self.first..self.first + self.count, self.instance..self.instance + 1);
+    }
+}
+
+struct StrokeCheck {
+    coverage: wgpu::RenderBundle,
+    group: wgpu::BindGroup,
+    instance: u32,
+}
+
+/// Rasterize with the picture's triangle order and stencil test. Fragment storage
+/// side effects can execute before stencil, so report only the surviving color
+/// writes in a second pass. The same temporary attachments serve every band.
+pub(super) struct StrokeChecks {
+    draws: Vec<StrokeCheck>,
+    reporter: wgpu::RenderPipeline,
+    errors: wgpu::Buffer,
+}
+
+/// The marker is sampled by the reporter. The optional multisample attachment
+/// resolves into it. A resumed page cannot clear the color it will load again.
+pub(super) fn stroke_check_attachments(
+    size: wgpu::Extent3d, format: wgpu::TextureFormat, samples: u32,
+    reusable_color: bool, reusable_marker: bool,
+) -> (Option<wgpu::TextureDescriptor<'static>>, Option<wgpu::TextureDescriptor<'static>>) {
+    use wgpu::TextureUsages as U;
+    let texture = |sample_count, usage| wgpu::TextureDescriptor {
+        label: Some("Programmed stroke diagnostics"),
+        size, mip_level_count: 1, sample_count,
+        dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
+    };
+    (
+        (!reusable_marker).then(|| texture(1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)),
+        (samples > 1 && !reusable_color).then(|| texture(samples, U::RENDER_ATTACHMENT)),
+    )
+}
+
+impl StrokeChecks {
+    pub(super) fn encode(&self, engine: &Engine, encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView, fresh_color: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
+        scissor: Option<[u32; 4]>, viewport: Option<[f32; 4]>) {
+        let device = &engine.gpu.device;
+        let samples = depth.texture().sample_count();
+        // A fresh page clears color before drawing. Its marker must also be
+        // readable as a texture, which is not guaranteed for a present target.
+        let reusable_marker = fresh_color.map(|(_, resolved)| resolved)
+            .filter(|resolved| resolved.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        let (marker_desc, msaa_desc) = stroke_check_attachments(
+            depth.texture().size(), engine.frame_format, samples, fresh_color.is_some(), reusable_marker.is_some(),
+        );
+        let view = |desc| engine.scratch.view(&engine.scratch.texture(device, &desc));
+        let resolved_view = marker_desc.map(view).unwrap_or_else(|| reusable_marker.unwrap().clone());
+        let msaa_view = (samples > 1).then(|| {
+            msaa_desc.map(view).unwrap_or_else(|| fresh_color.unwrap().0.clone())
+        });
+        let bind = |index, resource| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Programmed stroke diagnostic report"),
+            layout: &self.reporter.get_bind_group_layout(index),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource }],
+        });
+        let marker = bind(0, wgpu::BindingResource::TextureView(&resolved_view));
+        let errors = bind(2, self.errors.as_entire_binding());
+        for draw in &self.draws {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Resolve programmed stroke diagnostic coverage"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: msaa_view.as_ref().unwrap_or(&resolved_view),
+                        resolve_target: msaa_view.as_ref().map(|_| &resolved_view),
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: if samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth, depth_ops: None, stencil_ops: Some(StrokeStencil::CLEAR),
+                    }),
+                    ..Default::default()
+                });
+                if let Some([x, y, w, h]) = scissor { pass.set_scissor_rect(x, y, w, h); }
+                if let Some([x, y, w, h]) = viewport { pass.set_viewport(x, y, w, h, 0., 1.); }
+                pass.execute_bundles(std::iter::once(&draw.coverage));
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Report programmed stroke diagnostic errors"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth, depth_ops: None, stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            if let Some([x, y, w, h]) = scissor { pass.set_scissor_rect(x, y, w, h); }
+            pass.set_pipeline(&self.reporter);
+            pass.set_bind_group(0, &marker, &[]);
+            pass.set_bind_group(1, &draw.group, &[]);
+            pass.set_bind_group(2, &errors, &[]);
+            pass.draw(0..3, draw.instance..draw.instance + 1);
+        }
+    }
+}
+
+impl Engine {
+    fn stroke_reporter(&self, samples: u32) -> wgpu::RenderPipeline {
+        let mut programs = self.path_programs.borrow_mut();
+        programs.stroke_reporters.entry(samples).or_insert_with(|| {
+            let device = &self.gpu.device;
+            let binding = |ty| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Programmed stroke diagnostic report"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None,
+                }],
+            });
+            let marker = binding(wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+            });
+            let errors = binding(wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false, min_binding_size: None,
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Programmed stroke diagnostic report"),
+                bind_group_layouts: &[Some(&marker), Some(&self.layouts.solid_bgl), Some(&errors)],
+                ..Default::default()
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Programmed stroke diagnostic report"),
+                source: wgpu::ShaderSource::Wgsl(concat!(
+                    include_str!("../paint/program-record.wgsl"), "\n",
+                    include_str!("../paint/program-errors.wgsl"), "\n",
+                    include_str!("../paint/stroke-diagnostics.wgsl"),
+                ).into()),
+            });
+            moda_text_draw::device::create_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+                label: Some("Programmed stroke diagnostic report"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("diagnosticVertex"),
+                    compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("reportStrokeError"),
+                    compilation_options: Default::default(), targets: &[] }),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: crate::depth::FORMAT, depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                primitive: Default::default(),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None, cache: None,
+            })
+        }).clone()
+    }
+
+    pub(super) fn record_stroke_checks<'a>(&self, samples: u32, draws: impl Iterator<Item = CoverageDraw<'a>>,
+        frame: &'a wgpu::BindGroup, mask: &'a wgpu::BindGroup, inputs: &'a wgpu::BindGroup,
+        pipelines: &'a CoveragePipelines) -> Option<StrokeChecks> {
+        let mut draws = draws.peekable();
+        draws.peek()?;
+        let errors = self.path_programs.borrow().errors.clone()?;
+        let draws = draws.map(|draw| {
+            let mut bundle = crate::gpu_profile::CountedPass::bundle(self.gpu.device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some("Programmed stroke diagnostic coverage"),
+                color_formats: &[Some(self.frame_format)],
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: crate::depth::FORMAT, depth_read_only: true, stencil_read_only: false,
+                }),
+                sample_count: samples, multiview: None,
+            }));
+            draw.record(&mut bundle, &pipelines[&(draw.unit, samples, true)], frame, mask, inputs);
+            StrokeCheck {
+                coverage: bundle.finish_bundle("stroke diagnostic coverage").expect("recorded coverage bundle"),
+                group: draw.group.clone(), instance: draw.instance,
+            }
+        }).collect();
+        Some(StrokeChecks { draws, reporter: self.stroke_reporter(samples), errors })
+    }
 }
 
 impl ProgramBody {
@@ -137,11 +342,11 @@ impl Engine {
             p.modules
                 .retain(|unit, _| p_source_unchanged(*unit, &previous, sources));
             Arc::make_mut(&mut p.pipelines)
-                .retain(|(unit, _, _), _| p_source_unchanged(*unit, &previous, sources));
+                .retain(|(unit, _, _, _), _| p_source_unchanged(*unit, &previous, sources));
             Arc::make_mut(&mut p.coverage)
-                .retain(|(unit, _), _| p_source_unchanged(*unit, &previous, sources));
+                .retain(|(unit, _, _), _| p_source_unchanged(*unit, &previous, sources));
             Arc::make_mut(&mut p.mask_pipelines)
-                .retain(|(unit, _), _| p_source_unchanged(*unit, &previous, sources));
+                .retain(|(unit, _, _), _| p_source_unchanged(*unit, &previous, sources));
             p.sources = sources.clone();
             p.unit_hashes = sources.iter().map(|source| rustc_hash::FxBuildHasher.hash_one(source)).collect();
         }
@@ -280,10 +485,10 @@ impl Engine {
             for draw in mask.draws.iter() {
                 let crate::seams::MaskPaint::Program { body, stroke_uv, .. } = &draw.paint else { continue };
                 if draw.count == 0 { continue; }
-                self.prepare_path_program(body.binding.unit, samples, BlendMode::Normal)?;
+                self.prepare_path_program(body.binding.unit, samples, BlendMode::Normal, false, body.stroke)?;
                 let first = draw.first as usize * 2;
                 let count = draw.count as usize;
-                draws.push((body.binding.unit, bands.len() as u32, draw.count));
+                draws.push((body.binding.unit, bands.len() as u32, draw.count, body.stroke));
                 positions.extend_from_slice(&mask.positions[first..first + 2 * count]);
                 bands.resize(bands.len() + count, u32::from(body.stroke) as f32);
                 if stroke_uv.is_empty() {
@@ -322,19 +527,33 @@ impl Engine {
 
     pub(super) fn mask_programs(&self, masks: &[crate::seams::MaskPlan], picture_projection: [f32; 4], revisions: Vec<Option<u64>>) -> Result<crate::effects::mask::MaskPrograms> {
         let mut p = self.path_programs.borrow_mut();
-        for draw in masks.iter().flat_map(|mask| mask.draws.iter()) {
-            let crate::seams::MaskPaint::Program { body, .. } = &draw.paint else { continue };
-            let unit = body.binding.unit;
-            let uv = body.stroke && body.binding.stroke_uv;
-            if !p.mask_pipelines.contains_key(&(unit, uv)) {
-                let source = p.sources.get(unit as usize).context("missing mask paint unit")?;
-                // Mask globals and three material buffers, plus coverage and ancestor textures.
-                moda_text_draw::device::PaintFragment { textures: 2, buffers: 4 }
-                    .check(&self.gpu.device, u32::try_from(p.images.len())?, "mask material paint")?;
-                let pipe = crate::effects::mask::coverage_pipeline(
-                    &self.gpu.device, self.working.as_ref(), Some((source, uv, &p.layout.as_ref().context("missing paint layout")?.0)),
-                )?;
-                Arc::make_mut(&mut p.mask_pipelines).insert((unit, uv), pipe);
+        for mask in masks {
+            let has_stencil = mask.stroke_stencil();
+            for draw in mask.draws.iter() {
+                let crate::seams::MaskPaint::Program { body, .. } = &draw.paint else { continue };
+                let unit = body.binding.unit;
+                let uv = body.stroke && body.binding.stroke_uv;
+                let modes: &[Option<StrokeStencil>] = if draw.stroke_once {
+                    &[Some(StrokeStencil::Paint), Some(StrokeStencil::Reset)]
+                } else if has_stencil {
+                    &[Some(StrokeStencil::Disabled)]
+                } else {
+                    &[None]
+                };
+                for &mode in modes {
+                    let key = (unit, uv, mode);
+                    if !p.mask_pipelines.contains_key(&key) {
+                        let source = p.sources.get(unit as usize).context("missing mask paint unit")?;
+                        // Mask globals and three material buffers, plus coverage and ancestor textures.
+                        moda_text_draw::device::PaintFragment { textures: 2, buffers: 4 }
+                            .check(&self.gpu.device, u32::try_from(p.images.len())?, "mask material paint")?;
+                        let pipe = crate::effects::mask::coverage_pipeline(
+                            &self.gpu.device, self.working.as_ref(), Some((source, uv, &p.layout.as_ref().context("missing paint layout")?.0)), mode,
+                            self.gpu.sample_counts.masks().for_pass(has_stencil),
+                        )?;
+                        Arc::make_mut(&mut p.mask_pipelines).insert(key, pipe);
+                    }
+                }
             }
         }
         Ok(crate::effects::mask::MaskPrograms {
@@ -348,11 +567,10 @@ impl Engine {
         unit: u32,
         samples: u32,
         blend: BlendMode,
+        stencil: bool,
+        stroke: bool,
     ) -> Result<()> {
         let mut p = self.path_programs.borrow_mut();
-        if p.pipelines.contains_key(&(unit, samples, blend)) {
-            return Ok(());
-        }
         if !p.modules.contains_key(&unit) {
             let source = p
                 .sources
@@ -367,27 +585,33 @@ impl Engine {
                 });
             p.modules.insert(unit, module);
         }
-        if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-            eprintln!("canvas path pipeline unit {unit}, samples {samples}, blend {blend:?}");
-        }
-        if !p.coverage.contains_key(&(unit, samples)) {
+        let check_key = (unit, samples, stroke);
+        if !p.coverage.contains_key(&check_key) {
+            let (module, mode) = if stroke {
+                ("path-stroke-coverage", StrokeStencil::Paint)
+            } else {
+                ("path-paint-coverage", StrokeStencil::Disabled)
+            };
             let check = Self::create_path_pipeline(&self.gpu.device, &p.modules[&unit],
-                &p.layout.as_ref().context("missing paint layout")?.1, "path-paint-coverage", 1, samples, BlendMode::Normal,
-                self.frame_format, moda_text_draw::device::PipelineCreation::Required)?;
-            Arc::make_mut(&mut p.coverage).insert((unit, samples), check);
+                &p.layout.as_ref().context("missing paint layout")?.1, module, 1, samples, BlendMode::Normal,
+                self.frame_format, mode, moda_text_draw::device::PipelineCreation::Required)?;
+            Arc::make_mut(&mut p.coverage).insert(check_key, check);
         }
-        let pipeline = Self::create_path_pipeline(
-            &self.gpu.device,
-            &p.modules[&unit],
-            &p.layout.as_ref().context("missing paint layout")?.1,
-            "path-gradient",
-            1,
-            samples,
-            blend.fixed_function(),
-            self.frame_format,
-            moda_text_draw::device::PipelineCreation::Required,
-        )?;
-        Arc::make_mut(&mut p.pipelines).insert((unit, samples, blend), pipeline);
+        for (blend, stencil) in StrokeStencil::variants(blend, stencil) {
+            let key = (unit, samples, blend, stencil);
+            if p.pipelines.contains_key(&key) {
+                continue;
+            }
+            if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
+                eprintln!("canvas path pipeline unit {unit}, samples {samples}, blend {blend:?}, stencil {stencil:?}");
+            }
+            let pipeline = Self::create_path_pipeline(
+                &self.gpu.device, &p.modules[&unit],
+                &p.layout.as_ref().context("missing paint layout")?.1, "path-gradient", 1, samples,
+                blend.fixed_function(), self.frame_format, stencil, moda_text_draw::device::PipelineCreation::Required,
+            )?;
+            Arc::make_mut(&mut p.pipelines).insert(key, pipeline);
+        }
         Ok(())
     }
 }

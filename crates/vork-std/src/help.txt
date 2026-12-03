@@ -1,3 +1,11 @@
-expand: vork std expand - < scene.json > expanded.json; JSON argument also accepted
+expand: vork std expand scene.json > expanded.json
 Expands std builders in the geometry table and nested node geometry; text font paths relative to working directory.
 Expansion does not validate the whole scene or compile/install programs; render preparation does.
+
+skin-curves {name,POSITION,widths,curve_vertex_counts,skeleton + roots|surface or attachment}
+  skeleton names a skinned triangle mesh. Supply curve points in its rest
+  coordinates and give the curve node the same placement. Each strand's roots
+  entry has joints[4] and weights[4]. Alternatively supply surface points with
+  position, joints and weights. Each root takes its nearest point's binding.
+  Alternatively use attachment:{node,seeds:[{triangle,barycentric}]} in place of skeleton and roots. The triangle index and three corner weights anchor and orient the strand on the posed mesh at each sample.
+  Merge the returned buffers, geometry, programs and materials into the scene.

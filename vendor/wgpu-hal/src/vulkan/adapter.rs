@@ -1217,6 +1217,12 @@ impl PhysicalDeviceProperties {
         // Require `VK_KHR_swapchain`
         extensions.push(khr::swapchain::NAME);
 
+        if self.device_api_version < vk::API_VERSION_1_3
+            && self.supports_extension(ext::pipeline_creation_feedback::NAME)
+        {
+            extensions.push(ext::pipeline_creation_feedback::NAME);
+        }
+
         if self.device_api_version < vk::API_VERSION_1_1 {
             // Require `VK_KHR_maintenance1`
             extensions.push(khr::maintenance1::NAME);
@@ -2819,6 +2825,8 @@ impl super::Adapter {
             drop_guard,
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
+            pipeline_creation_feedback: self.phd_capabilities.device_api_version >= vk::API_VERSION_1_3
+                || enabled_extensions.contains(&ext::pipeline_creation_feedback::NAME),
             enabled_extensions: enabled_extensions.into(),
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,

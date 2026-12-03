@@ -36,8 +36,8 @@ impl CpuScene {
                 let words = words
                     .iter()
                     .map(|&word| match buffer.element_type {
-                        BufferType::I32 => json!(word as i32),
-                        BufferType::U32 | BufferType::Uvec4 => json!(word),
+                        BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 => json!(word as i32),
+                        BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4 => json!(word),
                         _ => json!(f32::from_bits(word)),
                     })
                     .collect::<Vec<_>>();

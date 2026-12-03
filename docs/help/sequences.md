@@ -1,5 +1,5 @@
 SEQUENCES
-At FPS p/q, frame f starts at f*q/p seconds. Keep integer frame counts in the generator; serialize rational strings.
+At FPS p/q, frame f starts at f*q/p seconds. Keep integer frame counts and write evaluated fractions as strings (e.g. "1001/30000").
 Set node.active to [a*q/p,b*q/p] for frames [a,b): b-a frames, local time zero
 at a. Node animation paths start at the node; scene tracks start at the scene.
 node.time can remap the local clock. active gates picture and sound; opacity

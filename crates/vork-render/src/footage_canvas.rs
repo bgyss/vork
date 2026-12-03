@@ -378,7 +378,8 @@ mod tests {
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "8x8", "-i"])
             .arg(&raw)
-            .args(["-threads", "1", "-c:v", "ffv1", "-color_primaries", "bt709", "-color_trc", "linear"])
+            .args(["-vf", "setparams=color_primaries=bt709:color_trc=linear",
+                   "-threads", "1", "-c:v", "ffv1", "-color_primaries", "bt709", "-color_trc", "linear"])
             .arg(&movie).status()?;
         anyhow::ensure!(status.success(), "create tagged linear RGB fixture");
 

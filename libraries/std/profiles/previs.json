@@ -1,8 +1,42 @@
 {
-  "version": 2,
-  "level": 3,
-  "settings": {
-    "seed": 0
+  "version": 4,
+  "base": "std/previs",
+  "raster": {
+    "pinhole_instant": true,
+    "scalar_coverage_only": false,
+    "emissive_ray_lighting": false
   },
-  "description": "Fast blocking look: direct light, ray shadows and environment reflections; low-sample ray lighting and optional fast GPU denoising for emissive receivers, no general indirect light or probes."
+  "settings": {
+    "seed": 0,
+    "samples": 1,
+    "denoise": false
+  },
+  "description": "Plain matte clay with camera-relative studio lights and short contact shadows.",
+  "clay": {
+    "albedo": 0.5,
+    "lighting": {
+      "studio": {
+        "key_direction": [
+          -0.65,
+          0.7,
+          0.4
+        ],
+        "fill_direction": [
+          0.8,
+          0.2,
+          0.5
+        ],
+        "key_weight": 0.94,
+        "fill_weight": 0.34,
+        "ambient": 0.2,
+        "background": [
+          0.13,
+          0.13,
+          0.13
+        ],
+        "contact_radius": 0.45,
+        "contact_strength": 0.65
+      }
+    }
+  }
 }

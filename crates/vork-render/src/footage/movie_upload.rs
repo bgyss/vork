@@ -139,7 +139,7 @@ fn resources(r: &Renderer) -> (wgpu::ComputePipeline, wgpu::Buffer) {
         module: &module,
         entry_point: Some(shader.entry),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
 
     (pipeline, r.pipelines.movie_transfer.get_or_init(|| transfer_table(d)).clone())
@@ -183,7 +183,6 @@ pub(crate) struct PaintDevice {
     pub(crate) device: wgpu::Device,
     queue: wgpu::Queue,
     compiler: crate::pipelines::Compiler,
-    cache: Option<wgpu::PipelineCache>,
     transfer: std::sync::Arc<std::sync::OnceLock<wgpu::Buffer>>,
     pipelines: std::sync::Arc<std::sync::OnceLock<[wgpu::ComputePipeline; 2]>>,
 }
@@ -212,7 +211,7 @@ pub(crate) enum PaintPixels<'a> {
 
 impl PaintDevice {
     pub(crate) fn new(r: &Renderer) -> Self {
-        Self { device: r.device.clone(), queue: r.queue.clone(), compiler: r.compiler.clone(), cache: r.cache.clone(),
+        Self { device: r.device.clone(), queue: r.queue.clone(), compiler: r.compiler.clone(),
             transfer: r.pipelines.movie_transfer.clone(), pipelines: r.pipelines.movie_paint.clone() }
     }
 
@@ -223,7 +222,7 @@ impl PaintDevice {
         });
         self.compiler.compute(&wgpu::ComputePipelineDescriptor {
             label: Some(shader.name), layout: Some(&layout), module: &native::shader_module(&self.device, shader),
-            entry_point: Some(shader.entry), compilation_options: Default::default(), cache: self.cache.as_ref(),
+            entry_point: Some(shader.entry), compilation_options: Default::default(), cache: self.compiler.cache(),
         })
     }
 

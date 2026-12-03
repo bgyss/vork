@@ -14,7 +14,10 @@ p.add_argument('archive', type=Path)
 p.add_argument('--skip-setup', action='store_true',
                help='install with VORK_SKIP_SETUP=1')
 p.add_argument('--skip-render', action='store_true', help='GPU-free hosted check: verify installed assets/tools, without rendering')
+p.add_argument('--converter', type=Path, help='install the tested OpenVDB archive during plain setup')
 a = p.parse_args()
+if a.converter and a.skip_setup:
+    p.error('--converter requires setup')
 repo = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
     root = Path(tmp)
@@ -22,8 +25,19 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
     shutil.copy2(a.archive.resolve(), archive)
     with archive.open('rb') as stream:
         archive_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    (root / 'SHA256SUMS').write_text(archive_digest + '  ' + archive.name + '\n')
-    version = archive.name.removeprefix('vork-').rsplit('-', 2)[0]
+    checksums = [f'{archive_digest}  {archive.name}']
+    version, os_name, arch_suffix = archive.name.removeprefix('vork-').rsplit('-', 2)
+    platform = f'{os_name}-{arch_suffix.split(".")[0]}'
+    if a.converter:
+        from vdb_dist import check_vdb_asset, vdb_asset
+        name = vdb_asset(version, platform)
+        if a.converter.name != name:
+            p.error(f'expected converter archive {name}')
+        check_vdb_asset(a.converter, version, platform)
+        shutil.copy2(a.converter, root / name)
+        with (root / name).open('rb') as stream:
+            checksums.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}')
+    (root / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n')
     env = os.environ.copy()
     for key in ('VORK_SLANGC', 'VORK_OIDN'):
         env.pop(key, None)
@@ -31,6 +45,8 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
                VORK_CACHE_DIR=str(root / 'cache'), HOME=str(root / 'home'), USERPROFILE=str(root / 'home'))
     if a.skip_setup:
         env['VORK_SKIP_SETUP'] = '1'
+    elif a.converter:
+        env.pop('VORK_SKIP_SETUP', None)
     (root / 'home').mkdir()
     # Run a copy of the installer from a directory holding nothing else. Run from the checkout, it would take
     # an archive packaged beside it (install.sh prefers a .tar.xz there) instead of the one named here. The
@@ -48,6 +64,12 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
         subprocess.run(['sh', str(installer / 'install.sh')], env=env, check=True)
         package = root / 'installed/lib/vork'
         binary = root / 'installed/bin/vork'
+    if a.converter:
+        from vdb_dist import check_installed_converter
+        try:
+            check_installed_converter(binary, version, cwd=root, env=env)
+        except (ValueError, OSError) as error:
+            p.error(str(error))
     # Validate the installed immutable assets against the exact installed binary.
     from shader_bundle import package as verify_shaders
     verify_shaders(binary.resolve(), package / 'shaders', root / 'verified-shaders')
@@ -68,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
               'nodes': [{'type': 'camera'}]}
     filmic_scene = root / 'filmic.json'
     filmic_scene.write_text(json.dumps(filmic))
-    command = [str(binary), 'render', str(filmic_scene), '--at', '0', '--profile', 'std/draft',
+    command = [str(binary), 'render', str(filmic_scene), '--at', '0', '--profile', 'std/final',
                '--out', str(root / 'filmic')]
     subprocess.run(command, cwd=root, env=env, check=True)
     lut = package / 'libraries/blender/filmic.exr'
@@ -98,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
         scene_path = package / f'examples/release-check-{name}.json'
         scene_path.write_text(json.dumps(scene))
         profile = package / f'examples/release-check-{name}.profile.json'
-        profile.write_text(json.dumps({'version': 1, 'level': 0, 'description': 'release check', 'settings': {'denoise': denoiser is not None}}))
+        profile.write_text(json.dumps({'version': 1, 'base': 'std/final', 'description': 'release check', 'settings': {'denoise': denoiser is not None}}))
         subprocess.run([str(binary), 'render', str(scene_path), '--profile', str(profile), '--at', '0', '--channels', 'color',
                         '--out', str(root / name)], cwd=root, env=env, check=True)
         if not (root / name / '000000.png').is_file():
@@ -107,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
         # A default render on NVIDIA must not silently lose the GPU denoiser.
         scene_path = package / 'examples/release-check-gpu-denoiser.json' # export-example-generated: written immediately below
         scene_path.write_text(json.dumps(scene))
-        run = subprocess.run([str(binary), 'render', str(scene_path), '--profile', 'std/draft', '--at', '0', '--channels', 'color',
+        run = subprocess.run([str(binary), 'render', str(scene_path), '--profile', 'std/final', '--at', '0', '--channels', 'color',
                               '--out', str(root / 'gpu-denoiser')], cwd=root, env=env, capture_output=True, text=True)
         meta = root / 'gpu-denoiser/meta.json'
         used = json.loads(meta.read_text()).get('denoiser') if run.returncode == 0 and meta.is_file() else None

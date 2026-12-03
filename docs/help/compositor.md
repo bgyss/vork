@@ -2,7 +2,11 @@ COMPOSITOR
 composition.compositor is ordered material-name|{material,name?,resolution?};
 material may be inline. The last image is output. Use images.<name>.composition.compositor
 for a capture. Worlds and canvases run their graphs before their views.
+For bloom, use this composition on a 3D scene.
+    "composition":{"compositor":[{"material":{"program":"std/bloom","inputs":{"source":{"channel":"color"},"original":{"channel":"color"}}}}]}
 See `vork help std --all` for `std/bloom` (compositor bloom) and `std.procedurals` (noise and patterns).
+Groups, bindings, channel encodings and shader functions: vork help compositor --all.
+<!-- all -->
 On a named group, "composition":{"space":"2d","compositor":["outline"]} draws
 the children over transparent black on a local grid the size of render.resolution.
 The graph sees the assembled children, including child filters. The parent places
@@ -26,7 +30,6 @@ Channels read raw values. First visible hit: depth .x in view-axis metres
 (background 1e10), view_normal .xyz signed camera-space unit vector with authored
 smoothing (background 0), object_index .x numeric ID (background 0).
 motion .xy is current minus previous in pixels, +Y down.
-<!-- all -->
 float4 composite(CompositeContext, Inputs) returns premultiplied RGBA in working
 encoding (scene-linear for worlds). A non-finite result refuses the frame.
 File/video samples are premultiplied before filtering. Runs after shutter

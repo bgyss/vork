@@ -30,6 +30,7 @@ pub struct ShaderSource {
 }
 
 include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
+include!(concat!(env!("OUT_DIR"), "/pattern_instance.rs"));
 
 /// Gradient placement and interpolation shared by path and native bitmap text paint.
 pub const GRADIENT_FILL: &str = concat!(include_str!("../wgsl/include/gradient-stops.wgsl"), "\n",

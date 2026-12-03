@@ -1,5 +1,6 @@
 // Priority-ordered active interiors: a small inline list and reusable device spills.
 import vork_constants;
+import frame;
 import closure;
 import vork_material_table;
 import vork_spectrum;
@@ -9,8 +10,7 @@ struct RgbMedium { float3 color; float depth; };
 struct SampledMedium { float3 color; float depth; };
 SampledMedium prepare_for_wavelength(RgbMedium rgb) {
     SampledMedium sampled={rgb.color,rgb.depth};
-    if (vork_path_wavelength>0.)
-        sampled.color=spectral_value(rgb.color,vork_path_wavelength,false);
+    sampled.color=spectral_reflectance(rgb.color,vork_path_wavelength);
     return sampled;
 }
 struct PathBoundary {
@@ -23,7 +23,7 @@ struct PathBoundary {
 #endif
     float dispersion_scale;
     float dispersion_abbe;
-    SampledMedium attenuation;
+    RgbMedium attenuation;
 };
 PathBoundary path_air() {PathBoundary air={};air.object=0xffffffffu;air.medium=0xffffffffu;air.ior=1.;
 #ifndef VORK_UNIT_BOUNDARY_IOR
@@ -40,7 +40,7 @@ PathBoundary path_boundary(uint object, Closure c, uint medium=0xffffffffu) {
 #endif
     b.dispersion_scale=c.transmission_dispersion_scale;b.dispersion_abbe=c.transmission_dispersion_abbe_number;
     RgbMedium rgb={c.transmission_color,c.transmission_depth};
-    b.attenuation=prepare_for_wavelength(rgb);
+    b.attenuation=rgb;
     return b;
 }
 float boundary_ior(PathBoundary b) {return spectral_ior(b.ior,vork_path_wavelength,b.dispersion_scale,b.dispersion_abbe);}
@@ -57,7 +57,12 @@ Closure boundary_closure(Closure c,PathBoundary incident,PathBoundary transmitte
 #endif
     return dielectric_interface(c,optical_incident,solid ? reference : c.specular_ior,optical_transmitted/optical_incident);
 }
-DielectricSegment path_segment(PathBoundary b) {DielectricSegment s;s.color=b.attenuation.color;s.depth=b.attenuation.depth;s.ior=boundary_ior(b);s.reference_ior=b.ior;return s;}
+// A nonparticipating solid still competes for priority. Its winning segment
+// carries no volume owner, so it also displaces lower-priority interiors.
+uint boundary_medium_owner(PathBoundary b) {
+    return (frame.medium.w&2u)!=0u && material_has_interior_medium(b.medium) ? b.object : ~0u;
+}
+DielectricSegment path_segment(PathBoundary b) {DielectricSegment s;s.color=prepare_for_wavelength(b.attenuation).color;s.depth=b.attenuation.depth;s.ior=boundary_ior(b);s.reference_ior=b.ior;s.object=boundary_medium_owner(b);return s;}
 float3 boundary_attenuation(PathBoundary b,float distance) {return segment_attenuation(path_segment(b),distance);}
 // Priority is a material fact, addressed by the handle already in each medium;
 // do not grow every live descriptor for a value used only at crossings.

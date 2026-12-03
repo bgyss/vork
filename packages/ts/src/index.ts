@@ -160,5 +160,7 @@ export { ask, type AskQuestion, type AskTime } from './lib/ask.js';
 export { Session, type SessionOptions, type SessionOpenOptions, type SessionRenderOptions, type SessionOpenResult, type SessionRenderResult, type SessionReuse, type ChangedPath } from './lib/session.js';
 export { environmentImage, sky, type EnvironmentImageOptions, type EnvironmentFragment } from './lib/environment.js';
 
-export {exportAsset} from './lib/export.js';
+export {exportAsset, exportTake, publishTake} from './lib/export.js';
 export type {ExportOptions, ExportReport, ExportIssue} from './lib/export.js';
+export * as geo from './geo/index.js';
+export * as sim from './sim/index.js';

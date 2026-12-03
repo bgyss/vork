@@ -1556,6 +1556,9 @@ impl Queue {
         let mut size_info = blas.size_info;
         size_info.acceleration_structure_size = size;
 
+        // Queue::submit takes command_indices before pending_writes. Compaction
+        // must use the same order when another install submits on this device.
+        let mut command_indices_lock = device.command_indices.write();
         let mut pending_writes = self.pending_writes.lock();
         let cmd_buf_raw = pending_writes.activate();
 
@@ -1578,7 +1581,13 @@ impl Queue {
                 src_raw,
                 raw.as_ref(),
                 wgt::AccelerationStructureCopy::Compact,
-            )
+            );
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::COPY_DST,
+                    to: hal::AccelerationStructureUses::BUILD_INPUT | hal::AccelerationStructureUses::SHADER_INPUT,
+                },
+            })
         };
 
         let handle = unsafe {
@@ -1589,7 +1598,6 @@ impl Queue {
 
         drop(snatch_guard);
 
-        let mut command_indices_lock = device.command_indices.write();
         command_indices_lock.next_acceleration_structure_build_command_index += 1;
         let built_index =
             NonZeroU64::new(command_indices_lock.next_acceleration_structure_build_command_index)
@@ -1812,6 +1820,8 @@ impl Global {
             // We should have no more errors after this because we have marked the command encoder as successful.
             let old_blas_size = blas.size_info.acceleration_structure_size;
             let new_blas_size = new_blas.size_info.acceleration_structure_size;
+            crate::ray_tracing::trace_build_size(format_args!(
+                "AS compact source={} destination={}", old_blas_size, new_blas_size));
             let handle = new_blas.handle;
 
             let id = fid.assign(Fallible::Valid(new_blas));

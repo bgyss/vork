@@ -48,9 +48,8 @@ pub const MAX_FONT_WEIGHT: f32 = 1000.;
 /// FFmpeg's stream-copy MP4 path timestamps frames on a microsecond clock.
 pub const MAX_MP4_STREAM_COPY_FPS: u128 = 1_000_000;
 
-/// Shared geometry can fit in memory while its expanded draw work is unbounded.
-/// Install checks the aggregate before allocating expanded geometry.
-pub const MAX_INSTALL_TRIANGLE_INSTANCES: u64 = u32::MAX as u64;
+/// Conservative bound on point sphere expansion before tessellation.
+pub const MAX_INSTALL_POINT_TRIANGLE_INSTANCES: u64 = u32::MAX as u64;
 
 /// glTF binary headers store total GLB length in an unsigned 32-bit field.
 pub const MAX_GLB_BYTES: usize = u32::MAX as usize;

@@ -242,6 +242,7 @@ struct Lobe { uint index; float u; };
 // lit stage, which `apply_lit` runs for materials where `lit_material`; with
 // `lit_reflects` false every lit stage returns an emission-only closure.
 interface IProgram {
+    static bool mesh_lit_call() {return false;}
     // Whether any material carries a program: a scene without one compiles none of the program paths.
     static const bool surface;
     static const bool coverage;

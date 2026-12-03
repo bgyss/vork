@@ -20,7 +20,8 @@ def export_identity(path, metadata):
     identity = metadata.get("export_identity")
     if not isinstance(identity, str) or not re.fullmatch(r"v2:[0-9a-f]{64}", identity):
         raise ValueError(f"{path}: no supported export identity; render with current vork "
-                         "in a one-shot call with identifiable scene inputs. Pass --export-identity for a full WAV or MP4.")
+                         "in a one-shot call. MP4 and WAV ranges include it automatically. "
+                         "Pass --export-identity for a full WAV or MP4.")
     return identity
 
 
@@ -114,7 +115,7 @@ def stitch_verified(manifests, audio, audio_metadata, output, frames, work):
             raise ValueError(f"{part}: render the range with --no-audio")
         video = check_video(part, tracks[0], fps, len(indices), {0})
         settings = (metadata.get("output_display"),
-                    metadata.get("settings"), metadata.get("denoiser"), video)
+                    metadata.get("_internal", metadata).get("settings"), metadata.get("denoiser"), video)
         if configuration is not None and settings != configuration:
             raise ValueError(f"{part}: render settings or video configuration differs from the first chunk")
         configuration = settings

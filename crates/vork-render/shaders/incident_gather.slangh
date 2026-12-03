@@ -1,0 +1,243 @@
+// A gather can cross triangle seams on compatible surfaces of the same object.
+// A fully visible ray has no blocker distance. Nearby blocked receivers
+// constrain the extent of the same penumbra into its lit side. Only borrow
+// its footprint here; radiance still passes the material and geometry gather.
+struct ShadowFootprint<V:IVariant> : ISlotVisitor {
+    uint object;uint light;float distance;float radius;float3 world;float3 normal;
+    [mutating] void visit(uint at) {
+        if(slot_key(at).x!=object) {return;}
+        // Rank zero selects the first retained evaluation for either slot layout.
+        let index=evaluation_index(at,0u);
+        if(index>=evaluation_allocator[1]) {return;}
+        let packed=evaluation_allocator[incident_address(index)+7u];
+        let donor=(packed>>(4u*light))&15u;
+        if(donor==15u || float(donor)<=distance+radius) {return;}
+        let e=evaluation_read<V>(index);
+        let delta=e.world-world;
+        if(dot(normal,e.response.normal)<.95 || abs(dot(normal,delta))>.12*length(delta)+1e-5) {return;}
+        radius=float(donor)-distance;
+    }
+};
+// Visibility may span the frame, but only the current band's lighting records are live.
+bool has_lighting_record(int2 q,uint width) {
+    return uint(q.x)<width && uint(q.y)>=camera_config.band && uint(q.y)<camera_config.band_end;
+}
+float neighboring_shadow_radius<V:IVariant>(SlotLayout layout,uint2 pixel,uint2 size,uint object,uint light,float3 world,float3 normal) {
+    ShadowFootprint<V> probe;
+    probe.object=object;probe.light=light;probe.radius=0.;probe.world=world;probe.normal=normal;
+    for(int step=1;step<int(REG_INCIDENT_GATHER_RADIUS);step*=2) {
+        // No more distant probe can reach farther than the current one.
+        if(probe.radius>=float(REG_INCIDENT_GATHER_RADIUS)-float(step)) {break;}
+        for(int y=-1;y<=1;y++) {for(int x=-1;x<=1;x++) {
+            if(x==0 && y==0) {continue;}
+            let offset=int2(x,y)*step;let q=int2(pixel)+offset;
+            if(!has_lighting_record(q,size.x)) {continue;}
+            let index=uint(q.y)*size.x+uint(q.x);
+            probe.distance=length(float2(offset));
+            if(layout.local(index)>=layout.pixels) {continue;}
+            for(var at=layout.first(slots,index);at!=0xffffffffu;at=layout.next(slots,index,at)) {
+                probe.visit(at);
+            }
+        }}
+    }
+    return ceil(probe.radius);
+}
+// Classification lays out all covered evaluations of a surface consecutively.
+struct SolarMoments {
+    float3 sum;float3 squares;float3 mass;
+};
+SolarMoments solar_moments(uint first,uint samples,uint light,float3 receiver_scale) {
+    var result=(SolarMoments)0;
+    let stride=REG_CAMERA_INCIDENT_WORDS+2u*camera_config.spatial_lights;
+    let source=incident_address(first)+REG_CAMERA_INCIDENT_WORDS+2u*light;
+    for(uint i=0u;i<samples;i++) {
+        let scale=unpack_rgb9e5(evaluation_allocator[source+i*stride]);
+        let compatible=(scale>float3(0.)) & (min(scale,receiver_scale)>=.5*max(scale,receiver_scale));
+        let mass=select(compatible,float3(1.),float3(0.));
+        let value=unpack_rgb9e5(evaluation_allocator[source+i*stride+1u])/max(scale,float3(.000001));
+        result.mass+=mass;result.sum+=mass*value;result.squares+=mass*value*value;
+    }
+    return result;
+}
+struct IncidentNeighbors<V:IVariant> : ISlotVisitor {
+    SlotLayout layout;
+    uint2 key;
+    float3 normal;
+    float3 sum;
+    float weight;
+    uint light;
+    float3 support;
+    float3 squares;
+    float spatial_weight;
+    float3 receiver_scale;
+    float3 world;
+    float roughness;
+    [mutating] void include(uint at,uint sample) {
+        let local_light=((camera_config.local_lights>>light)&1u)!=0u;
+        let index=evaluation_index(at,sample);
+        if(index>=evaluation_allocator[1]) {return;}
+        let dst=incident_address(index);
+        let count=evaluation_allocator[dst+6u];
+        if(count==0u) {return;}
+        let receiver=evaluation_read<V>(index);
+        let n=receiver.response.normal;
+        let delta=receiver.world-world;
+        if(abs(receiver.response.roughness-roughness)>.04 || abs(dot(normal,delta))>.12*length(delta)+1e-5) {return;}
+        let pair_roughness=local_light ? min(roughness,receiver.response.roughness) : roughness;
+        if(local_light && abs(dot(n,delta))>.12*length(delta)+1e-5) {return;}
+        let normal_power=max(float(REG_AO_BLUR_NORMAL_POWER),2./max(pair_roughness*pair_roughness,.0004));
+        let w=spatial_weight*float(count)*pow(saturate(dot(n,normal)),normal_power);
+        if(light<camera_config.spatial_lights) {
+            let source=dst+REG_CAMERA_INCIDENT_WORDS+2u*light;
+            let scale=unpack_rgb9e5(evaluation_allocator[source]);
+            let compatible=(scale>float3(0.)) & (min(scale,receiver_scale)>=.5*max(scale,receiver_scale));
+            let mass=select(compatible,float3(w),float3(0.));
+            let value=unpack_rgb9e5(evaluation_allocator[source+1u])/max(scale,local_light ? float3(1e-30) : float3(.000001));
+            if(local_light) {
+                // Opposite visits use the same conductance and opposite radiance
+                // differences. Rejected taps retain their mass at the receiver.
+                let exchange=mass*min(scale,receiver_scale);
+                sum+=exchange*value;support+=exchange;
+                return;
+            }
+            support+=mass;squares+=mass*value*value;sum+=mass*value;
+        } else if(any(load_incident(dst+3u)!=float3(0.))) {
+            let value=load_incident(dst);
+            squares+=w*value*value;sum+=w*value;weight+=w;
+        }
+    }
+    [mutating] void visit(uint at) {
+        if(slot_key(at).x!=key.x) {return;}
+        if(!per_sample(at)) {include(at,0xffffffffu);return;}
+        if(light<camera_config.spatial_lights && ((camera_config.local_lights>>light)&1u)==0u) {
+            let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+            let first=evaluation_metadata[record];let samples=evaluation_metadata[record+2u];
+            if(samples==0u || first>=evaluation_allocator[1] || samples>evaluation_allocator[1]-first) {return;}
+            let e=evaluation_read<V>(first);
+            let delta=e.world-world;
+            if(abs(e.response.roughness-roughness)>.04 || abs(dot(normal,delta))>.12*length(delta)+1e-5) {return;}
+            let normal_power=max(float(REG_AO_BLUR_NORMAL_POWER),2./max(roughness*roughness,.0004));
+            let w=spatial_weight*pow(saturate(dot(e.response.normal,normal)),normal_power);
+            let moments=solar_moments(first,samples,light,receiver_scale);
+            support+=w*moments.mass;squares+=w*moments.squares;sum+=w*moments.sum;
+            return;
+        }
+        let words=(visibility_samples()+31u)/32u;
+        for(uint word=0u;word<words;word++) {
+            var bits=coverage_word(at,word);
+            while(bits!=0u) {
+                include(at,word*32u+firstbitlow(bits));bits&=bits-1u;
+            }
+        }
+    }
+};
+// Neighbors supply the filtered incident radiance; each covered sample
+// keeps its center observation and material response. Cache by geometry,
+// scale compatibility and blocker footprint within this one surface slot.
+struct SolarVisibility {
+    uint valid;
+    float3 sum[REG_ANALYTIC_LIGHT_SAMPLES];
+    float3 mass[REG_ANALYTIC_LIGHT_SAMPLES];
+    uint radii;uint probed;uint neighbor_radii;
+    float3 normal;float roughness;
+    float3 scale[REG_ANALYTIC_LIGHT_SAMPLES];
+};
+int incident_ring_sectors(int radius,int2 border,bool reduce) {
+    // For per-sample sun gathers, an interior tap represents its sector's
+    // lattice sites. At a clipped ring use every in-bounds site so no sector
+    // loses valid symmetric support or carries mass from outside the image.
+    return reduce && all(border>=radius) ? min(2*radius,4) : 2*radius;
+}
+void add_material_incident<V:IVariant>(uint at,uint2 pixel,SlotLayout layout,uint2 size,float3 world,inout SolarVisibility solar,inout Response response) {
+    if(!reconstruct_material_incident()) {return;}
+    let dst=incident_address(evaluation_index(at,shading_sample));
+    let count=evaluation_allocator[dst+6u];
+    if(count==0u) {return;}
+    if(solar.valid==0u || dot(solar.normal,response.normal)<.99 || abs(solar.roughness-response.roughness)>.04) {
+        solar.valid=0u;solar.probed=0u;solar.normal=response.normal;solar.roughness=response.roughness;
+    }
+    for(uint light=0u;light<camera_config.spatial_lights+uint(camera_config.indirect_words!=0u);light++) {
+        IncidentNeighbors<V> taps;
+        taps.layout=layout;taps.key=slot_key(at);taps.normal=response.normal;taps.light=light;taps.world=world;taps.roughness=response.roughness;
+        let center_weight=float(count);
+        let shadow=light<camera_config.spatial_lights;
+        var scale=load_incident(dst+3u);var center=load_incident(dst);
+        if(shadow) {
+            let source=dst+REG_CAMERA_INCIDENT_WORDS+2u*light;
+            scale=unpack_rgb9e5(evaluation_allocator[source]);
+            center=unpack_rgb9e5(evaluation_allocator[source+1u])/max(scale,float3(1e-30));
+        }
+        if(all(scale==float3(0.))) {continue;}
+        let local_light=shadow && ((camera_config.local_lights>>light)&1u)!=0u;
+        let sun=shadow && !local_light;
+        let shift=light*4u;
+        let encoded=shadow ? (evaluation_allocator[dst+7u]>>shift)&15u : 15u;
+        var blocker_radius=encoded==15u ? 0 : int(encoded);
+        if(sun && encoded==0u) {
+            if((solar.probed&(1u<<light))==0u) {
+                let borrowed=uint(neighboring_shadow_radius<V>(layout,pixel,size,taps.key.x,light,world,response.normal));
+                solar.neighbor_radii=(solar.neighbor_radii&~(15u<<shift))|(borrowed<<shift);
+                solar.probed|=1u<<light;
+            }
+            blocker_radius=int((solar.neighbor_radii>>shift)&15u);
+        }
+        if(sun && (solar.valid&(1u<<light))!=0u && ((solar.radii>>shift)&15u)==uint(blocker_radius) &&
+            all(min(scale,solar.scale[light])>=.5*max(scale,solar.scale[light]))) {
+            response.color+=scale*(solar.sum[light]-center*solar.mass[light])/(solar.mass[light]+center_weight);
+            continue;
+        }
+        taps.receiver_scale=scale;
+        taps.sum=center*center_weight;taps.weight=center_weight;taps.support=float3(center_weight);
+        taps.squares=center*center*taps.weight;
+        if(local_light) {taps.sum=float3(0.);taps.support=float3(0.);}
+        // Without a blocker observation use measured radiance variance. A
+        // sampled blocker gives independent support even on a quantized plateau.
+        let limit=local_light ? 4 : (blocker_radius>0 ? blocker_radius : int(REG_INCIDENT_GATHER_RADIUS));
+        // A clipped direct-light kernel shifts a shadow gradient toward the
+        // interior. Retain symmetric support along each image axis, so a ramp
+        // stays centered with positive weights even on the outermost row.
+        let border=int2(min(pixel,size-1u-pixel));
+        // Shared-shading receivers already gather once; preserve their full support.
+        let reduce=sun && per_sample(at);
+        for(int radius=1;radius<=limit;radius++) {
+            let sectors=incident_ring_sectors(radius,border,reduce);
+            for(int side=0;side<4;side++) {for(int sector=0;sector<sectors;sector++) {
+                let first=sector*(2*radius)/sectors;
+                let end=(sector+1)*(2*radius)/sectors;
+                let t=(first+end-1)/2-radius;
+                let offset=side==0 ? int2(t,-radius) : side==1 ? int2(radius,t) :
+                    side==2 ? int2(-t,radius) : int2(-radius,-t);
+                if(shadow && !local_light && any(abs(offset)>border)) {continue;}
+                let q=int2(pixel)+offset;
+                if(!has_lighting_record(q,size.x)) {continue;}
+                let distance2=dot(float2(offset),float2(offset));
+                // The finite-source exchange keeps the full kernel mass even at
+                // boundaries. Its 9x9 Gaussian sums to 12.537195066.
+                taps.spatial_weight=local_light ? exp(-.25*distance2)/(12.537195066*float(visibility_samples()))
+                    : float(end-first)*exp(-2.*distance2/float(limit*limit));
+                let neighbor=uint(q.y)*size.x+uint(q.x);
+                if(layout.local(neighbor)>=layout.pixels) {continue;}
+                for(var at=layout.first(slots,neighbor);at!=0xffffffffu;at=layout.next(slots,neighbor,at)) {
+                    taps.visit(at);
+                }
+            }}
+            if(local_light) {continue;}
+            let mass=shadow ? taps.support : float3(taps.weight);
+            let mean=taps.sum/mass;
+            let variance=max(taps.squares/mass-mean*mean,float3(0.));
+            let target=.0015+.018*abs(scale*mean);
+            if(blocker_radius==0 && all(scale*scale*variance < target*target*mass/float(count))) {break;}
+        }
+        if(local_light) {response.color+=taps.sum-center*taps.support;}
+        else if(shadow) {
+            solar.sum[light]=taps.sum-center*center_weight;solar.mass[light]=taps.support-center_weight;
+            solar.radii=(solar.radii&~(15u<<shift))|(uint(blocker_radius)<<shift);
+            solar.scale[light]=scale;solar.valid|=1u<<light;
+            response.color+=scale*(taps.sum/taps.support-center);
+        }
+        else {
+            let added=scale*taps.sum/taps.weight;
+            response.color+=added;response.baseline.diffuse+=added;
+        }
+    }
+}

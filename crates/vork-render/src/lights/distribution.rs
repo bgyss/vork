@@ -18,6 +18,12 @@ pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
     for (node, &leaf) in tree.nodes.iter_mut().zip(&tree.leaves) {
         node.source[3] = leaf;
     }
+    // An internal root has no input source index. Mark linked multi-light trees
+    // so slab and unguided surface draws can retain their unrestricted fast path.
+    if sources.len() > 1 && sources.iter().any(|s| lights[s.identity as usize]
+        .shadow_offsets[crate::constants::LIGHT_CONTRIBUTION_WORD] & crate::constants::LIGHT_LINK_ALL == 0) {
+        tree.nodes[0].source[2] = 1;
+    }
     Ok(if tree.nodes.is_empty() { vec![bytemuck::Zeroable::zeroed()] } else { tree.nodes })
 }
 
@@ -48,8 +54,11 @@ pub(crate) fn prepare_score_runs(lights: &mut [Light]) {
 
 fn same_score_geometry(a: &Light, b: &Light) -> bool {
     let kind = a.position[3];
+    use crate::constants::{LIGHT_CONTRIBUTION_WORD, LIGHT_LINK_ALL, LIGHT_LINK_WORD};
+    if (a.shadow_offsets[LIGHT_CONTRIBUTION_WORD] ^ b.shadow_offsets[LIGHT_CONTRIBUTION_WORD]) & LIGHT_LINK_ALL != 0
+        || a.shadow_offsets[LIGHT_LINK_WORD] != b.shadow_offsets[LIGHT_LINK_WORD] { return false; }
     if kind != b.position[3] { return false; }
-    if kind == 0. { return true; }
+    if kind == 0. { return a.direction[..3] == b.direction[..3]; }
     a.position == b.position && if kind == 3. {
         a.direction[..3] == b.direction[..3] && a.emitter_u[..3] == b.emitter_u[..3]
             && a.emitter_v[..3] == b.emitter_v[..3]
@@ -85,6 +94,40 @@ mod tests {
             assert_eq!(leaf.source[1], identity);
         }
         Ok(())
+    }
+
+    #[test]
+    fn opposite_suns_keep_individual_receiver_scores() {
+        let sun = |z| Light { direction: [0., 0., z, 0.], radiance: [1.; 4], ..Light::zeroed() };
+        let score = |lamp: &Light, power: f32| power * (-lamp.direction[2]).max(0.1);
+        for [first, second] in [[-1., 1.], [1., -1.]] {
+            let mut lamps = [sun(first), sun(second)];
+            // +Z receiver, with normalized light directions. As in receiver_lamp,
+            // the run head contributes the projection and the members split by power.
+            let individual = lamps.map(|lamp| score(&lamp, 1.));
+            prepare_score_runs(&mut lamps);
+            let mut guided = [0.; 2];
+            let mut start = 0;
+            while start < lamps.len() {
+                let end = lamps[start].params[0] as usize;
+                let run_power = lamps[start].params[3];
+                let run_score = score(&lamps[start], run_power);
+                let mut previous_power = 0.;
+                for i in start..end {
+                    let cumulative_power = lamps[i].params[2];
+                    guided[i] = run_score * ((cumulative_power - previous_power) / run_power);
+                    previous_power = cumulative_power;
+                }
+                start = end;
+            }
+            for (actual, expected) in guided.into_iter().zip(individual) {
+                assert!((actual - expected).abs() < 1e-6,
+                    "sun order {first}, {second}: guided {guided:?}, individual {individual:?}");
+            }
+        }
+        let mut aligned = [sun(-1.), sun(-1.)];
+        prepare_score_runs(&mut aligned);
+        assert_eq!(aligned[0].params[0], 2.);
     }
 
     /// Splitting an emitter into coincident equal-power sources must preserve

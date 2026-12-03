@@ -2,17 +2,59 @@
 //! Returning the closure reuses the same storage, including the AOV tail.
 use super::*;
 
+/// The unit's output record contains only its reflected AOV handles.
+fn native_callable(program: &Program) -> Result<Native> {
+    let abi = Abi { aov_count: program.inputs.aov_count(), ..super::abi() };
+    native(&abi, std::slice::from_ref(program), program.capabilities.physical_hair, false)
+}
+
+/// Compose the same slot-indexed evaluators as the callable bank. Only the
+/// selected payload enters this stage; other call sites keep their SBT entries.
+pub(crate) fn direct_dispatch(
+    shell: &mut Native,
+    units: &[Option<Native>],
+    payload_module: &str,
+    payload: &str,
+) -> Result<()> {
+    let mut imports = format!("import {payload_module};\n");
+    let mut cases = String::new();
+    let entry = "[shader(\"callable\")] void path_material";
+    let signature = format!("{entry}(inout {payload} ");
+    for (slot, unit) in units.iter().enumerate() {
+        let unit = unit.as_ref().context("direct dispatch requires the full callable bank")?;
+        if !unit.code.contains(&signature) { continue; }
+        for (name, source) in &unit.modules {
+            if !shell.modules.iter().any(|(id, _)| id == name) {
+                shell.modules.push((name.clone(), source.clone()));
+            }
+        }
+        shell.include.extend(unit.include.iter().cloned());
+        shell.inputs.extend(unit.inputs.iter().cloned());
+        shell.identities.extend(unit.identities.clone());
+        let name = format!("direct_path_slot_{slot}");
+        let body = unit.code.replacen(entry, &format!("public void {name}"), 1);
+        let body = crate::forward_variant::variant_module(0, false, false, true, None, &body);
+        shell.modules.push((name.clone(), body));
+        writeln!(imports, "import {name};")?;
+        writeln!(cases, "case {slot}: {name}(data); break;")?;
+    }
+    ensure!(!cases.is_empty(), "stage has no {payload} callable");
+    writeln!(imports, "public void direct_path_call(uint slot, inout {payload} data) {{switch(slot) {{{cases} default: CallShader(slot,data);}}}}")?;
+    shell.modules.push(("direct_dispatch".into(), imports));
+    Ok(())
+}
+
 impl Programs {
     fn callable_variants(&self) -> (Vec<usize>, Vec<usize>) {
         let coverage = self.compiled.iter().any(|p| p.capabilities.opacity);
         let coverage_units = self.compiled.iter().enumerate()
-            .filter_map(|(i, p)| (coverage && (p.capabilities.opacity || p.capabilities.hair)).then_some(i))
+            .filter_map(|(i, p)| (crate::proofs::Group::Coverage.disabled() || (coverage && (p.capabilities.opacity || p.capabilities.hair))).then_some(i))
             .collect();
         // One callable serves every installed instance of this program. Tracked
         // inputs are unknown in the proof; an edit changing these facts reinstalls.
-        let mut emits = vec![false; self.compiled.len()];
+        let mut emits = vec![crate::proofs::Group::Constant.disabled(); self.compiled.len()];
         for (instance, &index) in &self.instances {
-            let facts = self.bound.get(instance).map_or(&self.compiled[index].capabilities, |bound| &bound.facts.capabilities);
+            let facts = self.bound.get(instance).map_or(&self.compiled[index].capabilities, |bound| &bound.facts.transport.capabilities);
             emits[index] |= facts.emission;
         }
         let emission_units = emits.into_iter().enumerate()
@@ -44,13 +86,14 @@ impl Programs {
         slots
     }
 
-    pub(crate) fn path_stages(&self, slots: Option<&[usize]>) -> Result<(Native, Vec<Option<Native>>)> {
+    pub(crate) fn path_stages(&self, slots: Option<&[usize]>, direct_surface: bool) -> Result<(Native, Vec<Option<Native>>)> {
         let mut abi = abi();
         abi.aov_count = 0;
         let c = abi.context_vec4s();
         let k = abi.closure_vec4s();
         let a = abi.aov_count.max(1);
         let aov_count = abi.aov_count;
+        let position_limit = vork_slang::registry::SURFACE_PROOF_POSITION_LIMIT;
         let answer = k + aov_count;
         let mesh_bank = answer.max(9);
         let scale = abi.context_components();
@@ -104,6 +147,22 @@ impl Programs {
             public float4 bank[{lit_bank}];
             #endif
         }};");
+        // Both material entry points receive the same shape, ray and world position.
+        let callable_triangle = r#"    HitTriangle triangle;
+    var bary=data.bank[1].xy;
+#ifdef VORK_NATIVE_CURVES
+    if((id.x&0x40000000u)!=0u && (id.x&0x80000000u)==0u) {
+        let instance=id.x&0x3fffffffu;
+        let model=object_model(id.z);
+        let local=mul((float3x3)inverse,data.bank[8].xyz-model[3].xyz);
+        triangle=curve_surface_plane<RayGeometry>(geom,instance,id.z,id.y,data.bank[1].x,
+            local,data.bank[2].xyz,inverse,bary);
+    } else
+#endif
+    if((id.x&0x80000000u)!=0u)
+        triangle=gaussian_local_triangle<RayGeometry>(geom,id.x&0x7fffffffu,id.y,id.z,inverse,mul((float3x3)inverse,data.bank[8].xyz-object_model(id.z)[3].xyz));
+    else triangle=hit_triangle<RayGeometry>(geom,id.x,id.y,id.z,inverse);
+"#;
         let geometry = r#"[[vk::binding(12,0)]] StructuredBuffer<uint> mesh_words : register(t7);
 #if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
 #define mesh_buffers staged_hit_buffers
@@ -112,7 +171,13 @@ impl Programs {
 #else
 [[vk::binding(0,3)]] StructuredBuffer<uint> mesh_buffers[REG_RAY_HIT_BUFFERS];
 #endif"#;
-        let mut shell = native(&abi, &[], self.physical_hair, false)?;
+        // In Vulkan's direct stage every inlined surface imports one authored API
+        // module. It must hold the largest material-local result in this bank.
+        let shared_aovs = if direct_surface {
+            self.compiled.iter().map(|p| p.inputs.aov_count()).max().unwrap_or(0)
+        } else { 0 };
+        let shell_abi = Abi { aov_count: shared_aovs, ..abi.clone() };
+        let mut shell = native(&shell_abi, &[], self.physical_hair, false)?;
         let pack = pack_surface_context(&abi);
         let lit_pack = pack.replace("s.closure.geometry_normal", "s.normal");
         let lit_unpack = abi.unpack_closure_slang("o.closure");
@@ -132,6 +197,9 @@ import lit_call;
 #define CallShader(slot,data) data=metal_path_call(slot,data,vork_table_args)
 #endif
 struct Programs : IProgram {{
+#ifdef VORK_MESH_SURFACE_CALLS
+    override static bool mesh_lit_call() {{return true;}}
+#endif
     static const bool surface = true;
     static const bool coverage = true;
     static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 normal_matrix,bool emission,out float4 result) {{
@@ -205,7 +273,7 @@ struct Programs : IProgram {{
         data.db=attribute_db;
         data.surface_gradient=uint(attribute_surface_gradient);
         #elif VORK_ATTRIBUTES > 0
-        data.header.z=material_instance_mask;
+        data.header.z=attribute_instance_row;
         [ForceUnroll] for(uint i=0;i<VORK_ATTRIBUTES;i++) {{
             data.attributes[i]=material_attributes[i];
             data.attributes[i+VORK_ATTRIBUTES]=material_attribute_dx[i];
@@ -231,7 +299,9 @@ struct Programs : IProgram {{
     static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe) {{
         let record = material_records[material_record(v.object)];
         if (record.tag.x == 0u) return s;
-        if ((record.tag.z & REG_FLAG_CONSTANT_SURFACE) != 0u) {{
+        // The interval proof uses this same POSITION domain. Outside it,
+        // including unordered coordinates, execute the original material.
+        if ((record.tag.z & REG_FLAG_CONSTANT_SURFACE) != 0u && all(abs(v.world)<={position_limit:e}f)) {{
             float4 r[{k}];
             let optical=(record.tag.z & REG_FLAG_CONSTANT_BOUNDARY) != 0u ? 8u : 0u;
             let base=record.tag.w-2u-optical-4u*{k}u;
@@ -263,7 +333,7 @@ struct Programs : IProgram {{
         data.request = uint4(record.tag.w,lobe.index,asuint(lobe.u),0);
         data.{scale_slot} = material_texture_scale;
         #if VORK_ATTRIBUTES > 0
-        data.request.w = material_instance_mask;
+        data.request.w = attribute_instance_row;
         [ForceUnroll] for (uint i=0; i<VORK_ATTRIBUTES; ++i) {{
             data.bank[{input}+i] = material_attributes[i];
             data.bank[{input}+i+VORK_ATTRIBUTES] = material_attribute_dx[i];
@@ -298,19 +368,21 @@ struct Programs : IProgram {{
         let requested = |index: usize| slots.is_none_or(|slots| slots.contains(&(index + 1)));
         for program in &self.compiled {
             if !requested(units.len()) { units.push(None); continue; }
-            let mut unit_abi=super::abi();
-            unit_abi.aov_count=self.aovs.len();
-            let mut unit = native(&unit_abi, std::slice::from_ref(program), self.physical_hair, false)?;
+            let mut unit = native_callable(program)?;
             let tag = program.surface.strip_prefix("vork_surface_").context("surface export")?
                 .split("_0_").next().context("surface tag")?;
             let mut eval = String::new();
             if program.aov.is_some() {
-                    let channels=self.aovs.len();
-                    let slots=channels.max(1);
-                    writeln!(eval,"if(data.request.w!=0u) {{ float4 outputs[{slots}]; vork_aov_{tag}(a,base,outputs); for(uint i=0u;i<{channels}u;++i) {{
-                            if ((data.request.w&0x80000000u)==0u) film_aovs[data.request.w-1u+i]=outputs[i];
-                            else {{ uint at=(data.request.w&0x7fffffffu)+4u*i; for(uint c=0u;c<4u;++c) batch_fields[at+c]=asuint(outputs[i][c]); }}
-                        }} }}")?;
+                let slots = program.inputs.aov_count().max(shared_aovs).max(1);
+                writeln!(eval,"if(data.request.w!=0u) {{ float4 outputs[{slots}]; vork_aov_{tag}(a,base,outputs);")?;
+                let first_local = program.inputs.words - program.inputs.aov_count();
+                for (local, field) in program.inputs.fields.iter().filter(|f| f.ty == vork_slang::Type::Aov).enumerate() {
+                    writeln!(eval,"{{let dst=material_words[base+{}u]; if(material_words[base+{}u]=={local}u) {{
+                        if ((data.request.w&0x80000000u)==0u) film_aovs[data.request.w-1u+dst]=outputs[{local}];
+                        else {{ uint at=(data.request.w&0x7fffffffu)+4u*dst; for(uint c=0u;c<4u;++c) batch_fields[at+c]=asuint(outputs[{local}][c]); }}
+                    }} }}",field.offset, first_local+local)?;
+                }
+                eval.push_str("}\n");
             }
             let kind = if program.capabilities.hair {
                 writeln!(eval,"float4 h[{}]; vork_surface_{tag}(a,base,h); for(uint i=0;i<{};++i) r[i]=h[i];",
@@ -334,6 +406,9 @@ import vork;
 #ifdef VORK_MESH_SURFACE_CALLS
 import implicit_scene;
 import gaussian_geometry;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 import surface;
 import stream;
 [[vk::binding(19,0)]] RWStructuredBuffer<float4> film_aovs : register(u12);
@@ -359,11 +434,8 @@ import vork_constants;
         field.shading_normal=data.bank[5].xyz;
         point=field_point(id.z,field,data.bank[2].xyz,data.bank[1].zw,{gradient});
     }} else {{
-    HitTriangle triangle;
-    if((id.x&0x80000000u)!=0u)
-        triangle=gaussian_local_triangle<RayGeometry>(geom,id.x&0x7fffffffu,id.y,id.z,inverse,float3(inverse[0].w,inverse[1].w,inverse[2].w));
-    else triangle=hit_triangle<RayGeometry>(geom,id.x,id.y,id.z,inverse);
-    point=triangle_point(triangle,id.y,data.bank[1].xy,data.bank[2].xyz,data.bank[1].zw,{gradient});
+{callable_triangle}
+    point=triangle_point(triangle,id.y,bary,data.bank[2].xyz,data.bank[1].zw,{gradient});
     }}
     // These values are already present at the caller for every geometry type.
     // A unit using only these inputs needs no second hit reconstruction.
@@ -388,7 +460,8 @@ import vork_constants;
     material_texture_scale=data.{scale_slot};
     vork_path_wavelength=vork_shading_context(a).wavelength;
     #if VORK_ATTRIBUTES > 0
-    material_instance_mask=data.request.w;
+    attribute_instance_row=data.request.w;
+    material_instance_mask=attribute_instance_row==0u ? 0u : material_words[attribute_instance_row];
     [ForceUnroll] for(uint i=0;i<VORK_ATTRIBUTES;++i) {{
         material_attributes[i]=data.bank[{input}+i];
         material_attribute_dx[i]=data.bank[{input}+i+VORK_ATTRIBUTES];
@@ -420,9 +493,7 @@ import vork_constants;
             .chain(emission_units.into_iter().map(|i|(i,true))) {
             if !requested(units.len()) { units.push(None); continue; }
             let program = &self.compiled[index];
-            let mut unit_abi=super::abi();
-            unit_abi.aov_count=self.aovs.len();
-            let mut unit = native(&unit_abi, std::slice::from_ref(program), self.physical_hair, false)?;
+            let mut unit = native_callable(program)?;
             unit.modules.push(("surface_call".into(), payload.clone()));
             // This unit owns exactly one program. Its ordinary switch uses local tag one.
             unit.code = unit.code.replace("record.tag.x", "1u");
@@ -484,7 +555,7 @@ import surface_call;
         for index in self.lit_units() {
             if !requested(units.len()) { units.push(None); continue; }
             let program = &self.compiled[index];
-            let mut unit = native(&abi, std::slice::from_ref(program), self.physical_hair, false)?;
+            let mut unit = native_callable(program)?;
             let tag = program.surface.strip_prefix("vork_surface_").context("surface export")?
                 .split("_0_").next().context("surface tag")?;
             unit.modules.push(("lit_call".into(), lit_payload.clone()));
@@ -499,6 +570,9 @@ import vork;
 import frame;
 import implicit_scene;
 import gaussian_geometry;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 import surface;
 import stream;
 #endif
@@ -522,11 +596,8 @@ import vork_constants;
         field.shading_normal=data.bank[5].xyz;
         point=field_point(id.z,field,data.bank[2].xyz,data.bank[1].zw,{gradient});
     }} else {{
-    HitTriangle triangle;
-    if((id.x&0x80000000u)!=0u)
-        triangle=gaussian_local_triangle<RayGeometry>(geom,id.x&0x7fffffffu,id.y,id.z,inverse,float3(inverse[0].w,inverse[1].w,inverse[2].w));
-    else triangle=hit_triangle<RayGeometry>(geom,id.x,id.y,id.z,inverse);
-    point=triangle_point(triangle,id.y,data.bank[1].xy,data.bank[2].xyz,data.bank[1].zw,{gradient});
+{callable_triangle}
+    point=triangle_point(triangle,id.y,bary,data.bank[2].xyz,data.bank[1].zw,{gradient});
     }}
     var v=point.v;
     v.world=data.bank[8].xyz;
@@ -557,7 +628,8 @@ import vork_constants;
     attribute_db=data.db;
     attribute_surface_gradient=data.surface_gradient!=0u;
     #elif VORK_ATTRIBUTES > 0
-    material_instance_mask=data.header.z;
+    attribute_instance_row=data.header.z;
+    material_instance_mask=attribute_instance_row==0u ? 0u : material_words[attribute_instance_row];
     [ForceUnroll] for(uint i=0;i<VORK_ATTRIBUTES;i++) {{
         material_attributes[i]=data.attributes[i];
         material_attribute_dx[i]=data.attributes[i+VORK_ATTRIBUTES];

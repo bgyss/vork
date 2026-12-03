@@ -26,10 +26,10 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
     if skip_warmup { command.arg("--skip-warmup"); }
     for mode in stages { command.args(["--path-stage", &mode.to_string()]); }
     let mut child = command.spawn().context("start setup checks")?;
-    let status = wait_bounded(&mut child, &journal.path().join("setup"), Duration::from_secs(600), unbounded)?;
+    let status = wait_bounded(&mut child, &journal.path().join("setup"), Duration::from_secs(300), unbounded)?;
     let result = status.map(|status| supervise::check(status, journal.path(), Operation::Setup)).transpose()?;
     if result.is_none() {
-        output!("Shader warmup stopped at the 600 s limit; completed cache entries are retained. Rendering will compile remaining pipelines on demand. Run `vork setup` again to continue.");
+        output!("Shader warmup stopped at the 300 s limit; completed cache entries are retained. Rendering will compile remaining pipelines on demand. Run `vork setup` again to continue.");
     }
     if let Some(status) = result.filter(|status| !status.success()) {
         // Preserve the worker’s diagnostic and typed CLI failure code.

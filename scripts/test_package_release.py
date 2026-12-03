@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 import sys
 from blake3 import blake3
-from shader_bundle import (NOTARISED_DIST, dist_native_inventory, export, notarised_inventory, package,
+from shader_bundle import (NOTARISED_DIST, _encoder_count, dist_native_inventory, export, notarised_inventory, package,
                            package_pipeline_seeds, seal_dist_archive, write_pipeline_seeds)
 from shader_compiler import preparation_identity
 from release_inventory import registry_runtime
@@ -29,6 +29,87 @@ def envelope(name, payload=PAYLOAD):
     return blake3(b'vork-cache-entry-v2\0' + name.encode() + b'\0' + payload).digest() + payload
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class ShaderEncoderTests(unittest.TestCase):
+    MIB = 1024**2
+
+    def setUp(self):
+        self.proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mount = self.proc / 'memory cgroup'
+        self.mount.mkdir()
+        self.enterContext(patch('shader_bundle.sys.platform', 'linux'))
+        self.enterContext(patch('shader_bundle.os.sched_getaffinity', return_value=set(range(32)), create=True))
+
+    def mount_line(self, kind, options, root='/host/container'):
+        mount = str(self.mount).replace(' ', r'\040')
+        return f'36 30 0:30 {root} {mount} rw - {kind} none {options}\n'
+
+    def workers(self, *, host_mib=8192, resident_mib=0, entries=64):
+        values = {'SC_AVPHYS_PAGES': host_mib * 256, 'SC_PAGE_SIZE': 4096}
+        with patch('shader_bundle.os.sysconf', side_effect=values.__getitem__):
+            return _encoder_count(entries, resident_mib * self.MIB, proc_self=self.proc)
+
+    def test_v2_tightest_ancestor_and_resident_entries(self):
+        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
+        parent = self.mount / 'slice'
+        leaf = parent / 'job'
+        leaf.mkdir(parents=True)
+        (leaf / 'memory.max').write_text(str(2048 * self.MIB))
+        (leaf / 'memory.current').write_text(str(256 * self.MIB))
+        (parent / 'memory.max').write_text(str(4096 * self.MIB))
+        (parent / 'memory.current').write_text(str(3328 * self.MIB))
+        for member in ('/host/container/slice/job', '/slice/job'):
+            with self.subTest(member=member):
+                (self.proc / 'cgroup').write_text(f'0::{member}\n')
+                self.assertEqual(self.workers(), 4)
+                self.assertEqual(self.workers(resident_mib=256), 2)
+                self.assertEqual(self.workers(host_mib=384), 2)
+                self.assertEqual(self.workers(resident_mib=1024), 1)
+
+    def test_v1_memory_mount_and_unlimited_leaf(self):
+        (self.proc / 'cgroup').write_text('7:cpu:/elsewhere\n5:memory,hugetlb:/host/container/job\n')
+        (self.proc / 'mountinfo').write_text(
+            self.mount_line('cgroup', 'rw,memory') + self.mount_line('cgroup', 'rw,cpu', '/')
+        )
+        leaf = self.mount / 'job'
+        leaf.mkdir()
+        (leaf / 'memory.limit_in_bytes').write_text(str((1 << 63) - 4096))
+        (self.mount / 'memory.limit_in_bytes').write_text(str(2048 * self.MIB))
+        (self.mount / 'memory.usage_in_bytes').write_text(str(1024 * self.MIB))
+        self.assertEqual(self.workers(), 5)
+
+    def test_v2_unlimited_and_worker_caps(self):
+        (self.proc / 'cgroup').write_text('0::/job\n')
+        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
+        leaf = self.mount / 'job'
+        leaf.mkdir()
+        (leaf / 'memory.max').write_text('max\n')
+        self.assertEqual(self.workers(host_mib=1024), 5)
+        self.assertEqual(self.workers(), 32)
+        self.assertEqual(self.workers(entries=2), 2)
+        self.assertEqual(self.workers(host_mib=-1), 1)
+
+    def test_v2_parent_traversal_stays_in_mount(self):
+        (self.proc / 'cgroup').write_text('0::/../outside\n')
+        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
+        (self.mount / 'memory.max').write_text(str(512 * self.MIB))
+        (self.mount / 'memory.current').write_text('0')
+        self.assertEqual(self.workers(), 2)
+
+    def test_unreadable_cgroup_files_use_one_worker(self):
+        (self.proc / 'cgroup').write_text('0::/job\n')
+        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
+        limit = self.mount / 'memory.max'
+        limit.mkdir()
+        self.assertEqual(self.workers(), 1)
+        limit.rmdir()
+        limit.write_text(str(2048 * self.MIB))
+        self.assertEqual(self.workers(), 1)  # Missing usage for a finite limit.
+        (self.mount / 'memory.current').write_text('invalid\n')
+        self.assertEqual(self.workers(), 1)
+        (self.proc / 'mountinfo').unlink()
+        self.assertEqual(self.workers(), 1)
 
 
 class PackageReleaseTests(unittest.TestCase):
@@ -136,9 +217,12 @@ class PackageReleaseTests(unittest.TestCase):
             (cache / ('c' * 64 + '.slang-input-v1.entry')).write_bytes(b'host paths')
             closed = 'd' * 64 + '.slang-closed-input-v1.entry'
             (cache / closed).write_bytes(envelope(closed))
+            stages = [str(i) * 64 + f'.path-stage-v{i}.entry' for i in (1, 2)]
+            for stage in stages:
+                (cache / stage).write_bytes(envelope(stage))
             export(binary, [cache], root / 'bundle')
             package(binary, root / 'bundle', root / 'shaders')
-            self.assertEqual(sorted(p.name for p in (root / 'shaders').iterdir()), [shader + '.xz', closed + '.xz', 'manifest.json'])
+            self.assertEqual(sorted(p.name for p in (root / 'shaders').iterdir()), sorted([name + '.xz' for name in [shader, closed, *stages]] + ['manifest.json']))
             self.assertEqual(lzma.decompress((root / 'shaders' / (shader + '.xz')).read_bytes()), envelope(shader))
             # A bundle beside a packaged binary is read back as a store is.
             export(binary, [root / 'shaders'], root / 'again')
@@ -205,6 +289,10 @@ class PackageReleaseTests(unittest.TestCase):
             root = Path(tmp)
             binary = root / 'vork'
             write_executable(binary, f'#!{sys.executable}\nimport json, sys, os, lzma\nfrom pathlib import Path\n'
+                              'if sys.argv[1:] == ["release-library-inputs"]:\n'
+                              '    print(json.dumps(["libraries/blender/filmic.exr"]))\n'
+                              '    sys.exit(0)\n'
+                              'assert (Path(__file__).parent / "libraries/blender/filmic.exr").is_file()\n'
                               f'Path({str(binary.with_suffix(".args"))!r}).write_text(json.dumps(sys.argv[1:]))\n'
                               'name = "a" * 64 + ".slang-variant-v1.entry"\n'
                               '(Path(os.environ["VORK_CACHE_DIR"]) / name).write_bytes(lzma.decompress((Path(__file__).parent / "shaders" / (name + ".xz")).read_bytes()))\n')
@@ -229,9 +317,14 @@ class PackageReleaseTests(unittest.TestCase):
             command, *scenes = json.loads(binary.with_suffix('.args').read_text())
             self.assertEqual(command, 'prepare-release-shaders')
             self.assertIn(str(ROOT / 'crates/vork-scene/src/starter.json'), scenes)
-            if (ROOT / 'scenes/release').is_dir():
-                self.assertTrue({ROOT / 'examples/orbit.json', ROOT / 'examples/jitter-aa.json'} # export-example-private: guarded by private scenes directory
-                                .issubset(map(Path, scenes)))
+            from release_shader_scenes import release_shader_scenes
+            self.assertEqual(list(map(Path, scenes)), release_shader_scenes(ROOT))
+            if (ROOT / 'scripts/export-public/export.py').is_file():
+                required = {
+                    'examples/orbit.json',  # export-example-private: private checkout only
+                    'examples/jitter-aa.json',  # export-example-private: private checkout only
+                }
+                self.assertEqual(required - {Path(scene).relative_to(ROOT).as_posix() for scene in scenes}, set())
             for scene in scenes:
                 self.assertIn('nodes', json.loads(Path(scene).read_text()))
 
@@ -306,8 +399,9 @@ class PackageReleaseTests(unittest.TestCase):
             operator = runpy.run_path(str(operator_path))['main']
             final = root / 'operator-final'
 
-            def return_donor(platform, runtime, directory):
+            def return_donor(platform, runtime, directory, include_t4):
                 self.assertEqual(platform, 'darwin-arm64')
+                self.assertFalse(include_t4)
                 self.assertEqual((runtime / 'vork').read_bytes(), binary.read_bytes())
                 archive.write_bytes(b'replaced while donor was running')
                 shutil.copytree(seed.parent, directory)
@@ -377,7 +471,9 @@ class PackageReleaseTests(unittest.TestCase):
 
             version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
             commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-            write(root / 'vork', f"#!/bin/sh\necho 'vork {version} (commit {commit}; API v2)'\n", True)
+            write(root / 'vork', f"#!/bin/sh\nif [ \"$1\" = release-library-inputs ]; then\n"
+                  "  echo '[\"libraries/blender/filmic.exr\"]'\nelse\n"
+                  f"  echo 'vork {version} (commit {commit}; API v2)'\nfi\n", True)
             write(root / 'vork-slang-filesystem', '#!/bin/sh\nexit 0\n', True)
             messages = root / 'cargo.jsonl'
             write(messages, json.dumps({
@@ -415,11 +511,60 @@ class PackageReleaseTests(unittest.TestCase):
             ledger = 'b' * 64 + '.pipeline-keys-v3.entry'
             (cache / blob).write_bytes(envelope(blob, b'native fixture'))
             (cache / ledger).write_bytes(envelope(ledger, (cache / blob).read_bytes()[:32] + bytes(range(32))))
-            path_blob = 'c' * 64 + '.queued-path.pipeline-v3.entry'
-            path_ledger = 'c' * 64 + '.queued-path.pipeline-keys-v3.entry'
+            path_blob = 'b' * 64 + '.queued-path.pipeline-v3.entry'
+            path_ledger = 'b' * 64 + '.queued-path.pipeline-keys-v3.entry'
             (cache / path_blob).write_bytes(envelope(path_blob, b'path fixture'))
-            (cache / path_ledger).write_bytes(envelope(path_ledger, (cache / path_blob).read_bytes()[:32]))
+            (cache / path_ledger).write_bytes(envelope(path_ledger, (cache / path_blob).read_bytes()[:32] + bytes(32)))
             seed, path_seed = write_pipeline_seeds(root / 'vork', cache, root / 'shaders/pipeline-seeds')
+            hosted = root / 'hosted-linux-x64.tar.gz'
+            with tarfile.open(hosted, 'w:gz') as tar:
+                tar.add(root / 'vork', arcname='vork')
+            sealed = root / 'sealed'
+            sealed.mkdir()
+            seal_dist_archive(hosted, seed.parent, sealed)
+            expected = {snapshot.name: hashlib.sha256(snapshot.read_bytes()).hexdigest()
+                        for snapshot in (seed, path_seed)}
+            for path in sealed.iterdir():
+                with tarfile.open(path) as tar:
+                    self.assertEqual(dist_native_inventory(tar)[1], expected)
+            hashes = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in sealed.iterdir()}
+            # Recreate sidecars in reverse order with different filesystem metadata.
+            contents = seed.read_bytes()
+            seed.unlink()
+            seed.write_bytes(contents)
+            seed.chmod(0o600)
+            seal_dist_archive(hosted, seed.parent, sealed)
+            self.assertEqual({p.name: hashlib.sha256(p.read_bytes()).digest() for p in sealed.iterdir()}, hashes)
+            second_blob = 'd' * 64 + '.pipeline-v3.entry'
+            second_ledger = 'd' * 64 + '.pipeline-keys-v3.entry'
+            (cache / blob).unlink()
+            (cache / path_blob).unlink()
+            (cache / second_blob).write_bytes(envelope(second_blob, b'other GPU fixture'))
+            (cache / second_ledger).write_bytes(envelope(second_ledger, (cache / second_blob).read_bytes()[:32] + bytes(32)))
+            second, = write_pipeline_seeds(root / 'vork', cache, seed.parent, include_portable=False)
+            with self.assertRaisesRegex(ValueError, 'missing queued-path'):
+                seal_dist_archive(hosted, seed.parent, sealed)
+            second_path_blob = 'd' * 64 + '.queued-path.pipeline-v3.entry'
+            second_path_ledger = 'd' * 64 + '.queued-path.pipeline-keys-v3.entry'
+            (cache / second_path_blob).write_bytes(envelope(second_path_blob, b'other path fixture'))
+            (cache / second_path_ledger).write_bytes(envelope(second_path_ledger, (cache / second_path_blob).read_bytes()[:32] + bytes(32)))
+            _, staged_path = write_pipeline_seeds(root / 'vork', cache, root / 'second', include_portable=False)
+            second_path = staged_path.rename(seed.parent / staged_path.name)
+            seal_dist_archive(hosted, seed.parent, sealed)
+            for snapshot in (second, second_path):
+                expected[snapshot.name] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+            for path in sealed.iterdir():
+                with tarfile.open(path) as tar:
+                    self.assertEqual(dist_native_inventory(tar)[1], expected)
+            second.unlink()
+            second_path.unlink()
+            duplicate = seed.with_name('d' * 64 + '.pipeline-v3.vorkseed')
+            shutil.copyfile(seed, duplicate)
+            second_path.write_bytes(path_seed.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'name and inventory disagree'):
+                seal_dist_archive(hosted, seed.parent, sealed)
+            duplicate.unlink()
+            second_path.unlink()
             data = path_seed.read_bytes()
             header_size = int.from_bytes(data[32:36], 'little')
             manifest = json.loads(data[36:36 + header_size])
@@ -493,11 +638,36 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertNotIn('libraries/std/agx.exr', package.getnames())
                 tree = root / 'tree'
                 package.extractall(tree, filter='data')
+            # Run the shipped preparer offline; asset downloads are independent of profile staging.
+            cake = tree / 'examples/cake'
+            (cake / 'assets.lock.json').write_text('[]')
+            subprocess.run([sys.executable, cake / 'prepare.py', root / 'prepared'], check=True)
+            self.assertEqual((root / 'prepared/scene.profile.json').read_bytes(),
+                             (ROOT / 'libraries/std/profiles/path.json').read_bytes())
+            self.assertEqual(json.loads((tree / 'vork-release.json').read_text())['library_inputs'], [path])
+            # An extracted target need not be runnable on the registry assembler's host.
+            (tree / 'vork').chmod(0o644)
             runtime = registry_runtime(tree, 'linux-x64')
+            self.assertIn('vork-release.json', runtime)
             self.assertTrue({'vork', 'vork-slang-filesystem', 'vork-build.json', 'LICENSE', 'NOTICE', path,
                              'shaders/' + shader + '.xz'}.issubset(runtime))
             self.assertFalse(any(name == 'README.md' or name.startswith(
                 ('benchmarks/', 'examples/', 'skills/', 'sdk/', 'python/')) for name in runtime))
+            lut = tree / path
+            lut_bytes = lut.read_bytes()
+            lut.unlink()
+            try:
+                with self.assertRaisesRegex(ValueError, r'missing regular file libraries/blender/filmic\.exr'):
+                    registry_runtime(tree, 'linux-x64')
+            finally:
+                lut.write_bytes(lut_bytes)
+            undeclared = lut.with_name('undeclared.exr')
+            undeclared.touch()
+            try:
+                with self.assertRaisesRegex(ValueError, r'unexpected release content: libraries/blender/undeclared\.exr'):
+                    registry_runtime(tree, 'linux-x64')
+            finally:
+                undeclared.unlink()
             (tree / 'benchmarks/undeclared.md').touch()
             with self.assertRaisesRegex(ValueError, 'unexpected release content: benchmarks/undeclared.md'):
                 registry_runtime(tree, 'linux-x64')

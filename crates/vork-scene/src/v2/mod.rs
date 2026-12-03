@@ -79,12 +79,16 @@ pub enum NameOr<T> {
 pub struct Scene {
     fields: SceneFields,
     #[serde(skip)]
+    omitted_delivery: DeliveryOmissions,
+    #[serde(skip)]
     paint_reads: std::sync::OnceLock<PaintReads>,
+    #[serde(skip)]
+    take_destinations: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 impl Clone for Scene {
     fn clone(&self) -> Self {
-        Self { fields: self.fields.clone(), paint_reads: Default::default() }
+        self.clone_with(self.nodes.clone(), self.animation.clone())
     }
 }
 
@@ -98,9 +102,78 @@ impl std::ops::DerefMut for Scene {
 }
 
 impl Scene {
+    /// Recorded buffers are inputs shared by all solver scopes. Cache the
+    /// ownership lookup for the many geometry and material consumers at install.
+    pub fn take_destinations(&self) -> &std::collections::BTreeSet<String> {
+        self.take_destinations.get_or_init(|| self.geometry.values().filter(|g| g.take.is_some())
+            .flat_map(|g| g.take_columns().map(|(_, name)| name).chain(g.count.iter()))
+            .cloned().collect())
+    }
+
+    fn clone_with(&self, nodes: Vec<Node>, animation: Vec<Layer>) -> Self {
+        Self {
+            fields: SceneFields {
+                composite_reads: self.composite_reads.clone(),
+                generated_buffer_words: self.generated_buffer_words.clone(),
+                gaussian_proxy_geometry: self.gaussian_proxy_geometry.clone(),
+                origins: self.origins.clone(),
+                expansion_files: self.expansion_files.clone(),
+                library_files: self.library_files.clone(),
+                schema: self.schema.clone(),
+                delivery: self.delivery,
+                version: self.version,
+                composition: self.composition.clone(),
+                render: self.render.clone(),
+                nodes,
+                animation,
+                buffers: self.buffers.clone(),
+                geometry: self.geometry.clone(),
+                images: self.images.clone(),
+                programs: self.programs.clone(),
+                geometry_stages: self.geometry_stages.clone(),
+                simulation: self.simulation.clone(),
+                materials: self.materials.clone(),
+                propagation: self.propagation.clone(),
+            },
+            paint_reads: Default::default(),
+            take_destinations: Default::default(),
+            omitted_delivery: self.omitted_delivery,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn omitted_delivery(&self) -> DeliveryOmissions {
+        DeliveryOmissions {
+            resolution: self.omitted_delivery.resolution && self.render.resolution == constants::RESOLUTION,
+            fps: self.omitted_delivery.fps && self.render.fps == constants::FPS,
+        }
+    }
+
+    pub fn is_simulation_state(&self, buffer: &str) -> bool {
+        self.simulation.as_ref().is_some_and(|sim| sim.state.iter().any(|name| name == buffer))
+    }
+
+    /// Frame bindings to simulation-owned buffers expose only reads.
+    pub fn compute_binding_writable(&self, program: &Program, buffer: &str) -> bool {
+        program.schedule != Some(ComputeSchedule::Frame) || !self.is_simulation_state(buffer)
+    }
+
+    pub fn frame_reads_simulation(&self) -> bool {
+        self.compute_materials().any(|(_, material, program)|
+            material.buffer_inputs().any(|(_, name)| !self.compute_binding_writable(program, name)))
+    }
+
+    pub fn compute_materials(&self) -> impl Iterator<Item = (&String, &Material, &Program)> {
+        self.materials.iter().filter_map(|(name, material)| {
+            let program = self.programs.get(&material.program)?;
+            program.is_compute().then_some((name, material, program))
+        })
+    }
+
     /// Borrow several disjoint fields for one edit.
     pub fn fields_mut(&mut self) -> &mut SceneFields {
         self.paint_reads.take();
+        self.take_destinations.take();
         &mut self.fields
     }
 }
@@ -120,6 +193,12 @@ pub struct SceneFields {
     /// Compiler-observed pixel reads for media-clock admission.
     #[serde(skip)]
     pub composite_reads: Table<CompositeReads>,
+    /// Installation-generated numeric columns, keyed by their buffer descriptors.
+    #[serde(skip)]
+    pub generated_buffer_words: Table<std::sync::Arc<Vec<u32>>>,
+    /// Geometry whose material POSITION comes from the instance translation.
+    #[serde(skip)]
+    pub gaussian_proxy_geometry: Option<String>,
     /// Authored locations for diagnostics; never scene content or resource identity.
     #[serde(skip)]
     pub origins: std::collections::BTreeMap<String, Vec<String>>,
@@ -280,7 +359,7 @@ impl Scene {
         #[cfg(not(any(test, feature = "test-support")))]
         ensure!(value.pointer("/render/dither").is_none(), "render.dither: output encoding owns dither; it is not scene content");
         ensure!(value.pointer("/render/integrator").is_none() && value.pointer("/render/samples").is_none(),
-            "render.integrator and render.samples are render settings, not scene content; choose --profile std/draft, std/final or std/path (vork help profiles)");
+            "render.integrator and render.samples are render settings, not scene content; choose --profile std/previs, std/final or std/path (vork help profiles)");
         fn refuse_sound(nodes: Option<&serde_json::Value>) -> Result<()> {
             if let Some(nodes) = nodes.and_then(serde_json::Value::as_array) {
                 for node in nodes {
@@ -327,22 +406,28 @@ impl Scene {
             let mut moved = Vec::new();
             moved_fields(value, "", &mut moved);
             if moved.is_empty() { return Ok(()); }
-            let space = if value.get("render").is_some_and(|render| ["display", "view", "compositor"].iter().any(|field| render.get(field).is_some()))
-                && value.pointer("/composition/space").is_none() {
-                crate::migration::message("composition.space.suffix", &[])
-            } else { String::new() };
-            anyhow::bail!("{}", crate::migration::message("moved fields", &[("moved", &moved.join("; ")), ("space", &space)]))
+            anyhow::bail!("{}", crate::migration::message("moved fields", &[("moved", &moved.join("; "))]))
         }
         ensure!(value.get("output").is_none() && value.get("outputs").is_none(),
             "outputs are render-call destinations; use --out with a path or output descriptor");
         refuse_moved_fields(&value)?;
         canvas::refuse_unbuilt(&value)?;
         let mut origins = inline::lower(&mut value);
+        if let Some(programs) = value.get("programs").and_then(serde_json::Value::as_object) {
+            for (name, program) in programs {
+                ensure!(program.get("bindings").is_none(),
+                    r#"program {name}: program.bindings was removed; use material.inputs.NAME = {{"buffer": "..."}} on each compute instance; see vork help upgrade --all"#);
+            }
+        }
         render::refuse_node_bindings(&value)?;
         inline::locate(diagnostics::without_bom(authored), &mut origins);
         if let Some(file) = file {
             for path in origins.values_mut().flatten() { *path = format!("{}: {path}", file.display()); }
         }
+        let omitted_delivery = DeliveryOmissions {
+            resolution: value.pointer("/render/resolution").is_none(),
+            fps: value.pointer("/render/fps").is_none(),
+        };
         let mut scene: Self = serde_json::from_value(value)
             .map_err(decode_error)?;
         ensure!(!scene.materials.keys().any(|name| name.starts_with("__vork_")),
@@ -352,6 +437,7 @@ impl Scene {
                 "{}", crate::migration::message("view.inputs.dither_intensity", &[("name", &material.program)]));
         }
         scene.origins = origins;
+        scene.omitted_delivery = omitted_delivery;
         Ok(scene)
     }
     /// Add authored users to errors without changing normalized resource identity.
@@ -463,9 +549,10 @@ impl Scene {
         }
         validate_links(&self.nodes, &groups)?;
         let mut errors = Vec::new();
-        errors.extend(self.buffers.values().map(|b| -> Result<()> {
+        errors.extend(self.buffers.iter().map(|(name, b)| -> Result<()> {
             ensure!(
-                b.dims.is_some() || b.data.is_some() != b.file.is_some(),
+                b.dims.is_some() || b.data.is_some() != b.file.is_some()
+                    || self.generated_buffer_words.contains_key(name),
                 "buffer requires dims or exactly one of data or file"
             );
             Ok(())
@@ -656,21 +743,39 @@ mod tests {
     }
 
     #[test]
+    fn composition_defaults_to_a_world_and_points_canvas_fields_to_2d() -> Result<()> {
+        let scene = Scene::from_json(br#"{"version":2,"composition":{"view":{"program":"std/standard"}},"nodes":[{"type":"camera"}]}"#)?;
+        scene.validate()?;
+        assert_eq!(scene.composition.as_ref().unwrap().space, Space::World);
+
+        for (document, path) in [
+            (r#"{"version":2,"composition":{"viewBox":[0,0,8,8]}}"#, "scene.composition:"),
+            (r#"{"version":2,"composition":{},"nodes":[{"type":"path","d":"M0 0H8","fill":"red"}]}"#, "scene.nodes[0]:"),
+            (r#"{"version":2,"composition":{},"nodes":[{"fill":"red"}]}"#, "scene.nodes[0].fill:"),
+            (r#"{"version":2,"nodes":[{"composition":{"viewBox":[0,0,8,8]}}]}"#, "scene.nodes[0].composition:"),
+        ] {
+            let error = Scene::from_json(document.as_bytes()).unwrap_err().to_string();
+            assert!(error.starts_with(path) && error.ends_with("Did you mean \"space\": \"2d\" in composition?"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unbuilt_two_d_fields_are_refused_in_one_line() {
         let camera = serde_json::json!({"type":"camera"});
         let text = serde_json::json!({"type":"text","content":"Hi","font":"a.ttf"});
         for (document, line) in [
-            (serde_json::json!({"version":2,"nodes":[camera,text]}), "scene.nodes[1]: type \"text\": text in a 3D world is not built yet; put it in a canvas (composition {space: \"2d\"})"),
-            (serde_json::json!({"version":2,"nodes":[camera,{"type":"path","d":"M0 0H1"}]}), "scene.nodes[1]: type \"path\": a path in a 3D world is not built yet; put it in a canvas (composition {space: \"2d\"}), or extrude it with std extrude"),
-            (serde_json::json!({"version":2,"nodes":[camera,{"children":[{"opacity":0.5}]}]}), "scene.nodes[1].children[0].opacity: 2D is not built yet in a 3D world; put it in a canvas (composition {space: \"2d\"})"),
-            (serde_json::json!({"version":2,"nodes":[camera,{"clip-path":"shape"}]}), "scene.nodes[1].clip-path: 2D is not built yet in a 3D world; put it in a canvas (composition {space: \"2d\"})"),
-            (serde_json::json!({"version":2,"nodes":[camera,{"mask":"shape"}]}), "scene.nodes[1].mask: 2D is not built yet in a 3D world; put it in a canvas (composition {space: \"2d\"})"),
-            (serde_json::json!({"version":2,"nodes":[camera,{"composition":{"space":"3d"}}]}), "scene.nodes[1].composition: a world inside a 3D world is not built yet; its nodes are already in the world"),
+            (serde_json::json!({"version":2,"nodes":[camera,text]}), "scene.nodes[1]: type \"text\" belongs to a 2D canvas. Did you mean \"space\": \"2d\" in composition?"),
+            (serde_json::json!({"version":2,"nodes":[camera,{"type":"path","d":"M0 0H1"}]}), "scene.nodes[1]: type \"path\" belongs to a 2D canvas. For 3D geometry, extrude it with std extrude. Did you mean \"space\": \"2d\" in composition?"),
+            (serde_json::json!({"version":2,"nodes":[camera,{"children":[{"opacity":0.5}]}]}), "scene.nodes[1].children[0].opacity: a 2D field in a 3D world. Did you mean \"space\": \"2d\" in composition?"),
+            (serde_json::json!({"version":2,"nodes":[camera,{"clip-path":"shape"}]}), "scene.nodes[1].clip-path: a 2D field in a 3D world. Did you mean \"space\": \"2d\" in composition?"),
+            (serde_json::json!({"version":2,"nodes":[camera,{"mask":"shape"}]}), "scene.nodes[1].mask: a 2D field in a 3D world. Did you mean \"space\": \"2d\" in composition?"),
+            (serde_json::json!({"version":2,"nodes":[camera,{"composition":{"space":"3d"}}]}), "scene.nodes[1].composition: a world inside a 3D world is not built yet; its nodes are already in the world. Did you mean \"space\": \"2d\" in composition?"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"group"}]}), "scene.nodes[0]: type \"group\": use type \"node\" for a canvas group, or omit type"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[camera]}), "scene.nodes[0]: type \"camera\": a 2D canvas accepts node (group), text and path types; camera in a canvas is not built yet; put it in a world (composition {space: \"3d\"})"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":[{"content":"a","fill":{"program":"p"}}],"font":"a.ttf"}]}), "scene.nodes[0].content[0].fill: put the program in a material: {\"material\": {\"program\": name}}"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"background":[0,0,0]},"nodes":[text]}), "render.background: a 2D canvas's background is \"transparent\" or a CSS colour"),
-            (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"camera":"c"},"nodes":[text]}), "render.camera: not built for a 2D canvas yet; a canvas takes render.resolution, fps, duration and background"),
+            (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"camera":"c"},"nodes":[text]}), "render.camera: a canvas has no camera; set composition.camera on the world placed in the canvas"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":"a","font":"a.ttf","white-space":"pre"}]}), "node \"\": white-space \"pre\" is not built yet; normal, nowrap and pre-line are"),
         ] {
             let error = Scene::from_json(&serde_json::to_vec(&document).unwrap()).unwrap_err().to_string();
@@ -767,8 +872,34 @@ mod tests {
         Ok(scene)
     }
     #[test]
+    fn compute_buffer_selections_are_per_instance() -> Result<()> {
+        use serde_json::json;
+        let mut scene = json!({
+            "version":2, "nodes":[{"type":"camera"}],
+            "buffers":{"state":{"type":"u32","data":[0]}, "scratch":{"type":"u32","data":[0]}},
+            "programs":{
+                "advance":{"schedule":"simulation","dispatch":1,"source":"struct Inputs {};"},
+                "read":{"schedule":"frame","dispatch":1,"source":"struct Inputs {};"}
+            },
+            "simulation":{"t0":0,"dt":0.25,"seed":1,"state":["state"],"init":["advance"],"steps":["advance"]},
+            "materials":{
+                "advance":{"program":"advance","inputs":{"value":{"buffer":"state"}}},
+                "first":{"program":"read","inputs":{"value":{"buffer":"scratch"}}},
+                "second":{"program":"read","inputs":{"value":{"buffer":"state"}}}
+            }
+        });
+        assert!(parse(scene.clone())?.frame_reads_simulation());
+        scene["materials"]["second"]["inputs"]["value"]["buffer"] = json!("scratch");
+        assert!(!parse(scene.clone())?.frame_reads_simulation());
+        scene["programs"]["read"]["bindings"] = json!({"value":"state"});
+        let error = Scene::from_json(&serde_json::to_vec(&scene)?).unwrap_err().to_string();
+        assert!(error.contains(r#"material.inputs.NAME = {"buffer": "..."}"#), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn profile_reports_misspelled_setting() {
-        let error = Profile::parse("test", br#"{"version":1,"level":1,"settings":{"sampls":8}}"#)
+        let error = Profile::parse("test", br#"{"version":1,"base":"std/final","settings":{"sampls":8}}"#)
             .unwrap_err().to_string();
         assert!(error.contains("sampls") && error.contains("unknown field"), "{error}");
     }
@@ -829,7 +960,7 @@ mod tests {
         }
     }
     #[test]
-    fn image_handles_reject_sampling_options_for_every_program() {
+    fn standard_material_images_accept_products_and_reject_uv_transforms() {
         let scene = |program: &str, texture: serde_json::Value| {
             parse(serde_json::json!({"version":2,"nodes":[{"type":"camera","material":{"program":"std/camera","inputs":{"projection":"persp"}}}],
                 "images":{"n":{"file":"n.png"}},"programs":{"p":{"source":"import vork;"}},
@@ -837,12 +968,17 @@ mod tests {
         };
         scene("p", serde_json::json!({"image":"n"})).unwrap();
         scene("std/openpbr", serde_json::json!({"image":"n"})).unwrap();
+        let product = serde_json::json!({"image":"n","attribute":"paint","channel":"g","factor":0.25});
+        let material = scene("std/openpbr", product.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&material.materials["m"].inputs["specular_roughness"]).unwrap(), product);
+        assert!(scene("p", product).is_err());
         for option in [serde_json::json!({"factor":0.5}), serde_json::json!({"channel":"r"}), serde_json::json!({"tex_coord":1}),
             serde_json::json!({"scale":[2,2]}), serde_json::json!({"offset":[0.5,0]}), serde_json::json!({"rotation":1})] {
             let mut texture = option.clone();
             texture["image"] = "n".into();
             for program in ["std/openpbr", "p"] {
-                assert!(scene(program, texture.clone()).is_err(), "{program}: {texture}");
+                let product = option.get("factor").is_some() || option.get("channel").is_some();
+                assert_eq!(scene(program, texture.clone()).is_ok(), program == "std/openpbr" && product, "{program}: {texture}");
             }
         }
     }
@@ -1031,7 +1167,9 @@ mod launch_api_tests {
         let schema=super::schema().to_value().to_string();
         assert!(schema.contains("light.medium"));
         assert!(schema.contains("\"medium\":"));
-        assert!(!schema.contains("\"volume\""));
+        let mut contract = super::schema().to_value();
+        contract["$defs"].as_object_mut().unwrap().remove("PathBounces");
+        assert!(!contract.to_string().contains("\"volume\""));
     }
 }
 

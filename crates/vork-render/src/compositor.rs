@@ -1,5 +1,6 @@
 //! Ordered image graphs. Each entry can retain its result for later image inputs.
 use super::*;
+use vork_scene::v2::{CompositeEntry, CompositeReads};
 use vork_slang::{Compiler, CompositeProgram};
 mod images;
 mod canvas;
@@ -54,9 +55,15 @@ impl Program {
 }
 /// Walk the ordered image DAG backwards, following previous and named edges.
 /// A replacement root kills its previous image, including unread earlier entries.
-pub(crate) fn dependencies(programs: &std::collections::HashMap<String, Program>, names: &[vork_scene::v2::CompositeEntry]) -> (Dependencies, Vec<Option<usize>>) {
+pub(crate) fn dependencies(programs: &std::collections::HashMap<String, Program>, names: &[CompositeEntry]) -> (Dependencies, Vec<Option<usize>>) {
+    dependencies_from(names, |name| &programs[name].reads)
+}
+
+fn dependencies_from<'a>(
+    names: &[CompositeEntry], reads: impl Fn(&str) -> &'a CompositeReads,
+) -> (Dependencies, Vec<Option<usize>>) {
     let mut result = Dependencies { color: true, ..Default::default() };
-    let (last_reader, previous) = vork_scene::v2::trace_compositor(names, |name| &programs[name].reads, |channel| {
+    let (last_reader, previous) = vork_scene::v2::trace_compositor(names, reads, |channel| {
         match channel {
             "color" => result.beauty = true,
             "depth" => result.depth = true,
@@ -78,23 +85,25 @@ pub(crate) fn image_reads(programs:&std::collections::HashMap<String,Program>, n
 }
 /// Close the cross-view DAG as well as each view's compositor DAG. Unread
 /// render-image bindings never install captures or reserve their scene work.
-pub(crate) fn image_plan(scene:&Scene,programs:&std::collections::HashMap<String,Program>,mut main:Dependencies) -> Result<(Dependencies,Vec<String>)> {
-    fn reads(scene:&Scene,programs:&std::collections::HashMap<String,Program>,names:&[vork_scene::v2::CompositeEntry],root:Option<&str>,d:Dependencies)->std::collections::BTreeSet<String> {
-        let mut reads=if d.color {image_reads(programs,names)} else {Default::default()};
+fn image_plan<'a>(
+    scene: &Scene, proof: impl Fn(&str) -> &'a CompositeReads + Copy, mut main: Dependencies,
+) -> Result<(Dependencies, Vec<String>)> {
+    let reads = |names: &[CompositeEntry], root: Option<&str>, d: Dependencies| {
+        let mut reads = if d.color { vork_scene::v2::sampled_compositor_images(names, proof) } else { Default::default() };
         // Transport can read off-subtree surfaces through seed publications.
         // Keep their bound captures whenever a view consumes scene radiance.
         if d.beauty || d.controls() || d.aovs || d.catcher {
             reads.extend(scene.image_reads(if d.beauty || d.aovs || d.catcher {None} else {root}));
         }
         reads
-    }
-    let mut needed=reads(scene,programs,scene.compositor(),scene.render.root.as_deref(),main);
+    };
+    let mut needed=reads(scene.compositor(),scene.render.root.as_deref(),main);
     let mut visited=std::collections::BTreeSet::new();
     while let Some(name)=needed.iter().find(|name|!visited.contains(*name)).cloned() {
         visited.insert(name.clone());
         let Some((image,render))=scene.images.get(&name).and_then(|i|i.render.as_ref().map(|render|(i,render))) else {continue;};
-        let (mut d,_)=dependencies(programs,image.compositor());
-        let input_reads=reads(scene,programs,image.compositor(),render.root.as_deref(),d);
+        let (mut d,_)=dependencies_from(image.compositor(),proof);
+        let input_reads=reads(image.compositor(),render.root.as_deref(),d);
         d.images=input_reads.iter().any(|name|scene.images.get(name).is_some_and(|i|i.render.is_some()));
         needed.extend(input_reads);
         main.color |= d.color;main.beauty |= d.beauty;main.depth |= d.depth;main.ids |= d.ids;
@@ -113,9 +122,17 @@ pub(crate) struct OutputPlan {
 }
 
 pub(crate) fn output_plan(r: &Renderer, scene: &Scene, base: &Path, options: &InstallOptions) -> Result<OutputPlan> {
+    let programs = install(r, scene, base, &options.opened)?;
+    let (output_dependencies, allocation_dependencies, image_order) =
+        output_dependencies(scene, options, |name| &programs[name].reads)?;
+    Ok(OutputPlan { programs, output_dependencies, allocation_dependencies, image_order })
+}
+
+fn output_dependencies<'a>(
+    scene: &Scene, options: &InstallOptions, proof: impl Fn(&str) -> &'a CompositeReads + Copy,
+) -> Result<(Dependencies, Dependencies, Vec<String>)> {
     let readback = options.readback;
-    let compositor = install(r, scene, base, &options.opened)?;
-    let (mut output_dependencies, _) = dependencies(&compositor, scene.compositor());
+    let (mut output_dependencies, _) = dependencies_from(scene.compositor(), proof);
     if !options.gpu_color && !readback.color && !readback.color16 && !readback.float.color {output_dependencies=Default::default();}
     output_dependencies.depth |= readback.depth_ids || readback.float.depth;
     output_dependencies.ids |= readback.depth_ids;
@@ -126,8 +143,8 @@ pub(crate) fn output_plan(r: &Renderer, scene: &Scene, base: &Path, options: &In
     output_dependencies.catcher |= readback.aovs && crate::catcher::has_catchers(scene);
     // Captures retain their own scene producers. File images need no scene passes.
     output_dependencies.images &= scene.images.values().any(|i|i.render.is_some());
-    let (allocation_dependencies, planned_image_order)=image_plan(scene,&compositor,output_dependencies)?;
-    Ok(OutputPlan { programs: compositor, output_dependencies, allocation_dependencies, image_order: planned_image_order })
+    let (allocation_dependencies, image_order) = image_plan(scene, proof, output_dependencies)?;
+    Ok((output_dependencies, allocation_dependencies, image_order))
 }
 
 /// Animated words belong to a recorded view/ring slot; the common change tracker
@@ -165,21 +182,11 @@ impl FrameInputs {
 }
 /// Enable producers independently of the user's file/readback channels.
 pub(crate) fn channel_flags(s: &InstalledScene, names: &[vork_scene::v2::CompositeEntry]) -> u32 {
-    use vork_slang::registry::{COMPOSITOR_IDS, COMPOSITOR_MOTION};
-    let (_,live)=dependencies(&s.compositor,names);
-    names.iter().zip(live).filter(|(_,reader)|reader.is_some())
-        .flat_map(|(name,_)| {
-            let program=&s.compositor[name.material()];
-            program.channels.iter().enumerate().filter(|(i,_)|program.reads(*i as u32+1)).map(|(_,channel)|channel)
-        })
-        .fold(0, |flags, channel| {
-            flags
-                | match channel.as_str() {
-                    "object_index" => COMPOSITOR_IDS,
-                    "motion" => COMPOSITOR_MOTION,
-                    _ => 0,
-                }
-        })
+    use vork_slang::registry::{COMPOSITOR_IDS, COMPOSITOR_MOTION, COMPOSITOR_SURFACE};
+    let (reads, _) = dependencies(&s.compositor, names);
+    (u32::from(reads.depth || reads.normals) * COMPOSITOR_SURFACE)
+        | (u32::from(reads.ids) * COMPOSITOR_IDS)
+        | (u32::from(reads.motion) * COMPOSITOR_MOTION)
 }
 /// A graph's entries as (authored path, material) instances.
 fn instances<'a>(instances: &mut Vec<(String, &'a String)>, path: String, chain: &'a [vork_scene::v2::CompositeEntry]) {
@@ -187,13 +194,7 @@ fn instances<'a>(instances: &mut Vec<(String, &'a String)>, path: String, chain:
         instances.push((format!("{path}[{index}]"), name.material()));
     }
 }
-/// The programs of a world's graphs: its own and each rendered image's.
-pub(crate) fn install(
-    r: &Renderer,
-    scene: &Scene,
-    base: &Path,
-    opened: &crate::footage::Opened,
-) -> Result<std::collections::HashMap<String, Program>> {
+fn world_instances(scene: &Scene) -> Vec<(String, &String)> {
     let mut all = Vec::new();
     // Authored paths precede resolved chains so automatic lens/motion entries
     // cannot shift the index reported for an authored per-step instance.
@@ -203,7 +204,34 @@ pub(crate) fn install(
             instances(&mut all, format!("images.{name}.composition.compositor"), image.compositor());
         }
     }
-    install_instances(r, scene, base, opened, all)
+    all
+}
+
+/// Before clay normalizes mesh bindings, compute AOV liveness using the same
+/// host proofs as the final compositor install. Numeric inputs and GPU storage
+/// are installed later, after constant material animation has been folded.
+pub(crate) fn needs_material_aovs(r: &Renderer, scene: &Scene, base: &Path, options: &InstallOptions) -> Result<bool> {
+    if options.readback.aovs {
+        return Ok(true);
+    }
+    let mut reads = std::collections::HashMap::new();
+    for (path, name) in world_instances(scene) {
+        if !reads.contains_key(name) {
+            reads.insert(name.clone(), reflect(&r.disk_cache, scene, base, name, &path)?.reads);
+        }
+    }
+    let (_, allocation, _) = output_dependencies(scene, options, |name| &reads[name])?;
+    Ok(allocation.aovs)
+}
+
+/// The programs of a world's graphs: its own and each rendered image's.
+pub(crate) fn install(
+    r: &Renderer,
+    scene: &Scene,
+    base: &Path,
+    opened: &crate::footage::Opened,
+) -> Result<std::collections::HashMap<String, Program>> {
+    install_instances(r, scene, base, opened, world_instances(scene))
 }
 fn install_instances(
     r: &Renderer,

@@ -5,7 +5,7 @@ import vork_sampling;
 import vork_visibility;
 import decoupled_slots;
 import reflection_bsdf;
-
+import emitter_mesh_proposal;
 
 uint reflection_guide_at(uint pixel,uint world_class) {
     return (pixel*REG_REFLECTION_CLASSES+world_class)*REG_VISIBILITY_REFLECTION_GUIDE_WORDS;
@@ -126,18 +126,27 @@ struct ReflectionSlots {
     }
 }
 
-// Each receiver traces one lobe ray above its facet.
-interface IReflectionTrace { static float connection_probability(); static float3 direct(ReflectionSite site,uint2 cell,uint index,float3 incident); static float3 trace(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf); }
-// One strategy consumes one camera sample. Equal selection probabilities keep
-// the source/direction balance weights symmetric; only emitted radiance competes.
-float3 reflection_sample<T:IReflectionTrace>(ReflectionSite site,uint2 cell,uint index,float3 incident,float2 u,
-    float connection_probability) {
-    if(u.x<connection_probability) {return T.direct(site,cell,index,incident)/connection_probability;}
-    u.x=(u.x-connection_probability)/(1.-connection_probability);
-    let ray=reflection_bsdf_sample(site.bsdf,-incident,u);
-    float pdf;let response=reflection_bsdf_evaluate(site.bsdf,-incident,ray,pdf);
-    let weight=pdf>0. ? response/pdf : float3(0.);
-    if (dot(ray,site.geometric)<=0. || all(weight==float3(0.))) {return float3(0.);}
-    site.receiver.reflected=weight/(1.-connection_probability);
-    return T.trace(site,cell,index,incident,ray,pdf);
+interface IReflectionTrace {
+    static bool sample_emitter(inout ReflectionSite site,uint2 cell,uint index,float3 incident,out EmitterTriangle selected,out float3 ray,out float pdf);
+    static float3 direction(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf,bool connection,EmitterTriangle selected);
+}
+// Each sample selects one proposal. Both routes meet at one trace site so the
+// ray query and hit material code are generated once.
+float3 reflection_sample<T:IReflectionTrace>(ReflectionSite site,uint2 cell,uint index,float3 incident,float2 u,float probability) {
+    let connection=u.x<probability;
+    EmitterTriangle selected={};
+    float3 ray;
+    float pdf;
+    if(connection) {
+        if(!T.sample_emitter(site,cell,index,incident,selected,ray,pdf)) return float3(0.);
+    } else {
+        u.x=(u.x-probability)/(1.-probability);
+        ray=reflection_bsdf_sample(site.bsdf,-incident,u);
+        let response=reflection_bsdf_evaluate(site.bsdf,-incident,ray,pdf);
+        let weight=pdf>0. ? response/pdf : float3(0.);
+        if(dot(ray,site.geometric)<=0. || all(weight==float3(0.))) return float3(0.);
+        site.receiver.reflected=weight/(1.-probability);
+    }
+    let value=T.direction(site,cell,index,incident,ray,pdf,connection,selected);
+    return connection ? value/probability : value;
 }

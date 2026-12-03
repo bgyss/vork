@@ -795,6 +795,10 @@ impl super::Device {
         self.shared.raw_queue
     }
 
+    pub fn pipeline_creation_feedback_supported(&self) -> bool {
+        self.shared.pipeline_creation_feedback
+    }
+
     pub fn enabled_device_extensions(&self) -> &[&'static CStr] {
         &self.shared.enabled_extensions
     }
@@ -2059,7 +2063,7 @@ impl crate::Device for super::Device {
 
         let raw_pass = self.shared.make_render_pass(compatible_rp_key)?;
 
-        let vk_infos = [{
+        let mut info = {
             vk::GraphicsPipelineCreateInfo::default()
                 .layout(desc.layout.raw)
                 .stages(&stages)
@@ -2072,7 +2076,17 @@ impl crate::Device for super::Device {
                 .color_blend_state(&vk_color_blend)
                 .dynamic_state(&vk_dynamic_state)
                 .render_pass(raw_pass)
-        }];
+        };
+
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+            .pipeline_creation_feedback(&mut feedback);
+        let feedback_requested = crate::pipeline_cache_probe::active()
+            && self.pipeline_creation_feedback_supported();
+        if feedback_requested {
+            info = info.push_next(&mut feedback_info);
+        }
+        let vk_infos = [info];
 
         let pipeline_cache = desc
             .cache
@@ -2120,6 +2134,11 @@ impl crate::Device for super::Device {
         }
 
         let raw = created?.pop().unwrap();
+        if feedback_requested && feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+            crate::pipeline_cache_probe::record(
+                feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
+            );
+        }
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
         }
@@ -2152,11 +2171,21 @@ impl crate::Device for super::Device {
             &desc.layout.binding_map,
         )?;
 
-        let vk_infos = [{
+        let mut info = {
             vk::ComputePipelineCreateInfo::default()
                 .layout(desc.layout.raw)
                 .stage(compiled.create_info)
-        }];
+        };
+
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+            .pipeline_creation_feedback(&mut feedback);
+        let feedback_requested = crate::pipeline_cache_probe::active()
+            && self.pipeline_creation_feedback_supported();
+        if feedback_requested {
+            info = info.push_next(&mut feedback_info);
+        }
+        let vk_infos = [info];
 
         let pipeline_cache = desc
             .cache
@@ -2179,6 +2208,11 @@ impl crate::Device for super::Device {
         }
 
         let raw = created?.pop().unwrap();
+        if feedback_requested && feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+            crate::pipeline_cache_probe::record(
+                feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
+            );
+        }
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
         }
@@ -2451,6 +2485,7 @@ impl crate::Device for super::Device {
                 }
                 (geometries, primitive_counts)
             }
+            crate::AccelerationStructureEntries::Curves { .. } => unreachable!("native curve BLAS requires Metal"),
             crate::AccelerationStructureEntries::AABBs(ref in_geometries) => {
                 let mut primitive_counts =
                     smallvec::SmallVec::<[u32; CAPACITY]>::with_capacity(in_geometries.len());
@@ -2560,13 +2595,36 @@ impl crate::Device for super::Device {
                     self.shared.raw.destroy_buffer(raw_buffer, None);
                 })?;
 
+            // Once allocated, every exit must release both the buffer and its
+            // allocator block. The same owner takes care of the AS and query
+            // pool as soon as each handle is created.
+            struct Pending<'a> {
+                device: &'a super::Device,
+                structure: Option<super::AccelerationStructure>,
+            }
+
+            impl Drop for Pending<'_> {
+                fn drop(&mut self) {
+                    if let Some(structure) = self.structure.take() {
+                        unsafe { crate::Device::destroy_acceleration_structure(self.device, structure) };
+                    }
+                }
+            }
+
+            let mut pending = Pending {
+                device: self,
+                structure: Some(super::AccelerationStructure {
+                    raw: vk::AccelerationStructureKHR::null(),
+                    buffer: raw_buffer,
+                    allocation,
+                    compacted_size_query: None,
+                }),
+            };
+            let structure = pending.structure.as_mut().unwrap();
             self.shared
                 .raw
-                .bind_buffer_memory(raw_buffer, allocation.memory(), allocation.offset())
-                .map_err(super::map_host_device_oom_and_ioca_err)
-                .inspect_err(|_| {
-                    self.shared.raw.destroy_buffer(raw_buffer, None);
-                })?;
+                .bind_buffer_memory(raw_buffer, structure.allocation.memory(), structure.allocation.offset())
+                .map_err(super::map_host_device_oom_and_ioca_err)?;
 
             if let Some(label) = desc.label {
                 self.shared.set_object_name(raw_buffer, label);
@@ -2578,46 +2636,27 @@ impl crate::Device for super::Device {
                 .size(desc.size)
                 .ty(conv::map_acceleration_structure_format(desc.format));
 
-            let raw_acceleration_structure = ray_tracing_functions
+            structure.raw = ray_tracing_functions
                 .acceleration_structure
                 .create_acceleration_structure(&vk_info, None)
-                .map_err(super::map_host_oom_and_ioca_err)
-                .inspect_err(|_| {
-                    self.shared.raw.destroy_buffer(raw_buffer, None);
-                })?;
+                .map_err(super::map_host_oom_and_ioca_err)?;
 
             if let Some(label) = desc.label {
-                self.shared
-                    .set_object_name(raw_acceleration_structure, label);
+                self.shared.set_object_name(structure.raw, label);
             }
 
-            let pool = if desc.allow_compaction {
+            if desc.allow_compaction {
                 let vk_info = vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
                     .query_count(1);
 
-                let raw = self
-                    .shared
+                structure.compacted_size_query = Some(self.shared
                     .raw
                     .create_query_pool(&vk_info, None)
-                    .map_err(super::map_host_device_oom_err)
-                    .inspect_err(|_| {
-                        ray_tracing_functions
-                            .acceleration_structure
-                            .destroy_acceleration_structure(raw_acceleration_structure, None);
-                        self.shared.raw.destroy_buffer(raw_buffer, None);
-                    })?;
-                Some(raw)
-            } else {
-                None
-            };
+                    .map_err(super::map_host_device_oom_err)?);
+            }
 
-            Ok(super::AccelerationStructure {
-                raw: raw_acceleration_structure,
-                buffer: raw_buffer,
-                allocation,
-                compacted_size_query: pool,
-            })
+            Ok(pending.structure.take().unwrap())
         }
     }
 
@@ -2633,9 +2672,11 @@ impl crate::Device for super::Device {
             .expect("Feature `RAY_TRACING` not enabled");
 
         unsafe {
-            ray_tracing_functions
-                .acceleration_structure
-                .destroy_acceleration_structure(acceleration_structure.raw, None);
+            if acceleration_structure.raw != vk::AccelerationStructureKHR::null() {
+                ray_tracing_functions
+                    .acceleration_structure
+                    .destroy_acceleration_structure(acceleration_structure.raw, None);
+            }
             self.shared
                 .raw
                 .destroy_buffer(acceleration_structure.buffer, None);

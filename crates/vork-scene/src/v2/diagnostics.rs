@@ -1,7 +1,7 @@
 //! Error-only diagnostics: successful scene decoding does not generate or walk a schema.
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Edits between names, counting a swapped adjacent pair ("grb"/"rgb") as one.
 pub fn distance(a: &str, b: &str) -> usize {
@@ -30,11 +30,16 @@ pub fn member(parent: &str, key: &str) -> String {
 
 /// Describe an authored file and the path used to open it, including for an absent file.
 pub fn file_reference(field: &str, authored: &str, path: &std::path::Path) -> String {
+    format!("{field}: {}", file_path(authored, path))
+}
+
+/// `file "authored"`, with the resolved path when it differs.
+pub fn file_path(authored: &str, path: &std::path::Path) -> String {
     let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     if resolved == std::path::Path::new(authored) {
-        format!("{field}: file {authored:?}")
+        format!("file {authored:?}")
     } else {
-        format!("{field}: file {authored:?} (resolved to {resolved:?})")
+        format!("file {authored:?} (resolved to {resolved:?})")
     }
 }
 
@@ -46,18 +51,56 @@ pub fn buffer_reference(name: &str, buffer: &super::Buffer) -> String {
     format!("buffer {name:?}, file {file:?}, byte offset {offset}, count {count}")
 }
 
+/// Each geometry that reads one of the buffers, with the fields that read them
+/// (`POSITION`, `indices`, `morphs.smile.POSITION`), in table order.
+fn geometry_uses<'a>(scene: &'a super::Scene, buffers: &BTreeSet<&str>) -> Vec<(&'a str, Vec<(String, &'a str)>)> {
+    scene.geometry.iter().filter_map(|(geometry, source)| {
+        fn named<'b>(field: &str, buffer: &'b Option<String>) -> Option<(String, &'b String)> {
+            buffer.as_ref().map(|buffer| (field.to_owned(), buffer))
+        }
+        let fields = source.attributes.iter().map(|(attribute, buffer)| (attribute.clone(), buffer))
+            .chain(named("indices", &source.indices)).chain(named("curve_vertex_counts", &source.curve_vertex_counts))
+            .chain(named("widths", &source.widths)).chain(named("ids", &source.ids)).chain(named("count", &source.count))
+            .chain(source.status.iter().map(|status| ("status".to_owned(), &status.buffer)))
+            .chain(source.morphs.iter().flat_map(|(morph, target)| std::iter::once((format!("morphs.{morph}.POSITION"), &target.POSITION))
+                .chain(target.NORMAL.iter().map(move |normal| (format!("morphs.{morph}.NORMAL"), normal)))));
+        let fields: Vec<_> = fields.filter(|(_, buffer)| buffers.contains(buffer.as_str())).map(|(field, buffer)| (field, buffer.as_str())).collect();
+        (!fields.is_empty()).then_some((geometry.as_str(), fields))
+    }).collect()
+}
+
 /// Identify geometry that uses a buffer, without resolving the authored path.
 pub fn scene_buffer_reference(scene: &super::Scene, name: &str) -> String {
     let reference = buffer_reference(name, &scene.buffers[name]);
-    let owners: Vec<_> = scene.geometry.iter().filter_map(|(geometry, source)| {
-        let uses = source.attributes.values().chain(source.indices.iter())
-            .chain(source.curve_vertex_counts.iter()).chain(source.widths.iter())
-            .chain(source.ids.iter()).chain(source.count.iter())
-            .chain(source.status.iter().map(|status| &status.buffer))
-            .chain(source.morphs.values().flat_map(|morph| std::iter::once(&morph.POSITION).chain(morph.NORMAL.iter())));
-        uses.into_iter().any(|buffer| buffer == name).then(|| format!("geometry {geometry:?}"))
-    }).collect();
+    let owners: Vec<_> = geometry_uses(scene, &BTreeSet::from([name])).into_iter().map(|(geometry, _)| format!("geometry {geometry:?}")).collect();
     if owners.is_empty() { reference } else { format!("{}, {reference}", owners.join(", ")) }
+}
+
+/// One file that the buffers reading it cannot open, as one problem: the `file`
+/// field of each buffer no geometry reads, then each geometry once with the fields
+/// that read it (`buffer file "x.bin" read by geometry "g" (POSITION, indices)`).
+pub fn buffer_file_problem(scene: &super::Scene, buffers: &[&str], path: &std::path::Path) -> String {
+    let kind = if buffers.iter().all(|buffer| scene.buffers[*buffer].grid.is_some()) {"grid"} else {"buffer"};
+    let names = buffers.iter().copied().collect();
+    let uses = geometry_uses(scene, &names);
+    let owned: BTreeSet<_> = uses.iter().flat_map(|(_, fields)| fields.iter().map(|(_, buffer)| *buffer)).collect();
+    let fields: Vec<_> = buffers.iter().filter(|buffer| !owned.contains(**buffer))
+        .map(|buffer| format!("{}.file", member("buffers", buffer))).collect();
+    let authored: BTreeSet<_> = buffers.iter().filter_map(|name| scene.buffers[*name].file.as_deref()).collect();
+    let file = if authored.len() == 1 {
+        file_path(authored.first().unwrap(), path)
+    } else {
+        let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let spellings: Vec<_> = authored.iter().map(|name| format!("{name:?}")).collect();
+        format!("file {} (resolved to {resolved:?})", spellings.join(", "))
+    };
+    let mut problem = if fields.is_empty() { format!("{kind} {file}") } else { format!("{}: {file}", fields.join(", ")) };
+    let readers: Vec<_> = uses.into_iter().map(|(geometry, fields)| {
+        let fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
+        format!("geometry {geometry:?} ({})", fields.join(", "))
+    }).collect();
+    if !readers.is_empty() { problem += &format!(" read by {}", readers.join(", ")); }
+    problem + &format!(": restore the {kind} file or correct its path")
 }
 
 /// Nearest spelling by Unicode edit distance; ties resolve lexically for stable errors.
@@ -231,6 +274,30 @@ pub(super) fn decode_error(bytes: &[u8], original: serde_json::Error) -> anyhow:
 
 pub(super) fn profile_error(bytes: &[u8], original: serde_json::Error) -> anyhow::Error {
     if let Ok(mut value) = serde_json::from_slice::<Value>(bytes) {
+        for pointer in ["/fps", "/resolution", "/path/film_filter/radius_px", "/clay/lighting/studio/floor", "/path/subsurface"] {
+            if let Some(field) = value.pointer(pointer)
+                && (pointer != "/path/subsurface" || field.is_null()) {
+                return anyhow::anyhow!(crate::migration::message(&format!("profile.{pointer}"), &[]));
+            }
+        }
+        if value["base"] == "std/draft" {
+            return anyhow::anyhow!(crate::migration::message("profile.std/draft", &[]));
+        }
+        if let Some(level) = value.get("level") {
+            let base = match level.as_u64() {
+                Some(0) => return anyhow::anyhow!(
+                    r#"replace profile.level = 0 with "base": "std/final". If settings.samples is absent, set it to 4 to keep the old budget"#
+                ),
+                Some(1) => Some("std/final"),
+                Some(2) => Some("std/path"),
+                Some(3) => Some("std/previs"),
+                _ => None,
+            };
+            return match base {
+                Some(base) => anyhow::anyhow!(r#"replace profile.level = {level} with "base": "{base}""#),
+                None => anyhow::anyhow!("replace profile.level = {level} with a base preset (std/previs, std/final or std/path)"),
+            };
+        }
         value.sort_all_objects();
         let schema = super::schema::authored_schema().to_value();
         if let Err(error) = inspect(&value, &schema["$defs"]["Profile"], &schema, "profile") {
@@ -279,6 +346,9 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()
     if let Some(variants) = schema.get("enum").and_then(Value::as_array) {
         if !variants.contains(value) {
             let name = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+            if name == "catmull_rom" && path.ends_with(".basis") && variants.iter().any(|v| v == "centripetal") {
+                bail!("{path}: {}", crate::migration::message("curve.catmull_rom", &[]));
+            }
             bail!("{path}: {}", unknown("value", &name, variants.iter().filter_map(Value::as_str)));
         }
     }
@@ -376,7 +446,15 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()
         let additional = schema.get("additionalProperties").filter(|v| v.is_object());
         for (name, value) in object {
             if let Some(field) = properties.get(name.as_str()) {
-                errors.extend(inspect(value, field, root, &format!("{path}.{name}")).err());
+                let field_path = format!("{path}.{name}");
+                if field["x-help-path"] == "node.time" && value.get("pitch").is_some() {
+                    errors.push(anyhow::anyhow!("{field_path}: {}", crate::migration::message("node.time.pitch", &[])));
+                    let mut clock = value.clone();
+                    clock.as_object_mut().unwrap().remove("pitch");
+                    errors.extend(inspect(&clock, field, root, &field_path).err());
+                } else {
+                    errors.extend(inspect(value, field, root, &field_path).err());
+                }
             } else if let Some(additional) = additional {
                 errors.extend(inspect(value, additional, root, &format!("{path}.{name}")).err());
             } else if !properties.is_empty()
@@ -409,17 +487,57 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()
     }
     joined(errors)
 }
+/// Several independent problems, one per line in document order. A list holds each
+/// problem once: a nested list is flattened into it and a repeated message is dropped.
+/// It has no source: each problem's own causes are part of its line, and the
+/// first problem stays reachable through [`primary`] for its typed cause.
+#[derive(Debug)]
+pub struct Problems(Vec<anyhow::Error>);
+
+impl std::fmt::Display for Problems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, error) in self.0.iter().enumerate() {
+            if index > 0 { f.write_str("\n")?; }
+            write!(f, "{error:#}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Problems {}
+
 /// One error listing every problem, one per line, in document order.
 pub fn joined(errors: Vec<anyhow::Error>) -> Result<()> {
-    match errors.len() {
+    let mut problems: Vec<anyhow::Error> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for error in errors {
+        // Only a bare list flattens; one under a context keeps that context on its lines.
+        let nested = match bare_problems(error) {
+            Ok(nested) => nested,
+            Err(error) => vec![error],
+        };
+        for error in nested {
+            if seen.insert(format!("{error:#}")) { problems.push(error); }
+        }
+    }
+    match problems.len() {
         0 => Ok(()),
-        1 => Err(errors.into_iter().next().unwrap()),
-        _ => {
-            let messages = errors.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("\n");
-            // Keep the primary typed cause (and its CLI category), as a
-            // single-error result does; the context lists every sibling.
-            Err(errors.into_iter().next().unwrap().context(messages))
-        },
+        1 => Err(problems.pop().unwrap()),
+        _ => Err(Problems(problems).into()),
+    }
+}
+
+/// The problems of a list with no context above it (a by-value downcast would drop that context).
+fn bare_problems(error: anyhow::Error) -> Result<Vec<anyhow::Error>, anyhow::Error> {
+    if !error.chain().next().is_some_and(|outer| outer.is::<Problems>()) { return Err(error); }
+    error.downcast::<Problems>().map(|Problems(problems)| problems)
+}
+
+/// The error whose typed cause (and CLI category) a joined list carries: its first
+/// problem, as a single-error result would be; any other error is its own primary.
+pub fn primary(error: &anyhow::Error) -> &anyhow::Error {
+    match error.downcast_ref::<Problems>() {
+        Some(Problems(problems)) => primary(&problems[0]),
+        None => error,
     }
 }
 
@@ -432,9 +550,18 @@ mod tests {
             anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound)).context("first file"),
             anyhow::anyhow!("second file"),
         ]).unwrap_err();
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(primary(&error).downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
         let text = format!("{error:#}");
         assert!(text.contains("first file") && text.contains("second file"), "{text}");
+    }
+
+    #[test]
+    fn joined_diagnostics_print_each_problem_once() {
+        let missing = || anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound)).context("first file");
+        let inner = joined(vec![missing(), anyhow::anyhow!("second file")]).unwrap_err();
+        let error = joined(vec![inner, anyhow::anyhow!("third file"), missing()]).unwrap_err();
+        let text = format!("{:#}", error.context("load scene"));
+        assert_eq!(text, "load scene: first file: entity not found\nsecond file\nthird file");
     }
 
     #[test]
@@ -829,6 +956,12 @@ mod upgrade_tests {
 /// Resolve normalized resource identifiers in preparation and validation failures.
 /// Origins are runtime metadata and do not participate in resource/cache identity.
 pub fn authored_error(origins: &BTreeMap<String, Vec<String>>, error: anyhow::Error) -> anyhow::Error {
+    // Each problem of a list is located on its own line.
+    let error = match bare_problems(error) {
+        Ok(problems) => return joined(problems.into_iter().map(|error| authored_error(origins, error)).collect())
+            .expect_err("a list holds problems"),
+        Err(error) => error,
+    };
     let original = format!("{error:#}");
     let mut text = original.clone();
     let mut locations = Vec::new();
@@ -870,7 +1003,7 @@ pub fn authored_error(origins: &BTreeMap<String, Vec<String>>, error: anyhow::Er
     } else {
         let text = if locations.is_empty() { text } else { format!("{}: {text}", locations.join("; ")) };
         // Filesystem failure classification must survive identifier rewriting.
-        match error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+        match primary(&error).chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
             Some(io) => std::io::Error::new(io.kind(), text).into(),
             None => anyhow::anyhow!(text),
         }

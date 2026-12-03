@@ -82,7 +82,7 @@
         // No modified scene is rendered: ownership is supplied to selection here.
         s.draws[0].computed = true;
         let cull = crate::passes::camera_cull::Resources::new(&s,&r,&frame.view.uniform,&frame.objects,s.material_table.records(),None,None);
-        let mut objects = frame.object_values.clone();
+        let mut objects = frame.object_values.to_vec();
         let vp = Mat4::perspective_rh(1.,1.,0.1,100.);
         let mut changes = ChangeTracker::default();
         changes.sample = 1;

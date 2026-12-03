@@ -148,15 +148,16 @@ pub struct InstalledInputs {
     pub host: vork_inputs::Receipt,
     source_bytes: std::sync::Arc<BTreeMap<PathBuf, ModuleSource>>,
     observations: std::sync::Arc<filesystem::Observations>,
+    sealed_sources: bool,
 }
 impl Clone for InstalledInputs {
     fn clone(&self) -> Self {
-        Self { host: self.host.fork(), source_bytes: self.source_bytes.clone(), observations: self.observations.clone() }
+        Self { host: self.host.fork(), source_bytes: self.source_bytes.clone(), observations: self.observations.clone(), sealed_sources: self.sealed_sources }
     }
 }
 impl Default for InstalledInputs {
     fn default() -> Self {
-        Self { host: vork_inputs::Receipt::active(), source_bytes: Default::default(), observations: Default::default() }
+        Self { host: vork_inputs::Receipt::active(), source_bytes: Default::default(), observations: Default::default(), sealed_sources: false }
     }
 }
 impl InstalledInputs {
@@ -208,6 +209,8 @@ impl InstalledInputs {
             ensure!(previous == value, "Slang filesystem observation {} changed during installation; retry the command", query.path.display());
         } else {
             if query.op == 0 && let Some(hash) = value {
+                ensure!(!self.sealed_sources,
+                    "program source {} was not resolved during export admission; cannot establish export identity", query.path.display());
                 let bytes = ModuleSource::capture(&query.path)?;
                 ensure!(blake3::hash(&bytes.bytes).as_bytes().as_slice() == hash,
                     "program source {} changed during installation; retry the command", query.path.display());
@@ -217,6 +220,13 @@ impl InstalledInputs {
         }
         Ok(())
     }
+    /// Close the source set before a chunk renders. Compiler receipts recorded
+    /// later must agree with these bytes and cannot introduce new source reads.
+    pub fn seal_sources(&mut self) -> impl Iterator<Item = (&Path, blake3::Hash)> {
+        self.sealed_sources = true;
+        self.source_bytes.iter().map(|(path, source)| (path.as_path(), blake3::hash(&source.bytes)))
+    }
+
     /// Compare the filesystem that caused an open to fail with later edits.
     pub fn live_stamp(&self) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
@@ -308,7 +318,7 @@ impl Snapshot {
         self.files.keys().all(|p|supplied.contains(p))
             && self.observations.iter().filter(|(q,value)|q.op==0 && value.is_some()).all(|(q,_)|supplied.contains(&q.path))
     }
-    fn compile(&self, command: &Command) -> Result<std::process::Output> {
+    pub(super) fn compile(&self, command: &Command) -> Result<std::process::Output> {
         Ok(filesystem::compile(command, Some(&self.observations))?.0)
     }
 
@@ -325,7 +335,10 @@ impl Snapshot {
         self.files.keys().cloned().collect()
     }
 
-
+    pub(super) fn external_sources(&self, work: &Workspace) -> impl Iterator<Item = (&Path, &[u8])> {
+        self.files.iter().filter(|(path, _)| !path.starts_with(&work.0))
+            .map(|(path, bytes)| (path.as_path(), bytes.as_slice()))
+    }
 }
 
 #[derive(Debug)]
@@ -492,6 +505,7 @@ impl Compiler {
             expected: Some(identity.clone()),
             captured: self.captured.clone(),
             stage_module: self.stage_module,
+            surface_bindings: self.surface_bindings.clone(),
         }
     }
     /// The current exact receipt associated with a caller's normalized proof key.
@@ -509,6 +523,7 @@ impl Compiler {
             expected: self.expected.clone(),
             captured: Some(captured.clone()),
             stage_module: self.stage_module,
+            surface_bindings: self.surface_bindings.clone(),
         };
         let result = build(&compiler)?;
         let receipt = captured.lock().unwrap().take().context("proof did not capture Slang inputs")?;
@@ -526,7 +541,7 @@ impl Compiler {
         entries: &[(&str, &str)],
         args: &[&str],
     ) -> Result<PreparedModules> {
-        self.prepare_identity(modules, main, entries, args, None, &BTreeMap::new())
+        self.prepare_identity(modules, main, entries, args, None, None, &BTreeMap::new())
     }
 
     /// Generated material modules have compiler-proven input identities. Use
@@ -542,7 +557,7 @@ impl Compiler {
         args: &[&str],
         identities: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedModules> {
-        self.prepare_identity(modules, main, entries, args, None, identities)
+        self.prepare_identity(modules, main, entries, args, None, None, identities)
     }
 
     fn prepare_identity(
@@ -552,6 +567,7 @@ impl Compiler {
         entries: &[(&str, &str)],
         args: &[&str],
         normalize_root: Option<bool>,
+        compute_root: Option<&Path>,
         identities: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedModules> {
         let metal = args.windows(2).any(|pair| pair == ["-target", "metal"]);
@@ -626,8 +642,20 @@ impl Compiler {
             "Slang identity: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // The receipt still names the actual opened files and missing probes.
+        // A copied compute scene with the same resolved import tree can reuse
+        // code. Preserve physical identities when a filename can affect output.
+        let compute_root = compute_root.filter(|_| output.stderr.is_empty()
+            && snapshot.files.values().all(|bytes| location_independent(bytes)));
+        let logical_path = |path: &Path| -> PathBuf {
+            if let Ok(module) = path.strip_prefix(&work.0) {return module.to_owned();}
+            if let Some(relative) = compute_root.and_then(|root| path.strip_prefix(root).ok()) {
+                return Path::new("/<compute-imports>").join(relative);
+            }
+            path.to_owned()
+        };
         let mut dependencies: Vec<_> = snapshot.files.keys().cloned().collect();
-        dependencies.sort_by_key(|path| path.strip_prefix(&work.0).unwrap_or(path).to_path_buf());
+        dependencies.sort_by_key(|path| logical_path(path));
         let mut identity = Vec::new();
         part(&mut identity, if normalize_root.is_some() { b"slang-input-filesystem-v1" } else { b"slang-input-filesystem-v1-dependencies" });
         part(&mut identity, VERSION.as_bytes());
@@ -638,7 +666,7 @@ impl Compiler {
             // A wholly embedded closure does not depend on unused external
             // search directories. This keeps bundled programs portable across
             // working directories. Exact-input receipts still validate lookups.
-            if !external && *arg == "-I" {
+            if (!external || compute_root.is_some()) && *arg == "-I" {
                 options.next();
                 continue;
             }
@@ -657,7 +685,7 @@ impl Compiler {
             let supplied = path.strip_prefix(&work.0).ok();
             part(
                 &mut identity,
-                supplied.unwrap_or(&path).to_string_lossy().as_bytes(),
+                logical_path(&path).to_string_lossy().as_bytes(),
             );
             if let Some(relative) = supplied {
                 let name = relative
@@ -721,8 +749,8 @@ impl Compiler {
             .iter()
             .map(|(path, target)| {
                 (
-                    path.strip_prefix(&work.0).unwrap_or(path).to_path_buf(),
-                    target.strip_prefix(&work.0).unwrap_or(target).to_path_buf(),
+                    logical_path(path),
+                    logical_path(target),
                 )
             })
             .collect();
@@ -775,7 +803,7 @@ impl Compiler {
         }
         let constants = renderer_registry::generate(true);
         let mut modules: Vec<_> = program_modules(&root, &constants).collect();
-        let program=program_text(source,origin);
+        let program=if bindings.is_empty() {program_text(source,origin)} else {compute::compute_source(source)};
         let program=if bindings.is_empty() {program} else {format!("import vork;\n{bindings}\n{program}")};
         modules.push(("program", &program));
         let includes = include_paths(origin);
@@ -793,23 +821,34 @@ impl Compiler {
             &[],
             &args,
             Some(!source.contains('#') && !bindings.contains('#')),
+            include_strings.first().filter(|_| !bindings.is_empty()).map(Path::new),
             &BTreeMap::new(),
-        )?;
+        ).map_err(|error| if bindings.is_empty() {error} else {
+            compute::compute_error(error, origin, bindings)
+        })?;
         let expected = prepared.receipt();
         Ok(PreparedProgram {
+            stable_program_origin: !bindings.is_empty(),
             compiler: Compiler {
                 executable: self.executable.clone(),
                 installation: self.installation.clone(),
                 expected: Some(expected),
                 captured: self.captured.clone(),
                 stage_module: self.stage_module,
+            surface_bindings: self.surface_bindings.clone(),
             },
             prepared,
         })
     }
 }
 
+fn location_independent(bytes: &[u8]) -> bool {
+    ![b"__FILE".as_slice(), b"__BASE_FILE", b"##", b"\\\n", b"\\\r"].iter()
+        .any(|needle| bytes.windows(needle.len()).any(|part| part == *needle))
+}
+
 pub struct PreparedProgram {
+    stable_program_origin: bool,
     compiler: Compiler,
     prepared: PreparedModules,
 }
@@ -817,11 +856,8 @@ impl PreparedProgram {
     /// A diagnostic filename can be omitted only for a clean token identity
     /// over supplied modules. Reject path-sensitive macros and token assembly.
     pub fn can_relocate_origin(&self) -> bool {
-        self.prepared.root_tokens_used && self.prepared.snapshot.supplied_only
-            && self.prepared.snapshot.files.values().all(|bytes| {
-                ![b"__FILE".as_slice(), b"__BASE_FILE", b"##", b"\\\n", b"\\\r"].iter()
-                    .any(|needle| bytes.windows(needle.len()).any(|part| part == *needle))
-            })
+        (self.prepared.root_tokens_used || self.stable_program_origin) && self.prepared.snapshot.supplied_only
+            && self.prepared.snapshot.files.values().all(|bytes| location_independent(bytes))
     }
 
     pub fn identity(&self) -> &[u8] {
@@ -1403,6 +1439,27 @@ mod tests {
             fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
             result?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_compute_identity_follows_relocated_import_contents() -> Result<()> {
+        let compiler=Compiler::discover();
+        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let first=Workspace::new()?;
+        let second=Workspace::new()?;
+        let source="#include \"callback.slang\"\nstruct Inputs {}; void compute(ComputeContext c,Inputs i) { output_store(c.id.x,callback()); }";
+        let bindings="void output_store(uint i,uint v) {}";
+        let prepare=|folder:&Path,name:&str| -> Result<Vec<u8>> {
+            Ok(compiler.prepare_bound_program(&abi,source,&folder.join(name),bindings)?.identity().to_vec())
+        };
+        for folder in [&first.0,&second.0] {
+            fs::write(folder.join("callback.slang"),"uint callback(){return 17u;}")?;
+        }
+        let key=prepare(&first.0,"campfire.slang")?;
+        assert_eq!(key,prepare(&second.0,"candle.slang")?);
+        fs::write(second.0.join("callback.slang"),"uint callback(){return 18u;}")?;
+        assert_ne!(key,prepare(&second.0,"candle.slang")?);
         Ok(())
     }
 

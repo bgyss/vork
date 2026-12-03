@@ -1,19 +1,26 @@
 RENDER
+vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] [--profile P]
+  [--set KEY=VALUE ...] [--channels LIST] [--exr-codec CODEC] [--png-depth 8|16] [--diagnostics]
 <!-- generated-call-keys:start -->
---set KEY=VALUE accepts resolution, fps, seed, samples, denoise.
+--set KEY=VALUE accepts resolution, fps, seed, samples, denoise, camera.
 <!-- generated-call-keys:end -->
-Values are JSON; resolution also accepts WxH or W,H. --set applies to every
+Use WxH for resolution, a name for camera, and JSON for other values. --set applies to every
 destination. --at takes seconds (number or rational string); --frame-start and
 --frame-end take inclusive absolute frame indices. See vork help outputs.
 --gpu cpu or VORK_GPU=cpu selects software Vulkan (see vork help limits).
 --gpu N or VORK_GPU=N selects hardware GPU N in PCI bus order; check multi-GPU
 NVIDIA Linux indices with nvidia-smi.
 
+For view and colour settings, kept sessions, movies and sound, use vork help render --all.
+
+<!-- all -->
 VIEW
+composition.space defaults to "3d". Write "space":"2d" for a canvas.
 composition.view is a local material binding, never inherited. Default:
 std/agx for worlds, std/standard for canvases. A nested canvas painted inline
 in its parent cannot take a view. Both programs take exposure (stops) and gamma;
 AgX also takes look and lut. AgX maps unit white below screen white. For screen-white from unit RGB use std/standard.
+std/agx, std/standard and blender/filmic limit exposure to −120 through +120 stops.
 Animate named view inputs with material tracks; use STEP for look and bools.
 Grade before the view in composition.compositor; put white balance and grain
 there. Raw world EXR bypasses the view. Only world pictures receive output dither. For sampling noise use samples/denoise (vork help profiles).
@@ -35,11 +42,13 @@ Before the first successful render, open validates and publishes the scene. The 
 installs its requested profile and delivery. If installation fails, render reports the error
 and the revision stays current. Later opens prepare edits using the last successful delivery.
 Reopen the whole edit; omitted fields reset to defaults, failed opens keep the
-previous revision. Replies identify revision and changed track paths (unnamed
-items by position). Identical scenes report reused; eligible edits report updated
-(e.g. light energy/colour, camera placement). A targeted camera move requires
-reinstall even with a fixed point target. Other edits can report reinstalled or,
-for changed program code, recompiled.
+previous revision. After a refused edit, render replies report the revision drawn
+and include a session_edit_refused warning until an open succeeds. Open replies
+identify revision and changed track paths (unnamed items by position).
+Identical scenes report reused; eligible edits report updated
+(e.g. light energy/colour or moving a camera with a fixed point target).
+Open reports reloaded for a rebuilt edit or replaced when switching scene files. A program edit that runs Slang code
+generation during open reports recompiled.
 provisional=true requests the first available image, labelled in the reply and
 meta.json. Render again for final output. close releases retained resources.
 --no-audio and --export-identity require one-shot vork render.

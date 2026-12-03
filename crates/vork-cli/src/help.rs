@@ -27,6 +27,9 @@ fn document(topic: &str) -> Option<&'static str> {
         "fog" => include_str!("../../../docs/help/fog.md"),
         "paint" => include_str!("../../../docs/help/paint.md"),
         "materials" => include_str!("../../../docs/help/materials.md"),
+        "curves" => include_str!("../../../docs/help/curves.md"),
+        "geo/terrain" => include_str!("../../../libraries/geo/terrain/HELP.txt"),
+        "geo/scatter" => include_str!("../../../libraries/geo/scatter/HELP.txt"),
         "geometry" => include_str!("../../../docs/help/geometry.md"),
         "buffers" => include_str!("../../../docs/help/buffers.md"),
         "images" => include_str!("../../../docs/help/images.md"),
@@ -147,7 +150,12 @@ pub fn run(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
         [topic, path] if field.is_none() => (Some(*topic), Some(*path)),
         _ => return Err(usage("`vork help` takes TOPIC [PATH] [--all]")),
     };
-    serve(topic, field, all)?;
+    if let (Some(lib), Some(module)) = (topic, field)
+        && vork_scene::libraries::library(lib).is_some() {
+        serve(Some(&format!("{lib}/{module}")), None, all)?;
+    } else {
+        serve(topic, field, all)?;
+    }
     std::io::stdout().flush().map_err(crate::output::error)
 }
 fn usage(message: impl std::fmt::Display) -> anyhow::Error {
@@ -162,7 +170,7 @@ fn serve(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
     };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let Some(topic) = topic else { write!(out, "{}", root_help()).map_err(crate::output::error)?; return Ok(()); };
+    let Some(topic) = topic else { write!(out, "{}", root_help(all)).map_err(crate::output::error)?; return Ok(()); };
     if topic == "field" {
         let path = field.ok_or_else(|| usage("use `vork help field PATH`, e.g. node.target"))?;
         let lines = field_lines(path);
@@ -220,12 +228,12 @@ mod tests {
     use super::*;
     #[test]
     fn resource_binding_fields_show_authorable_map_values() {
-        for path in ["program.bindings", "mesh.instances.attributes"] {
+        for path in ["mesh.instances.attributes"] {
             let lines = field_lines(path);
             assert_eq!(lines.len(), 1);
             assert!(lines[0].contains("JSON shape: {name: string|Buffer object}"), "{}", lines[0]);
         }
-        assert!(topic_lines("programs").any(|line| line.starts_with("program.bindings:") && line.contains("JSON shape:")));
+        assert!(document("programs").unwrap().contains("material.inputs.NAME"));
         assert!(topic_lines("nodes").any(|line| line.starts_with("node.instances.attributes (mesh):") && line.contains("JSON shape:")));
     }
 
@@ -250,7 +258,9 @@ mod tests {
             }), "{kind}");
         }
         assert_eq!(field_lines("text.font-size"), field_lines("node.font-size"));
-        assert_eq!(field_lines("path.d"), field_lines("node.d"));
+        let path_data = field_lines("path.d");
+        assert!(!path_data.is_empty());
+        assert_eq!(path_data, field_lines("node.d"));
         assert!(field_lines("text.d").is_empty());
         assert!(field_lines("path.font").is_empty());
         for path in ["Text", "node.text", "nodes.path", "nodes.mesh"] {
@@ -275,20 +285,24 @@ mod tests {
         assert!(!unknown_field("nodes.fontsize").contains("is the table"));
     }
     #[test]
-    fn the_nodes_page_names_canvas_fields_and_lookups_that_resolve() {
+    fn the_nodes_page_points_to_canvas_field_lookups() {
         let page = document("nodes").unwrap();
-        let listed = page.split_once("Canvas fields (`vork help field PATH`): ").unwrap().1;
-        let listed = &listed[..listed.find(".\n").unwrap()];
-        let paths: Vec<_> = listed.split([',', '\n']).map(str::trim).filter(|path| !path.is_empty()).collect();
-        assert!(paths.contains(&"node.font-size") && paths.contains(&"node.d") && paths.contains(&"composition.space"), "{paths:?}");
-        for path in paths {
-            assert!(!field_lines(path).is_empty(), "{path}");
+        assert!(page.contains("`vork help field node.font-size`"));
+        for command in page.split('`').skip(1).step_by(2) {
+            if let Some(path) = command.strip_prefix("vork help field ") {
+                assert!(!field_lines(path).is_empty(), "{command}");
+            }
+        }
+        for (topic, path) in [("text", "node.font-size"), ("path", "node.d"), ("composition", "composition.space")] {
+            let fields = field_lines(path);
+            assert!(!fields.is_empty(), "{path}");
+            assert!(fields.iter().any(|line| field_lines(topic).contains(line)), "{topic}: {path}");
         }
         for topic in ["text", "path", "mesh", "camera", "light", "asset", "composition"] {
             assert!(page.contains(&format!("`vork help {topic}`")), "{topic}");
             assert!(!field_lines(topic).is_empty(), "{topic}");
         }
-        assert!(root_help().contains("vork help composition, vork help text, vork help path"));
+        assert!(root_help(false).contains("nodes, composition, text, path"));
     }
     #[test]
     fn program_recovery_prefers_real_fields() {
@@ -309,6 +323,7 @@ mod tests {
         assert_eq!(hair.len(), 14);
         assert!(field_lines("std/hair.parametrization")[0].contains("color|melanin|absorption"));
         assert!(field_lines("std/hair.color")[0].contains("default [0.017513,0.005763,0.002059]"));
+        assert!(field_lines("std/hair.color")[0].contains(r#"vec3|{"attribute":name}"#));
         assert!(field_lines("std/hair.roughness")[0].contains("default 0.3; no declared range"));
         assert_eq!(field_lines("std/hair.random"), [
             "std/hair.random: An unbound input supplies a stable per-strand random value."
@@ -324,11 +339,11 @@ mod tests {
         assert!(!upgrade.contains("Fog returns"));
     }
     #[test]
-    fn target_help_explains_structural_aim_animation() {
-        assert!(field_lines("node.target")[0].contains("structural, not animatable"));
+    fn target_help_explains_point_aim_animation() {
+        assert!(field_lines("node.target")[0].contains("camera point targets are animatable"));
         let animation = document("animation").unwrap();
-        assert!(animation.contains("including [x,y,z]"));
-        assert!(animation.contains("evaluated translation track"));
+        assert!(animation.contains("world-space point target [x,y,z]"));
+        assert!(animation.contains("animate the named node's translation"));
     }
     #[test]
     fn png_alpha_is_documented() {
@@ -379,20 +394,23 @@ mod tests {
     }
     #[test]
     fn root_fields_move_out_of_topics_but_remain_addressable() {
-        let root = root_help();
+        let root = root_help(true);
         for (path, spelling) in [
             ("node.material", "omitted = std/camera; optics are program inputs"),
             ("node.geometry", "geometry: geometry-name|inline geometry"),
             ("render.fps", "fps: number|rational string = 24"),
             ("material.texture.image", "image: image-name|inline image"),
+            ("material.buffer.buffer", "buffer.buffer: buffer name or inline buffer"),
         ] {
             assert!(root.contains(spelling), "{path}");
-            for line in field_lines(path) {
+            let lines = field_lines(path);
+            assert!(!lines.is_empty(), "field lookup lost {path}");
+            for line in lines {
                 assert!(vork_scene::v2::api_field(line), "{line}");
                 assert!(!topic_lines(topic_for_line(line).unwrap()).any(|l| l == line), "{line}");
             }
         }
-        for path in ["node.skin", "geometry.morphs", "animation.clip", "image.render", "program.bindings", "settings.seed"] {
+        for path in ["node.skin", "geometry.morphs", "animation.clip", "image.render", "settings.seed"] {
             let lines = field_lines(path);
             assert!(!lines.is_empty(), "{path}");
             for line in lines {

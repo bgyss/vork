@@ -2,6 +2,7 @@
 import vork_constants;
 import openpbr_core;
 import frame;
+import vork_material_table;
 import closure;
 import dielectric_interface;
 import vork_prelude;
@@ -171,7 +172,7 @@ float3 layered(Layers l, Closure c, float3 direction, float3 base, float3 layer)
 // Transport interface shared by ray integrators. Values include the projected
 // cosine; PDFs are solid-angle densities. Mixture sampling always evaluates the
 // selected lobe with its selection probability, preserving per-event visibility.
-struct BsdfSample { float3 direction; float3 weight; float pdf; uint event; };
+struct BsdfSample { float3 direction; float3 weight; float pdf; uint event; float mass; };
 bool transport_tir(Closure c, float3 view) {
     if (c.geometry_thin_walled) {return false;}
     let d=refract(-view,c.geometry_normal,1./dielectric_ior(c));
@@ -272,10 +273,20 @@ float transport_interface_reflection(Closure c,float3 view,float3 h,int emitter_
     let transmission=max(c.transmission_weight*(1.-c.base_metalness)*(1.-f),0.);
     return reflection+transmission>0. ? reflection/(reflection+transmission) : 0.;
 }
+// Fold the reflected lobe through the sheet's tangent plane. This is its
+// own inverse and preserves solid angle, so transmission uses the reflection
+// Jacobian and the same visible microfacet. When h=n the ray continues at -view.
+float3 transport_transmission_half(Closure c,float3 view,float3 direction) {
+    let n=c.geometry_normal;
+    let h=normalize(view+(c.geometry_thin_walled ? reflect(direction,n) : dielectric_ior(c)*direction));
+    return dot(n,h)<0. ? -h : h;
+}
+float3 transport_transmission_direction(Closure c,float3 view,float3 h) {
+    return c.geometry_thin_walled ? reflect(reflect(-view,h),c.geometry_normal) : refract(-view,h,1./dielectric_ior(c));
+}
 float transport_transmission_probability(Closure c,float3 view,float3 direction,float3 probabilities,int emitter_side) {
     if (!transport_shared_interface(c)) {return probabilities.z;}
-    var h=normalize(select(c.geometry_thin_walled,view-direction,view+dielectric_ior(c)*direction));
-    if (dot(c.geometry_normal,h)<0.) {h=-h;}
+    let h=transport_transmission_half(c,view,direction);
     return (1.-probabilities.x)*(1.-transport_interface_reflection(c,view,h,emitter_side));
 }
 // Joint event/direction density. Path visibility and light contribution are
@@ -324,8 +335,7 @@ TransmissionResponse transport_transmission(Closure c, float3 view, float3 direc
     TransmissionResponse result={};
     if (!transport_rough_transmission(c)) {return result;}
     let n=c.geometry_normal;
-    var h=normalize(select(c.geometry_thin_walled,view-direction,view+dielectric_ior(c)*direction));
-    if (dot(n,h)<0.) {h=-h;}
+    let h=transport_transmission_half(c,view,direction);
     var f=0.;
     if (c.geometry_thin_walled) {f=ggx_sheet_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
     else {f=ggx_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),dot(direction,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
@@ -411,7 +421,7 @@ float3 transport_shadow_transmittance<V:IVariant=Unspecialized>(Closure c,float3
     // One complete-support VNDF draw per crossing. The connection supplies an
     // independent exposure-varying sample; rejected directions contribute zero.
     let h=transport_visible_normal(base,view,uv);
-    let direction=-reflect(-view,h);
+    let direction=transport_transmission_direction(base,view,h);
     if(dot(base.geometry_normal,direction)>=0. || dot(view,h)<=0.) return float3(0.);
     let response=transport_transmission(base,view,direction,l);
     return response.pdf>0. ? response.value/response.pdf : float3(0.);
@@ -426,20 +436,33 @@ bool transport_null_interface(Closure c) {
     if(c.geometry_thin_walled) return !transport_rough_transmission(c);
     return dielectric_ior(c)==1. && (c.transmission_depth<=0. || all(c.transmission_color==float3(1.)));
 }
-bool transport_null_boundary(Closure c,float incident_ior) {
+bool transport_null_boundary(Closure c,float incident_ior,uint material,uint incident_owner) {
     // A straight shadow connection does not carry an ordered interior set.
-    return transport_null_interface(c) && (c.geometry_thin_walled || incident_ior==1.);
+    return transport_null_interface(c) && (c.geometry_thin_walled || (incident_ior==1. && incident_owner==~0u && !material_has_interior_medium(material)));
 }
 // A null event preserves the preceding scattering vertex and its source MIS.
 // It cannot also own a new finite-source endpoint at this interface.
-bool transport_null_event(Closure c,float incident_ior,BsdfSample sample) {
-    return transport_null_boundary(c,incident_ior) && sample.event==REG_RAY_TRANSMISSION && sample.pdf==0.;
+bool transport_null_event(Closure c,float incident_ior,BsdfSample sample,uint material=~0u,uint incident_owner=~0u) {
+    return transport_null_boundary(c,incident_ior,material,incident_owner) && sample.event==REG_RAY_TRANSMISSION && sample.pdf==0.;
 }
-float3 transport_null_transmittance<V:IVariant=Unspecialized>(Closure c,float3 view,DielectricSegment incident,float3 smooth_normal,float3 geometric) {
+float3 transport_null_transmittance<V:IVariant=Unspecialized>(Closure c,float3 view,DielectricSegment incident,float3 smooth_normal,float3 geometric,uint material=~0u) {
     let transmitted=dielectric_material_ior(c,incident,vork_path_wavelength);
     c=dielectric_interface(c,incident.ior,c.specular_ior,transmitted/incident.ior);
-    if(!transport_null_boundary(c,incident.ior)) return float3(0.);
+    if(!transport_null_boundary(c,incident.ior,material,incident.object)) return float3(0.);
     return transport_delta_transmittance(c,view,transport_prepare<V>(c,view,true,smooth_normal,geometric));
+}
+
+// A discrete continuation keeps its proposal mass even when the closure is
+// reevaluated at a different wavelength. Continuous densities stay in pdf.
+float3 transport_delta_weight(Closure c,float3 view,BsdfSample sample,TransportPreparation prepared) {
+    if(sample.event==REG_RAY_TRANSMISSION) {
+        let base=transport_interface_closure(c,prepared);
+        let eta=base.geometry_thin_walled ? 1. : 1./dielectric_ior(base);
+        return transport_delta_transmittance(c,view,prepared)*eta*eta/sample.mass;
+    }
+    let coat=transport_coat_closure(c);
+    return layers<Unspecialized>(c,view,prepared.coat_albedo).throughput*c.coat_weight
+        *fresnel(dot(coat.geometry_normal,view),c.coat_ior)/sample.mass;
 }
 
 BsdfSample transport_continuous_weight(Closure c,float3 view,BsdfSample result,TransportPreparation prepared) {
@@ -459,7 +482,8 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
         result.event=REG_RAY_SPECULAR;
         if (c.coat_roughness==0.) {
             result.direction=reflect(-view,coat.geometry_normal);
-            result.weight=float3(layers<Unspecialized>(c,view,prepared.coat_albedo).throughput*c.coat_weight*fresnel(dot(coat.geometry_normal,view),c.coat_ior)/q);
+            result.mass=q;
+            result.weight=transport_delta_weight(c,view,result,prepared);
             result.pdf=0.;return result;
         }
         result.direction=reflect(-view,transport_visible_normal(coat,view,random.xy));
@@ -480,7 +504,7 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
             if ((random.z-p.x)/(1.-p.x)<reflection) {
                 result.direction=reflect(-view,h);result.event=REG_RAY_SPECULAR;
             } else {
-                result.direction=select(base.geometry_thin_walled,-reflect(-view,h),refract(-view,h,1./dielectric_ior(base)));
+                result.direction=transport_transmission_direction(base,view,h);
                 result.event=REG_RAY_TRANSMISSION;
                 if (dot(result.direction,result.direction)==0. || dot(n,result.direction)>=0.) {return BsdfSample();}
             }
@@ -492,7 +516,7 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
             if (transport_rough_transmission(base)) {
                 let h=transport_visible_normal(base,view,random.xy);
                 if (dot(view,h)<=0.) {return result;}
-                result.direction=select(base.geometry_thin_walled,-reflect(-view,h),refract(-view,h,eta));result.event=REG_RAY_TRANSMISSION;
+                result.direction=transport_transmission_direction(base,view,h);result.event=REG_RAY_TRANSMISSION;
                 if (dot(result.direction,result.direction)==0. || dot(n,result.direction)>=0.) {return result;}
                 let response=transport_transmission(base,view,result.direction,layers<Unspecialized>(c,view,prepared.coat_albedo));
                 result.pdf=(1.-q)*p.z*response.pdf;
@@ -504,8 +528,8 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
             // TIR is assigned to the reflection distribution above, never added
             // again as a second transmission-selected reflection event.
             result.direction=direction;result.event=REG_RAY_TRANSMISSION;
-            result.weight=transport_delta_transmittance(c,view,prepared)/((1.-q)*p.z);
-            if (!base.geometry_thin_walled) {result.weight*=eta*eta;}
+            result.mass=(1.-q)*p.z;
+            result.weight=transport_delta_weight(c,view,result,prepared);
             result.pdf=0.;return result;
         } else {return result;}
     }

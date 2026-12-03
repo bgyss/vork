@@ -44,17 +44,34 @@ import probes;
 static bool capture_camera_visibility=false;
 static float3 camera_direct_scale[REG_ANALYTIC_LIGHT_SAMPLES];
 static float3 camera_shadowed[REG_ANALYTIC_LIGHT_SAMPLES];
+// The shared runtime stages also serve colour views. Clay-specific stages can
+// discard the unused BRDF and environment lighting before driver compilation.
+bool object_grey_lighting() {
+#ifdef VORK_OBJECT_GREY
+    return true;
+#else
+    return (frame.integrator.w & REG_INTEGRATOR_OBJECT_GREY)!=0u;
+#endif
+}
+bool base_color_lighting() {
+    return object_grey_lighting() || (frame.integrator.w & REG_INTEGRATOR_BASE_COLOR_EMISSION)!=0u;
+}
 // One closure's lighting and the responses replaced by screen passes.
 
 // How a shading point queries triangle visibility, including a ray tracer's
 // own visibility.
 // Consumers own visibility and thickness queries, without raster bindings.
 interface IShadows : IProbeVisibility {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction);
+#endif
+    static float glossy_visibility(float3 world,float3 face,float3 error,float3 direction,float2 footprint) {return 1.;}
     static const bool subsurface;
     static uint integration_count(uint index,out float3 normalization);
     static float3 integration_sample(uint tap,inout uint index,inout float3 world);
     static uint sample_count();
     static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false);
+    static void record_direct(float3 contribution) {}
     static float thickness(uint object,float3 world,float3 direction);
 }
 
@@ -65,6 +82,7 @@ struct LightSite { MaterialUv m; bool camera_clusters; bool secondary; float3 fa
 // receiver owns its covered-sample quadrature and visibility; every source
 // direction retains its exact BSDF response through that visibility query.
 struct AnalyticRadiance {
+    float2 glossy_footprint=float2(-1.);float3 hit_face=float3(0.);
     int selected_source=-1;float source_probability=1.;
     uint lobes;bool exposed;bool indirect_only;bool capture_endpoint;bool glossy_ambient;bool exact_sources;
     __init(uint lobes,bool exposed,bool indirect_only=false,bool capture_endpoint=false,bool glossy_ambient=true,bool exact_sources=false) {this.selected_source=-1;this.source_probability=1.;this.lobes=lobes;this.exposed=exposed;this.indirect_only=indirect_only;this.capture_endpoint=capture_endpoint;this.glossy_ambient=glossy_ambient;this.exact_sources=exact_sources;}
@@ -132,7 +150,12 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
     var sl=l;sl.base.base_color=float3(1.);sl.base.subsurface_weight=0.;
     let sw=s.closure.geometry_thin_walled ? 0. : s.closure.subsurface_weight;
     let thin=original.geometry_thin_walled && original.subsurface_weight>0.;
-    let c=s.closure;
+    var c=s.closure;
+    let object_grey=object_grey_lighting();
+    if (object_grey) {
+        c.base_color=float3(frame.clay_surface.x);
+        c.emission_luminance=0.;
+    }
     let geometric=s.geometric;let view=s.view;
     let specular=specular_response<V>(l.base,view);
     let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
@@ -245,11 +268,13 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
         let axis=source.direction;
         let weight=light_weight*sample_weight*source.radiance/select(source.delta,1.,source.pdf);
         var response=float3(0.);
-        if (s.is_hair) {
+        if (base_color_lighting()) {
+            response = (contribution_mask & REG_RAY_DIFFUSE) != 0u ? c.base_color * max(dot(s.normal, axis), 0.) / REG_PI : float3(0.);
+        } else if (s.is_hair) {
             float pdf;
             response=select((contribution_mask&REG_RAY_SPECULAR)!=0u,strand_direct(s.hair0,s.hair1,s.strand,geometric,view,axis,pdf),float3(0.));
 #ifdef VORK_FIBRE
-            let behind=fibre_neighbours(i,v.world,record.position.xyz,v.object,uint(v.tangent_metadata.y));
+            let behind=fibre_neighbours(lights[i].shadow_offsets[REG_LIGHT_FIBRE_SLOT_WORD],v.world,record.position.xyz,v.object,uint(v.tangent_metadata.y));
             response+=select((contribution_mask&REG_RAY_SPECULAR)!=0u,strand_neighbours(s.hair0,s.hair1,s.strand,view,axis,behind),float3(0.));
 #endif
         } else {response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);}
@@ -258,13 +283,20 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
         if (any(response!=float3(0.)) || any(scattered!=float3(0.))) {
             var shadow_world=source_world+select(s.is_hair || dot(geometric,axis)<=0.,float3(0.),surface_shadow_offset(site.shadow_offset,site.facet,geometric,axis));var shadow_normal=geometric;
             if(s.is_hair) {
-                let model=object_model(v.object);let inverse=transpose(object_normal(v.object));
-                let offset=strand_shadow(mul(float4(source_world,1.),inverse).xyz,mul(float4(facet,0.),transpose(model)).xyz,mul(float4(axis,0.),inverse).xyz,objects[v.object].padding.x,uint(v.tangent_metadata.y));
-                shadow_world+=mul(float4(offset,0.),model).xyz;shadow_normal=axis;
+#ifdef VORK_NATIVE_CURVES
+                if (objects[v.object].padding.x == ~0u) {
+                    shadow_world=S.curve_origin(v.object,uint(v.tangent_metadata.y),source_world,site.position_error,facet,axis);
+                } else
+#endif
+                {
+                    shadow_world=surface_ray_origin(source_world,site.position_error,facet,axis);
+                }
+                shadow_normal=axis;
             }
             if (thin && dot(geometric,axis)<0.) {shadow_normal=-geometric;}
             let connection=surface_ray_connection(shadow_world,source_world,axis,source.distance);
             var visibility=S.visibility_direction(shadow_world,shadow_normal,record,i,connection.xyz,connection.w,site.position_error,source_sample,S.sample_count(),s.is_hair);
+            S.record_direct(response*weight*s.weight);
             if(capture_camera_visibility && !source.delta && i<REG_ANALYTIC_LIGHT_SAMPLES) {
                 camera_shadowed[i]+=response*weight*visibility;
             }
@@ -275,7 +307,9 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
             if (chord>=0. && chord<source.distance) {
                 let boundary=source_world+axis*chord;
                 var visibility=S.visibility_direction(boundary,axis,record,i,axis,source.distance-chord,site.position_error,source_sample,S.sample_count());
-                direct+=subsurface_transmission(original,geometric,view,axis,thickness)*max(-dot(geometric,axis),0.)/REG_PI*l.throughput*l.crossing*weight*visibility;
+                let transmission=subsurface_transmission(original,geometric,view,axis,thickness)*max(-dot(geometric,axis),0.)/REG_PI*l.throughput*l.crossing*weight;
+                S.record_direct(transmission*s.weight);
+                direct+=transmission*visibility;
             }
         }
     }
@@ -294,7 +328,27 @@ Response surface_terms_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers l,
 }
 Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers l, SpecularResponse specular, float material_visibility, AnalyticRadiance policy, float3 position_error, out float3 scattering,uint quadrature_sample=0xffffffffu,bool secondary=false,float reflection_scale=1.) {
     let exposure=select(policy.exposed,frame.radiance.w,1.);
-    let c=s.closure;
+    var c=s.closure;
+    let object_grey=object_grey_lighting();
+    if (object_grey) {
+        c.base_color=float3(frame.clay_surface.x);
+        c.emission_luminance=0.;
+    }
+    if (base_color_lighting()) {
+        Response result = {};
+        result.normal = s.normal;
+        result.roughness = 1.;
+        result.radiance.emission = c.emission_color * c.emission_luminance * exposure;
+        result.color = object_grey ? c.base_color * (.55 + .25 * max(s.normal.y, 0.)) : result.radiance.emission;
+        if ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u) {
+            let normal=mul(float4(s.normal,0.),frame.view).xyz;
+            let key=saturate(dot(normal,normalize(frame.clay_key.xyz)));
+            let fill=saturate(.5+.5*dot(normal,normalize(frame.clay_fill.xyz)));
+            result.color=c.base_color*(frame.clay_surface.y+frame.clay_key.w*key+frame.clay_fill.w*fill);
+        }
+        scattering = float3(0.);
+        return result;
+    }
     let geometric=s.geometric;let n=c.geometry_normal;let view=s.view;
     // The base lobes under any coat use the layered closure (roughened, IOR ratio).
     let layered_material=V.layered && (c.coat_weight>0. || c.fuzz_weight>0.);
@@ -343,6 +397,7 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
         }
         reflection_environment+=frame.environment.x*frame.environment.y*frame.environment_color.rgb*world_reflected*radiance;
     }
+    var base_world_environment=reflection_environment;
 #ifdef VORK_PROBES
     // World permission belongs to the source, not the material response to the
     // captured local lights, emission and bounce light. Only remove the World
@@ -382,24 +437,35 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
             var world_reflection=world_specular ? reflection_fallback(mirror,policy.capture_endpoint ? 1. : roughness,frame,env_specular,env_sampler) : float3(0.);
             let reflection_delta=indirect_reflected*provider.radiance-world_reflected*world_reflection;
             ambient+=reflection_delta;reflection_environment+=reflection_delta;
+            base_world_environment=float3(0.);
         }
     }
 #endif
     if (reflection_quadrature<V>(c) && glossy_enabled && !policy.indirect_only && receiver_reflection_active(frame,world_specular)) {
         var integrated=float3(0.);
+        var integrated_world=float3(0.);
         let samples=reflection_quadrature_samples<V>(l.base);
         for (uint j=0u;j<quadrature_rotations(quadrature_sample);j++) {
             let rotation=quadrature_rotation(j,quadrature_sample,S.sample_count());
             for (uint i=0u;i<samples;i++) {
                 float3 direction;
                 let weight=specular_quadrature_sample(l.base,view,specular_quadrature_point(i,rotation,samples),direction,specular.metal_compensation);
-                integrated+=reflection_scale*weight*receiver_reflection(v.world,n,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
+                let provider=receiver_provider(v.world,n,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
+                var contribution=reflection_scale*weight*provider.radiance;
+                if(!provider.local && any(contribution!=float3(0.))) {
+                    if(policy.glossy_footprint.x>=0.) contribution*=S.glossy_visibility(v.world,policy.hit_face,position_error,direction,policy.glossy_footprint);
+                    else integrated_world+=contribution;
+                }
+                integrated+=contribution;
             }
         }
         let original_world=receiver_reflection(v.world,n,view,reflect(-view,n),policy.capture_endpoint ? 1. : roughness,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
         let reflection_delta=integrated/float(samples*quadrature_rotations(quadrature_sample))-indirect_reflected*original_world;
         ambient+=reflection_delta;reflection_environment+=reflection_delta;
+        base_world_environment=integrated_world/float(samples*quadrature_rotations(quadrature_sample));
     }
+    var coat_environment=float3(0.);
+    var coat_world_environment=float3(0.);
     if (layered_material) {
         // Coat reflection and fuzz under the same constant or HDR world.
         var coat_reflected=0.;var coat_ambient=float3(0.);
@@ -408,27 +474,37 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
             let coat_moments=brdf_moments(float2(max(dot(cn,view),.0001),coat_roughness)).rg;
             coat_reflected=l.throughput*c.coat_weight*(l.coat_f0*coat_moments.x+coat_moments.y);
             var received=world_specular;
+            var local=false;
             var world=frame.radiance.xyz;
             if (frame.environment.x>0.) { world+=frame.environment.x*frame.environment.y*frame.environment_color.rgb*env_specular.SampleLevel(env_sampler,environment_uv(reflect(-view,cn),frame.environment_rotation),(policy.capture_endpoint ? 1. : coat_roughness)*frame.environment.z).rgb; }
 #ifdef VORK_PROBES
             if(probe_grid().field.x!=0u) {
                 let provider=receiver_provider(v.world,cn,view,reflect(-view,cn),policy.capture_endpoint ? 1. : coat_roughness,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
-                if(provider.local) {world=provider.radiance;received=glossy_enabled && !policy.indirect_only;}
+                if(provider.local) {world=provider.radiance;received=glossy_enabled && !policy.indirect_only;local=true;}
             }
 #endif
             coat_ambient=select(received,coat_reflected*world,float3(0.));
+            if(!local) {coat_world_environment=coat_ambient;}
             if(V.has_coat_anisotropy && c.coat_roughness_anisotropy>0. && glossy_enabled && !policy.indirect_only) {
                 let coat=transport_coat_closure(c);
-                var integrated=float3(0.);let samples=reflection_quadrature_samples<V>(coat);
+                var integrated=float3(0.);var integrated_world=float3(0.);
+                let samples=reflection_quadrature_samples<V>(coat);
                 for(uint j=0u;j<quadrature_rotations(quadrature_sample);j++) {
                     let rotation=quadrature_rotation(j,quadrature_sample,S.sample_count());
                     for(uint i=0u;i<samples;i++) {
                         float3 direction;
                         let weight=specular_quadrature_sample(coat,view,specular_quadrature_point(i,rotation,samples),direction,float3(0.));
-                        integrated+=weight*receiver_reflection(v.world,cn,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
+                        let provider=receiver_provider(v.world,cn,view,direction,policy.capture_endpoint ? 1. : 0.,frame,env_specular,env_sampler,policy.capture_endpoint,world_specular);
+                        var contribution=weight*provider.radiance;
+                        if(!provider.local && any(contribution!=float3(0.))) {
+                            if(policy.glossy_footprint.x>=0.) contribution*=S.glossy_visibility(v.world,policy.hit_face,position_error,direction,policy.glossy_footprint);
+                            else integrated_world+=contribution;
+                        }
+                        integrated+=contribution;
                     }
                 }
                 coat_ambient=l.throughput*c.coat_weight*integrated/float(samples*quadrature_rotations(quadrature_sample));
+                coat_world_environment=l.throughput*c.coat_weight*integrated_world/float(samples*quadrature_rotations(quadrature_sample));
                 coat_reflected=l.throughput*c.coat_weight*coat_directional_albedo<V>(c,view);
             }
         }
@@ -447,7 +523,9 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
 #else
         ambient+=select(world_diffuse,fuzz*world_irradiance,float3(0.));
 #endif
-        reflection_environment=l.throughput*l.scale*reflection_environment+coat_ambient;
+        reflection_environment=l.throughput*l.scale*reflection_environment;
+        base_world_environment=l.throughput*l.scale*base_world_environment;
+        coat_environment=coat_ambient;
         // The packed roughness guides reconstruction and eligibility only.
         // Tracing samples both lobes; its guide must not switch at a dominant-lobe threshold.
         let base_reflected=l.throughput*l.scale*reflected;
@@ -473,10 +551,12 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
 #endif
     scattering=select(diffuse_received,scattering_consumer*irradiance*exposure,float3(0.));
     var emissive=policy.indirect_only ? float3(0.) : surface_emission(c,l);
-    Response r;r.reflection=reflection_bsdf(l.base,c,l.scale*reflection_scale,l.throughput,material_visibility,specular.metal_compensation);reflection_bsdf_set_environment(r.reflection,reflection_environment*material_visibility*exposure);r.radiance=RadianceTerms(float3(0.),emissive*exposure,(ambient-reflection_environment*material_visibility)*exposure,reflection_environment*material_visibility*exposure);
+    let glossy_environment=(reflection_environment+coat_environment)*material_visibility;
+    Response r;r.reflection=reflection_bsdf(l.base,c,l.scale*reflection_scale,l.throughput,material_visibility,specular.metal_compensation);reflection_bsdf_set_environment(r.reflection,glossy_environment*exposure);r.radiance=RadianceTerms(float3(0.),emissive*exposure,(ambient-glossy_environment)*exposure,glossy_environment*exposure);
     // Front-hemisphere GI can replace only its own ambient estimate. The
     // sheet's opposite environment/probe response remains represented.
-    r.baseline=ReplaceableBaselines(r.radiance.diffuse_indirect-back_ambient*exposure,r.radiance.glossy_indirect);
+    r.baseline=ReplaceableBaselines(r.radiance.diffuse_indirect-back_ambient*exposure,
+        base_world_environment*material_visibility*exposure,coat_world_environment*material_visibility*exposure);
     r.color=r.radiance.total();r.reflected=reflected*material_visibility;
     r.diffuse=diffuse*material_visibility;r.missing_diffuse=missing_diffuse ? r.diffuse : float3(0.);r.missing_scattering=missing_diffuse ? scattering_consumer : float3(0.);r.missing_lit=false;r.roughness=packed_roughness;r.normal=n;r.direct=float3(0.);
     return r;
@@ -484,12 +564,12 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
 float reflects(Response r) {return max(r.reflected.r,max(r.reflected.g,r.reflected.b));}
 Response weighted(Response r, float weight) {var o=r;o.color*=weight;o.reflected*=weight;o.reflection.data[8].xyz*=weight;reflection_bsdf_set_environment(o.reflection,reflection_bsdf_environment(r.reflection)*weight);o.diffuse*=weight;o.missing_diffuse*=weight;o.missing_scattering*=weight;o.direct*=weight;
     o.radiance.direct*=weight;o.radiance.emission*=weight;o.radiance.diffuse_indirect*=weight;o.radiance.glossy_indirect*=weight;
-    o.baseline.diffuse*=weight;o.baseline.glossy*=weight;return o;}
+    o.baseline.diffuse*=weight;o.baseline.glossy_world_base*=weight;o.baseline.glossy_world_coat*=weight;return o;}
 
 // Blender's Shader to RGB, shared by raster fragments and ray hits: a material's
 // lit stage receives its surface's shared evaluation `r` (all lobes summed) and
 // returns the closure shaded in its place; emission-only results skip the lights.
-// The result is final: screen passes replace none of its terms.
+// Only the output closure can supply a receiver for scene reflections.
 Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true>(Varying v, Surface s, Coordinates k, LightSite site, Response r) {
     let lit=surface_response<V>(P.apply_lit(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct)));
     var o=r;
@@ -503,11 +583,19 @@ Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true
         o.color=lit.closure.emission_color*lit.closure.emission_luminance*frame.radiance.w;o.direct=float3(0.);o.radiance=RadianceTerms(float3(0.),o.color,float3(0.),float3(0.));
     }
     let pending=any(r.missing_diffuse!=float3(0.)) || any(r.missing_scattering!=float3(0.)) || any(o.missing_diffuse!=float3(0.)) || any(o.missing_scattering!=float3(0.));
-    var result=unreplaced(o,r);result.missing_lit=pending;return result;
+    var result=unreplaced(o,r);
+    if (P.lit_reflects) {
+        result.reflected=o.reflected;
+        result.normal=o.normal;
+        result.roughness=o.roughness;
+        result.baseline.glossy_world_base=o.baseline.glossy_world_base;
+        result.baseline.glossy_world_coat=o.baseline.glossy_world_coat;
+    }
+    result.missing_lit=pending;return result;
 }
 // A lit result's control payloads: the surface's normal, nothing for screen passes to replace.
 Response unreplaced(Response o, Response surface) {
-    var r=o;r.baseline=ReplaceableBaselines(float3(0.),float3(0.));r.reflected=float3(0.);r.diffuse=float3(0.);r.missing_diffuse=float3(0.);r.missing_scattering=float3(0.);
+    var r=o;r.baseline=ReplaceableBaselines(float3(0.),float3(0.),float3(0.));r.reflected=float3(0.);r.diffuse=float3(0.);r.missing_diffuse=float3(0.);r.missing_scattering=float3(0.);
     r.normal=surface.normal;r.roughness=surface.roughness;
     return r;
 }
@@ -554,7 +642,7 @@ Response surface_radiance<V:IVariant,S:IShadows,P:IProgram,let decode_table:bool
             let terms=weighted(response,lobe.weight);
             r.color+=terms.color;r.missing_diffuse+=terms.missing_diffuse;r.missing_scattering+=terms.missing_scattering;
             r.radiance.direct+=terms.radiance.direct;r.radiance.emission+=terms.radiance.emission;r.radiance.diffuse_indirect+=terms.radiance.diffuse_indirect;r.radiance.glossy_indirect+=terms.radiance.glossy_indirect;
-            r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy+=terms.baseline.glossy;r.reflected+=terms.reflected;r.diffuse+=terms.diffuse;r.direct+=terms.direct;
+            r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy_world_base+=terms.baseline.glossy_world_base;r.baseline.glossy_world_coat+=terms.baseline.glossy_world_coat;r.reflected+=terms.reflected;r.diffuse+=terms.diffuse;r.direct+=terms.direct;
             // Keep the retained BSDF and its weight with the selected reflective controls.
             if(reflects(terms)>best) {best=reflects(terms);r.roughness=terms.roughness;r.normal=terms.normal;r.reflection=terms.reflection;}
             let share=select(any(lobe_radius>0.),lobe.weight*lobe.closure.subsurface_weight,0.);
@@ -590,7 +678,7 @@ SurfaceLighting lit_input<V:IVariant,S:IShadows, P:IProgram,let first_is_indexed
             r.color+=terms.color;r.missing_diffuse+=terms.missing_diffuse;r.missing_scattering+=terms.missing_scattering;r.direct+=terms.direct;
             r.radiance.direct+=terms.radiance.direct;r.radiance.emission+=terms.radiance.emission;
             r.radiance.diffuse_indirect+=terms.radiance.diffuse_indirect;r.radiance.glossy_indirect+=terms.radiance.glossy_indirect;
-            r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy+=terms.baseline.glossy;
+            r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy_world_base+=terms.baseline.glossy_world_base;r.baseline.glossy_world_coat+=terms.baseline.glossy_world_coat;
         }
     }
     return SurfaceLighting(r.color,first.closure.geometry_opacity,r.direct);

@@ -246,6 +246,15 @@ extern crate wgpu_types as wgt;
 #[cfg(any(dx12, gles_with_std, metal, vulkan))]
 #[macro_use]
 extern crate std;
+#[cfg(all(feature = "macci-capture", not(any(dx12, gles_with_std, metal, vulkan))))]
+extern crate std;
+
+#[cfg(any(metal, feature = "macci-capture"))]
+mod metal_shader;
+
+/// Driver cache feedback for synchronous native pipeline creation.
+#[cfg(any(metal, vulkan))]
+pub mod pipeline_cache_probe;
 
 /// DirectX12 API internals.
 #[cfg(dx12)]
@@ -2798,6 +2807,8 @@ pub struct GetAccelerationStructureBuildSizesDescriptor<'a, B: DynBuffer + ?Size
 /// * `AABBs` - List of list of axis aligned bounding boxes for a bottom level acceleration structure
 #[derive(Debug)]
 pub enum AccelerationStructureEntries<'a, B: DynBuffer + ?Sized> {
+    /// Metal round cubic Bézier segments with interleaved float4 controls.
+    Curves { controls: &'a B, indices: &'a B, control_count: u32, segment_count: u32 },
     Instances(AccelerationStructureInstances<'a, B>),
     Triangles(Vec<AccelerationStructureTriangles<'a, B>>),
     AABBs(Vec<AccelerationStructureAABBs<'a, B>>),

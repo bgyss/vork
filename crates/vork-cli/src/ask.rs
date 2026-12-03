@@ -3,10 +3,12 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Read the scene from this file.
+    /// Read the scene from this file or use - to read the scene from stdin.
     scene: PathBuf,
     /// Supply a JSON list of questions or use - to read stdin.
     questions: String,
+    #[arg(long = "set", value_name = "KEY=VALUE", value_parser = crate::setting)]
+    set: Vec<(String, serde_json::Value)>,
 }
 
 pub(crate) fn single_line(error: anyhow::Error) -> anyhow::Error {
@@ -37,6 +39,11 @@ pub(crate) fn single_line(error: anyhow::Error) -> anyhow::Error {
 impl Args {
     pub fn run(&self) -> Result<()> {
         let result = (|| {
+            anyhow::ensure!(
+                self.scene != std::path::Path::new("-") || self.questions != "-",
+                anyhow::anyhow!("ask: supply questions as a JSON argument when reading the scene from stdin")
+                    .context(vork_render::failure::FailureKind::Usage)
+            );
             let bytes = if self.questions == "-" {
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
@@ -47,7 +54,11 @@ impl Args {
             let questions = serde_json::from_slice(vork_scene::diagnostics::without_bom(&bytes))
                 .context("ask: supply a JSON list directly or use - to read stdin")
                 .context(vork_render::failure::FailureKind::Usage)?;
-            vork_render::ask::run(&self.scene, &questions)
+            let call = vork_scene::CallOverrides::resolve(self.set.iter().cloned())
+                .context(vork_render::failure::FailureKind::Usage)?;
+            anyhow::ensure!(call.settings.is_empty() && call.resolution.is_none() && call.fps.is_none(),
+                anyhow::anyhow!("ask --set accepts camera").context(vork_render::failure::FailureKind::Usage));
+            vork_render::ask::run(&self.scene, &questions, call.camera.as_deref())
         })()
         .map_err(single_line)?;
         output!("{}", serde_json::to_string(&result)?);

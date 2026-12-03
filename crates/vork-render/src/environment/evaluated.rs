@@ -62,7 +62,7 @@ impl Evaluation {
         let module=crate::timing::shader_module(d,wgpu::ShaderModuleDescriptor {label:Some("GPU environment evaluated state"),source:wgpu::ShaderSource::Wgsl(shader.into())});
         let layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let entries=if proposal_needed {&["peaks","peak_summary","moments_and_rows","summarize","normalize_rows"][..]} else {&["peaks","peak_summary"][..]};
-        let pipelines=entries.iter().map(|name|r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:Some(&layout),module:&module,entry_point:Some(*name),compilation_options:Default::default(),cache:r.cache.as_ref()})).collect();
+        let pipelines=entries.iter().map(|name|r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:Some(&layout),module:&module,entry_point:Some(*name),compilation_options:Default::default(),cache:r.compiler.cache()})).collect();
         Self {uniform:std::sync::OnceLock::new(),source:source.clone(),_proposal:proposal,reduce,bind,pipelines,statistics,read,distribution,size,validation:Default::default()}
     }
     #[cfg(test)]
@@ -132,7 +132,7 @@ impl Validation {
         let module=crate::timing::shader_module(d,wgpu::ShaderModuleDescriptor {label:Some("environment acceptance diagnostics"),source:wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage,read> statistics:array<vec4<f32>>; @group(0) @binding(1) var<storage,read_write> failed:array<atomic<u32>>; @compute @workgroup_size(1) fn main(){if statistics[4].z!=0. {atomicOr(&failed[0],1u);}}".into())});
         let layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:None,entries:&[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:true}),pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})]});
         let layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
-        r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("environment validation"),layout:Some(&layout),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.cache.as_ref()})
+        r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("environment validation"),layout:Some(&layout),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.compiler.cache()})
     }
     pub fn clear(&self,queue:&wgpu::Queue) {queue.write_buffer(&self.failed,0,&[0;8]);}
     pub fn encode(&self,encoder:&mut wgpu::CommandEncoder) {

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+from textwrap import dedent
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,10 @@ for line in sys.stdin:
                      'provisional': r.get('provisional') is True, 'result': {'warnings': [{'code': 'x', 'requested': {}, 'dropped': 'y'}], 'exposure': [{'output': r['out'][0], 'exposure': {'frames': 1}}], 'frames': 1}}
     else:
         reply = {'id': r['id'], 'ok': True}
+    if reply['ok'] and r['op'] == 'open':
+        reply['_internal'] = dict(revision=revision, install_count=0, install_ms=0, wall_ms=1)
+    if reply['ok'] and r['op'] == 'render':
+        reply['_internal'] = dict(revision=revision, reuse=reply['reuse'], install_count=int(reply['reuse'] == 'reinstalled'), install_ms=0)
     sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
     if r['op'] == 'close':
         with open(os.environ['VORK_ARGS_CAPTURE'], 'w') as f:
@@ -49,6 +54,33 @@ for line in sys.stdin:
 
 
 class SessionProtocol(unittest.TestCase):
+    def test_help_example_renders_clip_before_close(self):
+        root = Path(__file__).resolve().parents[2]
+        help_text = (root / "docs/help/sdk.md").read_text()
+        start = help_text.index("    import json")
+        end = help_text.index("\nAs with", start)
+        # Extract the printed code, including the separately printed range call
+        # if the example regresses to presenting it outside the session block.
+        example = dedent("\n".join(line for line in help_text[start:end].splitlines()
+                                   if not line or line.startswith("    ")))
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            executable = cwd / "vork"
+            capture = cwd / "requests.json"
+            write_executable(executable, WORKER)
+            starter = root / "crates/vork-scene/src/starter.json"
+            (cwd / "scene.json").write_bytes(starter.read_bytes())
+            read_text = Path.read_text
+            with patch.dict(os.environ, {"VORK_BIN": str(executable), "VORK_ARGS_CAPTURE": str(capture)}):
+                with patch.object(Path, "read_text",
+                                  lambda path: read_text(cwd / path) if path == Path("scene.json") else read_text(path)):
+                    exec(example, {})
+            requests = json.loads(capture.read_text())["requests"]
+            self.assertEqual([r["op"] for r in requests], ["open", "render", "open", "render", "render", "close"])
+            self.assertEqual(requests[-2]["out"], ["clip.mp4"])
+            self.assertEqual((requests[-2]["frame_start"], requests[-2]["frame_end"]), (0, 1))
+            self.assertGreaterEqual(requests[0]["document"]["render"]["duration"], 1)
+
     def test_invalid_json_input_preserves_error_and_worker(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = os.path.join(directory, 'vork')
@@ -80,7 +112,7 @@ class SessionProtocol(unittest.TestCase):
             with patch.dict(os.environ, {'VORK_BIN': executable, 'VORK_ARGS_CAPTURE': capture}):
                 with Session(gpu='cpu') as s:
                     self.assertEqual(s.open('shot.json'), {'revision': 1, 'reuse': 'reinstalled', 'changed': []})
-                    first = s.render('a.png', at=0.5, profile='std/draft', set={'samples': 4, 'denoise': False})
+                    first = s.render('a.png', at=0.5, profile='std/draft', set={'samples': 4, 'denoise': False, 'camera': 'side view'})
                     self.assertEqual(first, {'warnings': [{'code': 'x', 'requested': {}, 'dropped': 'y'}],
                                              'exposure': [{'output': 'a.png', 'exposure': {'frames': 1}}],
                                              'revision': 1, 'reuse': 'reinstalled', 'installs': 1, 'provisional': False})
@@ -109,7 +141,7 @@ class SessionProtocol(unittest.TestCase):
             self.assertEqual(captured['argv'], ['session', '--gpu', 'cpu'])
             self.assertEqual(captured['requests'], [
                 {'id': 1, 'op': 'open', 'scene': 'shot.json'},
-                {'id': 2, 'op': 'render', 'out': ['a.png'], 'at': 0.5, 'profile': 'std/draft', 'set': {'samples': 4, 'denoise': False}},
+                {'id': 2, 'op': 'render', 'out': ['a.png'], 'at': 0.5, 'profile': 'std/draft', 'set': {'samples': 4, 'denoise': False, 'camera': 'side view'}},
                 {'id': 3, 'op': 'open', 'document': {'version': 2, 'nodes': [{'name': 'key', 'type': 'light', 'energy': 1400}]}, 'base': 'shots'},
                 {'id': 4, 'op': 'render', 'out': ['b.png', 'c.mov'], 'frame_start': 2, 'frame_end': 5, 'channels': ['all']},
                 {'id': 5, 'op': 'render', 'out': ['early.png'], 'provisional': True},

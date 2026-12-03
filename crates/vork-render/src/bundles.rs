@@ -152,20 +152,20 @@ impl Recorder<'_> {
             b.set_vertex_buffer(
                 0,
                 self.deforms[i].as_ref().map_or_else(
-                    || draw.vertices.slice(draw.vertex_offset..),
+                    || if draw.curves.is_some() {s.vertex_defaults.slice(..)} else {draw.vertices.slice(draw.vertex_offset..)},
                     |d| d.output.slice(),
                 ),
             );
             b.set_vertex_buffer(
                 1,
                 self.deforms[i].as_ref().map_or_else(
-                    || draw.vertices.slice(draw.vertex_offset..),
+                    || if draw.curves.is_some() {s.vertex_defaults.slice(..)} else {draw.vertices.slice(draw.vertex_offset..)},
                     |d| d.previous_output.slice(),
                 ),
             );
             b.set_vertex_buffer(
                 2,
-                if draw.layout.constant_attributes() {
+                if draw.curves.is_some() || draw.layout.constant_attributes() {
                     s.vertex_defaults.slice(..)
                 } else {
                     self.deforms[i].as_ref().and_then(|d|d.attributes.as_ref()).map_or_else(||draw.attributes.slice(draw.attribute_offset()..), |a|a.slice(..))
@@ -184,6 +184,14 @@ impl Recorder<'_> {
                 b.set_vertex_buffer(4, s.vertex_defaults.slice(..));
             }
 
+            if draw.curves.is_some() {
+                for object in instances {
+                    if self.included_objects.is_none_or(|mask|mask[object as usize]) {
+                        b.draw(0..draw.count,object..object+1);
+                    }
+                }
+                continue;
+            }
             b.set_index_buffer(
                 draw.indices.slice(draw.index_offset..),
                 wgpu::IndexFormat::Uint32,

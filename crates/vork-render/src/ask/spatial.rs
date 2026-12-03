@@ -2,11 +2,12 @@ use super::evaluation::{CpuScene, Pose};
 use crate::{buffers, programs};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
+use std::borrow::Cow;
 use vork_scene::{NodeKind, v2};
 
 pub(super) type Bounds = (Vec3, Vec3);
 
-fn include(bounds: &mut Option<Bounds>, p: Vec3) -> Result<()> {
+pub(super) fn include(bounds: &mut Option<Bounds>, p: Vec3) -> Result<()> {
     ensure!(
         p.is_finite(),
         "ask: evaluated geometry is not finite; correct its positions or animation"
@@ -53,6 +54,120 @@ fn deform(
     Ok(())
 }
 
+type SkinColumns = Vec<(Vec<[u32; 4]>, Vec<[f32; 4]>)>;
+
+pub(super) struct ImportedPrimitive<'a> {
+    primitive: gltf::Primitive<'a>,
+    pub triangles: crate::import::TrianglePositions,
+    pub flat: bool,
+    morphs: Vec<[f32; 3]>,
+    target_count: usize,
+    skin: Option<SkinColumns>,
+}
+
+impl<'a> ImportedPrimitive<'a> {
+    pub fn read(primitive: gltf::Primitive<'a>, buffers: &[gltf::buffer::Data]) -> Result<Self> {
+        let triangles = crate::import::TrianglePositions::read(&primitive, buffers)?;
+        let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+        let flat = reader.read_normals().is_none();
+        let targets = reader.read_morph_targets();
+        let target_count = targets.len();
+        let mut morphs = Vec::new();
+        for (delta, _, _) in targets {
+            if let Some(delta) = delta {
+                ensure!(
+                    delta.len() == triangles.positions.len(),
+                    "morph count differs from positions"
+                );
+                morphs.extend(delta);
+            } else {
+                morphs.resize(morphs.len() + triangles.positions.len(), [0.; 3]);
+            }
+        }
+        Ok(Self {
+            primitive,
+            triangles,
+            flat,
+            morphs,
+            target_count,
+            skin: None,
+        })
+    }
+
+    pub fn material(&self) -> Option<usize> {
+        self.primitive.material().index()
+    }
+
+    /// Skin palettes put points in asset space. Without a skin, the result is
+    /// in the mesh's local space and the caller applies the placement.
+    pub fn points(
+        &mut self,
+        buffers: &[gltf::buffer::Data],
+        weights: &[f32],
+        palette: Option<&[Mat4]>,
+    ) -> Result<(Cow<'_, [[f32; 3]]>, &[u32])> {
+        if palette.is_none() && self.target_count == 0 {
+            return Ok((
+                Cow::Borrowed(&self.triangles.positions),
+                &self.triangles.indices,
+            ));
+        }
+        let mut positions = self.triangles.positions.clone();
+        // Missing defaults and short named tracks leave the remaining targets at zero.
+        let weights: Vec<_> = (0..self.target_count)
+            .map(|target| weights.get(target).copied().unwrap_or(0.))
+            .collect();
+        let sets = if palette.is_some() {
+            if self.skin.is_none() {
+                self.skin = Some(read_skin_columns(&self.primitive, buffers)?);
+            }
+            self.skin.as_deref().unwrap()
+        } else {
+            &[]
+        };
+        deform(
+            &mut positions,
+            sets,
+            palette.unwrap_or(&[Mat4::IDENTITY]),
+            &self.morphs,
+            &weights,
+        )?;
+        Ok((Cow::Owned(positions), &self.triangles.indices))
+    }
+}
+
+fn read_skin_columns(
+    primitive: &gltf::Primitive<'_>,
+    buffers: &[gltf::buffer::Data],
+) -> Result<SkinColumns> {
+    let count = primitive
+        .attributes()
+        .filter_map(|(semantic, _)| match semantic {
+            gltf::Semantic::Joints(i) => Some(i + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    ensure!(count > 0, "skinned mesh requires joint influences");
+    let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+    (0..count)
+        .map(|i| {
+            let joints = reader
+                .read_joints(i)
+                .context("missing JOINTS set")?
+                .into_u16()
+                .map(|v| v.map(u32::from))
+                .collect();
+            let weights = reader
+                .read_weights(i)
+                .context("missing WEIGHTS set")?
+                .into_f32()
+                .collect();
+            Ok((joints, weights))
+        })
+        .collect()
+}
+
 impl CpuScene {
     fn authored_buffer(&self, name: &str) -> Result<&buffers::AttributeData> {
         ensure!(
@@ -74,10 +189,10 @@ impl CpuScene {
         if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
             return Ok(());
         }
-        let (source, origin) =
-            programs::material_source(&self.scene, &self.base, &material.program)?;
-        let (stages, _) =
-            vork_slang::Compiler::discover().stages(&programs::abi(), &source, &origin)?;
+        let binding = programs::SurfaceSource::material(material);
+        let compiler = binding.compiler(&self.scene, &vork_slang::Compiler::discover())?;
+        let (source, origin) = binding.source(&self.scene, &self.base)?;
+        let (stages, _) = compiler.stages(&programs::abi(), &source, &origin)?;
         ensure!(
             !stages.contains("displace"),
             "not built yet: this answer needs the GPU program {:?}",
@@ -139,7 +254,7 @@ impl CpuScene {
             .collect())
     }
 
-    fn native_points(&self, node: usize, pose: &Pose) -> Result<Vec<[f32; 3]>> {
+    fn native_points(&self, node: usize, pose: &Pose, plans: &mut std::collections::HashMap<String, vork_mesh::Plan>) -> Result<Vec<[f32; 3]>> {
         let NodeKind::Mesh {
             geometry: name,
             skin: binding,
@@ -178,9 +293,16 @@ impl CpuScene {
         {
             self.authored_buffer(name)?;
         }
+        if matches!(source.topology, v2::Topology::Curves) {
+            self.authored_buffer(source.curve_vertex_counts.as_deref().context("missing curve counts")?)?;
+            let curves = buffers::curve_geometry(source, &self.buffers)?;
+            return Ok(curves.span_bounds().flat_map(|(lo, hi)|
+                corners((Vec3::from_array(lo), Vec3::from_array(hi))).map(|v| v.to_array())
+            ).collect());
+        }
         if !matches!(source.topology, v2::Topology::Triangles) {
             // Widths describe diameter. Their enclosing cubes conservatively contain the
-            // renderer's camera-dependent point/curve tessellation without constructing it.
+            // renderer's camera-dependent sphere tessellation without constructing it.
             let positions = self
                 .authored_buffer(&source.attributes["POSITION"])?
                 .floats::<3>()?;
@@ -215,7 +337,7 @@ impl CpuScene {
         let mut indices = source
             .indices
             .as_ref()
-            .map(|n| self.authored_buffer(n).map(|b| b.words.clone()))
+            .map(|n| self.authored_buffer(n).map(|b| b.words.to_vec()))
             .transpose()?
             .unwrap_or_else(|| (0..positions.len() as u32).collect());
         // Renderer installation triangulates the rest cage before deformation.
@@ -280,22 +402,19 @@ impl CpuScene {
         } else if !morphs.is_empty() {
             deform(&mut positions, &[], &[Mat4::IDENTITY], &morphs, &weights)?;
         }
-        if let Some(subdivision) = source.subdivision.as_ref().filter(|s| s.render_levels > 0) {
-            let plan = vork_mesh::Plan::new(
-                positions.len(),
-                &indices,
-                source.face_vertex_counts.as_deref(),
-                &source
-                    .crease_edge
-                    .iter()
-                    .map(|e| (e.vertices, e.crease))
-                    .collect::<Vec<_>>(),
-                subdivision.render_levels,
-                matches!(subdivision.subdivision_type, v2::SubdivisionType::Simple),
-                subdivision.use_limit_surface,
-            )?;
+        if source.subdivision.as_ref().is_some_and(|s| s.render_levels > 0) {
+            let plan = match plans.entry(name.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    #[cfg(test)]
+                    CAGE_BUILDS.set(CAGE_BUILDS.get() + 1);
+                    let rest = buffers::geometry_v2(&self.scene, name, &self.buffers, &[], 0, None)?;
+                    let (plan, _) = crate::subdivision::control_plan(&self.buffers, source, &rest, &indices)?;
+                    entry.insert(plan)
+                }
+            };
             positions = plan.evaluate(&positions);
-            indices = plan.indices;
+            indices.clone_from(&plan.indices);
         }
         ensure!(
             indices.len() % 3 == 0 && indices.iter().all(|&i| (i as usize) < positions.len()),
@@ -320,74 +439,27 @@ impl CpuScene {
             }
         }
         let sampled = self.assets[asset].pose_with_plan(&pose.samples, &self.animation);
+        let palette = source
+            .skin()
+            .map(|skin| self.assets[asset].matrices(&sampled, local, Some(skin.index())));
+        let transform = if palette.is_some() {
+            Mat4::IDENTITY
+        } else {
+            sampled.worlds[local]
+        };
         let mut result = Vec::new();
         for primitive in mesh.primitives() {
-            ensure!(
-                primitive.mode() == gltf::mesh::Mode::Triangles,
-                "only triangle primitives are supported"
-            );
-            let reader = primitive.reader(|b| Some(&imported.buffers[b.index()]));
-            let mut positions: Vec<_> = reader
-                .read_positions()
-                .context("mesh missing POSITION")?
-                .collect();
-            let mut morphs = Vec::new();
-            let mut weights = Vec::new();
-            for (target, (delta, _, _)) in reader.read_morph_targets().enumerate() {
-                let delta: Vec<_> = delta
-                    .map(|d| d.collect())
-                    .unwrap_or_else(|| vec![[0.; 3]; positions.len()]);
-                ensure!(
-                    delta.len() == positions.len(),
-                    "morph count differs from positions"
-                );
-                morphs.extend(delta);
-                // glTF may omit defaults, and a named track may sample only a
-                // prefix. Renderer uploads fill every remaining target with zero.
-                weights.push(sampled.weights[local].get(target).copied().unwrap_or(0.));
-            }
-            let matrices =
-                self.assets[asset].matrices(&sampled, local, source.skin().map(|s| s.index()));
-            if source.skin().is_some() {
-                let count = primitive
-                    .attributes()
-                    .filter_map(|(semantic, _)| match semantic {
-                        gltf::Semantic::Joints(i) => Some(i + 1),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
-                ensure!(count > 0, "skinned mesh requires joint influences");
-                let sets = (0..count)
-                    .map(|i| {
-                        Ok((
-                            reader
-                                .read_joints(i)
-                                .context("missing JOINTS set")?
-                                .into_u16()
-                                .map(|v| v.map(u32::from))
-                                .collect(),
-                            reader
-                                .read_weights(i)
-                                .context("missing WEIGHTS set")?
-                                .into_f32()
-                                .collect(),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                deform(&mut positions, &sets, &matrices, &morphs, &weights)?;
-            } else {
-                deform(&mut positions, &[], &matrices, &morphs, &weights)?;
-            }
-            let indices: Vec<_> = reader
-                .read_indices()
-                .map(|v| v.into_u32().collect())
-                .unwrap_or_else(|| (0..positions.len() as u32).collect());
-            ensure!(
-                indices.len() % 3 == 0 && indices.iter().all(|&i| (i as usize) < positions.len()),
-                "invalid triangle indices"
-            );
-            result.extend(indices.into_iter().map(|i| positions[i as usize]));
+            let mut primitive = ImportedPrimitive::read(primitive, &imported.buffers)?;
+            let (points, indices) = primitive.points(
+                &imported.buffers,
+                &sampled.weights[local],
+                palette.as_deref(),
+            )?;
+            result.extend(indices.iter().map(|&index| {
+                transform
+                    .transform_point3(Vec3::from(points[index as usize]))
+                    .to_array()
+            }));
         }
         Ok(result)
     }
@@ -402,6 +474,7 @@ impl CpuScene {
         if instance.is_some() {
             self.placements(root, pose, instance)?;
         }
+        let mut plans = std::collections::HashMap::new();
         let mut bounds = None;
         for node in 0..self.nodes.len() {
             if !self.under(node, root) {
@@ -432,9 +505,10 @@ impl CpuScene {
                     }
                 }
             } else if matches!(self.nodes[node].node.kind, NodeKind::Mesh { .. }) {
-                for (local, offset) in
-                    self.placements(node, pose, if node == root { instance } else { None })?
-                {
+                let mut placements = self.placements(node, pose, if node == root { instance } else { None })?;
+                placements.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                for group in placements.chunk_by(|a, b| a.1 == b.1) {
+                    let offset = group[0].1;
                     let shifted;
                     let pose = if offset == 0. {
                         pose
@@ -442,9 +516,12 @@ impl CpuScene {
                         shifted = self.sample_offset(request, offset)?;
                         &shifted
                     };
-                    let matrix = pose.worlds[node] * local;
-                    for p in self.native_points(node, pose)? {
-                        include(&mut bounds, matrix.transform_point3(Vec3::from_array(p)))?;
+                    let points = self.native_points(node, pose, &mut plans)?;
+                    for &(local, _) in group {
+                        let matrix = pose.worlds[node] * local;
+                        for &p in &points {
+                            include(&mut bounds, matrix.transform_point3(Vec3::from_array(p)))?;
+                        }
                     }
                 }
             }
@@ -534,7 +611,7 @@ impl CpuScene {
             .transpose()?
             .unwrap_or(-1.);
         let state = crate::camera_program::State {
-            node: pose.nodes[camera].node.name.as_str().into(),
+            raster: None, node: pose.nodes[camera].node.name.as_str().into(),
             program,
             standard_camera: material.program == "std/camera",
             words,
@@ -570,4 +647,21 @@ pub(super) fn corners((lo, hi): Bounds) -> [Vec3; 8] {
             if i & 4 == 0 { lo.z } else { hi.z },
         )
     })
+}
+
+#[cfg(test)]
+thread_local! { static CAGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn offset_instances_share_one_rest_cage() -> Result<()> {
+    use serde_json::json;
+    let mut document: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/audit110-seam.json"))?;
+    document["buffers"] = json!({"offsets":{"type":"f32","data":[0.,1.,0.,1.]}});
+    document["nodes"][0]["instances"] = json!({"attributes":{"time_offset":"offsets"}});
+    let scene = vork_scene::Scene::from_json(&serde_json::to_vec(&document)?)?;
+    CAGE_BUILDS.set(0);
+    super::scene(scene, std::path::Path::new("."), &json!([{"node":"strip","read":"bounds"}]))?;
+    assert_eq!(CAGE_BUILDS.get(), 1);
+    Ok(())
 }

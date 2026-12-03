@@ -23,11 +23,6 @@
     "registry_runtime": true
   },
   {
-    "source": "libraries/blender/filmic.exr",
-    "destination": "libraries/blender/filmic.exr",
-    "registry_runtime": true
-  },
-  {
     "source": "packages/ts/dist",
     "destination": "sdk"
   },
@@ -57,5 +52,22 @@
   {
     "source": "skills/vork",
     "destination": "skills/vork"
+  },
+  {
+    "source": "dist/release.json",
+    "destination": "vork-release.json",
+    "registry_runtime": true
+  },
+  {
+    "source": "libraries/std/profiles/previs.json",
+    "destination": "libraries/std/profiles/previs.json"
+  },
+  {
+    "source": "libraries/std/profiles/final.json",
+    "destination": "libraries/std/profiles/final.json"
+  },
+  {
+    "source": "libraries/std/profiles/path.json",
+    "destination": "libraries/std/profiles/path.json"
   }
 ]

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Mutex,
+        Mutex, Once,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -140,6 +140,14 @@ pub(super) fn run(mut command: Command, log: &Path) -> Result<(), String> {
     };
     let status = child.wait().map_err(|e| format!("waiting for slangc: {e}"))?;
     if status.success() {
+        static CACHE_WARNING: Once = Once::new();
+        if !CACHE_WARNING.is_completed()
+            && fs::metadata(log).is_ok_and(|metadata| metadata.len() > 0)
+            && let Ok(diagnostics) = fs::read_to_string(log)
+            && let Some(warning) = diagnostics.lines().find(|line| line.starts_with("Slang shared cache: "))
+        {
+            CACHE_WARNING.call_once(|| println!("cargo:warning={warning}"));
+        }
         let _ = fs::remove_file(log);
         Ok(())
     } else {
@@ -180,6 +188,16 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         compiler.version().expect("renderer needs the pinned Slang toolchain");
         fs::write(admission, &toolchain_id).unwrap();
     }
+    let export_frame = "native/curves/export_frame.slang";
+    println!("cargo:rerun-if-changed={export_frame}");
+    let export_cpp = out.join("export_curve_frame.cpp");
+    let status = std::process::Command::new(&slangc)
+        .args([export_frame, "-I", "shaders", "-target", "cpp", "-o"])
+        .arg(&export_cpp)
+        .status()
+        .expect("start Slang for the export curve frame");
+    assert!(status.success(), "compile the export curve frame to C++");
+    cc::Build::new().cpp(true).std("c++17").file(export_cpp).compile("vork_export_curve_frame");
     let dir = out.join("slang");
     fs::create_dir_all(&dir).unwrap();
     // Generated modules live beside the outputs and are found through `-I`.
@@ -272,6 +290,8 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     fs::write(generated.join("decoupled.slang"),camera_native::evaluation_source(&fs::read_to_string("shaders/decoupled.slang").unwrap())).unwrap();
     let camera_names:Vec<_>=[false,true].into_iter().flat_map(|msaa|[false,true].into_iter().flat_map(move |ray|["evaluate","evaluate_opaque","index","classify","prefix","scatter","combine","combine_diffusion","combine_unfiltered","combine_centroid"].into_iter().map(move |stage|(msaa,ray,stage)))).filter(|(msaa,_,stage)|!*msaa || stage.starts_with("combine")).collect();
     for &(msaa,ray,stage) in &camera_names {
+        // Binning never traces rays. Keep both layout recipes below, but compile one module.
+        if ray && camera_native::binning_entry(stage) {continue;}
         let name=format!("camera_{}_{}_{}",u8::from(msaa),u8::from(ray),stage);
         let path=generated.join(format!("{name}.slang"));
         fs::write(&path,camera_native::entry_source(if matches!(stage,"combine_diffusion"|"combine_unfiltered") {"combine"} else {stage})).unwrap();
@@ -293,9 +313,10 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         for rays in [false,true] {
             if rays && !family.camera() {continue;}
             for probes in [false,true] { for coverage in [false,true] { for boundaries in [0,1] {
-                if boundaries>0 && (!rays || !coverage || !matches!(family,surface_native::SurfaceKernel::Evaluate|surface_native::SurfaceKernel::Occupancy)) {continue;}
+                if boundaries>0 && (!rays || !probes || !coverage || !matches!(family,surface_native::SurfaceKernel::Evaluate|surface_native::SurfaceKernel::Occupancy)) {continue;}
                 if family==surface_native::SurfaceKernel::Occupancy && boundaries==0 {continue;}
                 if coverage && family.camera() && !rays {continue;}
+                if !probes && matches!(family,surface_native::SurfaceKernel::Probes|surface_native::SurfaceKernel::Directional) {continue;}
                 if family==surface_native::SurfaceKernel::Indirect && (!probes || !rays) {continue;}
                 let name=format!("surface_{}_{}_{}_{}_{}",family.name(),u8::from(rays),u8::from(probes),u8::from(coverage),boundaries);
                 let path=generated.join(format!("{name}.slang"));
@@ -321,7 +342,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             }}}
         }
     }
-    let generics: Vec<_> = Stage::ALL.into_iter().flat_map(|stage| [false, true].map(|hashed| ForwardKey::generic(stage, hashed))).collect();
+    let generics = Stage::ALL.map(ForwardKey::generic);
     // Built-in geometry stages vary only with the named-attribute count. Ship
     // every supported count, including table-material attribute reads.
     let mut streams = Vec::new();
@@ -346,7 +367,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         for denoise in [false, true] {
             for key in &generics {
                 let name = if attributes==0 && !denoise {key.name()} else {format!("{}_a{attributes}_d{}", key.name(), u8::from(denoise))};
-                controls.push((attributes, denoise, key.stage as usize, key.hashed(), name.clone()));
+                controls.push((attributes, denoise, key.stage as usize, name.clone()));
                 let path = generated.join(format!("{name}.slang"));
                 fs::write(&path, key.module_with(None)).unwrap();
                 let mut defines = format!("VORK_ATTRIBUTES={attributes}");
@@ -378,7 +399,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         "../vork-slang/src/spirv.rs", "../../Cargo.lock"] {
         compiler_key.update(&fs::read(file).unwrap());
     }
-    let cache = crate::shader_cache::Cache::new(compiler_key, &include);
+    let cache = crate::shader_cache::Cache::new(compiler_key, &include, out, &slangc);
     let parallelism = std::env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -395,7 +416,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         }
         let out = dir.join(module.file_name().unwrap()).with_extension("slang-module");
         command
-            .arg("-DVORK_NO_GAUSSIANS")
+            .arg("-DVORK_NO_PROCEDURAL_HITS")
             .args(["-warnings-as-errors", "all"])
             .arg("-o")
             .arg(&out);
@@ -453,7 +474,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                             .args(SLANG_FLAGS)
                             .arg("-zero-initialize")
                             .arg(NATIVE_OPTIMIZATION)
-                            .arg("-DVORK_NO_GAUSSIANS")
+                            .arg("-DVORK_NO_PROCEDURAL_HITS")
                             .args(["-warnings-as-errors", "all"])
                             .args(flags)
                             .arg("-o")
@@ -493,6 +514,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             .collect()
     });
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+    cache.prune_shared();
     // Preserve active outputs while compiling: warm cached Rust builds can still
     // reference them. Prune only entries absent from this branch's complete set.
     let expected: std::collections::BTreeSet<_> = units.iter().flat_map(|u| {
@@ -583,14 +605,14 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         all.join(", ")
     )
     .unwrap();
-    let cameras:Vec<_>=camera_names.iter().map(|(m,r,stage)|format!("({}, {}, \"{}\", &CAMERA_{}_{}_{})",u8::from(*m),u8::from(*r),stage,u8::from(*m),u8::from(*r),stage.to_uppercase())).collect();
+    let cameras:Vec<_>=camera_names.iter().map(|(m,r,stage)|format!("({}, {}, \"{}\", &CAMERA_{}_{}_{})",u8::from(*m),u8::from(*r),stage,u8::from(*m),u8::from(*r && !camera_native::binning_entry(stage)),stage.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const CAMERAS: &[(u8,u8,&str,&Compiled)]=&[{}];",cameras.join(",")).unwrap();
     let surfaces:Vec<_>=surfaces.iter().map(|(family,rays,probes,coverage,boundaries,name)|format!("(crate::surface_native::SurfaceKernel::{family:?},{rays},{probes},{coverage},{boundaries},&{})",name.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const SURFACES: &[(crate::surface_native::SurfaceKernel,bool,bool,bool,u32,&Compiled)]=&[{}];",surfaces.join(",")).unwrap();
     let stream_consts: Vec<_> = streams.iter().map(|(a,m,e,n)|format!("({a}, \"{m}\", \"{e}\", &{})",n.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const STREAMS: &[(u32,&str,&str,&Compiled)] = &[{}];",stream_consts.join(",")).unwrap();
-    let control_consts: Vec<_> = controls.iter().map(|(a,d,s,h,n)|format!("({a},{d},{s},{h},&{})",n.to_uppercase())).collect();
-    writeln!(rust,"pub(crate) const CONTROL_GENERICS: &[(u32,bool,usize,bool,&Compiled)] = &[{}];",control_consts.join(",")).unwrap();
+    let control_consts: Vec<_> = controls.iter().map(|(a,d,s,n)|format!("({a},{d},{s},&{})",n.to_uppercase())).collect();
+    writeln!(rust,"pub(crate) const CONTROL_GENERICS: &[(u32,bool,usize,&Compiled)] = &[{}];",control_consts.join(",")).unwrap();
     // Every module a runtime variant compile imports, written to its workspace.
     let mut sources = Vec::new();
     let mut source_identity = blake3::Hasher::new();
@@ -620,15 +642,18 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             ));
         }
     }
-    // Table-only runtime variants also import the shared std normal filter.
-    let name = "std/normal_filter";
-    let file = Path::new("../../libraries/std/normal_filter.slang");
-    let bytes = fs::read(file).unwrap();
-    source_identity.update(&(name.len() as u64).to_le_bytes());
-    source_identity.update(name.as_bytes());
-    source_identity.update(&(bytes.len() as u64).to_le_bytes());
-    source_identity.update(&bytes);
-    sources.push(format!("({name:?}, include_str!({:?}))", fs::canonicalize(file).unwrap()));
+    // Fixed geometry and material-record readers import these standard modules
+    // even when the scene contributes no material include directory.
+    for name in ["std/normal_filter","std/gaussian_math"] {
+        let file=Path::new("../../libraries").join(format!("{name}.slang"));
+        println!("cargo:rerun-if-changed={}",file.display());
+        let bytes=fs::read(&file).unwrap();
+        source_identity.update(&(name.len() as u64).to_le_bytes());
+        source_identity.update(name.as_bytes());
+        source_identity.update(&(bytes.len() as u64).to_le_bytes());
+        source_identity.update(&bytes);
+        sources.push(format!("({name:?}, include_str!({:?}))",fs::canonicalize(file).unwrap()));
+    }
     writeln!(
         rust,
         "pub(crate) const SOURCES: &[(&str, &str)] = &[{}];",

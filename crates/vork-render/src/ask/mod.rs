@@ -1,4 +1,5 @@
 //! CPU read-back; loading and sampling never create a rendering device.
+mod asset;
 mod evaluation;
 mod fields;
 mod info;
@@ -31,7 +32,7 @@ impl Question {
             "not built yet: writing an answer to file"
         );
         let kinds = [
-            "node", "field", "buffer", "image", "geometry", "grid", "text", "path", "audio",
+            "node", "field", "buffer", "image", "asset", "geometry", "grid", "text", "path", "audio",
             "pixel", "ray",
         ];
         let found: Vec<_> = kinds
@@ -44,7 +45,7 @@ impl Question {
         );
         let kind = found[0];
         ensure!(
-            matches!(kind, "node" | "field" | "buffer" | "image" | "audio" | "text" | "path"),
+            matches!(kind, "node" | "field" | "buffer" | "image" | "asset" | "audio" | "text" | "path"),
             "not built yet: {kind} answers"
         );
         ensure!(
@@ -73,7 +74,7 @@ impl Question {
             | ("path", Some("length"))
             | ("field", None)
             | ("buffer", None | Some("count"))
-            | ("image", Some("info"))
+            | ("image" | "asset", Some("info"))
             | ("audio", None | Some("loudness" | "spectrum")) => {}
             ("node", Some("size")) => bail!("ask: use the text address key with read size for canvas text"),
             ("node", Some("length")) => bail!("ask: use the path address key with read length for a canvas path"),
@@ -81,7 +82,10 @@ impl Question {
             ("image", None) => bail!("not built yet: image pixels"),
             _ => bail!("ask: {kind} has no requested property; see vork help ask"),
         }
-        let mut allowed = vec![kind, "read", "at"];
+        let mut allowed = vec![kind, "read"];
+        if kind != "asset" {
+            allowed.push("at");
+        }
         let file = if kind == "audio" {
             allowed.push("file");
             object
@@ -201,23 +205,20 @@ fn questions(value: &Value) -> Result<Vec<Question>> {
 }
 
 /// Answer a complete ordered batch; a refusal produces no partial answer list.
-pub fn run(path: &Path, value: &Value) -> Result<Value> {
+pub fn run(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value> {
     // Questions are answered on the CPU from the document and its files: no device is opened.
-    run_on_cpu(path, value).map_err(crate::failure::scene)
+    run_on_cpu(path, value, camera).map_err(crate::failure::scene)
 }
-fn run_on_cpu(path: &Path, value: &Value) -> Result<Value> {
+fn run_on_cpu(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value> {
     let _warnings = crate::warnings::Collector::quiet().enter();
     let questions = questions(value)?;
-    if questions.iter().all(|q| q.kind == "audio") {
-        let scene = evaluation::load(path)?;
-        return audio_answers(
-            &crate::audio::Mix::new(&scene, path.parent().unwrap_or(Path::new(".")))?,
-            questions,
-        );
-    }
     let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let scene = evaluation::load(path)?;
-    Reader::new(Arc::new(scene), base, Default::default(), None)?.batch(questions)
+    let mut scene = evaluation::load(path)?;
+    crate::camera_program::apply_selection(&mut scene, base, camera)?;
+    if questions.iter().all(|q| q.kind == "audio") {
+        return audio_answers(&crate::audio::Mix::new(&scene, base)?, questions);
+    }
+    Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions)
 }
 
 /// Session calls consume the last successfully opened document, never reread its JSON file.
@@ -228,44 +229,82 @@ pub fn scene(scene: vork_scene::Scene, base: &Path, value: &Value) -> Result<Val
         if questions.iter().all(|q| q.kind == "audio") {
             return audio_answers(&crate::audio::Mix::new(&scene, base)?, questions);
         }
-        Reader::new(Arc::new(scene), base, Default::default(), None)?.batch(questions)
+        Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions)
     })().map_err(crate::failure::scene)
 }
 
 /// A session retains decoded CPU inputs and camera compilation until its next open.
-pub(crate) struct Reader(ReaderKind);
+pub(crate) struct Reader {
+    kind: ReaderKind,
+    base: std::path::PathBuf,
+    scene: Arc<vork_scene::Scene>,
+    resources: Option<Arc<vork_scene::Scene>>,
+    opened: crate::footage::Opened,
+}
 enum ReaderKind {
-    Picture(CpuScene),
+    Picture(std::cell::OnceCell<CpuScene>),
     Canvas {
-        scene: Arc<vork_scene::Scene>,
-        base: std::path::PathBuf,
         audio: std::cell::OnceCell<crate::audio::Mix>,
-        opened: crate::footage::Opened,
     },
 }
 impl Reader {
-    pub fn new(scene: Arc<vork_scene::Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<Arc<vork_scene::Scene>>) -> Result<Self> {
-        let _warnings = crate::warnings::Collector::quiet().enter();
-        if scene.is_canvas() {
-            Ok(Self(ReaderKind::Canvas { scene: resources.unwrap_or(scene), base: base.to_owned(), opened, audio: Default::default() }))
+    pub fn new(scene: Arc<vork_scene::Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<Arc<vork_scene::Scene>>) -> Self {
+        let kind = if scene.is_canvas() {
+            ReaderKind::Canvas { audio: Default::default() }
         } else {
-            Ok(Self(ReaderKind::Picture(CpuScene::new(scene, base, opened, resources.as_deref())?)))
-        }
+            ReaderKind::Picture(Default::default())
+        };
+        Self { kind, base: base.to_owned(), scene, resources, opened }
     }
     pub fn ask(&self, value: &Value) -> Result<Value> {
         let _warnings = crate::warnings::Collector::quiet().enter();
         self.batch(questions(value)?)
     }
     fn batch(&self, questions: Vec<Question>) -> Result<Value> {
-        match &self.0 {
-            ReaderKind::Picture(scene) => answer(scene, questions),
-            ReaderKind::Canvas { scene, base, audio, opened } => {
+        if !questions.iter().any(|q| q.kind == "asset") {
+            return self.scene_batch(questions);
+        }
+        let files = asset::Files::new(&self.base, &self.scene, self.resources.as_deref(), &self.opened.files)?;
+        let mut asset_answers = Vec::new();
+        let mut ordinary = Vec::new();
+        let mut order = Vec::with_capacity(questions.len());
+        for q in questions {
+            let is_asset = q.kind == "asset";
+            order.push(is_asset);
+            if is_asset {
+                asset_answers.push(files.info(&q.name)?);
+            } else {
+                ordinary.push(q);
+            }
+        }
+        let mut asset_answers = asset_answers.into_iter();
+        let mut ordinary = self.scene_batch(ordinary)?;
+        let mut ordinary = ordinary.as_array_mut().unwrap().drain(..);
+        Ok(Value::Array(order.into_iter().map(|is_asset| {
+            if is_asset { asset_answers.next().unwrap() } else { ordinary.next().unwrap() }
+        }).collect()))
+    }
+    fn scene_batch(&self, questions: Vec<Question>) -> Result<Value> {
+        if questions.is_empty() {
+            return Ok(json!([]));
+        }
+        match &self.kind {
+            ReaderKind::Picture(cpu) => {
+                if cpu.get().is_none() {
+                    let scene = CpuScene::new(self.scene.clone(), &self.base, self.opened.clone(), self.resources.as_deref())?;
+                    let _ = cpu.set(scene);
+                }
+                answer(cpu.get().unwrap(), questions)
+            }
+            ReaderKind::Canvas { audio } => {
+                let scene = self.resources.as_ref().unwrap_or(&self.scene);
+                let base = &self.base;
+                let opened = &self.opened;
                 if questions.iter().any(|q| q.kind == "audio") && audio.get().is_none() {
                     let _ = audio.set(crate::audio::Mix::new_in(scene, base, opened)?);
                 }
                 if questions.iter().all(|q| q.kind == "audio") {
-                    return if questions.is_empty() { Ok(json!([])) }
-                        else { audio_answers(audio.get().unwrap(), questions) };
+                    return audio_answers(audio.get().unwrap(), questions);
                 }
                 // Canvas evaluation may settle an image while sampling a style or a movie.
                 // Restore the session's installed resources even if a later question refuses.

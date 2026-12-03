@@ -22,7 +22,7 @@
             decode("vec3", 16, 1)?.floats::<3>()?,
             vec![[1.25, -2., 3.5]]
         );
-        assert_eq!(decode("u32", 28, 2)?.words, vec![u32::MAX, 17]);
+        assert_eq!(*decode("u32", 28, 2)?.words, vec![u32::MAX, 17]);
         std::fs::remove_file(file)?;
         Ok(())
     }
@@ -31,7 +31,7 @@
     fn integer_bits_and_nested_inline_values_match_scene_validation() -> Result<()> {
         let buffer = vork_scene::v2::from_test_value(json!({"type":"i32","data":[[-1]]}))?;
         assert_eq!(
-            AttributeData::decode(&buffer, Path::new("."))?.words,
+            *AttributeData::decode(&buffer, Path::new("."))?.words,
             vec![u32::MAX]
         );
         let buffer = vork_scene::v2::from_test_value(
@@ -46,7 +46,7 @@
             [1,2,3], [[4],[5,6]], [[],7,[8,9]], [10,[11,[12]]]
         ]}))?;
         let actual = AttributeData::decode(&buffer, Path::new("."))?;
-        assert_eq!(actual.words, (1..=12).map(|n| (n as f32).to_bits()).collect::<Vec<_>>());
+        assert_eq!(*actual.words, (1..=12).map(|n| (n as f32).to_bits()).collect::<Vec<_>>());
         for row in [json!([1,2]), json!([1,2,3,4]), json!([1,"bad",3])] {
             let buffer = vork_scene::v2::from_test_value(json!({"type":"vec3","data":[[1,2,3],row]}))?;
             assert!(AttributeData::decode(&buffer, Path::new(".")).is_err());
@@ -59,7 +59,7 @@
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bb107/written.json");
         let scene = vork_scene::v2::Scene::load(&path)?;
         let buffers = SceneBuffers::decode(&scene, path.parent().unwrap())?;
-        assert_eq!(buffers.data["field"].words, (0..1024).map(|i| ((i % 16) as f32 - 7.5).to_bits()).collect::<Vec<_>>());
+        assert_eq!(*buffers.data["field"].words, (0..1024).map(|i| ((i % 16) as f32 - 7.5).to_bits()).collect::<Vec<_>>());
         Ok(())
     }
 
@@ -73,7 +73,7 @@
         std::fs::write(&path, &bytes)?;
         for count in [None, Some(1024)] {
             let buffer = vork_scene::v2::from_test_value(json!({"type":"f32", "dims":[16,8,8], "file":path, "offset":16, "count":count}))?;
-            assert_eq!(AttributeData::decode(&buffer, Path::new("."))?.words,
+            assert_eq!(*AttributeData::decode(&buffer, Path::new("."))?.words,
                 cells.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         }
         std::fs::write(&path, &bytes[..bytes.len()-8])?;
@@ -101,7 +101,7 @@
         assert!(decode("vec2", 0, None).is_err());
         std::fs::write(&path, f32::NAN.to_le_bytes())?;
         assert!(decode("f32", 0, None).is_err());
-        assert_eq!(decode("u32", 0, None)?.words, vec![f32::NAN.to_bits()]);
+        assert_eq!(*decode("u32", 0, None)?.words, vec![f32::NAN.to_bits()]);
         std::fs::remove_file(path)?;
         Ok(())
     }
@@ -129,8 +129,8 @@ fn admit_error(root: &Path, scene: &Scene) -> Result<String> {
 
 fn mesh_error(root: &Path, scene: &Scene) -> Result<String> {
     scene.validate()?;
-    let attributes = SceneBuffers::decode(scene, root)?;
-    let error = geometry_v2(scene, "lamp mesh", &attributes, &[], 8, None)
+    let error = SceneBuffers::decode(scene, root)
+        .and_then(|attributes| geometry_v2(scene, "lamp mesh", &attributes, &[], 8, None))
         .err().expect("geometry must fail to load");
     Ok(format!("{error:#}"))
 }
@@ -143,10 +143,55 @@ fn check_error(error: &str, expected: &str) {
 fn missing_geometry_buffer_file_names_mesh_and_authored_path() -> Result<()> {
     let root = tempfile::tempdir()?;
     let scene = geometry_scene(binary_indices(Some(3), 4))?;
-    let expected = r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3: expected a readable buffer file, found no file"#;
-    check_error(&admit_error(root.path(), &scene)?, expected);
+    check_error(&admit_error(root.path(), &scene)?,
+        r#"buffer file "./parts.bin" (resolved to "#);
+    check_error(&admit_error(root.path(), &scene)?,
+        r#") read by geometry "lamp mesh" (indices): restore the buffer file or correct its path: "#);
     let error = SceneBuffers::decode(&scene, root.path()).err().expect("decode must fail");
-    check_error(&format!("{error:#}"), expected);
+    check_error(&format!("{error:#}"),
+        r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3: expected a readable buffer file, found no file"#);
+    Ok(())
+}
+
+#[test]
+fn missing_shared_buffer_file_is_one_problem_naming_its_readers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = |offset: u64| json!({"type": "vec3", "file": "shared.bin", "offset": offset, "count": 3});
+    let scene: Scene = vork_scene::v2::from_test_value(json!({
+        "version": 2,
+        "nodes": [{"type": "camera"}, {"type": "mesh", "geometry": "a"}, {"type": "mesh", "geometry": "b"}],
+        "buffers": {"a_p": file(0), "a_n": file(36), "b_p": file(72), "spare": file(108),
+            "other": {"type": "vec3", "file": "other.bin", "count": 3}},
+        "geometry": {"a": {"attributes": {"POSITION": "a_p", "NORMAL": "a_n"}}, "b": {"attributes": {"POSITION": "b_p"}}}
+    }))?;
+    let error = admit_error(root.path(), &scene)?;
+    let lines: Vec<_> = error.lines().collect();
+    assert_eq!(lines.len(), 2, "{error}");
+    assert_eq!(error.matches("shared.bin").count(), 2, "authored and resolved path once each: {error}");
+    check_error(lines[0], r#"buffers.other.file: file "other.bin" (resolved to "#);
+    check_error(lines[0], r#"other.bin"): restore the buffer file or correct its path"#);
+    check_error(lines[1], r#"buffers.spare.file: file "shared.bin" (resolved to "#);
+    check_error(lines[1], r#"shared.bin") read by geometry "a" (NORMAL, POSITION), geometry "b" (POSITION): restore the buffer file or correct its path"#);
+    Ok(())
+}
+
+#[test]
+fn equivalent_buffer_file_paths_report_one_problem() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let scene = vork_scene::v2::from_test_value(json!({
+        "version": 2,
+        "nodes": [{"type":"camera"}, {"type":"mesh","geometry":"a"}, {"type":"mesh","geometry":"b"}],
+        "buffers": {
+            "a_p":{"type":"vec3","file":"parts.bin","count":3},
+            "b_p":{"type":"vec3","file":"./parts.bin","count":3}
+        },
+        "geometry":{"a":{"attributes":{"POSITION":"a_p"}}, "b":{"attributes":{"POSITION":"b_p"}}}
+    }))?;
+    let error = admit_error(root.path(), &scene)?;
+    assert_eq!(error.lines().count(), 1, "{error}");
+    for expected in [r#""parts.bin""#, r#""./parts.bin""#, r#"geometry "a" (POSITION), geometry "b" (POSITION)"#] {
+        check_error(&error, expected);
+    }
     Ok(())
 }
 
@@ -174,7 +219,7 @@ fn short_geometry_buffer_reports_expected_and_available_bytes() -> Result<()> {
     std::fs::write(root.path().join("parts.bin"), [0; 12])?;
     let scene = geometry_scene(binary_indices(Some(3), 4))?;
     check_error(&admit_error(root.path(), &scene)?,
-        r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3: buffer file is too short: expected at least 12 bytes after the offset, found 8"#);
+        r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3: buffer file is too short: expected at least 12 bytes after the offset, found 8 bytes"#);
     Ok(())
 }
 
@@ -234,7 +279,7 @@ fn nonfinite_position_file_names_geometry_and_file() -> Result<()> {
 #[test]
 fn repacked_geometry_indices_report_first_out_of_range_index() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let scene = geometry_scene(binary_indices(Some(3), 4))?;
+    let mut scene = geometry_scene(binary_indices(Some(3), 4))?;
     let file = root.path().join("parts.bin");
     let write = |words: [u32; 4]| {
         std::fs::write(&file, words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
@@ -246,8 +291,13 @@ fn repacked_geometry_indices_report_first_out_of_range_index() -> Result<()> {
 
     // Simulate a repacked sidecar whose new index data begins one word earlier.
     write([0, 1, 2, 99])?;
-    check_error(&mesh_error(root.path(), &scene)?,
-        r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3: expected triangle indices in 0..3 from POSITION buffer "positions", found index 99 at element 2"#);
+    let second_mesh = scene.geometry["lamp mesh"].clone();
+    scene.geometry.insert("second mesh".into(), second_mesh);
+    let error = SceneBuffers::decode(&scene, root.path()).err().expect("decode must fail");
+    check_error(&format!("{error:#}"),
+        r#"geometry "lamp mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3 (POSITION buffer "positions"): expected triangle indices in 0..3, found index 99 at element 2"#);
+    check_error(&format!("{error:#}"),
+        r#"geometry "second mesh", buffer "triangles", file "./parts.bin", byte offset 4, count 3 (POSITION buffer "positions"): expected triangle indices in 0..3, found index 99 at element 2"#);
     Ok(())
 }
 
@@ -315,22 +365,22 @@ fn point_scene(topology: &str, widths: u32) -> Result<Scene> {
 }
 
 #[test]
-fn geometry_point_width_count_reports_expected_and_found_elements() -> Result<()> {
+fn geometry_point_width_count_reports_expected_and_found_bytes() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("parts.bin"), [0; 8])?;
     let scene = point_scene("points", 2)?;
     check_error(&mesh_error(root.path(), &scene)?,
-        r#"geometry "lamp mesh", widths buffer "widths", file "./parts.bin", byte offset 0, count 2 (POSITION buffer "positions"): expected 3 widths to match POSITION, found 2"#);
+        r#"geometry "lamp mesh", widths buffer "widths", file "./parts.bin", byte offset 0, count 2 (POSITION buffer "positions"): expected 12 bytes for 3 widths to match POSITION, found 8 bytes"#);
     Ok(())
 }
 
 #[test]
 fn geometry_curve_counts_report_expected_and_found_elements() -> Result<()> {
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join("parts.bin"), [0; 8])?;
-    let scene = point_scene("curves", 2)?;
+    std::fs::write(root.path().join("parts.bin"), [0; 12])?;
+    let scene = point_scene("curves", 3)?;
     check_error(&mesh_error(root.path(), &scene)?,
-        r#"geometry "lamp mesh", curve_vertex_counts buffer "curve lengths", widths buffer "widths", file "./parts.bin", byte offset 0, count 2 (POSITION buffer "positions"): expected curve vertex counts and width count to match 3 positions, found 2 curve vertices and 2 widths"#);
+        r#"geometry "lamp mesh", curve_vertex_counts buffer "curve lengths", widths buffer "widths", file "./parts.bin", byte offset 0, count 3 (POSITION buffer "positions"): expected curve vertex counts and width count to match 3 positions, found 2 curve vertices and 3 widths"#);
     Ok(())
 }
 
@@ -345,5 +395,23 @@ fn geometry_point_attribute_count_reports_expected_and_found_elements() -> Resul
     scene.geometry.get_mut("lamp mesh").unwrap().attributes.insert("weight".into(), "weights".into());
     check_error(&mesh_error(root.path(), &scene)?,
         r#"geometry "lamp mesh", buffer "weights", file "./parts.bin", byte offset 0, count 2: expected 3 weight elements, found 2"#);
+    Ok(())
+}
+
+#[test]
+fn repacked_point_and_curve_widths_are_rejected_during_decode() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // The byte range fits, but it points at XYZ data rather than diameters.
+    let words: Vec<_> = [188.0_f32, -449.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::write(root.path().join("parts.bin"), words)?;
+    for topology in ["points", "curves"] {
+        let scene = point_scene(topology, 3)?;
+        scene.validate()?;
+        let error = SceneBuffers::decode(&scene, root.path()).err().expect("decode must fail");
+        let error = format!("{error:#}");
+        check_error(&error,
+            r#"geometry "lamp mesh", widths buffer "widths", file "./parts.bin", byte offset 0, count 3 (POSITION buffer "positions"): expected finite, nonnegative widths, found -449 at element 1"#);
+        assert!(!error.contains("triangle instances"), "{error}");
+    }
     Ok(())
 }

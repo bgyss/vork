@@ -29,8 +29,8 @@ pub(crate) struct Native {
     /// Every installed view, including render images, has opaque film.
     pub opaque_views: bool,
     pub homogeneous: bool,
-    /// Analytic height-world attenuation may factor only constant finite media.
-    pub finite_homogeneous: bool,
+    /// All finite components are homogeneous or named height fog.
+    pub finite_analytic: bool,
     /// The scene has dense grids and no sparse one, so no program in its
     /// kernel can reach the sparse accessor and std/grid compiles without it.
     pub dense_grids_only: bool,
@@ -114,12 +114,19 @@ pub(crate) fn compile(
     scene: &v2::Scene,
     name: &str,
     base: &Path,
+    world: bool,
 ) -> Result<(MediumProgram, Vec<u32>)> {
     let material = scene
         .materials
         .get(name)
         .with_context(|| format!("unknown world medium {name}"))?;
-    let (source, origin) = if let Some(source) = vork_slang::module_source(&material.program) {
+    let builtin = material.implementation() == v2::MaterialImplementation::OpenPbr;
+    let (source, origin) = if builtin {
+        // The reflected program is compiled in an isolated material workspace.
+        let source = include_str!("../shaders/openpbr_medium.slang").replace(
+            r#"#include "vork_spectral_basis.slang""#, include_str!("../shaders/vork_spectral_basis.slang"));
+        (source, PathBuf::from("openpbr_medium.slang"))
+    } else if let Some(source) = vork_slang::module_source(&material.program) {
         (
             source.to_owned(),
             PathBuf::from(format!("{}.slang", material.program)),
@@ -138,17 +145,46 @@ pub(crate) fn compile(
     }
     let words = programs::pack_inputs(
         &program.inputs,
-        &material.inputs.iter().map(|(name, value)| Ok((name.clone(), serde_json::to_value(value)?))).collect::<Result<_>>()?,
+        &material.inputs.iter().filter(|(name, _)| !builtin || program.inputs.fields.iter().any(|f| f.name == **name))
+            .map(|(input, value)| {
+                ensure!(!builtin || matches!(value, v2::Input::Number(_) | v2::Input::Vector(_)),
+                    "material {name}: interior {input} needs a numeric value inside the mesh");
+                Ok((input.clone(), serde_json::to_value(value)?))
+            }).collect::<Result<_>>()?,
         scene,
         base,
         |name, _| bail!("medium resource input {name} is unsupported in stage 1; use scalar/RGB physical coefficient programs, or render the volume externally"),
     )?;
     let dynamic = crate::materials::animated_inputs(scene)?.remove(name).unwrap_or_default();
+    let generic_transport = crate::proofs::Group::Fog.disabled();
+    if material.program == "std/height_fog" {
+        // Spatial transport is selected by the binding. Only static socket values
+        // can remove a scattering or emission stage across all animation poses.
+        let static_zero = |name: &str, zero_default: bool| -> Result<bool> {
+            let (index, field) = program.inputs.fields.iter().enumerate()
+                .find(|(_, field)| field.name == name).context("missing height fog input")?;
+            Ok(!dynamic.contains(name) && if words[index / 32] & (1 << (index % 32)) == 0 {
+                zero_default
+            } else {
+                words[field.offset..field.offset + field.ty.words()].iter().all(|&word| f32::from_bits(word) == 0.)
+            })
+        };
+        program.scattering_free = !generic_transport && (static_zero("color", false)? || static_zero("density", false)?)
+            && (static_zero("color2", false)? || static_zero("density2", true)?);
+        program.emission_free = !generic_transport && static_zero("emission", true)?;
+        program.time_dependent = false;
+        program.homogeneous = false;
+        return Ok((program, words));
+    }
     let proof = program.inputs.varying_words(&words, &dynamic);
     program.time_dependent=program.time_dependent_for_inputs(&abi,&proof)?;
-    program.scattering_free=program.scattering_free_for_inputs(&abi,&proof)?;
-    program.emission_free=program.emission_free_for_inputs(&abi,&proof)?;
-    if !program.homogeneous && program.homogeneous_for_inputs(&abi,&proof)? {
+    program.scattering_free = !generic_transport && program.scattering_free_for_inputs(&abi, &proof)?;
+    program.emission_free = !generic_transport && program.emission_free_for_inputs(&abi, &proof)?;
+    // Finite carriers have a general tracking path. World transport also
+    // uses homogeneity for admission because it has no finite tracking box.
+    if generic_transport && !world {
+        force_tracking(&mut program);
+    } else if !program.homogeneous && program.homogeneous_for_inputs(&abi,&proof)? {
         program.homogeneous=true;
         // Two kernel variants per module share the reflected material words.
         // Distinct bridge names let homogeneous and varying instances coexist.
@@ -156,18 +192,15 @@ pub(crate) fn compile(
         program.native=program.native.replace(&program.native_point,&entry);
         program.native_point=entry;
     }
-    if !program.homogeneous {
-        program.exponential=program.exponential_for_inputs(&abi,&proof)?;
-        program.tail_slab=program.tail_slab_for_inputs(&abi,&proof)?;
-        if let Some((a,b,g))=program.exponential {
-            // Immutable coefficient specializations must remain distinct even
-            // when they originate in the same authored module.
-            let suffix=a.into_iter().chain(b).chain(g).map(|x|format!("{:08x}",x.to_bits())).collect::<String>();
-            let entry=format!("{}_exponential_{suffix}",program.native_point);
-            program.native=program.native.replace(&program.native_point,&entry);program.native_point=entry;
-        }
-    }
     Ok((program, words))
+}
+
+fn force_tracking(program: &mut MediumProgram) {
+    program.homogeneous = false;
+    // Give the tracking variant its own bridge when the world uses this module.
+    let entry = format!("{}_tracked", program.native_point);
+    program.native = program.native.replace(&program.native_point, &entry);
+    program.native_point = entry;
 }
 
 #[cfg(test)]
@@ -176,6 +209,7 @@ mod numeric_tests;
 
 #[path = "medium_bounded.rs"]
 mod bounded;
+pub(crate) use bounded::EditLayout;
 #[path = "medium_bound.rs"]
 pub(crate) mod bound;
 pub(crate) use bound::certification_times;
@@ -199,7 +233,7 @@ fn native_coefficients(program: &MediumProgram,id:u32,bounded:bool,native:&mut N
         "position"
     };
     native.point_entries.push(format!("{point}_coefficients"));
-    format!("import {module};\nMediumSample volume_{id}_medium_point(float3 position,MediumTransportContext context) {{let m={point}_coefficients({position},frame.scene.x,{base},position,vork_path_wavelength);return MediumSample(m.absorption,m.scattering,m.emission,m.anisotropy);}}\n")
+    format!("import {module};\nMediumSample volume_{id}_medium_point(float3 position,MediumTransportContext context) {{let m={point}_coefficients({position},frame.scene.x,{base},position,vork_path_wavelength);return MediumSample(m.absorption,m.scattering,m.emission,medium_phase_parameter(m.anisotropy,m.diameter));}}\n")
 }
 
 /// Numerical tests run the same native modules as production with tiny buffers.
@@ -276,7 +310,10 @@ pub(crate) fn test_pipeline_defines(r: &Renderer, source: &str, native: &Native,
 impl Installed {
     pub(crate) fn bind_inputs(&self, plan: &mut animation::Plan, words: &mut [u32], base: usize) -> Result<()> {
         for (name, offset, layout, time_offset) in &self.inputs {
-            programs::bind_inputs(plan, name, layout, &mut words[*offset..*offset + layout.words], base + offset, *time_offset)?;
+            let tracks = plan.material_inputs().into_iter().filter(|(material, input)|
+                material == name && layout.fields.iter().any(|field| &field.name == input));
+            programs::bind_input_tracks(plan, tracks, layout, &mut words[*offset..*offset + layout.words],
+                base + offset, *time_offset, false)?;
         }
         Ok(())
     }

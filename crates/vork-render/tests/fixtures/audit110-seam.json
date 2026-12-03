@@ -1,0 +1,109 @@
+{
+  "version": 2,
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "strip",
+      "geometry": "strip"
+    },
+    {
+      "type": "camera",
+      "name": "camera"
+    }
+  ],
+  "geometry": {
+    "strip": {
+      "attributes": {
+        "POSITION": {
+          "type": "vec3",
+          "data": [
+            [
+              -2,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              2
+            ],
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              -2,
+              1,
+              0
+            ],
+            [
+              0,
+              0,
+              2
+            ],
+            [
+              3,
+              0,
+              -1
+            ],
+            [
+              3,
+              1,
+              -1
+            ],
+            [
+              0,
+              1,
+              2
+            ]
+          ]
+        },
+        "TEXCOORD_0": {
+          "type": "vec2",
+          "data": [
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              1
+            ]
+          ]
+        }
+      },
+      "face_vertex_counts": [
+        4,
+        4
+      ],
+      "subdivision": {
+        "render_levels": 2
+      }
+    }
+  }
+}

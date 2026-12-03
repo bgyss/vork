@@ -4,7 +4,7 @@ import closure;
 import openpbr_core;
 import vork_constants;
 import vork_spectrum;
-struct DielectricSegment { float3 color; float depth; float ior; float reference_ior; };
+struct DielectricSegment { float3 color; float depth; float ior; float reference_ior; uint object; };
 // Weighted closures retain separate reference and prepared optical ratios.
 // Proven unit weights reuse the IOR slot for the prepared ratio, including dispersion.
 float dielectric_ior(Closure c) {

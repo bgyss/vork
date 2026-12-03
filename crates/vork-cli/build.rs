@@ -22,6 +22,7 @@ fn program_input_help() {
         let inputs = compiler.reflect_inputs(&abi, source, path).expect("reflect bundled program Inputs");
         let declarations = source.split_once("struct Inputs {").unwrap().1.split_once("};").unwrap().0;
         for field in inputs.fields {
+            if program == "std/hair" && field.name.starts_with("bound_color_") { continue; }
             // Read initializers from the bundled source rather than duplicating defaults.
             let declaration = declarations.lines().find_map(|line| {
                 let (declaration, value) = line.split_once('=')?;
@@ -90,7 +91,10 @@ fn program_input_help() {
                     vork_slang::Type::Vector(n) => format!("vec{n}"),
                     ty => format!("{ty:?}"),
                 };
-                writeln!(text, "{program}.{}: {ty}{units}; default {default}; {range}.", field.name).unwrap();
+                let binding = if vork_scene::libraries::attribute_input_switch(source, &field.name).is_some() {
+                    r#"|{"attribute":name}"#
+                } else { "" };
+                writeln!(text, "{program}.{}: {ty}{binding}{units}; default {default}; {range}.", field.name).unwrap();
             }
         }
     }

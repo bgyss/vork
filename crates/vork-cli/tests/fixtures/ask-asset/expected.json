@@ -1,0 +1,24 @@
+{
+  "format": "gltf",
+  "source_to_vork": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+  "import_convention": {"up": [0, 1, 0], "front": [0, 0, 1], "meters_per_unit": 1},
+  "bounds": {"asset": [[-1.0, 0.0, -3.0], [4.0, 2.0, 1.0]], "vork": [[-1.0, 0.0, -3.0], [4.0, 2.0, 1.0]]},
+  "counts": {"triangles": 2, "vertices": 6, "instances": 2, "splats": 0, "flat_normal_primitives": 1},
+  "nodes": [
+    {"index": 0, "parent": null, "name": "Front +Z", "mesh": 0, "camera": null, "light": null, "bounds": {"asset": [[-1.0, 0.0, -3.0], [4.0, 2.0, 1.0]], "vork": [[-1.0, 0.0, -3.0], [4.0, 2.0, 1.0]]}, "transform": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+    {"index": 1, "parent": 0, "name": "Copy", "mesh": 0, "camera": null, "light": null, "bounds": {"asset": [[1.0, 0.0, -3.0], [4.0, 2.0, -2.0]], "vork": [[1.0, 0.0, -3.0], [4.0, 2.0, -2.0]]}, "transform": [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 3.0, 0.0, -2.0, 1.0]}
+  ],
+  "node_count": 2,
+  "materials": [
+    {"index": 0, "name": "Paint", "has_textures": true}
+  ],
+  "material_count": 1,
+  "clips": [
+    {"index": 0, "name": "Slide", "duration": 2.5}
+  ],
+  "clip_count": 1,
+  "warnings": [
+    {"code": "gltf_instancing", "requested": {"file": "./front.glb", "node": 0, "name": "Front +Z", "extension": "EXT_mesh_gpu_instancing"}, "dropped": "instance placements are ignored; using the node's mesh once. Export separate mesh nodes instead of EXT_mesh_gpu_instancing."}
+  ],
+  "warning_count": 1
+}

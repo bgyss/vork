@@ -13,6 +13,7 @@ struct Job {
     displacement_first: bool,
     source: Option<crate::geometry_stage_source::Source>,
     count: u32,
+    palette_word: Option<u32>,
     reference_copy: Option<(wgpu::Buffer, u64, u64)>,
     scatter: wgpu::ComputePipeline,
     scatter_bind: wgpu::BindGroup,
@@ -50,6 +51,7 @@ impl Inputs {
         named: &ProgramBuffers,
         required: &BTreeSet<String>,
         references: &BTreeSet<String>,
+        rest_positions: &BTreeSet<String>,
         nodes: &[EvalNode],
         assets: &[Asset],
         animation: &std::sync::Arc<animation::Plan>,
@@ -66,7 +68,7 @@ impl Inputs {
         let deform_before_compute = Kind::before(order, Kind::Deform, Kind::Compute);
         let displace_before_compute = Kind::before(order, Kind::Displace, Kind::Compute);
         let reference =
-            crate::geometry_reference::Table::new(r, scene, decoded, nodes, roots, draws, references)?;
+            crate::geometry_reference::Table::new(r, scene, decoded, nodes, roots, draws, references, rest_positions)?;
         let referenced: BTreeSet<_> = reference
             .iter()
             .flat_map(|table| table.references.iter().map(|reference| reference.object))
@@ -192,7 +194,7 @@ impl Inputs {
             );
             canonical.indices = shape.indices.as_ref().map_or_else(
                 || (0..count as u32).collect(),
-                |name| decoded.data[name].words.clone(),
+                |name| decoded.data[name].words.to_vec(),
             );
             for (set, name) in ["TEXCOORD_0", "TEXCOORD_1"].iter().enumerate() {
                 if let Some(data) = get(name) {
@@ -441,6 +443,9 @@ impl Inputs {
             });
             result.jobs.push(Job {
                 root: root.clone(),
+                palette_word: result.reference.as_ref().and_then(|table|
+                    table.references.iter().find(|reference| reference.object == draw.object)
+                        .filter(|_| skin.is_some()).map(|reference| reference.palette_word)),
                 reference_copy: result
                     .reference
                     .as_ref()
@@ -589,6 +594,8 @@ impl Inputs {
                 };
                 let (matrices, weights) = native.palette(&worlds, morph_weights);
                 let mut words = passes::deform::header(&data.deform).to_vec();
+                let palette_size = matrices.len() as u64 * 64;
+                let palette_start = words.len() as u64 * 4;
                 for matrix in matrices {
                     words.extend(matrix.to_cols_array());
                 }
@@ -602,6 +609,12 @@ impl Inputs {
                     bytemuck::cast_slice(&words),
                     wgpu::BufferUsages::COPY_SRC,
                 );
+                if let (Some(word), Some(table)) = (job.palette_word, &self.reference) {
+                    if palette_size > 0 {
+                        encoder.copy_buffer_to_buffer(&upload, palette_start, &table.buffer,
+                            u64::from(word) * 4, palette_size);
+                    }
+                }
                 encoder.copy_buffer_to_buffer(&upload, 0, &data.params, 0, data.params.size());
                 {
                     let mut pass = encoder.begin_compute_pass(&Default::default());

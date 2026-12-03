@@ -1,5 +1,6 @@
 //! Camera programs use the retained material-word buffer and its animation plan.
 use super::*;
+use crate::raster_admission::{Placement, node_address, node_path};
 use vork_scene::v2;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,6 +10,7 @@ pub(crate) struct State {
     pub program: std::sync::Arc<vork_slang::CameraProgram>,
     /// Enables the standard camera's thin-lens input envelope for curve bounds.
     pub standard_camera: bool,
+    pub raster: Option<RasterOptics>,
     pub words: Vec<u32>,
     pub offset: usize,
     pub focus: f32,
@@ -16,9 +18,16 @@ pub(crate) struct State {
     pub evaluated: Evaluated,
 }
 type Certificate=Option<[[f32;4];4]>;
+
+#[derive(Clone)]
+pub(crate) struct RasterOptics {
+    placement: std::sync::Arc<Placement>,
+    stock: std::sync::Arc<vork_slang::CameraProgram>,
+    words: Vec<u32>,
+}
 #[derive(Clone,Default)]
 struct SampleCalibration {
-    words:Vec<u32>, focus:u32, time:u32, aspects:Vec<(u32,Certificate)>,
+    words:Vec<u32>, focus:u32, time:u32, aspects:Vec<(u32,Certificate,bool)>,
 }
 /// Evaluated optics belong to this sampled node, alongside its evaluated words.
 #[derive(Default)]
@@ -58,16 +67,43 @@ impl State {
         Some(bound)
     }
 
-    pub fn calibration(&self, aspect: f32) -> Result<Option<[[f32;4];4]>> {
+    pub fn calibration(&self, aspect: f32) -> Result<Certificate> {
+        self.projection(aspect).map(|(certificate, _)| certificate)
+    }
+
+    pub(crate) fn sampled_calibration(&self, aspect: f32) -> Result<Certificate> {
+        let (certificate, fallback) = self.projection(aspect)?;
+        // A camera without a certificate callback was already reported at admission.
+        if fallback
+            && self.program.calibration_entry.is_some()
+            && let (Some(raster), Some(time)) = (&self.raster, self.time)
+        {
+            crate::raster_admission::warn_camera_fallback(&raster.placement, Some(time));
+        }
+        Ok(certificate)
+    }
+
+    fn projection(&self, aspect: f32) -> Result<(Certificate, bool)> {
         let mut evaluated=self.evaluated.0.lock().unwrap();
         let time=self.time.unwrap_or_default().to_bits();
         if evaluated.words!=self.words || evaluated.focus!=self.focus.to_bits() || evaluated.time!=time {
             *evaluated=SampleCalibration {words:self.words.clone(),focus:self.focus.to_bits(),time,aspects:Vec::new()};
         }
-        if let Some((_,certificate))=evaluated.aspects.iter().find(|(a,_)|*a==aspect.to_bits()) {return Ok(*certificate);}
-        let certificate=self.evaluate_calibration(aspect).map_err(|error| self.diagnostic(error))?;
-        evaluated.aspects.push((aspect.to_bits(),certificate));
-        Ok(certificate)
+        if let Some((_,certificate,fallback))=evaluated.aspects.iter().find(|(a,_,_)|*a==aspect.to_bits()) {
+            return Ok((*certificate, *fallback));
+        }
+        let mut certificate = self.evaluate_calibration(aspect)?;
+        let fallback = certificate.is_none() && self.raster.is_some();
+        if let Some(raster) = &self.raster {
+            if certificate.is_none() {
+                certificate = raster.stock.calibration(&programs::abi(), &raster.words, aspect, -1., 0.)
+                    .and_then(|value| value.context("missing stock camera calibration"))
+                    .and_then(validate_certificate).map_err(|error| self.diagnostic(error))?;
+            }
+            if let Some(projection) = &mut certificate { projection[2][0] = 0.; }
+        }
+        evaluated.aspects.push((aspect.to_bits(),certificate,fallback));
+        Ok((certificate, fallback))
     }
     pub(crate) fn diagnostic(&self, error: anyhow::Error) -> anyhow::Error {
         let node = if self.node.is_empty() { "<unnamed camera>".into() } else { format!("camera {:?}", self.node) };
@@ -78,12 +114,9 @@ impl State {
     }
 
     fn evaluate_calibration(&self,aspect:f32)->Result<Certificate> {
-        let Some(certificate) = self.program.calibration(
-            &programs::abi(), &self.words, aspect, self.focus, self.time.unwrap_or_default(),
-        )? else {
-            return Ok(None);
-        };
-        validate_certificate(certificate)
+        self.program.calibration(&programs::abi(), &self.words, aspect, self.focus, self.time.unwrap_or_default())
+            .and_then(|certificate| certificate.map_or(Ok(None), validate_certificate))
+            .map_err(|error| self.diagnostic(error))
     }
 }
 
@@ -125,11 +158,74 @@ pub(crate) struct Instance {
     pub offset: usize,
     pub spectral: bool,
     pub unit_weight: bool,
+    pub sensor: bool,
     pub uses_time: bool,
     pub words: Vec<u32>,
     pub program: std::sync::Arc<vork_slang::CameraProgram>,
 }
 pub(crate) use crate::camera_dispatch_native::Native;
+
+/// Validate a call selector before device work. Imported names follow the same
+/// conversion as installation, including the selected glTF scene and fallback names.
+pub(crate) fn validate_selection(scene: &v2::Scene, base: &Path, name: &str) -> Result<()> {
+    validate_selection_in(scene, base, name, &Default::default())
+}
+
+pub(crate) fn validate_selection_in(scene: &v2::Scene, base: &Path, name: &str,
+    files: &crate::asset_revision::SourceFiles) -> Result<()> {
+    use crate::failure::{FailureKind, scene as scene_error};
+    anyhow::ensure!(!scene.is_canvas(), anyhow::anyhow!("--set camera requires a 3D view").context(FailureKind::Usage));
+
+    let mut nodes = Vec::new();
+    let mut pending: Vec<_> = scene.nodes.iter().rev().collect();
+    while let Some(node) = pending.pop() {
+        if !name.is_empty() && node.name == name && matches!(node.kind, NodeKind::Camera { .. }) {
+            return Ok(());
+        }
+        pending.extend(node.children.iter().rev());
+        nodes.push(node);
+    }
+
+    let _warnings = crate::warnings::Collector::quiet().enter();
+    let mut imported = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let NodeKind::Asset { file, nodes: overrides, .. } = &node.kind else { continue };
+        let path = base.join(file);
+        if crate::splats::is_file(&path) { continue; }
+        let gltf = crate::import::open_with(&path, || files.source(&path).open_regular()).map_err(scene_error)?;
+        let prefix = if node.name.is_empty() { format!("#{index}") } else { node.name.clone() };
+        let names = crate::import::identity::scene_names(&gltf.document, crate::import::fbx::is_file(&path), &prefix)?;
+        crate::lights::import(&gltf.document, index, 0, glam::Mat4::IDENTITY, &names, &Default::default(), overrides,
+            &mut imported, &mut Default::default()).map_err(scene_error)?;
+    }
+    let cameras = nodes.into_iter().chain(imported.iter().map(|node| &node.node))
+        .filter(|node| !node.name.is_empty() && matches!(node.kind, NodeKind::Camera { .. }))
+        .map(|node| node.name.as_str()).collect::<BTreeSet<_>>();
+    anyhow::ensure!(cameras.contains(name), anyhow::anyhow!(
+        "--set camera: unknown camera {name:?}; scene cameras: {}",
+        if cameras.is_empty() { "(none)".to_owned() } else {
+            cameras.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+        }
+    ).context(FailureKind::Usage));
+    Ok(())
+}
+
+pub(crate) fn camera_change<'a>(scene: &v2::Scene, base: &Path, name: Option<&'a str>, validated: bool) -> Result<Option<&'a str>> {
+    let Some(name) = name else { return Ok(None); };
+    if !validated { validate_selection(scene, base, name)?; }
+    Ok((scene.render.camera.as_deref() != Some(name)).then_some(name))
+}
+
+pub(crate) fn apply_selection(scene: &mut v2::Scene, base: &Path, name: Option<&str>) -> Result<()> {
+    if let Some(name) = camera_change(scene, base, name, false)? {
+        scene.render.camera = Some(name.to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn default_optics(node: &EvalNode) -> bool {
+    matches!(node.node.kind, NodeKind::Camera { material: None, focus_object: None, .. })
+}
 
 /// Resolve all possible view cameras once with the same default and cut semantics.
 /// Aspects belong to views, not to the camera's position in the node list.
@@ -148,14 +244,72 @@ pub(crate) fn views(scene: &v2::Scene, nodes: &[EvalNode], animation: &animation
     views
 }
 
-pub(crate) fn install(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode], base: &Path, views: &BTreeMap<String,Vec<[u32;2]>>) -> Result<Vec<Instance>> {
-    install_with_analysis(r, scene, nodes, base, views, |_, _, _, _, _| Ok(()))
+/// Stock pinhole cameras use the same transport and calibration at a given
+/// extent. Keep their program bindings available for a later session look.
+pub(crate) fn retain_default_views(views: &mut BTreeMap<String, Vec<[u32; 2]>>, nodes: &[EvalNode], render: &v2::Render) {
+    // Preparing an unused camera marks it dynamic. Restrict this to leaves so
+    // it cannot also change the installed geometry of its descendants.
+    let is_leaf = |index: usize, node: &EvalNode| {
+        default_optics(node) && nodes.get(index + 1).is_none_or(|next| next.parent != Some(index))
+    };
+    let selected = nodes.iter().enumerate().find(|(_, node)| matches!(node.node.kind, NodeKind::Camera { .. })
+        && render.camera.as_ref().is_none_or(|name| *name == node.node.name));
+    if !selected.is_some_and(|(index, node)| is_leaf(index, node)) { return; }
+    for (index, node) in nodes.iter().enumerate() {
+        if !is_leaf(index, node) { continue; }
+        let resolutions = views.entry(node.node.name.clone()).or_default();
+        if !resolutions.contains(&render.resolution) { resolutions.push(render.resolution); }
+    }
 }
 
-fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode], base: &Path, views: &BTreeMap<String,Vec<[u32;2]>>, mut analyze: impl FnMut(&EvalNode, &Instance, &[Option<u32>], f32, bool) -> Result<()>) -> Result<Vec<Instance>> {
+pub(crate) fn install(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode], base: &Path, views: &BTreeMap<String,Vec<[u32;2]>>) -> Result<Vec<Instance>> {
+    let placements = collect_cameras(scene).into_iter().map(|(index, _, placement)| (index, placement)).collect();
+    install_with_analysis(r, scene, nodes, base, views, &placements, |_, _, _, _, _, _, _| Ok(()))
+}
+
+fn collect_cameras(scene: &v2::Scene) -> Vec<(usize, &v2::Node, Placement)> {
+    fn visit<'a>(nodes: &'a [v2::Node], parent: &str, address: &str, next: &mut usize,
+        origins: &BTreeMap<String, Vec<String>>, out: &mut Vec<(usize, &'a v2::Node, Placement)>) {
+        for (index, node) in nodes.iter().enumerate() {
+            let id = *next;
+            *next += 1;
+            if !matches!(node.kind, NodeKind::Camera { .. }) && node.children.is_empty() { continue; }
+            let address = node_address(address, index);
+            if matches!(node.kind, NodeKind::Camera { .. }) {
+                out.push((id, node, Placement::new(parent, address.clone(), node, origins)));
+            }
+            if !node.children.is_empty() {
+                visit(&node.children, &node_path(parent, node), &address, next, origins, out);
+            }
+        }
+    }
+    let mut cameras = Vec::new();
+    let mut next = 0;
+    visit(&scene.nodes, "", "", &mut next, &scene.origins, &mut cameras);
+    cameras
+}
+
+fn compile_camera(r: &Renderer, abi: &vork_slang::Abi, source: &str, origin: &Path)
+    -> Result<(std::sync::Arc<vork_slang::CameraProgram>, vork_slang::InputIdentity)> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"camera-optics-v4");
+    hash.update(abi.cache_identity()?.as_bytes());
+    hash.update(source.as_bytes());
+    hash.update(origin.to_string_lossy().as_bytes());
+    let key = hash.finalize();
+    let compiler = vork_slang::Compiler::discover();
+    let identity = programs::program_identity(&r.disk_cache, &compiler, abi, source, origin)?;
+    let program = programs::cached(r, key, &compiler.with_identity(&identity), abi, source, origin,
+        |compiler| compiler.compile_camera(abi, source, origin, &key.to_hex()[..12]))?;
+    Ok((std::sync::Arc::new(program), identity))
+}
+
+fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode], base: &Path, views: &BTreeMap<String,Vec<[u32;2]>>, placements: &BTreeMap<usize, Placement>, mut analyze: impl FnMut(&EvalNode, &Placement, &Instance, &[Option<u32>], f32, bool, bool) -> Result<()>) -> Result<Vec<Instance>> {
     let dynamic=materials::animated_inputs(scene)?;
     let abi=programs::abi();
     let mut result=Vec::new();
+    let mut raster_stock = None;
+    let approximate = crate::raster_admission::approximates(scene);
     for (node,n) in nodes.iter_mut().enumerate() {
         if n.camera.is_some() || !views.contains_key(&n.node.name) {continue;}
         let NodeKind::Camera {material:name,focus_object}=&n.node.kind else {continue;};
@@ -165,14 +319,7 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
         let (source,origin)=if let Some(source)=vork_slang::module_source(&material.program) {
             (source.to_owned(),PathBuf::from(format!("{}.slang",material.program)))
         } else {programs::program_source(base,&material.program,scene.programs.get(&material.program).context("unknown camera program")?)?};
-        let mut hash=blake3::Hasher::new();
-        hash.update(b"camera-optics-v4");hash.update(abi.cache_identity()?.as_bytes());hash.update(source.as_bytes());hash.update(origin.to_string_lossy().as_bytes());
-        let key=hash.finalize();let tag=key.to_hex();
-        let compiler = vork_slang::Compiler::discover();
-        let install_identity = programs::program_identity(&r.disk_cache, &compiler, &abi, &source, &origin)?;
-        let program=programs::cached(r,key,&compiler.with_identity(&install_identity),
-        &abi, &source, &origin,
-            |compiler|compiler.compile_camera(&abi,&source,&origin,&tag[..12]))?;
+        let (program, install_identity) = compile_camera(r, &abi, &source, &origin)?;
         let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
         let words=program.inputs.pack(&values,|name,_|bail!("camera input {name} must be numeric"))?;
         let varying=program.inputs.varying_words(&words,dynamic.get(&name).unwrap_or(&BTreeSet::new()));
@@ -181,16 +328,32 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
         let uses_time=program.uses_time(&abi)?;
         let standard_camera = material.program == "std/camera" || vork_slang::module_source("std/camera").is_some_and(|stock| stock == source)
             && program.dependencies.is_empty();
-        let program=std::sync::Arc::new(program);
         let stock_calibration=material.program=="std/camera";
-        n.camera=Some(State {node:n.node.name.as_str().into(),program:program.clone(),standard_camera:stock_calibration,words:words.clone(),offset:0,focus:if focus_object.is_some() {f32::MAX} else {-1.},time:None,evaluated:Default::default()});
+        let placement = placements.get(&node).cloned().unwrap_or_else(||
+            Placement::new("", node_address("", node), &n.node, &scene.origins));
+        let raster = if approximate {
+            if raster_stock.is_none() {
+                let stock = if stock_calibration { program.clone() } else {
+                    compile_camera(r, &abi, vork_slang::module_source("std/camera").expect("stock camera source"),
+                        Path::new("std/camera.slang"))?.0
+                };
+                let words = stock.inputs.pack(&BTreeMap::new(), |_, _| unreachable!("stock camera inputs are numeric"))?;
+                raster_stock = Some((stock, words));
+            }
+            let (stock, words) = raster_stock.as_ref().unwrap();
+            Some(RasterOptics { placement: std::sync::Arc::new(placement.clone()), stock: stock.clone(), words: words.clone() })
+        } else { None };
+        let sensor = program.sensor_entry.is_some();
+        let non_rgb_unit_rays = spectral || !unit_weight || sensor;
+        n.camera=Some(State {raster, node:n.node.name.as_str().into(),program:program.clone(),standard_camera:stock_calibration,words:words.clone(),offset:0,focus:if focus_object.is_some() {f32::MAX} else {-1.},time:None,evaluated:Default::default()});
         n.dynamic=true;
-        let instance = Instance {install_identity,standard_camera,node,material:name.clone(),id:result.len() as u32+1,offset:0,spectral,unit_weight,uses_time,words,program};
+        let instance = Instance {install_identity,standard_camera,node,material:name.clone(),id:result.len() as u32+1,offset:0,spectral: spectral && !approximate,unit_weight: unit_weight || approximate,sensor: sensor && !approximate,uses_time,words,program};
         // Sampled clones inherit certificates for their actual view aspects.
         for &[w,h] in &views[&n.node.name] {
             let aspect = w as f32/h as f32;
-            let calibrated = n.camera.as_ref().unwrap().calibration(aspect)?.is_some();
-            analyze(n, &instance, &varying, aspect, calibrated)?;
+            let state = n.camera.as_ref().unwrap();
+            let (certificate, fallback) = state.projection(aspect)?;
+            analyze(n, &placement, &instance, &varying, aspect, certificate.is_some() && !fallback, non_rgb_unit_rays)?;
         }
         result.push(instance);
     }
@@ -227,11 +390,11 @@ pub(crate) fn check_samples(scene: &InstalledScene) -> Result<()> {
 /// in camera-axis units. A ray starts at its near-plane point: the position,
 /// plus the lens point, plus clip_start times (forward + aim); an orthographic
 /// ray starts at the film point pushed clip_start forward. Film coordinates
-/// reach the screen edge plus the path film filter's 1.5 pixel support.
+/// reach the screen edge plus the path film filter's resolved support.
 /// Propagated rays start at the lens or film point itself, inside the same ball.
-fn origin_radius(c: &[[f32;4];4], resolution: [u32;2]) -> f32 {
+fn origin_radius(c: &[[f32;4];4], resolution: [u32;2], film_radius: f32) -> f32 {
     let [screen, clip, aperture, _] = c;
-    let film = |axis: usize| (1. + 3. / resolution[axis] as f32 + screen[2 + axis].abs()) / screen[axis];
+    let film = |axis: usize| (1. + 2. * film_radius / resolution[axis] as f32 + screen[2 + axis].abs()) / screen[axis];
     let film = film(0).hypot(film(1));
     // The shared raster lens point and this sample's own are each within the aperture.
     let lens = 2. * aperture[0];
@@ -243,7 +406,8 @@ fn origin_radius(c: &[[f32;4];4], resolution: [u32;2]) -> f32 {
 /// position is at rest, and an open aperture does not focus on an object (the
 /// aim then scales with a distance evaluated each frame). `resolutions` are
 /// all view sizes: every camera is bounded at each.
-pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated: &BTreeMap<String,BTreeSet<String>>, resolutions: &[[u32;2]], at_rest: impl Fn(usize)->bool) -> Result<Option<Vec<(Vec3,f32)>>> {
+pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated: &BTreeMap<String,BTreeSet<String>>, resolutions: &[[u32;2]], film_radius: Option<f32>, at_rest: impl Fn(usize)->bool) -> Result<Option<Vec<(Vec3,f32)>>> {
+    let Some(film_radius) = film_radius else { return Ok(None); };
     if instances.is_empty() || resolutions.is_empty() {return Ok(None);}
     let mut balls=Vec::new();
     for p in instances {
@@ -255,7 +419,7 @@ pub(crate) fn origin_balls(instances: &[Instance], nodes: &[EvalNode], animated:
         for &[w,h] in resolutions {
             let Some(c)=state.calibration(w as f32/h as f32)? else {return Ok(None);};
             if c[2][0]>0. && focus_object {return Ok(None);}
-            radius=radius.max(origin_radius(&c,[w,h]));
+            radius=radius.max(origin_radius(&c,[w,h],film_radius));
         }
         // The view frame is orthonormal about the node's world position
         // (values::node_view), so camera-axis units are world units.
@@ -291,8 +455,9 @@ pub(crate) fn native(instances: &mut [Instance]) -> Native {
 
 pub(crate) fn selection(scene: &InstalledScene, node: usize, state: &EvalNode, aspect: f32) -> [u32;4] {
     let state=state.camera.as_ref().expect("camera program installed");
+    if state.raster.is_some() { return [0; 4]; }
     let uncalibrated=state.calibration(aspect).expect("validated calibration").is_none();
-    scene.camera_programs.iter().find(|p|p.node==node).map_or([0;4],|p|[p.id,p.offset as u32,u32::from(p.spectral || scene.spectral)|(u32::from(uncalibrated)<<1)|(u32::from(p.program.sensor_entry.is_some())<<2)|(u32::from(!p.standard_camera)<<3)|(u32::from(!p.unit_weight)<<4),state.focus.to_bits()])
+    scene.camera_programs.iter().find(|p|p.node==node).map_or([0;4],|p|[p.id,p.offset as u32,u32::from(p.spectral || scene.spectral)|(u32::from(uncalibrated)<<1)|(u32::from(p.sensor)<<2)|(u32::from(!p.standard_camera)<<3)|(u32::from(!p.unit_weight)<<4)|(u32::from(scene.dispersion_only && !p.spectral)<<5),state.focus.to_bits()])
 }
 
 pub(crate) struct CameraTransport {
@@ -302,31 +467,41 @@ pub(crate) struct CameraTransport {
 
 /// Views inherit transport settings. Check every reachable aspect before choosing transport.
 pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_time: impl Into<vork_time::Request>, opened: &crate::footage::Opened, image_order: &[String]) -> Result<CameraTransport> {
-    fn collect(nodes: &[v2::Node], out: &mut Vec<EvalNode>) {
-        for node in nodes {
-            if matches!(node.kind,NodeKind::Camera {..}) {out.push(EvalNode {node:node.without_children(),camera:None,parent:None,world:Mat4::IDENTITY,dynamic:false,embedded:None});}
-            collect(&node.children,out);
-        }
+    let mut placements = BTreeMap::new();
+    let mut nodes = Vec::new();
+    for (_, node, placement) in collect_cameras(scene) {
+        placements.insert(nodes.len(), placement);
+        nodes.push(EvalNode { node: node.without_children(), camera: None, parent: None,
+            world: Mat4::IDENTITY, dynamic: false, embedded: None });
     }
-    let mut nodes=Vec::new();collect(&scene.nodes,&mut nodes);
     let animation=animation::Plan::compile_in(scene,base,None,opened)?;
     let views=views(scene,&nodes,&animation,initial_time,image_order);
     let mut uncalibrated=false;
-    let check_aperture = !scene.render.settings.integrator.is_path() && !scene.render.settings.previs;
+    let check_aperture = !scene.render.settings.integrator.is_path();
     let mut reasons=Vec::new();
-    install_with_analysis(r,scene,&mut nodes,base,&views,|node,p,varying,aspect,calibrated| {
-        let name=crate::raster_admission::node_label("",&node.node);
-        if p.spectral || !p.unit_weight || p.program.sensor_entry.is_some() {
-            reasons.push(("camera sensor, spectral or ray-weight programs", name.clone()));
+    install_with_analysis(r,scene,&mut nodes,base,&views,&placements,|node,placement,p,varying,aspect,calibrated,non_rgb_unit_rays| {
+        let name = placement.label();
+        if non_rgb_unit_rays {
+            if scene.render.settings.approximate_path_looks && check_aperture {
+                crate::raster_admission::warn("camera sensor, spectral or ray-weight programs", &name, "drawn with RGB unit-weight rays");
+            } else { reasons.push(("camera sensor, spectral or ray-weight programs", name.clone())); }
         }
         let state=node.camera.as_ref().unwrap();
         if !calibrated {
-            uncalibrated=true;
-            reasons.push(("cameras without a projective calibration", name));
+            if scene.render.settings.approximate_path_looks && check_aperture {
+                crate::raster_admission::warn_camera_fallback(placement, None);
+            } else {
+                uncalibrated=true;
+                reasons.push(("cameras without a projective calibration", name));
+            }
         } else if check_aperture {
             let focus=if matches!(node.node.kind,NodeKind::Camera {focus_object:Some(_),..}) {None} else {Some(state.focus)};
             if p.program.aperture_possible(&programs::abi(),varying,aspect,focus)? {
-                reasons.push(("a physical aperture outside previs", name));
+                if scene.render.settings.approximate_path_looks {
+                    crate::raster_admission::warn("physical aperture", &name, "rendered as a pinhole");
+                } else {
+                    reasons.push(("a physical aperture outside previs", name));
+                }
             }
         }
         Ok(())
@@ -334,24 +509,31 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
     Ok(CameraTransport { uncalibrated, reasons })
 }
 
+pub(crate) fn spectral_materials(r: &Renderer, scene: &v2::Scene, base: &Path, stages: &BTreeMap<String, programs::Stages>, bindings: &BTreeSet<String>) -> Result<Vec<String>> {
+    Ok(spectral_requirements(r,scene,base,stages,bindings)?.into_iter().map(|(name,_)|name).collect())
+}
+
 /// Only material instances reachable from geometry enter transport. An unused
 /// program declaration cannot select spectra. Inputs use the same varying-word
 /// mask as the material compiler; unknown values conservatively retain effects.
-pub(crate) fn spectral_materials(r: &Renderer, scene: &v2::Scene, base: &Path, stages: &BTreeMap<String, programs::Stages>, bindings: &BTreeSet<String>) -> Result<Vec<String>> {
+pub(crate) fn spectral_requirements(r: &Renderer, scene: &v2::Scene, base: &Path, stages: &BTreeMap<String, programs::Stages>, bindings: &BTreeSet<String>) -> Result<Vec<(String,vork_slang::SpectralRequirement)>> {
+    use vork_slang::SpectralRequirement::{Camera, DispersiveInterface, Rgb};
     let dynamic=materials::animated_inputs(scene)?;
-    let mut abi=programs::abi();abi.aov_count=scene.render.aovs.len();
+    let abi=programs::abi();
     let names: Vec<_> = bindings.iter().cloned().collect();
     // Keep nested results in key order: speculative workers must not change
     // serial error precedence or the first positive spectral proof.
-    let analyzed = programs::parallel_map_with_limit(&names, 4, |name| Ok((|| -> Result<bool> {
+    let analyzed = programs::parallel_map_with_limit(&names, 4, |name| Ok((|| -> Result<vork_slang::SpectralRequirement> {
         let medium=stages.get(name).is_none_or(|s|s.medium);
         let surface=stages.get(name).is_some_and(|s|s.surface);
         let material=&scene.materials[name];
         let varying=dynamic.get(name).cloned().unwrap_or_default();
         if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
-            return Ok(materials::openpbr_spectral(material, &varying));
+            return Ok(if materials::openpbr_spectral(material, &varying) { DispersiveInterface } else { Rgb });
         }
-        let (source,origin)=programs::material_source(scene,base,&material.program)?;
+        let surface_source = programs::SurfaceSource::material(material);
+        let compiler = surface_source.compiler(scene, &vork_slang::Compiler::discover())?;
+        let (source, origin) = surface_source.source(scene, base)?;
         if medium {
             let mut hash=blake3::Hasher::new();hash.update(b"spectral-surface-v1");hash.update(abi.cache_identity()?.as_bytes());hash.update(source.as_bytes());hash.update(origin.to_string_lossy().as_bytes());
             let tag=hash.finalize().to_hex();
@@ -360,15 +542,14 @@ pub(crate) fn spectral_materials(r: &Renderer, scene: &v2::Scene, base: &Path, s
             &abi, &source, &origin,
                 |compiler|compiler.compile_medium(&abi,&source,&origin,&tag[..12]))?;
             let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
-            if program.needs_spectral(&abi,&program.inputs.effect_words(&values,&varying)?)? {return Ok(true);}
-            if !surface {return Ok(false);}
+            if program.needs_spectral(&abi,&program.inputs.effect_words(&values,&varying)?)? {return Ok(Camera);}
+            if !surface {return Ok(Rgb);}
         }
-        let program=programs::compile(r,&vork_slang::Compiler::discover(),&abi,&source,&origin)?;
-        let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
-        if program.needs_spectral(&abi,&program.inputs.effect_words(&values,&varying)?)? {return Ok(true);}
-        Ok(false)
+        let program=programs::compile(r,&compiler,&abi,&source,&origin)?;
+        let values=programs::input_values(material)?;
+        Ok(program.effect_probe()?.spectral_requirement(&program.inputs.effect_words(&values,&varying)?))
     })()))?;
-    names.into_iter().zip(analyzed).filter_map(|(name, spectral)| spectral.map(|yes| yes.then_some(name)).transpose()).collect()
+    names.into_iter().zip(analyzed).filter_map(|(name, spectral)| spectral.map(|yes| (yes != Rgb).then_some((name,yes))).transpose()).collect()
 }
 
 #[cfg(test)]
@@ -398,25 +579,19 @@ mod tests {
         let minimal=Renderer::providing(None,DeviceNeeds::default())?;
         assert!(!minimal.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
         minimal.install(load(&doc,&profile)?,dir.path())?;
-        let refusal=|err:anyhow::Error| {
-            assert!(failure::raster_refused(&err),"{err:#}");
-            let cause=failure::cause::<failure::RasterRefused>(&err).unwrap().to_string();
-            assert!(cause.contains("a physical aperture outside previs (`lens`)") && cause.contains("render with path transport"),"{cause}");
-            cause
-        };
         doc["composition"]=json!({"space":"3d","compositor":[read_image("lens_view")]});
         let direct=load(&doc,&profile)?;
-        let expected=refusal(minimal.install(direct.clone(),dir.path()).err().context("minimal accepted lens")?);
+        minimal.install(direct.clone(),dir.path())?;
         let retained=Renderer::providing(Some(minimal),DeviceNeeds::ALL)?;
         let retained=Renderer::providing(Some(retained),DeviceNeeds::default())?;
         assert!(retained.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
-        assert_eq!(refusal(retained.install(direct,dir.path()).err().context("retained accepted lens")?),expected);
-        assert_eq!(refusal(Renderer::check(&path,&profile,false).unwrap_err()),expected);
+        retained.install(direct,dir.path())?;
+        Renderer::check(&path,&profile,false)?;
         doc["images"]["relay"]=json!({"render":{"camera":"main","resolution":[8,8]},
             "composition":{"compositor":[read_image("lens_view")]}});
         doc["composition"]["compositor"]=json!([read_image("relay")]);
         let transitive=load(&doc,&vork_scene::Profile::load("std/final")?)?;
-        assert_eq!(refusal(retained.install(transitive,dir.path()).err().context("accepted transitive lens")?),expected);
+        retained.install(transitive,dir.path())?;
         let previs=retained.install(load(&doc,&vork_scene::Profile::load("std/previs")?)?,dir.path())?;
         assert!(!previs.plan.effects.path);
         Ok(())
@@ -472,6 +647,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires supported GPU, OIDN and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn raster_camera_denoises_like_its_rgb_pinhole() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let source = r#"
+            struct Inputs {};
+            CameraRay camera(CameraContext c, Inputs i) {
+                CameraRay ray;
+                ray.origin = c.origin;
+                ray.direction = c.forward;
+                ray.t_min = .1;
+                ray.t_max = 1000.;
+                ray.wavelength_scale = 0.8;
+                ray.weight = 2.;
+                return ray;
+            }
+            float3 sensor(SensorContext c, Inputs i) { return float3(1., 0., 0.); }
+        "#;
+        let mut doc = scene(source, false);
+        doc["materials"]["test"] = json!({"inputs":{"base_weight":0,"specular_weight":0,
+            "emission_color":[0.7,0.3,0.1],"emission_luminance":1}});
+        doc["nodes"][0].as_object_mut().unwrap().remove("material");
+        doc["render"]["resolution"] = json!([48, 32]);
+        doc["buffers"]["p"]["data"] = json!([[-0.4,-0.4,-2],[0.4,-0.4,-2],[0,0.4,-2]]);
+        let profile = vork_scene::Profile::load("std/previs")?;
+        let render = |doc: Value| -> Result<_> {
+            let mut scene: Scene = v2::from_test_value(doc)?;
+            let overrides = json!({"denoise":true,"samples":4});
+            scene.apply_settings(profile.resolve(overrides.as_object().unwrap())?, &profile.name)?;
+            let mut installed = renderer.install(scene, Path::new("."))?;
+            let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+            let denoiser = slot.view.post.denoiser.as_ref().context("expected active OIDN denoiser")?;
+            assert!(!denoiser.spectral && denoiser.use_guides, "effective RGB unit-weight optics retain guides");
+            Ok(installed.render_frame(&renderer, &mut slot, 0.)?.linear_rgba.unwrap())
+        };
+        let rgb = render(doc.clone())?;
+        doc["materials"]["optics"] = json!({"program":"test"});
+        doc["nodes"][0]["material"] = json!("optics");
+        crate::test_linear::assert_linear_eq(&rgb, &render(doc)?);
+        Ok(())
+    }
+
     fn scene(source: &str, medium: bool) -> Value {
         let mut value=json!({"version":2,
             "composition":{"space":"3d","view":{"program":"std/standard","inputs":{}}},"render":{"dither":false,"resolution":[16,16],"background":[0,0,0]},
@@ -507,7 +724,7 @@ mod tests {
             "struct Inputs {float gain=2.;}; CameraRay camera(CameraContext c,Inputs i){CameraRay r;r.origin=c.origin;r.direction=c.forward;r.t_min=.1;r.t_max=1000.;return r;} CameraCalibration camera_calibration(float aspect,float focus,float time,Inputs i){CameraCalibration c;c.screen=float4(i.gain/aspect,i.gain,time,0.);c.clip=float4(.1,1000.,0.,1.);c.aperture=float4(.1,focus,0.,0.);return c;}",
             Path::new("sampled-calibration.slang"),"sampledcalibration")?);
         let words=program.inputs.pack(&Default::default(),|_,_|unreachable!())?;
-        let mut state=State {node:"test_camera".into(),program,standard_camera:false,words,offset:0,focus:10.,time:None,evaluated:Default::default()};
+        let mut state=State {raster: None, node:"test_camera".into(),program,standard_camera:false,words,offset:0,focus:10.,time:None,evaluated:Default::default()};
         let first=state.calibration(1.)?.unwrap();
         assert_eq!(first[0],[2.,2.,0.,0.]);
         assert_eq!(state.calibration(1.)?,Some(first));
@@ -579,7 +796,7 @@ mod tests {
         let animation=animation::Plan::compile(&input,Path::new("."))?;
         let selected=views(&input,&nodes,&animation,0.,&["view".into()]);
         install(&r,&input,&mut nodes,Path::new("."),&selected)?;
-        assert_eq!(nodes[1].camera.as_ref().unwrap().evaluated.0.lock().unwrap().aspects.iter().map(|(aspect,_)|*aspect).collect::<Vec<_>>(),vec![2f32.to_bits()]);
+        assert_eq!(nodes[1].camera.as_ref().unwrap().evaluated.0.lock().unwrap().aspects.iter().map(|(aspect,_,_)|*aspect).collect::<Vec<_>>(),vec![2f32.to_bits()]);
         let installed=r.install(v2::from_test_value(capture.clone())?,Path::new("."))?;
         assert_eq!(installed.camera_programs.len(),2);
         let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
@@ -596,6 +813,31 @@ mod tests {
         r.install(v2::from_test_value(inherited)?,Path::new("."))?;
         let mut selected=base;selected["render"]["camera"]=json!("capture");
         assert!(r.install(v2::from_test_value(selected)?,Path::new(".")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn dispersion_outside_the_view_preserves_single_sample_rgb() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let mut scene: v2::Scene = v2::from_test_value(json!({
+            "version":2, "render":{"resolution":[8,8]},
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,-2],[1,-1,-2],[0,1,-2]]}},
+            "geometry":{"tile":{"attributes":{"POSITION":"p"}}},
+            "nodes":[{"type":"camera"},
+                {"type":"light","shape":"environment","energy":1,"color":[1,1,1]},
+                {"type":"mesh","translation":[1000,0,0],"geometry":"tile",
+                 "materials":[{"inputs":{"transmission_weight":1,"transmission_dispersion_scale":0.3}}]}]
+        }))?;
+        scene.render.settings=v2::from_test_value(json!({"integrator":"path","samples":1,"denoiser":null}))?;
+        let installed=r.install(scene,Path::new("."))?;
+        assert!(installed.dispersion_only);
+        let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
+        slot.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
+        for pixel in slot.collect(&r)?.linear_rgba.context("RGB environment readback")? {
+            assert!(pixel[0]>0. && (pixel[0]-pixel[1]).abs()<1e-5 && (pixel[1]-pixel[2]).abs()<1e-5,
+                "a path missing the dispersive tile acquired chroma: {pixel:?}");
+        }
         Ok(())
     }
 
@@ -621,6 +863,21 @@ mod tests {
             let pixels=slot.collect(&r)?.linear_rgba.context("white spectral readback")?;
             let mean:Vec<_>=(0..3).map(|c|pixels.iter().map(|p|p[c]).sum::<f32>()/pixels.len() as f32).collect();
             for c in 0..3 {assert!((mean[c]-1.).abs()<0.01,"signed spectral white, composite={composite}: {mean:?}");}
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn spectral_cutout_filters_the_restored_wavelength() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let mut cutout = scene("struct Inputs {}; Closure surface(ShadingContext c,Inputs i){Closure s=unlit(float3(1.));s.geometry_opacity=c.wavelength>580. ? 1.:0.;return s;}", false);
+        cutout["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","geometry":"g","materials":["black"],"translation":[0,0,-1]}));
+        let actual = render(&r, cutout, true, true)?;
+        let reference = render(&r, scene("struct Inputs {}; Closure surface(ShadingContext c,Inputs i){return unlit(float3(c.wavelength>580. ? 1.:0.));}", false), true, true)?;
+        assert!(reference[0] > 0.4, "missing long-wave reference {reference:?}");
+        for c in 0..3 {
+            assert!((actual[c]-reference[c]).abs()<0.025, "cutout {actual:?}, spectral emitter {reference:?}");
         }
         Ok(())
     }
@@ -704,7 +961,7 @@ mod calibration_validation_tests {
             (json!({"clip_end": 0}), -1., "clip_end = 0, expected > 0.1 m (clip_start)"),
         ] {
             let words = program.inputs.pack(&serde_json::from_value(inputs)?, |_, _| unreachable!())?;
-            let state = State {node: "hero".into(), program: program.clone(), standard_camera: false, words, offset: 0, focus, time: None, evaluated: Default::default()};
+            let state = State {raster: None, node: "hero".into(), program: program.clone(), standard_camera: false, words, offset: 0, focus, time: None, evaluated: Default::default()};
             assert_eq!(
                 state.calibration(1.).unwrap_err().to_string(),
                 format!("camera \"hero\": invalid projective camera calibration: {message}"),
@@ -716,7 +973,7 @@ mod calibration_validation_tests {
             (json!({"use_dof": true}), 0.001),
         ] {
             let words = program.inputs.pack(&serde_json::from_value(inputs)?, |_, _| unreachable!())?;
-            let state = State {node: "hero".into(), program: program.clone(), standard_camera: false, words, offset: 0, focus, time: None, evaluated: Default::default()};
+            let state = State {raster: None, node: "hero".into(), program: program.clone(), standard_camera: false, words, offset: 0, focus, time: None, evaluated: Default::default()};
             let calibration = state.calibration(1.)?.context("macro calibration missing")?;
             assert!(calibration[2][0] > 0.);
             assert_eq!(calibration[2][1], 0.001);
@@ -765,7 +1022,7 @@ mod calibration_validation_tests {
             &abi, source, Path::new("authored-certificate.slang"), "authoredcertificate",
         )?);
         let words = program.inputs.pack(&Default::default(), |_, _| unreachable!())?;
-        let mut state = State {node: "rig".into(), program, standard_camera: false, words, offset: 0, focus: -1., time: None, evaluated: Default::default()};
+        let mut state = State {raster: None, node: "rig".into(), program, standard_camera: false, words, offset: 0, focus: -1., time: None, evaluated: Default::default()};
         assert!(state.calibration(1.)?.is_some());
         for (index, message) in [
             "clip.w = -1, expected 1 for an enabled certificate",
@@ -791,7 +1048,7 @@ mod calibration_validation_tests {
         use serde_json::json;
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("focus.json");
-        let profile = vork_scene::Profile::load("std/previs")?;
+        let profile = vork_scene::Profile::parse("camera-validation", br#"{"version":2,"base":"std/previs"}"#)?;
         let check = |doc: &serde_json::Value| -> Result<()> {
             std::fs::write(&path, serde_json::to_vec(doc)?)?;
             Renderer::check(&path, &profile, false)
@@ -840,10 +1097,77 @@ mod calibration_validation_tests {
             }
         "#}});
         scene["materials"]["optics"] = json!({"program": "custom"});
-        let err = check(&scene).unwrap_err();
+        let camera = scene["nodes"][0].clone();
+        scene["nodes"] = json!([{"type":"node","name":"rig","children":[camera]}]);
+        let collector = crate::warnings::Collector::quiet();
+        let _scope = collector.enter();
+        check(&scene)?;
+        let warnings = collector.snapshot();
+        let fallback: Vec<_> = warnings.iter()
+            .filter(|w| w.requested["feature"] == "camera without a projective calibration").collect();
+        assert_eq!(fallback.len(), 1, "{warnings:?}");
+        assert_eq!(fallback[0].requested["node"], "rig/firefly");
+        assert_eq!(fallback[0].requested["address"], "nodes[0].children[0]");
+        assert!(fallback[0].dropped.contains("at sample time 0.5 s: drawn with a standard perspective lens"));
+
+        // Where approximation is disabled, the very same certificate still needs
+        // calibrated raster optics. Malformed enabled certificates failed above.
+        let mut settings = profile.resolve(&Default::default())?;
+        settings.approximate_path_looks = false;
+        let strict = crate::load_with_settings(&path, settings, &profile.name, None)?;
+        let mut renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, true))?;
+        renderer.check_only = true;
+        let installed = renderer.install(strict, folder.path())?;
+        let err = check_samples(&installed).unwrap_err();
         assert!(format!("{err:#}").contains(
             "camera \"firefly\" at sample time 0.5 s: invalid projective camera calibration: clip.w = 0 (disabled), expected 1 for raster transport"
         ), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit69_camera_fallback_warnings_keep_placement_identity() -> Result<()> {
+        use serde_json::json;
+        if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return Ok(()); }
+        let r = Renderer::new()?;
+        let source = "struct Inputs {}; CameraRay camera(CameraContext c, Inputs i) {CameraRay r;r.origin=c.origin;r.direction=c.forward;r.t_min=.1;r.t_max=10.;return r;}";
+        let mut document = json!({"version":2,
+            "programs":{"custom":{"source":source}},
+            "materials":{"custom":{"program":"custom"}},
+            "nodes":[{"type":"node","name":"rig","children":[
+                {"type":"camera","name":"hero","material":"custom"},
+                {"type":"camera","material":"custom"},
+                {"type":"camera","material":"custom"}]}]
+        });
+        for (named, expected) in [
+            (true, vec![("rig/hero", "nodes[0].children[0]")]),
+            (false, vec![
+                ("an unnamed camera under `rig`", "nodes[0].children[0]"),
+                ("an unnamed camera under `rig`", "nodes[0].children[1]"),
+            ]),
+        ] {
+            document["render"] = json!({"resolution":[16,16],"camera":"hero"});
+            // At zero cut weight the view uses the default unnamed camera.
+            if !named {
+                document["render"].as_object_mut().unwrap().remove("camera");
+                document["animation"] = json!([{"weight":0,"tracks":[{"path":["render","camera"],"keys":[[0,"hero"]]}]}]);
+                document["nodes"][0]["children"].as_array_mut().unwrap().rotate_left(1);
+                document["nodes"][0]["children"][2].as_object_mut().unwrap().remove("material");
+            }
+            let mut scene = crate::test_scene(document.clone(), Path::new("."))?;
+            let profile = vork_scene::Profile::load("std/previs")?;
+            scene.apply_settings(profile.resolve(&Default::default())?, &profile.name)?;
+            let collector = warnings::Collector::quiet();
+            let _scope = collector.enter();
+            let opened = crate::footage::Opened::default();
+            transport(&r, &scene, Path::new("."), 0., &opened, &[])?;
+            let warnings = collector.snapshot();
+            assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+            for (warning, (label, address)) in warnings.iter().zip(expected) {
+                assert!(warning.requested["node"].as_str().unwrap().starts_with(label), "{warning:?}");
+                assert_eq!(warning.requested["address"], address);
+            }
+        }
         Ok(())
     }
 
@@ -870,11 +1194,34 @@ mod calibration_validation_tests {
         )?);
         assert!(program.uses_time(&abi)?);
         let words = program.inputs.pack(&Default::default(), |_, _| unreachable!())?;
-        let mut state = State {node: "hero".into(), program, standard_camera: false, words, offset: 0, focus: -1., time: None, evaluated: Default::default()};
+        let mut state = State {raster: None, node: "hero".into(), program, standard_camera: false, words, offset: 0, focus: -1., time: None, evaluated: Default::default()};
         assert!(state.calibration(1.)?.is_none());
         state.time = Some(1.);
         assert_eq!(state.calibration(1.).unwrap_err().to_string(),
             "camera \"hero\" at sample time 1 s: invalid projective camera calibration: lens = -1, expected > 0 mm");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_radius;
+
+    #[test]
+    fn wide_filter_covers_orthographic_ray_inside_edge_solid() {
+        let calibration = [[1., 1., 0., 0.], [0.01, 100., 1., 0.], [0.; 4], [0.; 4]];
+        // A 2x2 film spans [-1,1]. The last pixel centre is (0.5,0.5).
+        // A (+3,+3) pixel offset within radius 4 starts inside this solid.
+        use crate::passes::path::{camera_exterior, PathSolid};
+        use glam::Vec3;
+        let lo = Vec3::new(3.4, 3.4, -0.1);
+        let hi = Vec3::new(3.6, 3.6, 0.);
+        let solid = PathSolid { lo, hi, row: 0, contact_bounds: (lo, hi), shadow_bounds: None, rest_bounds: Some((lo, hi)) };
+        let origin = Vec3::new(3.5, 3.5, -0.01);
+        assert!(origin.cmpge(lo).all() && origin.cmple(hi).all());
+        for (support, exterior) in [(1.5, true), (4., false)] {
+            let radius = origin_radius(&calibration, [2, 2], support);
+            assert_eq!(camera_exterior(std::slice::from_ref(&solid), Some(&[(Vec3::ZERO, radius)])), exterior);
+        }
     }
 }

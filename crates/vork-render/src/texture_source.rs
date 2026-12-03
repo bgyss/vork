@@ -50,9 +50,17 @@ pub(crate) fn decode_context(error: anyhow::Error, what: &'static str, path: &st
     let remedy = (!error.is::<DeclaredColour>()).then_some("restore a valid image or correct its path");
     error.context(DecodeLocation { path: path.to_owned(), what, remedy })
 }
-pub(crate) fn missing_image(path: &std::path::Path) -> image::DynamicImage {
+pub(crate) fn warn_missing_image(path: &std::path::Path) {
     crate::warnings::dropped("missing_image", serde_json::json!({"file":path}),
         "using a 1x1 magenta texture; restore the image or correct its path.".into());
+}
+
+pub(crate) fn missing_image(path: &std::path::Path) -> image::DynamicImage {
+    warn_missing_image(path);
+    magenta_image()
+}
+
+pub(crate) fn magenta_image() -> image::DynamicImage {
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1,
         image::Rgba(vork_slang::registry::DIAGNOSTIC_MAGENTA_RGBA.to_le_bytes())))
 }

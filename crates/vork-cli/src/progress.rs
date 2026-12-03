@@ -7,12 +7,16 @@ pub struct Monitor {
     worker: Option<thread::JoinHandle<()>>,
 }
 fn line(start: Instant) -> String {
-    let (s, done) = progress::snapshot();
+    let (s, done, install_stage) = progress::snapshot_with_install_stage();
     let mut line = format!("[{:.0}s] {}", start.elapsed().as_secs_f64(), s.phase);
     if s.total > 0 {
         line.push_str(&format!(" {done}/{} ({:.0}%)", s.total, 100. * done as f64 / s.total as f64));
     }
-    if s.samples_total > 0 {
+    if let Some(stage) = install_stage {
+        line.push_str(" — ");
+        line.push_str(stage);
+    }
+    if s.samples_total > 0 && !s.phase.starts_with("Setup:") {
         line.push_str(&format!("; sample passes recorded {}/{}, GPU completed {}/{}{}", s.samples_recorded, s.samples_total, s.samples_done.load(std::sync::atomic::Ordering::Relaxed).min(s.samples_total), s.samples_total,
             if s.samples_recorded == s.samples_total { "; waiting for GPU/output" } else { "" }));
     }

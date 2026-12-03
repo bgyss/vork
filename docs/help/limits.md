@@ -1,11 +1,16 @@
 LIMITS
 Run vork setup to check the adapter. Supported: Apple Silicon Metal (macOS 15+),
 recent NVIDIA Vulkan (Windows/Linux) and Linux AMD Vulkan with ray queries and storage buffer arrays
-(tested: Mesa RADV, RDNA3). Intel GPUs are unsupported. CPU mode is opt-in below.
+(tested: Mesa RADV, RDNA3). Intel GPUs are unsupported.
+For opt-in CPU rendering, see vork help limits --all.
 Install scripts for GitHub releases: install.sh for macOS/Linux and install.ps1
 for Windows x64.
 See README.md (Install).
 
+For device and scene limits, canvas queries and profile approximations, use vork help limits --all.
+For nested canvas fields, see vork help nodes.
+
+<!-- all -->
 Device-limit errors name the failing resource, limit and remedy.
 <!-- generated-limits:start -->
 Scene JSON allows up to 2127 nested arrays and objects. This supports node hierarchies 1000 levels deep.
@@ -13,7 +18,6 @@ The audio mixer accepts windows up to 3600 seconds.
 <!-- generated-limits:end -->
 
 Canvas nodes support transform, bounds and screen. Canvas text and paths support size and length.
-A canvas inside a canvas cannot set viewBox or preserveAspectRatio.
 Canvas frames with more than 335,544 ordered items use additional depth passes.
 
 Volume carriers, world media and fog transport limits: vork help fog.
@@ -21,8 +25,8 @@ Use one environment light; combine contributions in one program or precomposite 
 
 For indirect-light omissions and profile budgets see vork help profiles.
 std/path still has finite depth, adaptive sampling and denoising. It clamps each
-indirect contribution to mean absolute RGB 10 by uniform RGB scaling; direct
-contributions are unclamped. The clamp matches Cycles’ brightness measure and preserves
+indirect contribution to mean absolute RGB 10 after accounting for bundled view
+exposure. Custom views and render images use unit gain. Direct contributions are unclamped. The clamp matches Cycles’ brightness measure and preserves
 hue, but bright indirect light can lose energy.
 Path transport refuses `render.root` and reachable `image.render.root` subtree
 renders on every device, including CPU Vulkan. For a subtree render without
@@ -54,17 +58,17 @@ limit even when total free VRAM is sufficient. Follow the error's resolution/pro
 advice or simplify scene buffers. Scene import support does not guarantee rendering
 at any size.
 
-vork setup warms the std/final starter and shared path shaders. Path renders use the staged engine and
-compile missing shader units on first use. Later renders reuse cached units.
+vork setup warms common raster and straight-ray path pipelines. Path renders use the staged engine and
+compile missing shader units on first use. On Vulkan, --all also prepares the medium first-output pipeline used for auxiliary camera outputs in fog. Later renders reuse cached units.
 Required GPU/tool checks fail on error or timeout. Shader warmup failures,
 including driver compiler crashes, exit 4 and report the adapter and driver.
-Default hardware warmup can defer compilation at its 10-minute time limit and
-still exit successfully. Reruns keep completed cache entries. --skip-warmup checks
-only. --all warms bundled programs/profiles and built-in descriptors with no
+Default hardware warmup can defer compilation at its 5-minute time limit and
+still exit successfully. Reruns keep completed cache entries. --skip-warmup still
+checks GPU/tools and installs OpenVDB support in packaged builds. --all warms bundled programs/profiles and built-in descriptors with no
 shader time limit.
 
 Hair displacement and lit stages are ignored with a warning. Curved propagation
-needs path transport (raster refuses it); motion channels are zero with a warning,
+needs path transport (raster uses straight rays); motion channels are zero with a warning,
 while sampled shutter blur remains available. Path-only features: vork help profiles.
 
 Unsupported geometry effects refuse with the node and an authoring alternative.

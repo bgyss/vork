@@ -606,13 +606,13 @@ fn params_for_bounds(
     // A Gaussian first integrates native source pixels into power-of-two cells.
     // Its sigma alone selects that level. Other effects can address individual
     // source pixels, so they run on the full grid.
-    let integrate = uniform_blur
-        && !elliptical
+    let blur_only = uniform_blur
         && shadows.is_empty()
         && texture.is_none()
         && noises.is_empty()
         && feather.is_none()
         && color_matrices.is_empty();
+    let integrate = blur_only && !elliptical;
     let gaussian_block = if integrate {
         crate::layer_blur::exec::uniform_blur_block(blur_reach_px as f32)
     } else {
@@ -706,6 +706,24 @@ fn params_for_bounds(
         .iter()
         .any(|v| !v.is_finite() || *v > f64::from(u32::MAX))
     {
+        // A normalized Gaussian puts at most width / (sqrt(2π) * sigma)
+        // of a stripe's signal in any one pixel. The source diagonal in capture pixels
+        // bounds that width along the blur's long axis. At this ratio, even
+        // the largest finite half-float color rounds to zero in the capture.
+        let diameter_px = node_bounds.w.hypot(node_bounds.h) * canvas_scale + 2.0 * paint_reach_px + 4.0;
+        if blur_only && diameter_px / (blur_reach_px / 3.0) < 2.0_f64.powi(-48) {
+            // Keep a capture in the plan so retained updates can move between
+            // a transparent result and an ordinary blur without losing its source.
+            let transparent = [node_bounds.x, node_bounds.y, 1.0 / canvas_scale, 1.0 / canvas_scale];
+            return Some(LayerBlurParams {
+                region_canvas: transparent,
+                extent_canvas: transparent,
+                width_px: 1,
+                height_px: 1,
+                reach_canvas: 0.0,
+                filters: LayerFilters { color_matrices: vec![[0.0; 20]], ..Default::default() },
+            });
+        }
         diagnostics.push(format!(
             "{}: layer capture exceeds the 32-bit pixel coordinate range",
             node.id()

@@ -1,9 +1,9 @@
 //! The path tracer runs on the frame encoder's Vulkan device. wgpu-core keeps
 //! descriptor resources and this executable alive until the submission retires.
 use crate::{
-    disk_cache::{PipelineFamily, Store},
+    disk_cache::Store,
     passes::path::StageCode,
-    pipelines::{Compiler, NativeCache},
+    pipelines::{CacheLoad, Compiler},
 };
 use anyhow::{Context, Result, ensure};
 use ash::{khr, vk};
@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct LayoutKey {
-    pub adaptive: bool,
-    pub separate_blockers: bool,
     pub textures: u32,
     pub samplers: u32,
 }
@@ -20,7 +18,9 @@ impl LayoutKey {
     fn library_recipe(self, raygen: bool, stage: blake3::Hash) -> blake3::Hash {
         blake3::Hasher::new()
             .update(b"queued path library")
-            .update(&[self.adaptive.into(), self.separate_blockers.into(), raygen.into()])
+            // Adaptive sampling and separate blockers are now unconditional.
+            // Retain their historical flag bytes until the cache recipe changes.
+            .update(&[1, 1, raygen.into()])
             .update(&self.textures.to_le_bytes())
             .update(&self.samplers.to_le_bytes())
             .update(stage.as_bytes())
@@ -37,36 +37,30 @@ pub(crate) struct LibraryCache {
     links: std::sync::Mutex<std::collections::HashMap<u32, StageLinks>>,
     identity: Option<(Store, wgpu::AdapterInfo)>,
     native_enabled: bool,
-    native: std::sync::OnceLock<Option<OpenedCache>>,
+    native: std::sync::OnceLock<CacheLoad<Option<Compiler>>>,
 }
 
-pub(crate) struct OpenedCache {
-    pub(crate) compiler: Compiler,
-    pub(crate) path: std::path::PathBuf,
-    // Keeps the native writer alive for background saves.
-    _store: Store,
-}
 impl LibraryCache {
     pub(crate) fn new(store: Store, adapter: wgpu::AdapterInfo, native_enabled: bool) -> Self {
         Self { identity: Some((store, adapter)), native_enabled, ..Self::default() }
     }
 
-    fn compiler(&self, device: &wgpu::Device) -> Option<&Compiler> {
-        if !self.native_enabled { return None; }
-        let (store, adapter) = self.identity.as_ref()?;
+    pub(crate) fn start_cache(&self, device: &wgpu::Device) {
+        if !self.native_enabled { return; }
+        let Some((store, adapter)) = &self.identity else { return; };
         self.native.get_or_init(|| {
-            let mut store = store.clone();
-            let native = NativeCache::open(&mut store, device, adapter, PipelineFamily::QueuedPath)?;
-            Some(OpenedCache {
-                compiler: native.compiler(device),
-                path: native.path,
-                _store: store,
-            })
-        }).as_ref().map(|opened| &opened.compiler)
+            let (device, store, adapter) = (device.clone(), store.clone(), adapter.clone());
+            CacheLoad::start("queued path", move || Compiler::queued_path(device, store, adapter))
+        });
     }
 
-    pub(crate) fn opened_cache(&self) -> Option<&OpenedCache> {
-        self.native.get()?.as_ref()
+    fn compiler(&self, device: &wgpu::Device) -> Option<&Compiler> {
+        self.start_cache(device);
+        self.native.get()?.get().as_ref()
+    }
+
+    pub(crate) fn opened_cache(&self) -> Option<&Compiler> {
+        self.native.get()?.opened()?.as_ref()
     }
 
     pub(crate) fn link_slot(&self, mode: u32, layout: LayoutKey, code: &[StageCode]) -> LinkedSlot {
@@ -243,7 +237,7 @@ impl Executable {
         layout: wgpu::PipelineLayout,
         code: &[StageCode],
         mode: u32,
-        libraries: Option<(&LibraryCache, LayoutKey)>,
+        libraries: (&LibraryCache, LayoutKey),
     ) -> Result<Arc<Self>> {
         Self::prepare(d,compiler,layout,code,mode,libraries,Prepare::Executable)?.context("missing linked path executable")
     }
@@ -252,13 +246,13 @@ impl Executable {
         layout:wgpu::PipelineLayout,code:&[StageCode],cache:&LibraryCache,key:LayoutKey, mode:u32, link:bool) -> Result<()> {
         ensure!(code.len()==1,"setup requires exactly one engine stage");
         let target = if link { Prepare::Link } else { Prepare::Library };
-        Self::prepare(d,compiler,layout,code,mode,Some((cache,key)),target)?;
+        Self::prepare(d,compiler,layout,code,mode,(cache,key),target)?;
         Ok(())
     }
 
     fn prepare(d:&wgpu::Device,compiler:&crate::pipelines::Compiler,layout:wgpu::PipelineLayout,
-        code:&[StageCode],mode:u32,libraries:Option<(&LibraryCache,LayoutKey)>,target: Prepare) -> Result<Option<Arc<Self>>> {
-        let path_compiler = libraries.and_then(|(libraries, _)| libraries.compiler(d));
+        code:&[StageCode],mode:u32,(cache,key): (&LibraryCache, LayoutKey),target: Prepare) -> Result<Option<Arc<Self>>> {
+        let path_compiler = cache.compiler(d);
         let compiler = path_compiler.unwrap_or(compiler);
         type Vk = wgpu::hal::api::Vulkan;
         let hal = unsafe { d.as_hal::<Vk>() }.context("path trace requires Vulkan")?;
@@ -300,27 +294,24 @@ impl Executable {
             max_invocations: props.max_ray_dispatch_invocation_count,
         };
         let trace_libraries = std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some();
-        let mut modules = Vec::new();
-        let mut groups = Vec::new();
-        let mut stages = Vec::new();
-        let mut sbt_groups: Vec<usize> = (0..code.len()).collect();
+        let mut sbt_groups = Vec::with_capacity(code.len());
         let creation = (|| -> Result<Option<vk::Pipeline>> {
             let interface = vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
                 .max_pipeline_ray_hit_attribute_size(8);
             let dynamic_states = [vk::DynamicState::RAY_TRACING_PIPELINE_STACK_SIZE_KHR];
             let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let create = |info: vk::RayTracingPipelineCreateInfoKHR, code_bytes: usize, label: &str, recipe| -> Result<_> {
-                let _permit = vork_slang::compile_memory::driver(code_bytes, None);
+            let create = |info: vk::RayTracingPipelineCreateInfoKHR, code_bytes: usize, entry: Option<&str>, label: &str, recipe: blake3::Hash| -> Result<_> {
+                let _permit = vork_slang::compile_memory::driver(code_bytes, entry);
                 let _driver = vork_slang::progress::driver_guard();
-                let identity = libraries.and_then(|(libraries, _)| libraries.identity.as_ref());
-                let failure = identity.zip(recipe).map(|((store, _), recipe)| store.path("pipeline-failure", 1, recipe));
+                let identity = cache.identity.as_ref();
+                let failure = identity.map(|(store, _)| store.path("pipeline-failure", 1, recipe));
                 if let Some(message) = failure.as_deref().and_then(crate::disk_cache::read)
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                 {
                     return Err(crate::failure::PipelineFailure::error(message));
                 }
                 let label = format!("path stage {mode} {label}");
-                compiler.path_pipeline(if path_compiler.is_some() { recipe } else { None }, |cache| {
+                compiler.path_pipeline(path_compiler.map(|_| recipe), |cache| {
                     let raw_cache = cache
                         .and_then(|cache| cache.with_hal_cache::<Vk, _>(|cache| cache.raw_handle()))
                         .unwrap_or_default();
@@ -349,202 +340,167 @@ impl Executable {
                         }
                         crate::failure::PipelineFailure::error(message)
                     })?;
-                    Ok((pipelines[0], driver_start..std::time::Instant::now()))
+                    let driver_end = std::time::Instant::now();
+                    crate::timing::creation(d, &label, "pipeline", 0.,
+                        (driver_end - driver_start).as_secs_f64() * 1000.);
+                    Ok((pipelines[0], driver_start..driver_end))
                 })
             };
             let mut misses = 0;
             let mut engine_compiles = 0;
             let mut engine_feedback = false;
-            let feedback_supported = unsafe { instance.get_physical_device_properties(physical) }.api_version >= vk::API_VERSION_1_3;
+            let feedback_supported = hal.pipeline_creation_feedback_supported();
             let mut compile_time = [std::time::Duration::ZERO; 2];
-            if let Some((cache, key)) = libraries {
-                // Reserve slots before dispatch so equal units share a creation and the
-                // ordered results retain the shader binding table's original indices.
-                let slots: Vec<_> = {
-                    let mut entries = cache.libraries.lock().unwrap();
-                    if entries.len() >= 256 {
-                        entries.retain(|_, slot| Arc::strong_count(slot) > 1 ||
-                            slot.lock().unwrap().as_ref().is_some_and(|lib| Arc::strong_count(lib) > 1));
-                    }
-                    code.iter().enumerate().map(|(index, stage)| {
-                        let slot = entries.entry((key, index == 0, stage.digest)).or_default().clone();
-                        (index, stage, slot)
-                    }).collect()
-                };
-                let batch = std::time::Instant::now();
-                let build = |(index, stage, slot): &(usize, &StageCode, LibrarySlot)| {
-                    let mut cached = slot.lock().unwrap();
-                    if let Some(library) = cached.as_ref() {
-                        return Ok((library.clone(), None));
-                    }
-                    let words = ash::util::read_spv(&mut std::io::Cursor::new(stage.bytes.as_ref()))?;
-                    let module = unsafe {
-                        device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                    }?;
-                    let (kind, name) = if *index == 0 {
-                        (vk::ShaderStageFlags::RAYGEN_KHR, c"path_raygen")
-                    } else {
-                        (vk::ShaderStageFlags::CALLABLE_KHR, c"path_material")
-                    };
-                    let shader = vk::PipelineShaderStageCreateInfo::default().stage(kind).module(module).name(name);
-                    let group = vk::RayTracingShaderGroupCreateInfoKHR::default()
-                        .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                        .general_shader(0)
-                        .closest_hit_shader(vk::SHADER_UNUSED_KHR)
-                        .any_hit_shader(vk::SHADER_UNUSED_KHR)
-                        .intersection_shader(vk::SHADER_UNUSED_KHR);
-                    let interface = vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
-                        .max_pipeline_ray_hit_attribute_size(8);
-                    let info = vk::RayTracingPipelineCreateInfoKHR::default()
-                        .stages(std::slice::from_ref(&shader))
-                        .groups(std::slice::from_ref(&group))
-                        .library_interface(&interface)
-                        .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
-                        .layout(raw_layout)
-                        .max_pipeline_ray_recursion_depth(1);
-                    let mut feedback = vk::PipelineCreationFeedback::default();
-                    let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
-                    let info = if feedback_supported { info.push_next(&mut feedback_info) } else { info };
-                    let started = std::time::Instant::now();
-                    let label = if *index == 0 { "path raygen library" } else { "path material library" };
-                    let recipe = key.library_recipe(*index == 0, stage.digest);
-                    let handle = create(info, stage.bytes.len(), label, Some(recipe));
-                    let elapsed = started.elapsed();
-                    unsafe { device.destroy_shader_module(module, None) };
-                    let (handle, driver) = handle?;
-                    let library = Arc::new(Library { device: device.clone(), _owner: d.clone(), handle, recipe });
-                    *cached = Some(library.clone());
-                    if trace_libraries {
-                        eprintln!("path library {index} {} bytes={} start={:.6} end={:.6} driver_start={:.6} driver_end={:.6} feedback={:?}",
-                            stage.digest, stage.bytes.len(), started.duration_since(batch).as_secs_f64(),
-                            (started.duration_since(batch) + elapsed).as_secs_f64(),
-                            driver.start.duration_since(batch).as_secs_f64(), driver.end.duration_since(batch).as_secs_f64(),
-                            feedback.flags);
-                    }
-                    Ok((library, Some((elapsed, feedback.flags))))
-                };
-                let independent_misses = slots.iter().filter(|(_, _, slot)| {
-                    slot.try_lock().is_ok_and(|cached| cached.is_none())
-                }).take(2).count();
-                let results = if independent_misses == 2 {
-                    crate::programs::parallel_map(&slots, build)?
-                } else {
-                    slots.iter().map(build).collect::<Result<Vec<_>>>()?
-                };
-                // Lavapipe 25.2.8 executes a callable once per matching imported
-                // group handle. Link each library once and reuse its group in the SBT.
-                // Repeated imports are safe once lvp_execute_callable dispatches once.
-                let mut linked_groups = std::collections::HashMap::new();
-                for (index, (library, timing)) in results.into_iter().enumerate() {
-                    sbt_groups[index] = *linked_groups.entry(library.handle).or_insert_with(|| {
-                        let group = result.libraries.len();
-                        result.libraries.push(library);
-                        group
-                    });
-                    if let Some((elapsed, flags)) = timing {
-                        misses += 1;
-                        compile_time[usize::from(index != 0)] += elapsed;
-                        if index == 0 {
-                            engine_feedback = flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
-                            engine_compiles = usize::from(!flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT));
-                        }
-                    }
+            // Reserve slots before dispatch so equal units share a creation and the
+            // ordered results retain the shader binding table's original indices.
+            let slots: Vec<_> = {
+                let mut entries = cache.libraries.lock().unwrap();
+                if entries.len() >= 256 {
+                    entries.retain(|_, slot| Arc::strong_count(slot) > 1 ||
+                        slot.lock().unwrap().as_ref().is_some_and(|lib| Arc::strong_count(lib) > 1));
                 }
-                let handles: Vec<_> = result.libraries.iter().map(|lib| lib.handle).collect();
-                let imports = vk::PipelineLibraryCreateInfoKHR::default().libraries(&handles);
-                let info = vk::RayTracingPipelineCreateInfoKHR::default()
-                    .layout(raw_layout)
-                    .max_pipeline_ray_recursion_depth(1)
-                    .library_interface(&interface)
-                    .library_info(&imports)
-                    .dynamic_state(&dynamic);
-                if trace_libraries {
-                    eprintln!(
-                        "path trace libraries: {} hits, {misses} misses; raygen {:.3}s, material units {:.3}s",
-                        code.len() - misses,
-                        compile_time[0].as_secs_f64(),
-                        compile_time[1].as_secs_f64()
-                    );
-                    eprintln!("path library batch wall: {:.3}s", batch.elapsed().as_secs_f64());
-                    if engine_feedback {
-                        eprintln!("path trace: {engine_compiles} engine compilations (Vulkan application-cache feedback)");
-                    }
+                code.iter().enumerate().map(|(index, stage)| {
+                    let slot = entries.entry((key, index == 0, stage.digest)).or_default().clone();
+                    (index, stage, slot)
+                }).collect()
+            };
+            let batch = std::time::Instant::now();
+            let build = |(index, stage, slot): &(usize, &StageCode, LibrarySlot)| {
+                let mut cached = slot.lock().unwrap();
+                if let Some(library) = cached.as_ref() {
+                    return Ok((library.clone(), None));
                 }
-                if target == Prepare::Library { return Ok(None); }
-                let started = std::time::Instant::now();
-                let mut feedback = vk::PipelineCreationFeedback::default();
-                let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
-                    .pipeline_creation_feedback(&mut feedback);
-                let info = if trace_libraries && feedback_supported {
-                    info.push_next(&mut feedback_info)
-                } else {
-                    info
-                };
-                let mut recipe = blake3::Hasher::new();
-                recipe.update(b"queued path executable");
-                for library in &result.libraries {
-                    recipe.update(library.recipe.as_bytes());
-                }
-                let (pipeline, driver) = create(info, code.iter().map(|stage| stage.bytes.len()).sum(),
-                    "path library link", Some(recipe.finalize()))?;
-                if trace_libraries {
-                    eprintln!(
-                        "path trace library link: {:.3}s driver={:.6}s feedback={:?}",
-                        started.elapsed().as_secs_f64(),
-                        driver.end.duration_since(driver.start).as_secs_f64(),
-                        feedback.flags
-                    );
-                }
-                return Ok(Some(pipeline));
-            }
-            for (index, stage) in code.iter().enumerate() {
                 let words = ash::util::read_spv(&mut std::io::Cursor::new(stage.bytes.as_ref()))?;
                 let module = unsafe {
-                    device.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&words),
-                        None,
-                    )
+                    device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
                 }?;
-                modules.push(module);
-                let (stage, name) = if index == 0 {
+                let (kind, name) = if *index == 0 {
                     (vk::ShaderStageFlags::RAYGEN_KHR, c"path_raygen")
                 } else {
                     (vk::ShaderStageFlags::CALLABLE_KHR, c"path_material")
                 };
-                stages.push(
-                    vk::PipelineShaderStageCreateInfo::default()
-                        .stage(stage)
-                        .module(module)
-                        .name(name),
-                );
-                groups.push(
-                    vk::RayTracingShaderGroupCreateInfoKHR::default()
-                        .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                        .general_shader(index as u32)
-                        .closest_hit_shader(vk::SHADER_UNUSED_KHR)
-                        .any_hit_shader(vk::SHADER_UNUSED_KHR)
-                        .intersection_shader(vk::SHADER_UNUSED_KHR),
-                );
+                let shader = vk::PipelineShaderStageCreateInfo::default().stage(kind).module(module).name(name);
+                let group = vk::RayTracingShaderGroupCreateInfoKHR::default()
+                    .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+                    .general_shader(0)
+                    .closest_hit_shader(vk::SHADER_UNUSED_KHR)
+                    .any_hit_shader(vk::SHADER_UNUSED_KHR)
+                    .intersection_shader(vk::SHADER_UNUSED_KHR);
+                let interface = vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
+                    .max_pipeline_ray_hit_attribute_size(8);
+                let info = vk::RayTracingPipelineCreateInfoKHR::default()
+                    .stages(std::slice::from_ref(&shader))
+                    .groups(std::slice::from_ref(&group))
+                    .library_interface(&interface)
+                    .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                    .layout(raw_layout)
+                    .max_pipeline_ray_recursion_depth(1);
+                let mut feedback = vk::PipelineCreationFeedback::default();
+                let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+                let info = if feedback_supported { info.push_next(&mut feedback_info) } else { info };
+                let started = std::time::Instant::now();
+                let label = if *index == 0 { "path raygen library" } else { "path material library" };
+                let recipe = key.library_recipe(*index == 0, stage.digest);
+                let handle = create(info, stage.bytes.len(), name.to_str().ok(), label, recipe);
+                let elapsed = started.elapsed();
+                unsafe { device.destroy_shader_module(module, None) };
+                let (handle, driver) = handle?;
+                if *index == 0 && stage.fixed && crate::setup_audit::enabled() {
+                    let status = if !feedback_supported || !feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+                        "unsupported"
+                    } else if feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT) {
+                        "hit"
+                    } else {
+                        "miss"
+                    };
+                    let sensor = if stage.sensor_stage_53 { " with sensor" } else { "" };
+                    eprintln!("vork fixed stage {status}: path stage {mode}{sensor} ({})", stage.digest);
+                }
+                let library = Arc::new(Library { device: device.clone(), _owner: d.clone(), handle, recipe });
+                *cached = Some(library.clone());
+                if trace_libraries {
+                    eprintln!("path library {index} {} bytes={} start={:.6} end={:.6} driver_start={:.6} driver_end={:.6} feedback={:?}",
+                        stage.digest, stage.bytes.len(), started.duration_since(batch).as_secs_f64(),
+                        (started.duration_since(batch) + elapsed).as_secs_f64(),
+                        driver.start.duration_since(batch).as_secs_f64(), driver.end.duration_since(batch).as_secs_f64(),
+                        feedback.flags);
+                }
+                Ok((library, Some((elapsed, feedback.flags))))
+            };
+            let independent_misses = slots.iter().filter(|(_, _, slot)| {
+                slot.try_lock().is_ok_and(|cached| cached.is_none())
+            }).take(2).count();
+            let results = if independent_misses == 2 {
+                crate::programs::parallel_map(&slots, build)?
+            } else {
+                slots.iter().map(build).collect::<Result<Vec<_>>>()?
+            };
+            // Lavapipe 25.2.8 executes a callable once per matching imported
+            // group handle. Link each library once and reuse its group in the SBT.
+            // Repeated imports are safe once lvp_execute_callable dispatches once.
+            let mut linked_groups = std::collections::HashMap::new();
+            for (index, (library, timing)) in results.into_iter().enumerate() {
+                sbt_groups.push(*linked_groups.entry(library.handle).or_insert_with(|| {
+                    let group = result.libraries.len();
+                    result.libraries.push(library);
+                    group
+                }));
+                if let Some((elapsed, flags)) = timing {
+                    misses += 1;
+                    compile_time[usize::from(index != 0)] += elapsed;
+                    if index == 0 {
+                        engine_feedback = flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
+                        engine_compiles = usize::from(!flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT));
+                    }
+                }
             }
+            let handles: Vec<_> = result.libraries.iter().map(|lib| lib.handle).collect();
+            let imports = vk::PipelineLibraryCreateInfoKHR::default().libraries(&handles);
             let info = vk::RayTracingPipelineCreateInfoKHR::default()
-                .stages(&stages)
-                .groups(&groups)
                 .layout(raw_layout)
                 .max_pipeline_ray_recursion_depth(1)
+                .library_interface(&interface)
+                .library_info(&imports)
                 .dynamic_state(&dynamic);
-            let started = std::time::Instant::now();
-            let (pipeline, _) = create(info, code.iter().map(|stage| stage.bytes.len()).sum(), "path whole link", None)?;
             if trace_libraries {
                 eprintln!(
-                    "path trace whole link: {:.3}s",
-                    started.elapsed().as_secs_f64()
+                    "path trace libraries: {} hits, {misses} misses; raygen {:.3}s, material units {:.3}s",
+                    code.len() - misses,
+                    compile_time[0].as_secs_f64(),
+                    compile_time[1].as_secs_f64()
+                );
+                eprintln!("path library batch wall: {:.3}s", batch.elapsed().as_secs_f64());
+                if engine_feedback {
+                    eprintln!("path trace: {engine_compiles} engine compilations (Vulkan application-cache feedback)");
+                }
+            }
+            if target == Prepare::Library { return Ok(None); }
+            let started = std::time::Instant::now();
+            let mut feedback = vk::PipelineCreationFeedback::default();
+            let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+                .pipeline_creation_feedback(&mut feedback);
+            let info = if trace_libraries && feedback_supported {
+                info.push_next(&mut feedback_info)
+            } else {
+                info
+            };
+            let mut recipe = blake3::Hasher::new();
+            recipe.update(b"queued path executable");
+            for library in &result.libraries {
+                recipe.update(library.recipe.as_bytes());
+            }
+            let (pipeline, driver) = create(info, code.iter().map(|stage| stage.bytes.len()).sum(),
+                None, "path library link", recipe.finalize())?;
+            if trace_libraries {
+                eprintln!(
+                    "path trace library link: {:.3}s driver={:.6}s feedback={:?}",
+                    started.elapsed().as_secs_f64(),
+                    driver.end.duration_since(driver.start).as_secs_f64(),
+                    feedback.flags
                 );
             }
             Ok(Some(pipeline))
         })();
-        for module in modules {
-            unsafe { device.destroy_shader_module(module, None) }
-        }
         let Some(pipeline)=creation.context("preparing path raygen and surface stages")? else {return Ok(None)};
         result.pipeline=pipeline;
         if target == Prepare::Link { return Ok(None); }
@@ -563,7 +519,7 @@ impl Executable {
                 vk::ShaderGroupShaderKHR::GENERAL,
             )
         };
-        let group_count = if libraries.is_some() { result.libraries.len() } else { code.len() };
+        let group_count = result.libraries.len();
         let raygen_stack = group_stack(0);
         let callable_stack = (1..u32::try_from(group_count)?).map(group_stack).max().unwrap_or(0);
         result.stack_size = u32::try_from(raygen_stack + 2 * callable_stack)?.max(16);

@@ -15,16 +15,26 @@ pub struct State {
     pub pipelines_started: usize,
     pub pipelines_done: usize,
 }
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+#[derive(Default)]
+struct Storage {
+    snapshot: State,
+    install_stages: Vec<(std::thread::ThreadId, &'static str)>,
+}
+
+static STATE: OnceLock<Mutex<Storage>> = OnceLock::new();
 static COMPLETED: AtomicUsize = AtomicUsize::new(0);
 
 pub fn enable(phase: &'static str) {
-    *STATE.get_or_init(Default::default).lock().unwrap() = State { phase, ..Default::default() };
+    *STATE.get_or_init(Default::default).lock().unwrap() = Storage {
+        snapshot: State { phase, ..Default::default() },
+        ..Default::default()
+    };
     COMPLETED.store(0, Ordering::Relaxed);
 }
 pub fn phase(phase: &'static str, total: usize) {
     if let Some(state) = STATE.get() {
-        let mut state = state.lock().unwrap();
+        let mut storage = state.lock().unwrap();
+        let state = &mut storage.snapshot;
         state.phase = phase;
         state.total = total;
         state.samples_recorded = 0;
@@ -32,10 +42,25 @@ pub fn phase(phase: &'static str, total: usize) {
         COMPLETED.store(0, Ordering::Relaxed);
     }
 }
+/// A nested scene install describes its work without resetting the outer
+/// setup configuration or frame counters. Return the enclosing stage on entry.
+pub fn install_stage(stage: Option<&'static str>) -> Option<&'static str> {
+    let mut state = STATE.get()?.lock().unwrap();
+    // Setup runs several installs concurrently. A worker restores only its
+    // own enclosing stage, even when another worker finishes out of order.
+    let thread = std::thread::current().id();
+    let previous = state.install_stages.iter().position(|&(id, _)| id == thread)
+        .map(|i| state.install_stages.remove(i).1);
+    if let Some(name) = stage {
+        state.install_stages.push((thread, name));
+    }
+    previous
+}
 /// Recording progress is distinct from completed GPU work; never call it samples rendered.
 pub fn sample_pass(recorded: usize, total: usize) {
     if let Some(state) = STATE.get() {
-        let mut state = state.lock().unwrap();
+        let mut storage = state.lock().unwrap();
+        let state = &mut storage.snapshot;
         if recorded == 0 { state.samples_done = Arc::default(); }
         state.samples_recorded = recorded;
         state.samples_total = total;
@@ -43,12 +68,19 @@ pub fn sample_pass(recorded: usize, total: usize) {
 }
 /// A frame-local counter: callbacks from older frames cannot update a newer frame.
 pub fn sample_counter() -> Option<Arc<AtomicUsize>> {
-    STATE.get().map(|state| state.lock().unwrap().samples_done.clone())
+    STATE.get().map(|state| state.lock().unwrap().snapshot.samples_done.clone())
 }
 /// One atomic update per delivered frame/setup configuration; never called in a sample or GPU loop.
 pub fn completed(count: usize) { COMPLETED.fetch_max(count, Ordering::Relaxed); }
 pub fn snapshot() -> (State, usize) {
-    (STATE.get().expect("progress enabled").lock().unwrap().clone(), COMPLETED.load(Ordering::Relaxed))
+    let (state, done, _) = snapshot_with_install_stage();
+    (state, done)
+}
+/// Read the public progress counters and current install label under the same lock.
+pub fn snapshot_with_install_stage() -> (State, usize, Option<&'static str>) {
+    let storage = STATE.get().expect("progress enabled").lock().unwrap();
+    let stage = storage.install_stages.last().map(|&(_, name)| name);
+    (storage.snapshot.clone(), COMPLETED.load(Ordering::Relaxed), stage)
 }
 /// Creation events belong to the CLI's process. Producers enqueue a complete
 /// begin/end line at the job boundary; one writer publishes them immediately,
@@ -226,7 +258,8 @@ impl Job {
     fn begin(driver: bool, pass: Option<Pass>) -> Self {
         let enabled = STATE.get().is_some();
         if let Some(state) = STATE.get() {
-            let mut state = state.lock().unwrap();
+            let mut storage = state.lock().unwrap();
+            let state = &mut storage.snapshot;
             if driver { state.pipelines_started += 1; } else { state.shaders_started += 1; }
         }
         Self { driver, enabled, pass: pass.map(|pass| (pass, Instant::now())), announced: None }
@@ -249,20 +282,29 @@ impl Drop for Job {
             record(pass, start, Instant::now());
         }
         if self.enabled {
-            let mut state = STATE.get().unwrap().lock().unwrap();
+            let mut storage = STATE.get().unwrap().lock().unwrap();
+            let state = &mut storage.snapshot;
             if self.driver { state.pipelines_done += 1; } else { state.shaders_done += 1; }
         }
     }
 }
 
+thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark a dedicated optional variant worker. Its work may outlive the request
+/// that scheduled it, so it does not belong to the foreground request receipt.
+pub fn background_worker() { BACKGROUND.set(true); }
+
 /// Slang compiler work by kind. A code-generation invocation repeats the
 /// front end in its own process; the two kinds are separate invocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pass { FrontEnd, CodeGeneration }
+pub enum Pass { FrontEnd, CodeGeneration, ArtifactCacheHit }
 
 /// Bounded process timeline of completed Slang invocations. Renders read the
 /// passes overlapping their own wall interval; older entries are dropped first.
-struct Timeline { passes: Vec<(Pass, Instant, Instant)>, dropped_before: Option<Instant> }
+struct Timeline { passes: Vec<(Pass, Instant, Instant, bool)>, dropped_before: Option<Instant> }
 static TIMELINE: Mutex<Timeline> = Mutex::new(Timeline { passes: Vec::new(), dropped_before: None });
 const TIMELINE_CAPACITY: usize = 1 << 16;
 
@@ -270,19 +312,35 @@ fn record(pass: Pass, start: Instant, end: Instant) {
     let mut timeline = TIMELINE.lock().unwrap_or_else(|poison| poison.into_inner());
     if timeline.passes.len() >= TIMELINE_CAPACITY {
         let drop = TIMELINE_CAPACITY / 2;
-        let last = timeline.passes.drain(..drop).map(|(_, _, end)| end).max();
+        let last = timeline.passes.drain(..drop).map(|(_, _, end, _)| end).max();
         timeline.dropped_before = timeline.dropped_before.max(last);
     }
-    timeline.passes.push((pass, start, end));
+    timeline.passes.push((pass, start, end, BACKGROUND.get()));
 }
 
 /// Passes that overlap `[start, end]`, and whether entries that could overlap
 /// it were already dropped from the bounded timeline.
 pub fn passes(start: Instant, end: Instant) -> (Vec<(Pass, Instant, Instant)>, bool) {
     let timeline = TIMELINE.lock().unwrap_or_else(|poison| poison.into_inner());
-    let overlapping = timeline.passes.iter().copied()
-        .filter(|&(_, s, e)| s < end && e > start).collect();
+    let overlapping = timeline.passes.iter()
+        .filter(|&&(kind, s, e, _)| kind != Pass::ArtifactCacheHit && s < end && e > start)
+        .map(|&(kind, s, e, _)| (kind, s, e)).collect();
     (overlapping, timeline.dropped_before.is_some_and(|dropped| dropped > start))
+}
+
+pub fn artifact_cache_hit() {
+    let now = Instant::now();
+    record(Pass::ArtifactCacheHit, now, now);
+}
+
+/// Session requests execute serially in one worker process. Count completed
+/// foreground invocations and artifact lookups within that request's bounds.
+pub fn request_passes(start: Instant, end: Instant) -> (Vec<(Pass, Instant, Instant)>, bool) {
+    let timeline = TIMELINE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let passes = timeline.passes.iter()
+        .filter(|&&(_, s, e, background)| !background && s >= start && e <= end)
+        .map(|&(kind, s, e, _)| (kind, s, e)).collect();
+    (passes, timeline.dropped_before.is_some_and(|dropped| dropped > start))
 }
 
 #[cfg(test)]

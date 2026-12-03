@@ -41,10 +41,7 @@ pub(crate) fn validate_dependencies(
             scene,
             shape.attributes.values().cloned().collect(),
         );
-        let targets = scene
-            .materials
-            .values()
-            .filter(|material| programs.contains(&material.program))
+        let targets = programs.iter().map(|name| &scene.materials[name])
             .flat_map(|material| material.inputs.values())
             .filter_map(|input| match input {
                 vork_scene::v2::Input::Geometry(binding) => Some(binding.geometry.clone()),
@@ -85,13 +82,13 @@ pub(crate) fn validate_dependencies(
     Ok(())
 }
 /// Only referenced programs acquire a table declaration or storage binding.
-pub(crate) fn header(binding: u32, count: usize) -> String {
+pub(crate) fn header(binding: u32, count_record: usize) -> String {
     let stride = DeformedVertex::WORDS;
     let normal = DeformedVertex::NORMAL_WORD;
     format!(
         r#"
 [[vk::binding({binding},0)]] StructuredBuffer<uint> vork_reference_words;
-uint _vork_geometry_word(Geometry g,uint offset) {{if(vork_slot(g)>={count}u) return 0u; return vork_reference_words[vork_slot(g)*24u+offset];}}
+uint _vork_geometry_word(Geometry g,uint offset) {{if(vork_slot(g)>=vork_binding_record({count_record}u).x) return 0u; return vork_reference_words[vork_slot(g)*24u+offset];}}
 uint geometry_vertex_count(Geometry g) {{return _vork_geometry_word(g,0u);}}
 uint geometry_object_id(Geometry g) {{return _vork_geometry_word(g,20u);}}
 uint geometry_source_vertex_load(Geometry g,uint i) {{return i<geometry_vertex_count(g) ? i : 0xffffffffu;}}
@@ -100,6 +97,18 @@ float3 geometry_POSITION_load(Geometry g,uint i) {{
     if(i>=geometry_vertex_count(g)) return float3(0.);
     let at=_vork_geometry_word(g,2u)+i*{stride}u;
     return asfloat(uint3(vork_reference_words[at],vork_reference_words[at+1u],vork_reference_words[at+2u]));
+}}
+// Keep this accessor visible to portable compute capability reflection, including through helpers.
+float3 _vork_decode_rest_position(uint3 words) {{
+    __target_switch {{
+        case wgsl: __intrinsic_asm "vork_decode_rest_position($0)";
+        default: return asfloat(words);
+    }}
+}}
+float3 geometry_rest_position(Geometry g,uint i) {{
+    if(i>=geometry_vertex_count(g) || _vork_geometry_word(g,23u)==0u) return float3(0.);
+    let at=_vork_geometry_word(g,23u)+i*3u;
+    return _vork_decode_rest_position(uint3(vork_reference_words[at],vork_reference_words[at+1u],vork_reference_words[at+2u]));
 }}
 float3 geometry_NORMAL_load(Geometry g,uint i) {{
     if(i>=geometry_vertex_count(g)) return float3(0.);
@@ -111,8 +120,17 @@ uint3 geometry_triangle_load(Geometry g,uint i) {{
     let at=_vork_geometry_word(g,3u)+i*3u;
     return uint3(vork_reference_words[at],vork_reference_words[at+1u],vork_reference_words[at+2u]);
 }}
+float3 geometry_skin_point(Geometry g,uint joint,float3 p) {{
+    if(joint>=_vork_geometry_word(g,21u)) return p;
+    uint at=_vork_geometry_word(g,22u)+joint*16u;
+    float3 result=float3(0.);
+    float4 v=float4(p,1.);
+    for(uint c=0;c<4u;c++,at+=4u)
+        result+=v[c]*asfloat(uint3(vork_reference_words[at],vork_reference_words[at+1u],vork_reference_words[at+2u]));
+    return result;
+}}
 float3 geometry_to_world(Geometry g,float3 p) {{
-    if(vork_slot(g)>={count}u) return float3(0.);
+    if(vork_slot(g)>=vork_binding_record({count_record}u).x) return float3(0.);
     let at=vork_slot(g)*24u+4u;
     return p.x*asfloat(uint3(vork_reference_words[at],vork_reference_words[at+1u],vork_reference_words[at+2u]))
         +p.y*asfloat(uint3(vork_reference_words[at+4u],vork_reference_words[at+5u],vork_reference_words[at+6u]))
@@ -128,12 +146,46 @@ pub(crate) struct Reference {
     pub root: install::MeshRoot,
     pub row: u64,
     pub vertex_word: u32,
+    pub palette_word: u32,
     pub count: u32,
 }
 pub(crate) struct Table {
     pub buffer: wgpu::Buffer,
     pub references: Vec<Reference>,
 }
+/// The builder has strand weights but only a symbolic mesh name. At install
+/// the target palette and the decoded rows (including file buffers) coexist.
+fn validate_skin_curve_bindings(
+    scene: &vork_scene::v2::Scene,
+    buffers: &buffers::SceneBuffers,
+    target: &str,
+    palette_size: usize,
+) -> Result<()> {
+    for (name, material) in &scene.materials {
+        let Some(vork_scene::v2::Input::Geometry(body)) = material.inputs.get("body") else { continue };
+        if body.geometry != target { continue; }
+        let Some(program) = scene.programs.get(&material.program) else { continue };
+        if program.source.as_deref() != Some(vork_std::SKIN_CURVES_PROGRAM) { continue; }
+        let column = |field| material.buffer_inputs().find_map(|(alias, buffer)| (alias == field).then_some(buffer)).and_then(|buffer| buffers.data.get(buffer))
+            .with_context(|| format!("skin-curves {name:?} requires a {field} buffer"));
+        let joints = column("joints")?;
+        let weights = column("weights")?;
+        ensure!(joints.width == 4 && weights.width == 4 && joints.count() == weights.count(),
+            "skin-curves {name:?} needs one joint and weight vector per strand");
+        validate_strand_joints(name, target, palette_size, &joints.words, &weights.words)?;
+    }
+    Ok(())
+}
+
+fn validate_strand_joints(name: &str, target: &str, palette_size: usize, joints: &[u32], weights: &[u32]) -> Result<()> {
+    for (lane, (&joint, &weight)) in joints.iter().zip(weights).enumerate() {
+        ensure!(f32::from_bits(weight) <= 0. || (joint as usize) < palette_size,
+            "skin-curves {name:?} strand {} references joint {joint} of {target:?} (palette size {palette_size}); bind each positive weight to a joint in the target skin",
+            lane / 4);
+    }
+    Ok(())
+}
+
 impl Table {
     pub(crate) fn new(
         r: &Renderer,
@@ -143,6 +195,7 @@ impl Table {
         roots: &[install::MeshRoot],
         draws: &[install::Draw],
         active: &BTreeSet<String>,
+        rest_targets: &BTreeSet<String>,
     ) -> Result<Option<Self>> {
         validate_dependencies(scene, nodes)?;
         let names = names(scene);
@@ -179,7 +232,7 @@ impl Table {
                         && root.instance_index == other.instance_index),
                 "geometry reference {name:?}: requires one mesh object; put each collider instance on its own named node"
             );
-            let vork_scene::v2::NodeKind::Mesh { geometry, .. } = &nodes[node].node.kind else {
+            let vork_scene::v2::NodeKind::Mesh { geometry, skin, .. } = &nodes[node].node.kind else {
                 bail!("geometry reference {name:?}: use a native mesh node with named geometry");
             };
             let node_draws: Vec<_> = draws.iter()
@@ -208,14 +261,14 @@ impl Table {
             let normals = decoded.data[&shape.attributes["NORMAL"]].floats::<3>()?;
             let vertex_word = u32::try_from(words.len())?;
             let count = u32::try_from(positions.len())?;
-            for (position, normal) in positions.into_iter().zip(normals) {
+            for (position, normal) in positions.iter().copied().zip(normals) {
                 let vertex = DeformedVertex { POSITION: position, NORMAL: normal, TANGENT: [1., 0., 0., 1.] };
                 words.extend_from_slice(bytemuck::cast_slice(std::slice::from_ref(&vertex)));
             }
             let triangle_word = u32::try_from(words.len())?;
             let indices = shape.indices.as_ref().map_or_else(
                 || (0..count).collect(),
-                |name| decoded.data[name].words.clone(),
+                |name| decoded.data[name].words.to_vec(),
             );
             words[index * 24..index * 24 + 4].copy_from_slice(&[
                 count,
@@ -224,8 +277,31 @@ impl Table {
                 triangle_word,
             ]);
             words[index * 24 + 20] = object;
+            for material in scene.materials.values().filter(|m| matches!(m.inputs.get("body"), Some(vork_scene::v2::Input::Geometry(g)) if g.geometry == *name)) {
+                let Some(program) = scene.programs.get(&material.program) else { continue };
+                if program.source.as_deref() == Some(vork_std::SURFACE_CURVES_PROGRAM) {
+                    let triangles = material.buffer_inputs().find(|(alias, _)| *alias == "triangle").and_then(|(_, k)| decoded.data.get(k))
+                        .context("skin-curves attachment needs a triangle buffer")?;
+                    for (strand, &t) in triangles.words.iter().enumerate() {
+                        ensure!((t as usize) < indices.len()/3, "skin-curves strand {strand} references missing triangle {t} on {name:?}");
+                    }
+                }
+            }
             words.extend(indices);
+            if rest_targets.contains(name) {
+                words[index * 24 + 23] = u32::try_from(words.len())?;
+                words.extend(positions.into_iter().flatten().map(f32::to_bits));
+            }
+            let palette_word = u32::try_from(words.len())?;
+            let joints = skin.as_ref().map_or(0, |s| s.joints.len());
+            validate_skin_curve_bindings(scene, decoded, name, joints)?;
+            words[index * 24 + 21] = u32::try_from(joints)?;
+            words[index * 24 + 22] = palette_word;
+            for _ in 0..joints {
+                words.extend(Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+            }
             references.push(Reference {
+                palette_word,
                 object,
                 root: root.clone(),
                 row: index as u64 * 96,
@@ -247,5 +323,21 @@ impl Table {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         Ok(Some(Self { buffer, references }))
+    }
+}
+
+
+#[cfg(test)]
+mod skin_curve_tests {
+    use super::*;
+    #[test]
+    fn positive_root_influences_require_a_resolved_joint() {
+        let joints = [0,99,99,99,1,7,0,0];
+        let weights = [1_f32,0.,0.,0.,0.5,0.5,0.,0.].map(f32::to_bits);
+        for (size, expected) in [(0,"strand 0 references joint 0"),(2,"strand 1 references joint 7")] {
+            let message = validate_strand_joints("fur","body",size,&joints,&weights).unwrap_err().to_string();
+            assert!(message.contains(expected) && message.contains(&format!("palette size {size}")));
+        }
+        validate_strand_joints("fur","body",8,&joints,&weights).unwrap();
     }
 }

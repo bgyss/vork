@@ -27,6 +27,7 @@ impl VertexStream {
 
 #[derive(Clone)]
 pub(crate) struct EvaluatedGeometry {
+    pub(crate) curves: Option<std::sync::Arc<crate::curves::PosedCurves>>,
     /// Compact point endpoints: previous/current centre and diameter, eight floats per source row.
     pub(crate) point_poses: Option<wgpu::Buffer>,
     pub(crate) point_domain: Option<(u32,u32)>,
@@ -41,13 +42,14 @@ pub(crate) struct EvaluatedGeometry {
 impl From<&FrameDeform> for EvaluatedGeometry {
     fn from(frame: &FrameDeform) -> Self {
         Self {
+            curves:None,
             point_poses: None,
             point_domain: None,
             gpu_bounds: None,
             attributes: None,
             previous_attributes: None,
             output: frame.output.clone(),
-            previous_output: VertexStream { buffer: frame.previous_output.clone(), offset: 0, size: frame.previous_output.size() },
+            previous_output: frame.previous_output.clone(),
         }
     }
 }
@@ -672,4 +674,42 @@ pub(crate) fn deformation(
         targets,
         joints: joint_count,
     })
+}
+
+pub(crate) fn evaluated_pages(
+    jobs: impl IntoIterator<Item = Option<(usize, u64)>>,
+    limits: &wgpu::Limits,
+    label: &str,
+) -> Result<(Vec<Option<(usize, u64)>>, Vec<(usize, u64)>)> {
+    // The device offset alignment is a power of two. Its common factor
+    // with the vertex stride is therefore the smaller power-of-two divisor.
+    let device = u64::from(limits.min_storage_buffer_offset_alignment);
+    let stride = DeformedVertex::BYTES;
+    let alignment = (device >> device.trailing_zeros().min(stride.trailing_zeros())) * stride;
+    let capacity =
+        (u64::from(limits.max_storage_buffer_binding_size) / 2).min(limits.max_buffer_size / 2);
+    let mut ranges = Vec::new();
+    let mut pages: Vec<(usize, u64)> = Vec::new();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let Some((leader, bytes)) = job else { ranges.push(None); continue; };
+        if leader < i {
+            ranges.push(ranges[leader]);
+            continue;
+        }
+        ensure!(
+            bytes <= capacity,
+            crate::gpu_memory::device_limit(label, format_args!("{} endpoint bytes",bytes*2), format_args!("{} endpoint bytes",capacity*2), "reduce vertex count or split geometry into smaller objects")
+        );
+        if pages
+            .last()
+            .is_none_or(|(_, size)| size.next_multiple_of(alignment) + bytes > capacity)
+        {
+            pages.push((i, 0));
+        }
+        let (leader, size) = pages.last_mut().unwrap();
+        let offset = size.next_multiple_of(alignment);
+        ranges.push(Some((*leader, offset)));
+        *size = offset + bytes;
+    }
+    Ok((ranges, pages))
 }

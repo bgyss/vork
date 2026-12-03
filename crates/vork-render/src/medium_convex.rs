@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 type Point = [f64; 3];
 type Triangle = [[f32; 3]; 3];
-const MAX_FACES: usize = 32;
+pub(super) const MAX_FACES: usize = 32;
 
 fn sub(a: Point, b: Point) -> Point {
     std::array::from_fn(|i| a[i] - b[i])
@@ -78,6 +78,7 @@ impl Convex {
         }
         let orientation = volume.signum();
         let mut planes = Vec::new();
+        let mut axis_planes = std::collections::BTreeSet::new();
         for triangle in triangles {
             let [a, b, c] = triangle.map(|p| p.map(f64::from));
             let normal = cross(sub(b, a), sub(c, a)).map(|v| v * orientation);
@@ -98,6 +99,15 @@ impl Convex {
                     return Err(
                         "carrier is not convex: a vertex lies outside a supporting face".into(),
                     );
+                }
+            }
+            // Axis-aligned triangles on one wall give the GPU the same signed
+            // unit normal and plane coordinate, even with different anchors.
+            if let Some(axis) = (0..3).find(|&i| normal[i] != 0.
+                && normal[(i + 1) % 3] == 0. && normal[(i + 2) % 3] == 0.) {
+                let wall = (axis, normal[axis].is_sign_negative(), key(triangle[0])[axis]);
+                if !axis_planes.insert(wall) {
+                    continue;
                 }
             }
             planes.push((normal, a));
@@ -169,6 +179,7 @@ mod tests {
     #[test]
     fn box_inside_outside_parallel_grazing_and_clipped() {
         let c = Convex::certify(&cube()).unwrap();
+        assert_eq!(c.planes.len(), 6);
         assert_eq!(
             c.interval([0., 0., 2.], [0., 0., -1.], 10.),
             Some([1.5, 2.5])

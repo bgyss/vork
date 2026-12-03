@@ -48,7 +48,7 @@ fn picture_bytes(size: [u32; 2], format: wgpu::TextureFormat) -> u64 {
 
 /// Depth from an earlier span is dead if every later test is in front of
 /// every previous write. Use the actual packed depth and the stroke offset,
-/// including the two-unit separation guaranteed on both Depth24Plus backends.
+/// including the two-unit separation guaranteed on both depth attachment representations.
 /// Unknown draws keep the attachment.
 pub(super) fn depth_crosses_spans(spans: &[Span]) -> bool {
     if spans.len() < 2 {
@@ -132,7 +132,7 @@ fn coverage_storage(
         // Graph layout prices potential draws before choosing a schedule or
         // resolving retained hits. Only the executor admits uncached tiles
         // against the headroom available when their commands actually run.
-        device_coverage_budget(&inputs, device, &engine.scratch, None)?.bytes
+        device_coverage_budget(&inputs, device, &engine.scratch, None, engine.gpu.sample_counts.masks())?.bytes
     };
     let before: u64 = regions.iter().sum();
     let mut open = before;
@@ -177,6 +177,15 @@ fn coverage_storage(
         peak = peak.max(open + spare_backdrop + spare_source);
     }
     Ok((masks + effects + peak - before, open as i64 - before as i64))
+}
+
+fn needs_stroke_checks(coverage: &CoveragePlan) -> bool {
+    coverage.items.iter().any(|item| matches!(item,
+        DrawItem::Body { phase: Phase::Transparent, paint: BodyPaint::Program(body), geometry, .. }
+            if body.stroke && geometry.vertex_count > geometry.fill_vertices()
+    )) || coverage.masks.iter().flat_map(|mask| mask.draws.iter()).any(|draw| matches!(&draw.paint,
+        crate::seams::MaskPaint::Program { body, .. } if body.stroke && draw.count != 0
+    ))
 }
 
 impl PictureGraph {
@@ -249,14 +258,14 @@ impl PictureGraph {
             let paint = &page.spans[0].coverage;
             let size = [paint.width_px, paint.height_px];
             let color = engine.frame_format;
-            let samples = paint.sample_count.min(engine.max_frame_sample_count()).max(1);
+            let samples = engine.frame_sample_count(paint.sample_count);
             let render = wgpu::TextureUsages::RENDER_ATTACHMENT;
             let resolved = render | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
             let tiled = page.tiled.as_ref();
             let sizes = tiled.map_or_else(|| vec![size], |(tiles, _, _)| tiles.iter().map(|tile| tile.size).collect());
             let mut raster = HashMap::<TexKey, (usize, u64)>::new();
-            for [w, h] in sizes {
-                for (fmt, n, usage) in [(color, 1, resolved), (wgpu::TextureFormat::Depth24Plus, samples, render)]
+            for &[w, h] in &sizes {
+                for (fmt, n, usage) in [(color, 1, resolved), (crate::depth::FORMAT, samples, render)]
                     .into_iter()
                     .chain((samples > 1).then_some((color, samples, render)))
                 {
@@ -264,7 +273,7 @@ impl PictureGraph {
                     let price = engine.scratch.texture_price(&engine.gpu.device, key.clone());
                     let spans = page.spans.len() > 1;
                     let persistent = spans
-                        && if fmt == wgpu::TextureFormat::Depth24Plus {
+                        && if fmt == crate::depth::FORMAT {
                             page.keep_depth
                         } else {
                             samples == 1 || n > 1
@@ -332,6 +341,22 @@ impl PictureGraph {
                 storage.inputs.sort_unstable();
                 storage.inputs.dedup();
                 storage.slots.clone_from(&raster);
+                // Fresh spans use the page's own sampleable offscreen target.
+                // Resumed spans keep their live color while the check runs.
+                if index > 0 && needs_stroke_checks(&span.coverage) {
+                    for &[width, height] in &sizes {
+                        let (marker, msaa) = path_program::stroke_check_attachments(
+                            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                            color, samples, false, false,
+                        );
+                        for desc in marker.into_iter().chain(msaa) {
+                            let key = TexKey::from_desc(&desc);
+                            storage.slots.entry(key.clone()).or_insert_with(|| {
+                                (1, engine.scratch.texture_price(&engine.gpu.device, key))
+                            });
+                        }
+                    }
+                }
                 // Price only targets of filter draws. Their source pictures
                 // already have lifetimes in the publication graph.
                 let mut filters = crate::layer_blur::batch::FilterBatch::default();
@@ -1167,6 +1192,71 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct LayoutHost(Engine);
+
+    impl PictureHost for LayoutHost {
+        type Bindings = ();
+
+        fn engine(&self, _: usize) -> &Engine { &self.0 }
+        fn stage_bytes(&self, _: usize) -> Vec<u64> { Vec::new() }
+        fn output(&self, _: usize) -> ([u32; 2], wgpu::TextureFormat, Option<wgpu::TextureFormat>) { unreachable!() }
+        fn world_storage(&self, _: &[usize]) -> Result<(u64, u64)> { unreachable!() }
+        fn allocate_stage(&self, _: u64) -> wgpu::Buffer { unreachable!() }
+        fn converts_binding(&self, _: usize, _: usize) -> bool { unreachable!() }
+        fn bind(&self, _: usize, _: &[(usize, wgpu::Texture)]) -> Result<()> { unreachable!() }
+        fn finish(&self, _: usize, _: Option<wgpu::Texture>, _: &[wgpu::Buffer]) -> Result<wgpu::Texture> { unreachable!() }
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn publication_admits_resumed_stroke_check_attachments() -> Result<()> {
+        use moda_scene::value::json;
+        use wgpu::{TextureFormat as F, TextureUsages as U};
+
+        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto)?;
+        let host = LayoutHost(Engine::new_with_frame_format(gpu, F::Rgba16Float)?);
+        let scene = Scene::load(&json!({
+            "nodes":[{"id":"line","type":"path","closed":false,"points":[
+                {"type":"move","x":4,"y":16}, {"type":"line","x":28,"y":16}
+            ],"strokes":[{"id":"ink","width":6,"paint":{
+                "type":"program","unit":0,"inputs":1,"site":3,"stroke_uv":true
+            }}]}],
+            "pages":[{"id":"page","width":3840,"height":2160,"nodeIds":["line"]}]
+        }))?;
+        for requested in [1, 4] {
+            let options = RenderOptions { sample_count: requested, ..Default::default() };
+            let (coverage, warnings) = build_coverage_plan(&scene, 0, &options)?;
+            warnings.ensure_drawn()?;
+            let empty = coverage.painter_span(Vec::new());
+            let mut graph = PictureGraph::new(1);
+            graph.pages[0] = Some(Page {
+                scope: 0, capture: true, whole: None, keep_depth: false, tiled: None,
+                spans: vec![
+                    Span { coverage: coverage.clone(), reads: Vec::new() },
+                    Span { coverage: empty.clone(), reads: Vec::new() },
+                ],
+            });
+            let plan = |graph: &PictureGraph, limit| {
+                let frame = graph.layout(&host, &[0])?;
+                Ok::<_, anyhow::Error>(Plan::new(&frame, frame.order(limit).0, limit))
+            };
+            let baseline = plan(&graph, u64::MAX)?.required;
+            let spans = &mut graph.pages[0].as_mut().unwrap().spans;
+            spans[0].coverage = empty;
+            spans[1].coverage = coverage;
+
+            let samples = host.0.frame_sample_count(requested);
+            let price = |samples, usage| host.0.scratch.texture_price(&host.0.gpu.device,
+                TexKey::capture(3840, 2160, 1, samples, F::Rgba16Float, usage));
+            let marker = price(1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let msaa = if samples > 1 { price(samples, U::RENDER_ATTACHMENT) } else { 0 };
+            let required = baseline + marker + msaa;
+            assert_eq!(plan(&graph, required - 1)?.required, required,
+                "the committed painter color coexists with diagnostic attachments at {samples}x");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_spills_preserve_every_bit_of_the_source() {

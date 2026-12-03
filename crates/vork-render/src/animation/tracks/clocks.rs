@@ -783,6 +783,49 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn exact_shutter_pose_key_distinguishes_shifted_node_clock_seam() -> Result<()> {
+        let plan = plan(serde_json::json!({"version":2,"nodes":[{"type":"camera","name":"cam"},
+            {"name":"box","time":{"duration":1,"loop":true},
+             "animation":[{"tracks":[{"path":["translation"],"interpolation":"LINEAR",
+                 "keys":[[0,[0,-1,0]],[1,[0,1,0]]]}]}]}]}))?;
+        let request = |time| -> Result<_> {
+            Ok(vork_time::Request::Exact(Germ::point(vork_time::exact::decimal(time)?)))
+        };
+        let left = request("0.74999999")?;
+        let right = request("0.75000001")?;
+        assert_eq!(left.numeric()?, right.numeric()?);
+
+        let mut samples = plan.samples();
+        let sample = |request: &vork_time::Request, samples: &mut Samples| -> Result<f32> {
+            plan.sample_nodes_request(request, request.numeric()?, 0.25, samples, &[1], &[])?;
+            let Sample::Numeric(value) = &samples.values[0] else { anyhow::bail!("translation is numeric") };
+            Ok(value[1])
+        };
+        assert!(sample(&left, &mut samples)? > 0.99);
+        assert!(sample(&right, &mut samples)? < -0.99);
+
+        let key = |request: &vork_time::Request, offset| -> Result<Vec<u8>> {
+            let mut key = Vec::new();
+            plan.append_pose_offset_key(request, request.numeric()?, offset, &mut key)?;
+            Ok(key)
+        };
+        assert_eq!(key(&left, 0.)?, key(&right, 0.)?);
+        assert_ne!(key(&left, 0.25)?, key(&right, 0.25)?);
+
+        // A later exposure can straddle the loop only in its previous pose.
+        let left = request("1.249999995")?;
+        let right = request("1.250000005")?;
+        let fps = vork_time::Time::integer(2);
+        assert_eq!(left.numeric()?, right.numeric()?);
+        assert_eq!(key(&left, 0.25)?, key(&right, 0.25)?);
+        let previous_left = left.previous(fps)?;
+        let previous_right = right.previous(fps)?;
+        assert_eq!(previous_left.numeric()?, previous_right.numeric()?);
+        assert_ne!(key(&previous_left, 0.25)?, key(&previous_right, 0.25)?);
+        Ok(())
+    }
+
+    #[test]
     fn reversed_section_inside_a_looping_parent_and_a_keyed_boolean() -> Result<()> {
         let plan = plan(serde_json::json!({"version":2,"nodes":[{"type":"camera","name":"cam"},
             {"name":"loop","time":{"duration":4,"loop":true},"children":[
@@ -1172,20 +1215,30 @@ impl Plan {
         self.has_clocks = any;
         Ok(())
     }
-    /// Discrete clock decisions for pose reuse: existence per gated node and the key
-    /// interval of every owned discrete track at its owner's instant.
-    pub(super) fn append_clock_key(&self, scene: &Germ, out: &mut Vec<u8>) -> Result<()> {
+    /// Key gates and owned layers at the same local times used for sampling.
+    pub(super) fn append_clock_key(&self, scene: &Germ, time: f32, out: &mut Vec<u8>) -> Result<()> {
         let clocks = self.clocks(scene)?;
         for (index, &node) in self.domains.representatives.iter().enumerate() {
             if self.clocks[node].gated { out.push(u8::from(clocks[index + 1].is_some())); }
         }
-        let times = exact::ExactTimes::new(self);
+        let times = std::sync::OnceLock::new();
         for layer in &self.layers {
             let Some(owner) = layer.owner_node else { continue };
-            let Some(owner_local) = &clocks[self.domains.by_node[owner]] else { out.push(0xff); continue };
+            let owner_local = clocks[self.domains.by_node[owner]].as_ref();
+            out.push(u8::from(owner_local.is_some()));
+            let Some(owner_local) = owner_local else { continue };
+            let times = times.get_or_init(|| exact::LayerTimes::new(self));
+            if layer.tracks.iter().any(|track| match &track.channel {
+                Channel::Numeric(_) => track.discrete_keys.is_none() && track.time_curve.is_none(),
+                Channel::Style(style) => !style.step,
+                Channel::Discrete { .. } => false,
+            }) {
+                let local = times.numeric(layer, time, Some(owner_local))?.expect("present layer owner");
+                out.extend_from_slice(&local.to_bits().to_le_bytes());
+            }
             for track in &layer.tracks {
                 if let Some(keys) = &track.discrete_keys {
-                    out.extend_from_slice(&(keys.upper(times.read(layer, owner_local)?) as u64).to_le_bytes());
+                    out.extend_from_slice(&(keys.upper(times.remaps.read(layer, owner_local)?) as u64).to_le_bytes());
                 }
             }
         }

@@ -1,10 +1,13 @@
 """Select shipped source inputs and native registry files for a release."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 
 from runtime_platform import redundant_library_names
 
 DIST = Path(__file__).resolve().parents[1] / 'dist'
+RELEASE_MANIFEST = 'vork-release.json'
 
 
 def archive_inputs():
@@ -14,6 +17,40 @@ def archive_inputs():
 def example_payload():
     lines = (DIST / 'example-payload.txt').read_text(encoding='utf-8').splitlines()
     return [line for line in lines if line and not line.startswith('#')]
+
+
+def library_inputs(binary):
+    """Read the program registry's exact external file paths."""
+    try:
+        inputs = json.loads(subprocess.check_output([str(binary), 'release-library-inputs']))
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f'could not list library program inputs from {binary}') from error
+    return library_paths(inputs, binary)
+
+
+def library_paths(inputs, source):
+    if not isinstance(inputs, list) or not all(isinstance(name, str) for name in inputs):
+        raise ValueError(f'invalid library program input list from {source}')
+    paths = set()
+    for name in inputs:
+        path = Path(name)
+        if (len(path.parts) < 2 or path.parts[0] != 'libraries' or '..' in path.parts
+                or '\\' in name or ':' in name or path.as_posix() != name):
+            raise ValueError(f'invalid library program input: {name}')
+        paths.add(path)
+    return paths
+
+
+def stage_library_inputs(binary, source_root, stage):
+    """Stage the program registry's external files, preserving runtime paths."""
+    paths = sorted(library_inputs(binary))
+    for path in paths:
+        source, target = source_root / path, stage / path
+        if not source.is_file():
+            raise ValueError(f'missing library program input in source: {path.as_posix()}')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    return [path.as_posix() for path in paths]
 
 
 def registry_runtime(tree, platform):
@@ -26,11 +63,25 @@ def registry_runtime(tree, platform):
     # These paths are generated during packaging, along with any platform
     # signing metadata and pipeline seeds sealed into the shader directory.
     suffix = '.exe' if platform == 'windows-x64' else ''
-    runtime_paths.update(map(Path, ('vork' + suffix, 'vork-slang-filesystem' + suffix,
+    binary = tree / ('vork' + suffix)
+    runtime_paths.update(map(Path, (binary.name, 'vork-slang-filesystem' + suffix,
                                     'slang', 'oidn', 'shaders')))
     for path in sorted(runtime_paths | {Path('sdk'), Path('python')}):
         if not (tree / path).exists():
             raise ValueError(f'incomplete release tree: missing {path.as_posix()}')
+    if not binary.is_file() or not binary.resolve().is_relative_to(tree):
+        raise ValueError(f'invalid runtime executable: {binary}')
+    manifest = tree / RELEASE_MANIFEST
+    if not manifest.is_file() or manifest.is_symlink():
+        raise ValueError(f'invalid release manifest: {manifest}')
+    metadata = json.loads(manifest.read_text(encoding='utf-8'))
+    paths = library_paths(metadata.get('library_inputs') if isinstance(metadata, dict) else None, manifest)
+    for path in sorted(paths):
+        file = tree / path
+        if not file.is_file() or file.is_symlink():
+            raise ValueError(f'incomplete release tree: missing regular file {path.as_posix()}')
+    runtime_paths.update(paths)
+    archive_only.difference_update(paths)
     if platform == 'darwin-arm64':
         runtime_paths.add(Path('macos-runtime.json'))
     if platform == 'linux-x64' and (tree / 'vork-build.json').exists():

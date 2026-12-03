@@ -26,15 +26,15 @@
     "mixed": {
       "source": "struct Inputs {}; Closure surface(ShadingContext c,Inputs i){return unlit(float3(.2,.4,.6));} void compute(ComputeContext c,Inputs i){uint j=geometry_source_vertex(c.id.x);if(geometry_attribute_count==0u || j>=geometry_vertex_count() || j>=geometry_vertex_capacity || j>=geometry_POSITION_count || j>=geometry_attribute_0_count || j>=previous_positions_count)return;positions_store(j,geometry_POSITION_load(j)+geometry_attribute_0_load(j)+previous_positions_load(j));}",
       "schedule": "install",
-      "dispatch": 3,
-      "bindings": {
-        "positions": "p"
-      }
+      "dispatch": 3
     }
   },
   "materials": {
     "m": {
-      "program": "mixed"
+      "program": "mixed",
+      "inputs": {
+        "positions": {"buffer": "p"}
+      }
     }
   },
   "nodes": [

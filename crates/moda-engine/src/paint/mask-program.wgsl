@@ -25,6 +25,6 @@ fn evaluatePicturePaint(at: vec4f, ctx: PicturePaintContext) -> vec4f {
     let paint = samplePicturePaint(v.pixel.xy, globals.pictureFromAtlas, vec4f(v.local, v.strokeUV), PicturePaintContext(p, globals.gradBounds, v.crossesSeam != 0u));
     let ancestor = maskAncestor(v.world);
     if ancestor <= 0. || globals.color.a <= 0. { discard; }
-    if paint.a <= 0. { discard; }
+    if paint.a <= 0. { return vec4f(0.0); }
     return maskCoverage(vec4f(workingToSrgb(paint.rgb / paint.a), globals.color.a * paint.a), ancestor);
 }

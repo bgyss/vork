@@ -1187,6 +1187,20 @@ impl Media {
         time: &vork_time::exact::Germ, spaces: &[v2::WorkingColorSpace]) -> Result<Arc<crate::canvas_images::FrameImages>> {
         self.material_slots.sample(plan, samples, time, self.fps, spaces, self.paint_device.as_ref())
     }
+    #[cfg(test)]
+    pub(super) fn assert_movie_prepared(&self, renderer: &crate::Renderer) -> Result<()> {
+        let [image] = self.images.as_slice() else { anyhow::bail!("expected one painted movie") };
+        let limit = renderer.device.limits().max_texture_dimension_2d;
+        assert_eq!(image.preparation_limit(self.decoded_texels, self.max_side)?, limit);
+        assert_eq!(self.paint_device.as_ref().map(|paint| &paint.device), Some(&renderer.device));
+        let expected = crate::footage_canvas::CanvasDevice::new(renderer, false).decoder();
+        // A decoder can reject a stream and fall back. Check the device
+        // offered to the reader and verify that a frame was published.
+        assert_eq!(self.device.decoder().device(), expected.device());
+        assert!(!self.live.is_empty(), "no decoded movie frame");
+        Ok(())
+    }
+
     pub(crate) fn prepare_gpu(&mut self, renderer: &crate::Renderer) -> Result<()> {
         let limit = renderer.device.limits().max_texture_dimension_2d;
         self.max_side = limit;
@@ -3589,11 +3603,7 @@ impl Engine {
             device: renderer.device.clone(),
             queue: renderer.queue.clone(),
             adapter_info: renderer.adapter_info.clone(),
-            // The MSAA count Moda's 2D pipelines draw at (`manifest.pinned_constants.msaa_sample_count`), which
-            // vork's devices take for Rgba8Unorm and Depth24Plus.
-            max_sample_count: 4,
-            max_sample_count_bgra: 4,
-            max_sample_count_f16: 4,
+            sample_counts: renderer.canvas_sample_counts,
             surface_copy_src: false,
         };
         let engine = moda_engine::Engine::new_with_color(gpu,

@@ -7,7 +7,8 @@ hand's full path. A softly expanded hand matte protects the photographed wrist
 boundary from uncertain relief-proxy relighting while geometry supplies occlusion.
 The shot holds the untouched plate for 0.8 s,
 then an example-owned circular wipe grows from the artifact. `clean.json` omits
-the wipe. Both are eight seconds, 1920×1080, 25 fps, default render profile.
+the wipe. Both are eight seconds, 1920×1080 and 25 fps. They use the
+`std/path` profile for the physical aperture and shadow catchers.
 
 Footage: **Tired Woman Sleeping on the Table**, **Ron Lach**, Pexels video
 [7983323](https://www.pexels.com/video/tired-woman-sleeping-on-the-table-7983323/).
@@ -37,7 +38,7 @@ python3 examples/vfx-artifact/render.py /tmp/vork-artifact --variant clean --out
 For a small still after preparation:
 
 ```sh
-vork render /tmp/vork-artifact/clean.json --profile std/final --at 3 --set resolution=320x180 --out /tmp/seed.png
+vork render /tmp/vork-artifact/clean.json --profile std/path --at 3 --set resolution=320x180 --out /tmp/seed.png
 ```
 
 This is the base insertion example. The README's final look adds later relighting,

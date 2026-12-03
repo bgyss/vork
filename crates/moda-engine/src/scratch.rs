@@ -452,6 +452,19 @@ impl TexKey {
         Self { w: width, h: height, layers, mips: 1, samples, dim: wgpu::TextureDimension::D2 as u8,
             format, usage: usage.bits() }
     }
+    pub(crate) fn from_desc(desc: &wgpu::TextureDescriptor<'_>) -> Self {
+        Self {
+            w: desc.size.width,
+            h: desc.size.height,
+            layers: desc.size.depth_or_array_layers,
+            mips: desc.mip_level_count,
+            samples: desc.sample_count,
+            dim: desc.dimension as u8,
+            format: desc.format,
+            usage: desc.usage.bits(),
+        }
+    }
+
     /// The key `texture` is pooled under, if it is.
     fn of(texture: &wgpu::Texture) -> TexKey {
         TexKey {
@@ -1217,7 +1230,11 @@ impl ScratchPool {
     /// Resolve images can outlive the render that produced them; their callers
     /// retain ownership while sharing scratch's device-wide admission policy.
     pub(crate) fn owned_texture(&self, device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
-        let bytes = estimated_texture_bytes(desc.size, desc.dimension, desc.format, desc.mip_level_count, desc.sample_count);
+        let bytes = if desc.format.has_stencil_aspect() && desc.dimension == wgpu::TextureDimension::D2 {
+            self.texture_price(device, TexKey::from_desc(desc))
+        } else {
+            estimated_texture_bytes(desc.size, desc.dimension, desc.format, desc.mip_level_count, desc.sample_count)
+        };
         self.prepare_allocation(device, bytes);
         device.create_texture(desc)
     }
@@ -1226,16 +1243,7 @@ impl ScratchPool {
         if !self.active() || !desc.view_formats.is_empty() {
             return self.owned_texture(device, desc);
         }
-        let key = TexKey {
-            w: desc.size.width,
-            h: desc.size.height,
-            layers: desc.size.depth_or_array_layers,
-            mips: desc.mip_level_count,
-            samples: desc.sample_count,
-            dim: desc.dimension as u8,
-            format: desc.format,
-            usage: desc.usage.bits(),
-        };
+        let key = TexKey::from_desc(desc);
         let (gen, mut done) = (self.gen.get(), self.ledger.completed());
         let mut map = self.textures.borrow_mut();
         let list = map.entry(key.clone()).or_default();
@@ -1279,7 +1287,8 @@ impl ScratchPool {
         } else {
             count(if list.is_empty() { "scratch.texture.new_key" } else { "scratch.texture.all_busy" });
             drop(map);
-            let bytes = if self.recording_captures.get() && desc.dimension == wgpu::TextureDimension::D2 {
+            let bytes = if (self.recording_captures.get() || desc.format.has_stencil_aspect())
+                && desc.dimension == wgpu::TextureDimension::D2 {
                 self.texture_price(device, key.clone())
             } else {
                 u64::from(desc.size.width) * u64::from(desc.size.height) * u64::from(desc.size.depth_or_array_layers)

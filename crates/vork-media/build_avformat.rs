@@ -17,7 +17,12 @@ fn mac_ffmpeg(decoder: &mut cc::Build) -> Option<(Vec<std::path::PathBuf>, Strin
         let prefix = Path::new(prefix);
         let include = prefix.join("include");
         let header = include.join("libavformat/version_major.h");
-        println!("cargo:rerun-if-changed={}", header.display());
+        // Cargo marks a missing watched file dirty on every build. Watch the
+        // nearest existing ancestor so installing the header still triggers
+        // detection. Avoid a recursive watch of the whole filesystem.
+        let watched = header.ancestors().take_while(|path| path.parent().is_some())
+            .find(|path| path.exists()).unwrap_or(&header);
+        println!("cargo:rerun-if-changed={}", watched.display());
         let Ok(version) = fs::read_to_string(header) else { continue };
         let major = version.lines().find_map(|line| {
             let mut words = line.split_whitespace();

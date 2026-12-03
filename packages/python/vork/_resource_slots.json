@@ -71,6 +71,13 @@
         }
       ]
     },
+    "BufferBinding": {
+      "properties": {
+        "buffer": {
+          "ref": "NameOr3"
+        }
+      }
+    },
     "Clip": {
       "properties": {
         "file": {
@@ -165,6 +172,9 @@
                 }
               ]
             },
+            "take": {
+              "file": true
+            },
             "widths": {
               "branches": [
                 {
@@ -223,6 +233,9 @@
     "Input": {
       "branches": [
         {
+          "ref": "BufferBinding"
+        },
+        {
           "ref": "TextureBinding"
         },
         {
@@ -238,6 +251,13 @@
           }
         },
         "count": {
+          "branches": [
+            {
+              "ref": "NameOr3"
+            }
+          ]
+        },
+        "ids": {
           "branches": [
             {
               "ref": "NameOr3"
@@ -679,11 +699,6 @@
       "branches": [
         {
           "properties": {
-            "bindings": {
-              "values": {
-                "ref": "NameOr3"
-              }
-            },
             "file": {
               "file": true
             }
@@ -691,11 +706,6 @@
         },
         {
           "properties": {
-            "bindings": {
-              "values": {
-                "ref": "NameOr3"
-              }
-            },
             "source_origin": {
               "file": true
             }

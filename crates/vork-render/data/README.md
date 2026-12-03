@@ -1,7 +1,9 @@
 # OCIO display transforms
 
 The sole AgX sample asset is `libraries/std/agx.exr`. `std/agx` reads its
-neutral band and nine look bands.
+neutral band and nine look bands. The bake recipe takes its neutral PNG16 codes
+from `scripts/color/agx-neutral.png`, re-encoded losslessly from the normalized
+RGB samples in the original `agx.lut` introduced in LOOK-AGX-1.
 `agx-manifest.json` retains the provenance of the original neutral samples.
 Only mathematical transform samples are imported; rendering and GPU integration
 remain native vork/wgpu. See `libraries/std/agx-manifest.json` for the tiled

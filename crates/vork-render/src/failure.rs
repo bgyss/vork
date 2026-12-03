@@ -48,7 +48,11 @@ pub fn diagnostic(error: &anyhow::Error) -> String {
     if let Some(failure) = error.downcast_ref::<PipelineFailure>() {
         return format!("{}: {failure}", FailureKind::Device);
     }
-    format!("{error:#}")
+    let mut message = format!("{error:#}");
+    if cause::<crate::rt::NoSupportedGpu>(error).is_some() {
+        message.push_str("\nYou can render with vork in the cloud at https://voyager.so/cloud/vork.");
+    }
+    message
 }
 
 pub use vork_encode::gpu_memory::{GpuLost, SessionLoss};
@@ -88,8 +92,15 @@ pub fn scene(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Authored(error))
 }
 /// A typed cause, also when the scene category wraps it.
+/// A list of problems carries its first problem's cause.
 pub(crate) fn cause<T: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
-    error.downcast_ref::<T>().or_else(|| error.downcast_ref::<Authored>().and_then(|authored| authored.0.downcast_ref::<T>()))
+    error.downcast_ref::<T>().or_else(|| error.downcast_ref::<Authored>().and_then(|authored| cause::<T>(&authored.0)))
+        .or_else(|| listed(error).and_then(cause::<T>))
+}
+/// The first problem of a list of problems, when the error is one.
+fn listed(error: &anyhow::Error) -> Option<&anyhow::Error> {
+    let primary = vork_scene::v2::diagnostics::primary(error);
+    (!std::ptr::eq(primary, error)).then_some(primary)
 }
 /// Wrap operations that also evaluate scene inputs, retaining their precise category.
 /// Leaf GPU failures can attach Device directly.
@@ -122,6 +133,9 @@ pub(crate) fn panicked(what: &str, payload: Box<dyn std::any::Any + Send>) -> an
 /// The causes are for crates below vork-render and for results the device hands
 /// back; vork-render code attaches a FailureKind where it knows one.
 pub(crate) fn kind(error: &anyhow::Error) -> Option<FailureKind> {
+    own_kind(error).or_else(|| listed(error).and_then(kind))
+}
+fn own_kind(error: &anyhow::Error) -> Option<FailureKind> {
     if error.is::<GpuLost>() { return Some(FailureKind::Device); }
     error.downcast_ref::<FailureKind>().copied()
         .or_else(|| error.is::<Authored>().then_some(FailureKind::Scene))
@@ -137,7 +151,7 @@ fn device_cause(error: &anyhow::Error) -> bool {
         || error.is::<crate::probes::placement::MemoryPressure>()
 }
 fn filesystem(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<std::io::Error>())
+    error.chain().any(|cause| cause.is::<std::io::Error>()) || listed(error).is_some_and(filesystem)
 }
 /// Only setup failures point at `vork setup`; a failed render on a working
 /// device (a scene beyond a renderer limit, say) is not one.

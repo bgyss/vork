@@ -6,7 +6,14 @@ import vork_sampling;
 enum HairParametrization { Color, Melanin, Absorption };
 struct Inputs {
     HairParametrization parametrization = HairParametrization::Color;
+#ifdef STD_ATTRIBUTE_color
+    Attribute<float3> color;
+#else
     float3 color = float3(0.017513,0.005763,0.002059);
+#endif
+    // Renderer-owned fields for the image component of the color binding.
+    Image bound_color_image;
+    uint bound_color_channel = 5;
     float melanin = 0.8;
     float melanin_redness = 1.0;
     float3 tint = float3(1.0);
@@ -21,7 +28,7 @@ struct Inputs {
     // The out-of-range initializer denotes the unbound Hair Info Random socket.
     [InputRange(0., 1., true, true)] float random = -1.0; // Unbound: An unbound input supplies a stable per-strand random value.
 };
-Hair chiang(ShadingContext ctx, Inputs i) {
+Hair chiang(ShadingContext ctx, Inputs i, float3 color) {
     // primitive_id is the source curve ordinal, unchanged by tube tessellation,
     // camera/sample identity, instance transforms, or cache reloads.
     let random=(i.random_color==0. && i.random_roughness==0.)
@@ -36,14 +43,24 @@ Hair chiang(ShadingContext ctx, Inputs i) {
         return principled_hair_absorption(i.absorption_coefficient,
             clamp(i.roughness*factor,0.,1.),clamp(i.radial_roughness*factor,0.,1.),
             i.coat,i.ior,i.offset);
-    return principled_hair(i.color,clamp(i.roughness*factor,0.,1.),
+    return principled_hair(color,clamp(i.roughness*factor,0.,1.),
                           clamp(i.radial_roughness*factor,0.,1.),i.coat,i.ior,i.offset);
 }
 
 Hair surface(ShadingContext ctx, Inputs i) {
-    var h=chiang(ctx,i);
+#ifdef STD_ATTRIBUTE_color
+    let color=read_attribute(i.color,ctx).value;
+#else
+    let color=i.color;
+#endif
+    var product=color;
+    if (i.bound_color_channel<=4u) {
+        let texel=sample(i.bound_color_image,ctx.TEXCOORD_0,ctx);
+        product*=select(i.bound_color_channel==4u,texel.rgb,float3(texel[min(i.bound_color_channel,3u)]));
+    }
+    var h=chiang(ctx,i,product);
     // Retain Color for custom diffuse consumers; physical scattering uses absorption.
-    h.color=max(i.color,float3(0.));
+    h.color=max(product,float3(0.));
     h.scattering = true;
     return h;
 }

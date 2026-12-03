@@ -58,10 +58,12 @@ impl Acceleration {
 }
 "#);
         let module=crate::timing::shader_module(&r.device,wgpu::ShaderModuleDescriptor {label:Some("implicit occupied blocks"),source:wgpu::ShaderSource::Wgsl(code.into())});
+        // Field dimensions and page spans are embedded in this module.
+        crate::setup_audit::scene_dependent(&r.device, &module);
         let entries:Vec<_>=(0..=spans.len()).map(|i|pipelines::buffer_entry(i as u32,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:i<spans.len()})).collect();
         let layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("implicit occupied blocks"),entries:&entries});
         let pl=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("implicit occupied blocks"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-        let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("implicit occupied blocks"),layout:Some(&pl),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.cache.as_ref()});
+        let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("implicit occupied blocks"),layout:Some(&pl),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.compiler.cache()});
         let entries:Vec<_>=spans.iter().map(|(b,_)|b).chain(std::iter::once(&buffer)).enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect();
         let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("implicit occupied blocks"),layout:&layout,entries:&entries});
         // Retain invalidity in the index. Republishing diagnostics after the frame
@@ -76,12 +78,14 @@ impl Acceleration {
 }}
 "#,invalid=vork_slang::registry::IMPLICIT_INVALID);
         let module=crate::timing::shader_module(&r.device,wgpu::ShaderModuleDescriptor {label:Some("implicit validation publication"),source:wgpu::ShaderSource::Wgsl(source.into())});
+        // The diagnostic records the installed object index embedded above.
+        crate::setup_audit::scene_dependent(&r.device, &module);
         let diagnostics_layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("implicit validation publication"),entries:&[
             pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:true}),
             pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false}),
         ]});
         let layout=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("implicit validation publication"),bind_group_layouts:&[Some(&diagnostics_layout)],immediate_size:0});
-        let diagnostics_pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("implicit validation publication"),layout:Some(&layout),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.cache.as_ref()});
+        let diagnostics_pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("implicit validation publication"),layout:Some(&layout),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.compiler.cache()});
         Ok(Self {buffer,pipeline,bind,blocks,diagnostics_pipeline,diagnostics_layout, #[cfg(test)] builds:std::sync::atomic::AtomicUsize::new(0)})
     }
     pub fn publish_diagnostics(&self,r:&Renderer,encoder:&mut wgpu::CommandEncoder,errors:&wgpu::Buffer) {

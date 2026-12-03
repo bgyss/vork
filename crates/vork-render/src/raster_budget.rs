@@ -57,19 +57,28 @@ type Costs = Vec<(Budget, f64)>;
 /// Readbacks can finish before collection discovers that an exposure must be
 /// retried. Keep their costs private to the attempt until collection accepts it.
 #[derive(Default)]
-pub(crate) struct Feedback(Mutex<Vec<mpsc::Receiver<Costs>>>);
+pub(crate) struct Feedback {
+    pending: Mutex<Vec<mpsc::Receiver<Costs>>>,
+    observed: HashMap<usize, (Budget, f64)>,
+}
 
 impl Feedback {
     fn record(&mut self) -> mpsc::Sender<Costs> {
         let (send, receive) = mpsc::channel();
-        self.0.get_mut().unwrap().push(receive);
+        self.pending.get_mut().unwrap().push(receive);
         send
     }
 
+    pub(crate) fn observe(&mut self, budget: &Budget, rate: f64) {
+        let entry = self.observed.entry(Arc::as_ptr(&budget.0) as usize)
+            .or_insert_with(|| (budget.clone(), 0.));
+        entry.1 = entry.1.max(rate);
+    }
+
     pub(crate) fn accept(self) {
-        let mut worst = HashMap::new();
-        for (budget, cost) in self.0.into_inner().unwrap().into_iter().filter_map(|read| read.recv().ok()).flatten() {
-            let entry = worst.entry(Arc::as_ptr(&budget.0)).or_insert((budget, 0.0f64));
+        let mut worst = self.observed;
+        for (budget, cost) in self.pending.into_inner().unwrap().into_iter().filter_map(|read| read.recv().ok()).flatten() {
+            let entry = worst.entry(Arc::as_ptr(&budget.0) as usize).or_insert((budget, 0.0f64));
             entry.1 = entry.1.max(cost);
         }
         for (_, (budget, cost)) in worst {
@@ -480,6 +489,18 @@ mod tests {
         assert_eq!(pilot.add(128, Some(120.), true), Some(160.));
         assert_eq!(pilot.add(2, None, false), None);
         assert_eq!(pilot.add(128, Some(6.), true), None);
+    }
+
+    #[test]
+    fn accepted_fence_cost_bounds_short_dispatch_timestamps() {
+        let budget = Budget::default();
+        let mut feedback = Feedback::default();
+        feedback.observe(&budget, 1.5);
+        feedback.observe(&budget, 0.5);
+        feedback.record().send(vec![(budget.clone(), 0.02)]).unwrap();
+        assert!(!budget.measured());
+        feedback.accept();
+        assert_eq!(budget.unit_ms(0.025), 1.5);
     }
 
     #[test]

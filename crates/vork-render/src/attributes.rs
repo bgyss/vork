@@ -1,16 +1,13 @@
 //! Resolve named material attribute slots at installation; GPU readers use packed slots.
 use anyhow::{Result, ensure};
-use vork_scene::v2::{self, Input};
+use vork_scene::v2;
 
 pub(crate) fn names(scene: &v2::Scene) -> Result<Vec<String>> {
     let names: std::collections::BTreeSet<_> = scene
         .materials
         .values()
         .flat_map(|m| m.inputs.values())
-        .filter_map(|v| match v {
-            Input::Attribute(b) => Some(b.attribute.clone()),
-            _ => None,
-        })
+        .filter_map(|value| value.attribute_binding().map(|binding| binding.attribute.clone()))
         .collect();
     Ok(names.into_iter().collect())
 }
@@ -86,22 +83,46 @@ pub(crate) fn resolve<'a>(scene: &'a v2::Scene, node: &v2::Node, name: &str) -> 
     use anyhow::Context;
     let v2::NodeKind::Mesh { geometry, instances, .. } = &node.kind else { anyhow::bail!("attribute requires a native mesh") };
     // Return the scene-owned buffer key, rather than borrowing the node.
-    let vertex = scene.geometry[geometry].attributes.get(name);
-    let instance = instances.as_ref().and_then(|i| i.attributes.get(name));
+    let instance_name = instance_name(scene, geometry, name);
+    let vertex = (instance_name == name).then(|| scene.geometry[geometry].attributes.get(name)).flatten();
+    let instance = instances.as_ref().and_then(|i| i.attributes.get(instance_name));
     ensure!(vertex.is_none() || instance.is_none(), "attribute {name:?} exists on both geometry and instances");
     let buffer = vertex.or(instance).with_context(|| format!("missing attribute {name:?}"))?;
     Ok(scene.buffers.get_key_value(buffer).context("unknown attribute buffer")?.0)
 }
 
+pub(crate) fn instance_name<'a>(scene: &v2::Scene, geometry: &str, name: &'a str) -> &'a str {
+    if name == vork_splat::POSITION && scene.gaussian_proxy_geometry.as_deref() == Some(geometry) {
+        "TRANSLATION"
+    } else {
+        name
+    }
+}
+
+pub(crate) fn scalar(ty: v2::BufferType) -> vork_slang::AttributeScalar {
+    use v2::BufferType::*;
+    match ty {
+        I32 | Ivec2 | Ivec3 | Ivec4 => vork_slang::AttributeScalar::Int,
+        U32 | Uvec2 | Uvec3 | Uvec4 => vork_slang::AttributeScalar::Uint,
+        _ => vork_slang::AttributeScalar::Float,
+    }
+}
+
 pub(crate) fn instance_value(
-    node: &v2::Node, index: Option<u32>, name: &str, buffers: &crate::buffers::SceneBuffers,
+    scene: &v2::Scene, node: &v2::Node, index: Option<u32>, name: &str, buffers: &crate::buffers::SceneBuffers,
 ) -> Option<[f32; 4]> {
-    let v2::NodeKind::Mesh { instances: Some(instances), .. } = &node.kind else { return None };
-    let buffer = &buffers.data[instances.attributes.get(name)?];
-    let width = arity(buffer.element_type).ok()? as usize;
+    let v2::NodeKind::Mesh { geometry, instances: Some(instances), .. } = &node.kind else { return None };
+    let buffer = &buffers.data[instances.attributes.get(instance_name(scene, geometry, name))?];
+    let width = buffer.element_type.width();
     let start = index? as usize * width;
     let mut value = [0.; 4];
     if width == 3 && v2::is_color_attribute(name) { value[3] = 1.; }
-    for (out, word) in value.iter_mut().zip(&buffer.words[start..start + width]) { *out = f32::from_bits(*word); }
+    for (out, word) in value.iter_mut().zip(&buffer.words[start..start + width]) {
+        *out = match scalar(buffer.element_type) {
+            vork_slang::AttributeScalar::Float => f32::from_bits(*word),
+            vork_slang::AttributeScalar::Int => (*word as i32) as f32,
+            vork_slang::AttributeScalar::Uint => *word as f32,
+        };
+    }
     Some(value)
 }

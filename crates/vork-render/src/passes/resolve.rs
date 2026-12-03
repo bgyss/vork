@@ -121,7 +121,7 @@ impl Resources {
         // The staged path records camera endpoints even when the medium scatters.
         let camera_guides = !s.has_media || s.path.is_some();
         let use_guides = camera_guides && camera_program
-            .is_none_or(|p|p.unit_weight && !p.spectral && p.program.sensor_entry.is_none());
+            .is_none_or(|p|p.unit_weight && !p.spectral && !p.sensor);
         let spectral=s.spectral || camera_program.is_some_and(|p|p.spectral);
         let guides = (denoiser.is_some() || reconstruct).then(|| targets.denoising_guides.as_ref()
             .context("OIDN guide buffer missing")).transpose()?;
@@ -340,6 +340,6 @@ pub(crate) fn pipeline(
         module: &module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     })
 }

@@ -60,11 +60,11 @@ fn recorded_tlas_shape(actions: &[AsAction], tlas: &Arc<Tlas>) -> Option<Option<
 
 /// Triangle geometry of the latest earlier BLAS build in this recording, with
 /// the same two levels as [`recorded_tlas_shape`].
-fn recorded_blas_shape<'a>(actions: &'a [AsAction], blas: &Arc<Blas>) -> Option<Option<&'a [ArcBlasTriangleGeometry]>> {
+fn recorded_blas_shape<'a>(actions: &'a [AsAction], blas: &Arc<Blas>) -> Option<Option<&'a ArcBlasGeometries>> {
     actions.iter().rev().find_map(|action| match action {
         AsAction::Build(build) if build.blas_s_built.iter().any(|entry| Arc::ptr_eq(entry, blas)) =>
             Some(build.blas_refits.iter().rev().find(|refit| Arc::ptr_eq(&refit.blas, blas))
-                .map(|refit| refit.geometries.as_slice())),
+                .map(|refit| &refit.geometries)),
         _ => None,
     })
 }
@@ -264,6 +264,10 @@ impl Global {
             let blas = blas_iter
                 .map(|blas_entry| {
                     let geometries = match blas_entry.geometries {
+                        BlasGeometries::Curves { controls, indices } => ArcBlasGeometries::Curves {
+                            controls: self.resolve_buffer_id(controls)?,
+                            indices: self.resolve_buffer_id(indices)?,
+                        },
                         BlasGeometries::AabbGeometries(geometries) => {
                             ArcBlasGeometries::AabbGeometries(geometries.map(|g| {
                                 Ok(crate::ray_tracing::OwnedBlasAabbGeometry {
@@ -335,21 +339,31 @@ impl Global {
     }
 }
 
+const BATCH_SCRATCH_BYTES: u64 = 64 << 20;
+
 /// A batch shares one scratch allocation. Restart at zero when the next build
 /// would cross the buffer limit, and order reuse with a scratch barrier.
 #[derive(Default)]
 struct ScratchLayout {
+    wrapped: bool,
     cursor: u64,
     peak: u64,
 }
 
 impl ScratchLayout {
     fn reserve(&mut self, size: u64, alignment: u64, limit: u64) -> Result<u64, BuildAccelerationStructureError> {
+        // The HAL takes a live scratch buffer even for a zero-scratch refit.
+        let size = size.max(1);
         if size > limit {
             return Err(BuildAccelerationStructureError::BufferLimit(size, "scratch", limit));
         }
+        // Independent builds can run concurrently within one batch. Bound that
+        // working set even on adapters whose maximum buffer spans most of VRAM.
+        // An indivisible build still receives its complete driver-reported size.
+        let limit = limit.min(BATCH_SCRATCH_BYTES.max(size));
         let offset = self.cursor.checked_next_multiple_of(alignment)
             .filter(|&offset| offset <= limit - size).unwrap_or(0);
+        self.wrapped |= offset == 0 && self.cursor != 0;
         self.cursor = offset + size;
         self.peak = self.peak.max(self.cursor);
         Ok(offset)
@@ -364,6 +378,16 @@ fn scratch_batches_align_starts_and_reuse_the_buffer_at_the_limit() {
     assert_eq!(layout.reserve(1, 4, 11).unwrap(), 0);
     assert_eq!(layout.peak, 11);
     assert!(layout.reserve(12, 4, 11).is_err());
+}
+
+#[test]
+fn large_scratch_batches_reuse_memory_without_splitting_a_build() {
+    let mut layout = ScratchLayout::default();
+    let mib = 1 << 20;
+    assert_eq!(layout.reserve(40 * mib, 256, 256 * mib).unwrap(), 0);
+    assert_eq!(layout.reserve(32 * mib, 256, 256 * mib).unwrap(), 0);
+    assert_eq!(layout.reserve(80 * mib, 256, 256 * mib).unwrap(), 0);
+    assert_eq!(layout.peak, 80 * mib);
 }
 
 pub(crate) fn build_acceleration_structures(
@@ -530,15 +554,38 @@ pub(crate) fn build_acceleration_structures(
 
     crate::ray_tracing::trace_build_size(format_args!("AS build scratch={} bytes ({} BLAS, {} TLAS, max_buffer_size={})",
         scratch_size.get(), blas.len(), tlas.len(), state.device.limits.max_buffer_size));
-    let scratch_buffer = ScratchBuffer::new(state.device, scratch_size)?;
+    // Only a batch large enough to recycle scratch establishes a persistent
+    // workspace. Small scenes pay their actual size and an indivisible build
+    // larger than the workspace retires its private allocation on completion.
+    let capacity = BATCH_SCRATCH_BYTES.min(state.device.limits.max_buffer_size);
+    let shared = if scratch_size.get() > capacity {
+        None
+    } else if scratch_buffer_blas_size.wrapped || scratch_buffer_tlas_size.wrapped {
+        Some(state.device.batch_scratch.get_or_try_init(|| {
+            ScratchBuffer::allocate(state.device, wgt::BufferSize::new(capacity).unwrap())
+        })?)
+    } else {
+        state.device.batch_scratch.get()
+    };
+    let private = if shared.is_none() {
+        Some(ScratchBuffer::new(state.device, scratch_size)?)
+    } else {
+        None
+    };
+    let scratch_buffer = shared.map_or_else(|| private.as_ref().unwrap().raw(), |buffer| buffer.as_ref());
 
     let scratch_buffer_barrier = hal::BufferBarrier::<dyn hal::DynBuffer> {
-        buffer: scratch_buffer.raw(),
+        buffer: scratch_buffer,
         usage: hal::StateTransition {
             from: BufferUses::ACCELERATION_STRUCTURE_SCRATCH,
             to: BufferUses::ACCELERATION_STRUCTURE_SCRATCH,
         },
     };
+
+    if shared.is_some() {
+        // Also orders scratch users recorded in separate command buffers on this queue.
+        unsafe { state.raw_encoder.transition_buffers(core::slice::from_ref(&scratch_buffer_barrier)); }
+    }
 
     let mut tlas_descriptors = Vec::with_capacity(tlas_storage.len());
 
@@ -570,7 +617,7 @@ pub(crate) fn build_acceleration_structures(
             flags: tlas.flags,
             source_acceleration_structure: if update {Some(tlas.try_raw(state.snatch_guard)?)} else {None},
             destination_acceleration_structure: tlas.try_raw(state.snatch_guard)?,
-            scratch_buffer: scratch_buffer.raw(),
+            scratch_buffer: scratch_buffer,
             scratch_buffer_offset: *scratch_buffer_offset,
         })
     }
@@ -586,7 +633,7 @@ pub(crate) fn build_acceleration_structures(
     for storage in &blas_storage {
         descriptors.push(map_blas(
             storage,
-            scratch_buffer.raw(),
+            scratch_buffer,
             state.snatch_guard,
             &mut blas_s_compactable,
         )?);
@@ -685,9 +732,9 @@ pub(crate) fn build_acceleration_structures(
         }
     }
 
-    state
-        .temp_resources
-        .push(TempResource::ScratchBuffer(scratch_buffer));
+    if let Some(buffer) = private {
+        state.temp_resources.push(TempResource::ScratchBuffer(buffer));
+    }
 
     state.as_actions.push(AsAction::Build(build_command));
 
@@ -840,7 +887,53 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
 
         build_command.blas_s_built.push(blas.clone());
 
+        let update = blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate && {
+            let current = *blas.built_index.read();
+            let submitted = blas.submitted_refit.read();
+            let update = update_source_shape(recorded_blas_shape(&state.as_actions[..], blas), || {
+                submitted.as_ref().filter(|previous|
+                    submitted_update_source(Some(previous.generation), current).is_some()
+                ).map(|previous| &previous.geometries)
+            }).is_some_and(|geometries| crate::ray_tracing::refit_compatible(geometries, &entry.geometries));
+            drop(submitted);
+            build_command.blas_refits.push(crate::ray_tracing::BlasRefitBuild {
+                blas: blas.clone(), geometries: entry.geometries.clone(), update,
+            });
+            update
+        };
+        let scratch_bytes = if update { blas.size_info.update_scratch_size } else { blas.size_info.build_scratch_size };
         match &entry.geometries {
+            ArcBlasGeometries::Curves { controls, indices } => {
+                let wgt::BlasGeometrySizeDescriptors::Curves {control_count, segment_count} = blas.sizes else {
+                    return Err(BuildAccelerationStructureError::IncompatibleBlasBuildSizes(blas.error_ident()));
+                };
+                for (buffer, bytes) in [(controls, u64::from(control_count) * 16),
+                                        (indices, u64::from(segment_count) * 4)] {
+                    buffer.same_device_as(blas.as_ref())?;
+                    buffer.check_usage(BufferUsages::BLAS_INPUT)?;
+                    if bytes > buffer.size {
+                        return Err(BuildAccelerationStructureError::InsufficientBufferSize(
+                            buffer.error_ident(), buffer.size, bytes));
+                    }
+                    if let Some(pending) = state.tracker.buffers.set_single(
+                        buffer, BufferUses::BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT)
+                    {
+                        input_barriers.push(pending.into_hal(buffer.as_ref(),state.snatch_guard));
+                    }
+                    state.buffer_memory_init_actions.extend(buffer.initialization_status.read()
+                        .create_action(buffer, 0..bytes, MemoryInitKind::NeedsInitializedMemory));
+                }
+                let scratch_buffer_offset = scratch_buffer_blas_size.reserve(
+                    scratch_bytes,
+                    u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
+                    state.device.limits.max_buffer_size)?;
+                blas_storage.push(BlasStore { blas: blas.clone(), update, scratch_buffer_offset,
+                    entries: hal::AccelerationStructureEntries::Curves {
+                        controls: controls.try_raw(state.snatch_guard)?,
+                        indices: indices.try_raw(state.snatch_guard)?, control_count, segment_count,
+                    },
+                });
+            }
             ArcBlasGeometries::AabbGeometries(geometries) => {
                 let wgt::BlasGeometrySizeDescriptors::Aabbs { descriptors } = &blas.sizes else {
                     return Err(BuildAccelerationStructureError::IncompatibleBlasBuildSizes(blas.error_ident()));
@@ -875,29 +968,15 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     });
                 }
                 let scratch_buffer_offset = scratch_buffer_blas_size.reserve(
-                    max(blas.size_info.build_scratch_size, blas.size_info.update_scratch_size),
+                    scratch_bytes,
                     u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     state.device.limits.max_buffer_size,
                 )?;
                 blas_storage.push(BlasStore {blas: blas.clone(),
                     entries: hal::AccelerationStructureEntries::AABBs(entries),
-                    update: false, scratch_buffer_offset});
+                    update, scratch_buffer_offset});
             }
             ArcBlasGeometries::TriangleGeometries(triangle_geometries) => {
-                let update = blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate && {
-                    let current = *blas.built_index.read();
-                    let submitted = blas.submitted_refit.read();
-                    let update = update_source_shape(recorded_blas_shape(&state.as_actions[..], blas), || {
-                        submitted.as_ref().filter(|previous|
-                            submitted_update_source(Some(previous.generation), current).is_some()
-                        ).map(|previous| previous.geometries.as_slice())
-                    }).is_some_and(|geometries| crate::ray_tracing::refit_compatible(geometries, triangle_geometries));
-                    drop(submitted);
-                    build_command.blas_refits.push(crate::ray_tracing::BlasRefitBuild {
-                        blas: blas.clone(), geometries: triangle_geometries.clone(), update,
-                    });
-                    update
-                };
                 let mut triangle_entries =
                     Vec::<hal::AccelerationStructureTriangles<dyn hal::DynBuffer>>::new();
 
@@ -1196,7 +1275,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
 
                 {
                     let scratch_buffer_offset = scratch_buffer_blas_size.reserve(
-                    max(blas.size_info.build_scratch_size, blas.size_info.update_scratch_size),
+                    scratch_bytes,
                     u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     state.device.limits.max_buffer_size,
                 )?;
@@ -1321,6 +1400,16 @@ fn build_blas<'a>(
 
     let mut source_usage = hal::AccelerationStructureUses::empty();
     let mut destination_usage = hal::AccelerationStructureUses::empty();
+    if !blas_s_for_compaction.is_empty() {
+        unsafe {
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::BUILD_OUTPUT,
+                    to: hal::AccelerationStructureUses::QUERY_INPUT,
+                },
+            });
+        }
+    }
     for &(buf, blas) in blas_s_for_compaction.iter() {
         unsafe {
             cmd_buf_raw.transition_buffers(&[hal::BufferBarrier {

@@ -69,12 +69,8 @@ impl Plan {
         }
     }
 }
-impl Slot {
-    pub(crate) fn new(r:&Renderer,plan:&Plan,objects:&wgpu::Buffer) -> Result<Self> {
-        let d=&r.device;
-        let width=plan.count.div_ceil(64).min(d.limits().max_compute_workgroups_per_dimension);
-        let pipeline=plan.pipeline.get_or_init(|| {
-            let source=format!(r#"
+pub(crate) fn refit_pipeline(r: &Renderer) -> wgpu::ComputePipeline {
+    let source=format!(r#"
 {object}
 {finite}
 @group(0) @binding(0) var<storage,read> objects:array<Object>;
@@ -115,9 +111,15 @@ fn v(at:u32)->vec3<f32> {{return bitcast<vec3<f32>>(vec3<u32>(words[at],words[at
     }}
     for(var axis=0u;axis<3u;axis++) {{words[node+axis]=bitcast<u32>(low[axis]);words[node+4u+axis]=bitcast<u32>(high[axis]);}}
 }}
-"#,object=crate::object_abi::wgsl("Object"),finite=crate::compute::FINITE_WGSL,row_groups=d.limits().max_compute_workgroups_per_dimension,stride=constants::SHADOW_BOUND_NODE_WORDS,solid_stride=constants::PATH_SOLID_WORDS,shadow=constants::RAY_SHADOW,gamma=vork_slang::registry::FP32_GAMMA7);
-            crate::compute::pipeline_layout(r,&source,"shadow containment refit",&[Some(true),Some(false)],"refit")
-        }).clone();
+"#,object=crate::object_abi::wgsl("Object"),finite=crate::compute::FINITE_WGSL,row_groups=r.device.limits().max_compute_workgroups_per_dimension,stride=constants::SHADOW_BOUND_NODE_WORDS,solid_stride=constants::PATH_SOLID_WORDS,shadow=constants::RAY_SHADOW,gamma=vork_slang::registry::FP32_GAMMA7);
+    crate::compute::pipeline_layout(r,&source,"shadow containment refit",&[Some(true),Some(false)],"refit")
+}
+
+impl Slot {
+    pub(crate) fn new(r:&Renderer,plan:&Plan,objects:&wgpu::Buffer) -> Result<Self> {
+        let d=&r.device;
+        let width=plan.count.div_ceil(64).min(d.limits().max_compute_workgroups_per_dimension);
+        let pipeline=plan.pipeline.get_or_init(|| refit_pipeline(r)).clone();
         let buffer=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:Some("frame shadow containment bounds"),size:plan.template.size(),usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let mut encoder=d.create_command_encoder(&Default::default());encoder.copy_buffer_to_buffer(&plan.template,0,&buffer,0,buffer.size());crate::command_finish::Segments::submit(&r.queue,encoder);
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("shadow containment refit"),layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,objects.as_entire_binding()),entry(1,buffer.as_entire_binding())]});

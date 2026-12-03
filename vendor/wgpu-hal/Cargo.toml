@@ -50,6 +50,7 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [features]
+macci-capture = []
 device_lost_panic = []
 dx12 = [
     "dep:arrayvec",
@@ -367,6 +368,8 @@ features = [
     "MTLBinaryArchive",
     "MTLFunctionDescriptor",
     "MTLFunctionHandle",
+    "MTLIntersectionFunctionTable",
+    "MTLLinkedFunctions",
     "MTLVisibleFunctionTable",
     "MTLBlitCommandEncoder",
     "MTLBlitPass",
@@ -381,6 +384,7 @@ features = [
     "MTLComputePipeline",
     "MTLCounters",
     "MTLDepthStencil",
+    "MTLDataType",
     "MTLDevice",
     "MTLDrawable",
     "MTLEvent",

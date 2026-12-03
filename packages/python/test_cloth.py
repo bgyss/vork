@@ -59,7 +59,7 @@ class ClothTest(unittest.TestCase):
         self.assertIn("collision_margin", status["message"])
         rest = next(v for k, v in s["buffers"].items() if k.endswith("rest_position"))
         self.assertEqual(rest["data"], positions)
-        self.assertTrue(all("contact_status" in p["bindings"] for p in s["programs"].values()))
+        self.assertTrue(all("contact_status" in s["materials"][name]["inputs"] for name in s["programs"]))
 
     def test_authored_predecessor_normals_survive(self):
         s = scene()

@@ -84,17 +84,44 @@ fn cuda_exposes_uuid(library: &libloading::Library, uuid: &[u8; 16], loss: &crat
 }
 
 #[cfg(target_os = "linux")]
-fn nvidia_instance(desc: wgpu::InstanceDescriptor, entry: ash::Entry, loss: &crate::failure::SessionLoss) -> Result<wgpu::Instance> {
-    // Respect explicit operator/CI selection before any optional probe work.
-    let selected = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
+pub fn explicit_driver_selection() -> bool {
+    ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
         "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"]
-        .iter().any(|name| std::env::var_os(name).is_some());
-    discover(loss, selected, || {
-        let extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
-            .context("Vulkan loader could not enumerate instance extensions for direct driver loading")?;
-        Ok(extensions.iter().any(|e| e.extension_name_as_c_str()
-            .is_ok_and(|name| name == ash::lunarg::direct_driver_loading::NAME)))
-    }, |name| {
+        .iter().any(|name| std::env::var_os(name).is_some())
+}
+
+#[cfg(target_os = "linux")]
+fn supports_direct_loading(entry: &ash::Entry) -> Result<bool> {
+    let extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .context("Vulkan loader could not enumerate instance extensions for direct driver loading")?;
+    Ok(extensions.iter().any(|e| e.extension_name_as_c_str()
+        .is_ok_and(|name| name == ash::lunarg::direct_driver_loading::NAME)))
+}
+
+/// The CLI can retry a legacy loader in a fresh process with an EGL manifest.
+/// Return the failed default probe so the retry can report both attempts.
+#[cfg(target_os = "linux")]
+pub fn legacy_vulkan_failure() -> Option<anyhow::Error> {
+    let entry = unsafe { ash::Entry::load() }.ok()?;
+    if supports_direct_loading(&entry).ok()? { return None; }
+    let desc = wgpu::InstanceDescriptor {
+        flags: wgpu::InstanceFlags::default().with_env(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    let (_, adapter) = match initialized_instance(&desc, None) {
+        Ok(opened) => opened,
+        Err(error) => return Some(error),
+    };
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return Some(anyhow::anyhow!("default Vulkan discovery selected software adapter {}", info.name));
+    }
+    crate::rt::require_adapter(&info, adapter.features()).err()
+}
+
+#[cfg(target_os = "linux")]
+fn nvidia_instance(desc: wgpu::InstanceDescriptor, entry: ash::Entry, loss: &crate::failure::SessionLoss) -> Result<wgpu::Instance> {
+    discover(loss, explicit_driver_selection(), || supports_direct_loading(&entry), |name| {
         // Keep both libraries resident: an initialized instance can retain ICD
         // pointers even when adapter admission fails and we try the next path.
         static EGL: OnceLock<libloading::Library> = OnceLock::new();
@@ -109,7 +136,7 @@ fn nvidia_instance(desc: wgpu::InstanceDescriptor, entry: ash::Entry, loss: &cra
         let get_proc = *unsafe { library.get::<vk::PFN_vkGetInstanceProcAddr>(b"vk_icdGetInstanceProcAddr\0") }
             .context("NVIDIA ICD does not export vk_icdGetInstanceProcAddr")?;
         nvidia_candidate(&desc, get_proc)
-    }, || initialized_instance(&desc, None))
+    }, || initialized_instance(&desc, None).map(|(instance, _)| instance))
 }
 
 #[cfg(target_os = "linux")]
@@ -138,14 +165,14 @@ fn nvidia_candidate(desc: &wgpu::InstanceDescriptor, get_proc: vk::PFN_vkGetInst
         }
         *args.create_info = (*args.create_info).push_next(loading);
     });
-    initialized_instance(desc, Some(callback))
+    initialized_instance(desc, Some(callback)).map(|(instance, _)| instance)
 }
 
 #[cfg(target_os = "linux")]
 fn initialized_instance(
     desc: &wgpu::InstanceDescriptor,
     callback: Option<Box<wgpu::hal::vulkan::CreateInstanceCallback<'_>>>,
-) -> Result<wgpu::Instance> {
+) -> Result<(wgpu::Instance, wgpu::Adapter)> {
     let hal_desc = wgpu::hal::InstanceDescriptor {
         name: "vork", flags: desc.flags, memory_budget_thresholds: desc.memory_budget_thresholds,
         backend_options: desc.backend_options.clone(), telemetry: None, display: None,
@@ -161,14 +188,14 @@ fn initialized_instance(
     let instance = unsafe { wgpu::Instance::from_core(core) };
     // Do not publish/cache an instance until the same adapter request used by
     // Renderer succeeds. An ICD can initialize yet expose no usable adapter.
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     })).map_err(|error| {
         let diagnostic = adapter_failure(&instance, &error);
         match diagnostic { Ok(message) => anyhow::Error::new(error).context(message), Err(native) => native }
     })?;
-    Ok(instance)
+    Ok((instance, adapter))
 }
 
 pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::Display) -> anyhow::Result<String> {
@@ -223,7 +250,8 @@ fn discover<T>(
                 Err(error) => { loss.check()?; failures.push((name, error)); }
             }
         },
-        Ok(false) => {},
+        Ok(false) => failures.push(("direct driver loading discovery",
+            anyhow::anyhow!("the Vulkan loader does not advertise VK_LUNARG_direct_driver_loading"))),
         Err(error) => failures.push(("direct driver loading discovery", error)),
     }
     loss.check()?;
@@ -265,8 +293,7 @@ mod tests {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.flags = wgpu::InstanceFlags::DEBUG;
             desc.flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, enabled);
-            let instance = initialized_instance(&desc, None)?;
-            let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+            let (_, adapter) = initialized_instance(&desc, None)?;
             let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
             let report = device.generate_allocator_report().context("Vulkan allocation report")?;
             let validation = report.allocations.iter().any(|a|

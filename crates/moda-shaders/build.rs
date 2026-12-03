@@ -59,7 +59,8 @@ fn main() {
         .as_f64().expect("numeric STROKE_DEPTH_OFFSET") as f32;
     let stroke_depth = format!("const STROKE_DEPTH_OFFSET: f32 = {offset:e};");
     let include_dir = wgsl_dir.join("include");
-    let expanded_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("wgsl");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let expanded_dir = out_dir.join("wgsl");
     fs::create_dir_all(&expanded_dir).unwrap();
 
     for path in &paths {
@@ -74,7 +75,10 @@ fn main() {
             None => (raw, path.clone()),
         };
 
-        validate(&id, &source, &mut failures);
+        let module = validate(&id, &source, &mut failures);
+        if let ("path-pattern", Some(module)) = (id.as_str(), module) {
+            fs::write(out_dir.join("pattern_instance.rs"), pattern_instance(&module)).unwrap();
+        }
         // A module that splices the working colour is also compiled by engines in another encoding than sRGB:
         // validate it with every step of a conversion present, and with only a transfer.
         if source.contains("// working-color begin") {
@@ -105,7 +109,7 @@ fn main() {
         );
     }
 
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("modules_gen.rs");
+    let out = out_dir.join("modules_gen.rs");
     fs::write(&out, generated).unwrap();
     println!(
         "cargo:warning=moda-shaders naga gate: {}/{} WGSL modules validated OK",
@@ -115,7 +119,7 @@ fn main() {
 }
 
 /// naga parse and full validation of one module's text; a failure is recorded under `id`.
-fn validate(id: &str, source: &str, failures: &mut Vec<String>) {
+fn validate(id: &str, source: &str, failures: &mut Vec<String>) -> Option<naga::Module> {
     match naga::front::wgsl::parse_str(source) {
         Ok(module) => {
             let mut validator = naga::valid::Validator::new(
@@ -127,6 +131,9 @@ fn validate(id: &str, source: &str, failures: &mut Vec<String>) {
                     "[{id}] validation error:\n{}",
                     err.emit_to_string(source)
                 ));
+                None
+            } else {
+                Some(module)
             }
         }
         Err(err) => {
@@ -134,7 +141,77 @@ fn validate(id: &str, source: &str, failures: &mut Vec<String>) {
                 "[{id}] parse error:\n{}",
                 err.emit_to_string(source)
             ));
+            None
         }
+    }
+}
+
+fn pattern_instance(module: &naga::Module) -> String {
+    use naga::TypeInner;
+    let paths = module.global_variables.iter().map(|(_, var)| var)
+        .find(|var| var.name.as_deref() == Some("paths")).expect("path-pattern storage binding");
+    let TypeInner::Array { base, stride, .. } = module.types[paths.ty].inner else {
+        panic!("path-pattern storage binding must be an array");
+    };
+    let TypeInner::Struct { ref members, span } = module.types[base].inner else {
+        panic!("path-pattern array must hold records");
+    };
+    let mut layouts = naga::proc::Layouter::default();
+    layouts.update(module.to_ctx()).expect("path-pattern type layouts");
+    let alignment = layouts[base].alignment;
+    assert_eq!(span, stride);
+
+    // Expand in moda-engine, where the packer and its diagnostic trait impls live.
+    let mut output = format!(
+        "#[doc(hidden)] #[macro_export] macro_rules! define_pattern_instance {{ () => {{\n\
+         #[doc = \"Storage record generated from path-pattern.wgsl.\"]\n\
+         #[repr(C, align({alignment}))]\n\
+         #[derive(Clone, Copy, ::bytemuck::Pod, ::bytemuck::Zeroable)]\n\
+         pub struct PatternInstance {{\n"
+    );
+    let mut checks = String::new();
+    let mut end = 0;
+    for (index, member) in members.iter().enumerate() {
+        let mut name = String::new();
+        for ch in member.name.as_deref().expect("named pattern field").chars() {
+            if ch.is_ascii_uppercase() { name.push('_'); }
+            name.push(ch.to_ascii_lowercase());
+        }
+        let (ty, size) = pattern_field_type(module, member.ty);
+        if end < member.offset {
+            writeln!(output, "    pub(crate) _pad_{index}: [u8; {}],", member.offset - end).unwrap();
+        }
+        writeln!(output, "    pub {name}: {ty},").unwrap();
+        writeln!(checks, "    assert!(::core::mem::offset_of!(PatternInstance, {name}) == {});", member.offset).unwrap();
+        end = member.offset + size;
+    }
+    if end < stride {
+        writeln!(output, "    pub(crate) _pad_tail: [u8; {}],", stride - end).unwrap();
+    }
+    writeln!(output, "}}\nconst _: () = {{\n{checks}    assert!(::core::mem::size_of::<PatternInstance>() == {stride});").unwrap();
+    writeln!(output, "    assert!(::core::mem::align_of::<PatternInstance>() == {alignment});\n}};\n}}; }}").unwrap();
+    output
+}
+
+/// Rust arrays preserve packed float order. The record adds padding between fields.
+fn pattern_field_type(module: &naga::Module, handle: naga::Handle<naga::Type>) -> (String, u32) {
+    use naga::{ArraySize, Scalar, TypeInner, VectorSize};
+    match module.types[handle].inner {
+        TypeInner::Scalar(Scalar::F32) => ("f32".into(), 4),
+        TypeInner::Vector { size, scalar: Scalar::F32 } => {
+            let count = size as u32;
+            (format!("[f32; {count}]"), count * 4)
+        }
+        TypeInner::Matrix { columns, rows: VectorSize::Quad, scalar: Scalar::F32 } => {
+            let count = columns as u32 * 4;
+            (format!("[f32; {count}]"), count * 4)
+        }
+        TypeInner::Array { base, size: ArraySize::Constant(count), stride } => {
+            let (element, size) = pattern_field_type(module, base);
+            assert_eq!(size, stride, "pattern field array elements must be tightly packed");
+            (format!("[{element}; {count}]"), stride * count.get())
+        }
+        ref ty => panic!("unsupported path-pattern field type: {ty:?}"),
     }
 }
 

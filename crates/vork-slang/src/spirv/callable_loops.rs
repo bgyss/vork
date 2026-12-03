@@ -4,6 +4,40 @@ use anyhow::{Context, Result, ensure};
 use spirv::Op;
 use std::collections::{HashMap, HashSet};
 
+fn qualify_raygen(module: &[u8], digest: &str, entry: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Some(helper) = std::env::var_os("VORK_RADV_RECEIPT_LOOKUP") else {
+        let mut config = blake3::Hasher::new();
+        config.update(include_bytes!("v710-config.json"));
+        config.update(crate::VERSION.as_bytes());
+        let contract = config.finalize().to_hex();
+        let mut pins = include_str!("v710-receipts.txt").lines();
+        let pinned_contract = pins.next().and_then(|line| line.strip_prefix("# qualification-config "));
+        if pinned_contract == Some(contract.as_str()) && pins.any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(digest) && fields.next() == Some(entry)
+                && fields.next().is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            return Ok(());
+        }
+        anyhow::bail!("no receipt runner configured");
+    };
+    let mut child = Command::new("python3")
+        .arg(helper)
+        .args([digest, entry])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context("starting V710 receipt runner")?;
+    let sent = child.stdin.take().expect("piped stdin").write_all(module);
+    let status = child.wait().context("waiting for V710 receipt runner")?;
+    sent.context("sending module to V710 receipt runner")?;
+    ensure!(status.success(), "V710 receipt runner exited with {status}");
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Graph {
     entries: Vec<(u32, String, bool)>,
@@ -238,7 +272,7 @@ impl Graph {
                 .any(|(phi, step)| phi == counter && self.increments.get(step) == Some(counter))
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check(&self, module: &[u8]) -> Result<()> {
         if !self
             .functions
             .values()
@@ -318,10 +352,13 @@ impl Graph {
             let mut count = 0;
             while let Some(id) = pending.pop() {
                 count += direct.get(&id).copied().unwrap_or(0);
-                ensure!(
-                    count <= RAYGEN_SITE_LIMIT,
-                    "{name} exceeds the {RAYGEN_SITE_LIMIT}-site raygen callable budget (at least {count} sites)"
-                );
+                if count > RAYGEN_SITE_LIMIT {
+                    let digest = blake3::hash(module).to_hex();
+                    qualify_raygen(module, digest.as_str(), name).with_context(|| format!(
+                        "raygen {name} (module BLAKE3 {digest}) is not qualified for V710/RADV: at least {count} sites exceed the {RAYGEN_SITE_LIMIT}-site screen"
+                    ))?;
+                    break;
+                }
                 if let Some(sites) = calls.get(&id) {
                     pending.extend(
                         sites

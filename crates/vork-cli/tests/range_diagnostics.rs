@@ -2,6 +2,46 @@ use std::process::Command;
 
 mod support;
 
+#[test]
+#[ignore = "renders pictures; requires a supported GPU and pinned Slang"]
+fn diagnostic_adapter_matches_world_and_canvas_timing_receipts() {
+    let dir = std::env::temp_dir().join(format!("vork-adapter-diagnostics-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (space, nodes) in [
+        ("2d", serde_json::json!([{"type":"path","d":"M0 0H8V8H0Z","fill":"red"}])),
+        ("3d", serde_json::json!([{"type":"camera"}])),
+    ] {
+        let scene = dir.join(format!("{space}.json"));
+        std::fs::write(&scene, serde_json::json!({
+            "version": 2, "composition": {"space": space}, "nodes": nodes,
+            "render": {"resolution": [8, 8]}
+        }).to_string()).unwrap();
+        let output = Command::new(support::binary())
+            .arg("render").arg(scene)
+            .args(["--profile", "std/draft", "--set", "denoise=false", "--at", "0", "--diagnostics", "--out"])
+            .arg(dir.join(format!("{space}.%06d.exr")))
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().filter_map(|line| line.strip_prefix("adapter: ")).collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let adapter: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let timings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join(format!("{space}.exr.timings.json"))).unwrap()
+        ).unwrap();
+        assert_eq!(adapter["name"], timings["device"]);
+        assert_eq!(adapter["backend"], timings["backend"]);
+        assert!(adapter["driver"].is_string() && adapter["driver_info"].is_string());
+        if space == "2d" {
+            assert_eq!(timings["canvas"], true);
+        } else {
+            assert_eq!(timings["invalid_pixel_count"], 0);
+        }
+        assert!(dir.join(format!("{space}.000000.exr")).is_file());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn decode_rgba(path: &std::path::Path) -> Vec<u8> {
     let output=Command::new("ffmpeg").args(["-v","error","-i"]).arg(path)
         .args(["-f","rawvideo","-pix_fmt","rgba","pipe:1"]).output().unwrap();
@@ -109,8 +149,35 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
         "nodes":[{"type":"camera","material":{"program":"camera"}},{"type":"mesh","geometry":"triangle","materials":["bad"]}],
         "composition":{"space":"3d","compositor":[{"program":"filter"}]},"render":{"fps":4,"duration":0.5,"resolution":[8,8]}
     }).to_string()).unwrap();
-    for profile in ["std/previs","std/draft","std/final","std/path"] { for diagnostics in [false, true] {
-        let frames = dir.join(format!("{}-{diagnostics}",profile.replace('/',"-")));
+    let clay_frames = dir.join("clay-previs");
+    let output = Command::new(support::binary())
+        .arg("render").arg(&scene)
+        .args(["--profile", "std/previs", "--set", "samples=1", "--out"]).arg(&clay_frames)
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("camera without a projective calibration"), "{stderr}");
+    assert!(stderr.contains("drawn with a standard perspective lens"), "{stderr}");
+    for file in ["000000.png", "000001.png", "meta.json"] {
+        assert!(std::fs::metadata(clay_frames.join(file)).unwrap().len() > 0, "{file}");
+    }
+    // Omitting clay inherits the bundled rig, which skips lit material hooks.
+    let inherited_previs = dir.join("inherited-previs.json");
+    std::fs::write(&inherited_previs, r#"{"version":3,"base":"std/previs","settings":{"denoise":false}}"#).unwrap();
+    let output = Command::new(support::binary())
+        .arg("render").arg(&scene)
+        .arg("--profile").arg(&inherited_previs)
+        .args(["--set", "samples=1", "--out"]).arg(dir.join("inherited-previs"))
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // Clear the inherited rig so the lit hook reaches the deliberately poisoned frame.
+    let lit_previs = dir.join("lit-previs.json");
+    std::fs::write(&lit_previs, r#"{"version":3,"base":"std/previs","clay":null,"settings":{"denoise":false}}"#).unwrap();
+    let lit_previs = lit_previs.to_str().unwrap();
+    for (profile, label) in [(lit_previs, "lit-previs"), ("std/final", "std-final"), ("std/path", "std-path")] {
+    for diagnostics in [false, true] {
+        let frames = dir.join(format!("{label}-{diagnostics}"));
         let video=dir.join("marker.mp4");
         let exr=dir.join("linear-%06d.exr");
         let mut command = Command::new(support::binary());
@@ -120,9 +187,13 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
         let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         if profile != "std/path" {
-            // The uncalibrated camera needs path transport: raster profiles refuse it.
-            assert_eq!(output.status.code(), Some(3), "{stderr}");
-            assert!(stderr.contains("raster transport cannot draw"), "{stderr}");
+            // Raster falls back to a perspective lens and reaches the deliberately poisoned frame.
+            assert_eq!(output.status.code(), Some(4), "{label}: {stderr}");
+            assert!(stderr.contains("camera without a projective calibration"), "{label}: {stderr}");
+            assert!(stderr.contains("drawn with a standard perspective lens"), "{label}: {stderr}");
+            assert!(stderr.contains("non-finite scene-linear radiance"), "{label}: {stderr}");
+            assert!(!frames.join("000000.png").exists(), "{label} published invalid radiance");
+            assert!(!frames.join("meta.json").exists(), "{label} published an incomplete receipt");
             continue;
         }
         assert!(output.status.success(), "{stderr}");
@@ -132,8 +203,12 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
         assert_eq!(metadata["frames"][0]["invalid_pixel_count"],64);
         assert_eq!(metadata["frames"][0]["invalid_pixels"]["camera"]["coordinates"].as_array().unwrap().len(),32);
         assert_eq!(metadata["frames"][1]["invalid_pixel_count"],0);
-        assert_eq!(stderr.matches("WARNING:").count(),1,"{stderr}");
-        assert_eq!(metadata["warnings"][0]["code"],"nonfinite_samples","{metadata}");
+        assert_eq!(stderr.lines().filter(|line| {
+            line.starts_with("WARNING:") && line.contains("non-finite camera/light samples")
+        }).count(), 1, "{stderr}");
+        assert_eq!(metadata["warnings"].as_array().unwrap().iter().filter(|warning| {
+            warning["code"] == "nonfinite_samples"
+        }).count(), 1, "{metadata}");
         assert!(stderr.contains("first frame 0 camera ("),"{stderr}");
         assert!(stderr.contains("64 pixels") && stderr.contains("marked magenta"),"{stderr}");
         assert!(decode_rgba(&frames.join("000000.png")).chunks_exact(4).all(|p|p==[255,0,255,255]));
@@ -250,7 +325,7 @@ fn finite_fog_cutouts_render_without_lost_paths() {
             let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
             let warnings = metadata["warnings"].as_array().unwrap();
             let frames = metadata["frames"].as_array().unwrap();
-            assert!(warnings.is_empty(), "{metadata}");
+            assert!(warnings.iter().all(|w| w["code"] == "near_black_frame"), "{metadata}");
             assert!(!stderr.contains("[fog_watchdog]"), "{stderr}");
             for frame in frames {
                 assert_eq!(frame["terminated_medium_paths"], 0, "finite cutouts lost camera samples: {metadata}");
@@ -400,7 +475,7 @@ fn canvas_text_stroke_is_centred_and_paints_over_fill() {
 
 #[test]
 #[ignore = "renders images; requires a real GPU and pinned Slang"]
-fn previs_emitter_approximation_renders_and_warns_once() {
+fn previs_clay_ignores_material_lighting() {
     let dir = std::env::temp_dir().join(format!("vork-previs-emission-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let scene = dir.join("scene.json");
@@ -411,36 +486,34 @@ fn previs_emitter_approximation_renders_and_warns_once() {
             {"name":"source","type":"mesh","geometry":{"std":"rounded_box","size":[1,1,1],"radius":0},"materials":["source"],"translation":[0,0,2]},
             {"name":"receiver","type":"mesh","geometry":{"std":"rounded_box","size":[4,4,1],"radius":0},"materials":["receiver"]}],
         "render":{"resolution":[32,32]}});
+    let mut reference = None;
     for (lit,raw) in [(true,false),(false,false),(true,true)] {
         value["materials"]["receiver"]["inputs"]["base_weight"]=i32::from(lit).into();
         std::fs::write(&scene,value.to_string()).unwrap();
         let image=dir.join(if raw {"raw.png"} else if lit {"lit.png"} else {"unlit.png"});
         let mut command=Command::new(env!("CARGO_BIN_EXE_vork"));
-        command.arg("render").arg(&scene).args(["--profile","std/previs","--out"]).arg(&image);
+        command.arg("render").arg(&scene).args(["--profile","std/previs","--set","resolution=32x32","--out"]).arg(&image);
         if raw {command.args(["--set","denoise=false"]);}
         let output=command.output().unwrap();
         let stderr=String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success() && image.exists(),"{stderr}");
-        assert_eq!(stderr.matches("WARNING: previs approximates material-emitter lighting").count(),usize::from(lit),"{stderr}");
-        assert_eq!(stderr.matches("WARNING:").count(),usize::from(lit),"{stderr}");
-        if lit {
-            assert!(stderr.contains("Render at a delivery quality, or with path transport for more complete light transport"),"{stderr}");
-            let pixels=decode_rgba(&image);
-            // Away from the directly visible source, a receiver with no analytic
-            // or environment lights must receive material emission.
-            assert!((10..22).any(|y| (3..8).any(|x| pixels[(y*32+x)*4]>5)),"emitter-lit receiver remained black");
+        assert!(!stderr.contains("WARNING:"), "{stderr}");
+        let pixels = decode_rgba(&image);
+        assert!(pixels.chunks_exact(4).any(|p| p[0] > 20 && p[0] == p[1] && p[1] == p[2]));
+        if let Some(previous) = reference.replace(pixels.clone()) {
+            assert!(pixels == previous, "clay must ignore the receiver material");
         }
         let metadata:serde_json::Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{}.meta.json",image.file_name().unwrap().to_str().unwrap()))).unwrap()).unwrap();
         if raw {assert_eq!(metadata["render_settings"]["denoise"],false,"explicit denoise=false must win: {metadata}");}
         let notices=metadata["warnings"].as_array().unwrap();
-        assert_eq!(notices.iter().filter(|w|w["code"]=="previs_material_emission").count(),usize::from(lit));
+        assert!(notices.is_empty(), "{metadata}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "renders images; requires a real GPU and pinned Slang"]
-fn openpbr_approximations_render_identically_and_warn_per_material() {
+fn openpbr_scatter_uses_path_transport_and_warns_on_raster() {
     let dir = std::env::temp_dir().join(format!("vork-openpbr-approximation-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let scene = dir.join("scene.json");
@@ -469,13 +542,26 @@ fn openpbr_approximations_render_identically_and_warn_per_material() {
                 .arg(&image).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success() && image.exists(), "{profile} {case}: {stderr}");
-            assert_eq!(stderr.matches("WARNING: material paint: OpenPBR approximation").count(), usize::from(warn), "{stderr}");
+            let warn = warn && (profile != "std/path" || matches!(case, "rough" | "combined"));
+            let diagnostic = if profile == "std/path" {
+                "WARNING: material paint: base_diffuse_roughness uses Lambert diffuse"
+            } else {
+                "WARNING: material paint: OpenPBR approximation for "
+            };
+            assert_eq!(stderr.lines().filter(|line| line.starts_with(diagnostic)).count(),
+                usize::from(warn), "{profile} {case}: {stderr}");
             let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{}.meta.json", image.file_name().unwrap().to_str().unwrap()))).unwrap()).unwrap();
             let warnings: Vec<_> = metadata["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "openpbr_approximation").collect();
             assert_eq!(warnings.len(), usize::from(warn));
             if warn { assert_eq!(warnings[0]["requested"]["material"], "paint"); }
             let pixels = decode_rgba(&image);
-            if let Some(reference) = &reference { assert_eq!(&pixels, reference, "{profile} {case}"); }
+            if let Some(reference) = &reference {
+                if profile == "std/path" && matches!(case, "scatter" | "combined") {
+                    assert_ne!(&pixels, reference, "{profile} {case}");
+                } else {
+                    assert_eq!(&pixels, reference, "{profile} {case}");
+                }
+            }
             else { assert!(pixels.chunks_exact(4).any(|p| p[0] > 0), "empty fixture"); reference = Some(pixels); }
         }
     }

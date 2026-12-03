@@ -62,7 +62,7 @@ fn paint_argument_prefix(entries: &[&str]) -> String {
 
 impl PathProgramSource {
     pub fn body_module(&self) -> String {
-        format!("{}\n{}\n{}", moda_shaders::PATH_CLIP, self.library(), include_str!("program.wgsl"))
+        format!("{}\n{}\n{}\n{}", moda_shaders::PATH_CLIP, self.library(), include_str!("program-record.wgsl"), include_str!("program.wgsl"))
     }
 
     /// The bitmap fallback shades the ordered Swash coverages in one fragment.
@@ -95,8 +95,8 @@ impl PathProgramSource {
         };
         let prefix = paint_argument_prefix(&[self.entry.as_str()]);
         let link = |template: &str| template.replace("PAINT_ARG_", &prefix).replace("PAINT_ENTRY", &self.entry);
-        format!("{}\n{}\n{}\n{}\n{}", self.wgsl, sampler, moda_shaders::STROKE_UV,
-            link(include_str!("program-inputs.wgsl")), link(include_str!("text-inputs.wgsl")))
+        format!("{}\n{}\n{}\n{}\n{}\n{}", self.wgsl, sampler, moda_shaders::STROKE_UV,
+            link(include_str!("program-inputs.wgsl")), include_str!("program-errors.wgsl"), link(include_str!("text-inputs.wgsl")))
     }
 }
 
@@ -321,3 +321,5 @@ mod retained_native_regressions {
         assert_eq!(classify_fill(&node), FillRoute::Pattern);
     }
 }
+
+pub(crate) mod stroke_stencil;

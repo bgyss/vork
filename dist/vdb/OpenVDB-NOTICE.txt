@@ -1,0 +1,4 @@
+This product includes OpenVDB and NanoVDB version 13.1.0, developed by
+the OpenVDB contributors and distributed by the Academy Software Foundation.
+OpenVDB and NanoVDB are provided under the Apache License, Version 2.0.
+The upstream tag supplies LICENSE and RE-LICENSE_NOTE.txt.

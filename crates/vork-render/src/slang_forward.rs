@@ -10,9 +10,27 @@ use crate::{
 };
 use anyhow::Context;
 use std::{
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+/// Compiler inputs that outlive the frame which requested an optional path stage.
+pub(crate) struct PathTarget {
+    metal: bool,
+    group_row: u32,
+    disk_cache: disk_cache::Store,
+    release_preparation: bool,
+}
+
+impl PathTarget {
+    pub(crate) fn new(r: &crate::Renderer) -> Self {
+        Self { metal: r.adapter_info.backend == wgpu::Backend::Metal,
+            group_row: wgpu::Limits::default().max_compute_workgroups_per_dimension.min(r.device.limits().max_compute_workgroups_per_dimension),
+            disk_cache: r.disk_cache.clone(), release_preparation: r.release_preparation }
+    }
+}
 
 /// Authored stage inputs selected by the installed camera bin plan. A single
 /// primary uses its prebuilt program module. A group dispatches on the draw tag.
@@ -28,6 +46,8 @@ pub(crate) struct CameraConsumers {
 /// compile at install too), and the shared mesh-medium transport.
 #[derive(Clone, Default)]
 pub(crate) struct SlangScene {
+    pub(crate) object_grey: bool,
+    pub(crate) base_color_emission: bool,
     pub(crate) queued: bool,
     pub(crate) batch_shadow_domains:bool,
     pub(crate) revision_files: vork_slang::RevisionFiles,
@@ -45,14 +65,17 @@ pub(crate) struct SlangScene {
     pub(crate) aov_count: usize,
     pub(crate) ray_refraction: bool,
     pub(crate) connection_transmission: bool,
+    pub(crate) pane_connection: bool,
     /// Installed coverage proof, shared by table, imported and program materials.
     pub(crate) surface_coverage: bool,
     pub(crate) attribute_coverage: bool,
+    pub(crate) evaluated_coverage: bool,
     pub(crate) shadow_capacity: u32,
     pub(crate) no_shadow_containment: bool,
     /// Installed geometry contains no point domains; omit compact hit decoding.
     pub(crate) no_points: bool,
-    pub(crate) gaussians: bool,
+    pub(crate) procedural_hits: bool,
+    pub(crate) native_curves: bool,
     pub(crate) mesh_surface_calls: bool,
     pub(crate) no_boundary_transactions: bool,
     /// All installed closures have specular_weight == 1, including program outputs.
@@ -63,6 +86,7 @@ pub(crate) struct SlangScene {
     pub(crate) no_gltf_tint: bool,
     /// No installed material can produce film, including secondary ray hits.
     pub(crate) no_film: bool,
+    pub(crate) setup_surface_tier: Option<bool>,
     /// The irradiance volume (probes.slang) replaces world diffuse light.
     pub(crate) probes: bool,
     /// Raster physical-fibre resources participate in pipeline layout identity.
@@ -71,6 +95,9 @@ pub(crate) struct SlangScene {
     pub(crate) no_spatial_lighting: bool,
     pub(crate) centroid_composition: bool,
     pub(crate) field_controls: bool,
+    pub(crate) triangle_flight: bool,
+    pub(crate) native_triangle_closest: bool,
+    pub(crate) closest_filter_programs: std::collections::BTreeSet<u32>,
     /// Software raster interpolation must use the retained surface point before depth tests.
     pub(crate) software_raster: bool,
     pub(crate) bounded_secondary_compilation: bool,
@@ -84,6 +111,7 @@ pub(crate) struct SlangScene {
 enum ShaderInputs {
     General(Option<ProgramKernel>),
     StagedPath { medium_bounds: Option<u32> },
+    PathMediumCallable,
     PathEnvironment,
 }
 
@@ -97,6 +125,52 @@ struct EntryPrograms<'a> {
 impl<'a> EntryPrograms<'a> {
     fn camera(self) -> Option<&'a programs::Native> {
         self.primary.or(self.table.filter(|_| self.casters.is_none()))
+    }
+}
+
+// Release catalogues and scene installs can request the same cold input.
+fn path_compile_lock(path: &Path) -> Arc<Mutex<()>> {
+    type Locks = std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap();
+    if let Some(lock) = locks.get(path).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+type PathStageTrace = (PathBuf, Mutex<Option<File>>);
+static PATH_STAGE_TRACE: OnceLock<Option<PathStageTrace>> = OnceLock::new();
+
+pub(crate) fn finish_path_stage_trace() {
+    // Only the process whose stages initialized the sink can complete it.
+    // The render supervisor must never open a new sink over a failed trace.
+    if PATH_STAGE_TRACE.get().is_some() {
+        path_stage_event(|| serde_json::json!({"event": "path_stage_trace_complete"}));
+    }
+}
+
+fn path_stage_event(event: impl FnOnce() -> serde_json::Value) {
+    let Some((path, file)) = PATH_STAGE_TRACE.get_or_init(|| {
+        let path = PathBuf::from(std::env::var_os("VORK_PATH_STAGE_EVENTS")?);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => Some((path, Mutex::new(Some(file)))),
+            Err(error) => {
+                eprintln!("warning: could not open path stage trace {}: {error}", path.display());
+                None
+            }
+        }
+    }) else { return };
+    let mut file = file.lock().unwrap();
+    if let Some(stream) = file.as_mut() {
+        let line = format!("{}\n", event());
+        if let Err(error) = stream.write_all(line.as_bytes()) {
+            eprintln!("warning: could not write path stage trace {}: {error}", path.display());
+            *file = None;
+        }
     }
 }
 
@@ -175,7 +249,30 @@ impl SlangScene {
         let programs = selection.camera();
         let medium_bounds = match inputs { ShaderInputs::StagedPath { medium_bounds } => medium_bounds, _ => None };
         let path_medium = medium_bounds.map(|_| self.medium.as_ref().expect("installed path medium"));
+        let medium_callable = matches!(inputs, ShaderInputs::PathMediumCallable);
         let mut kernel_defines=vec![format!("-DVORK_AOV_COUNT={}",self.aov_count),format!("-DVORK_SHADOW_CAPACITY={}",self.shadow_capacity)];
+        if self.object_grey && !path_inputs {
+            kernel_defines.push("-DVORK_OBJECT_GREY".into());
+        }
+        if self.base_color_emission && !path_inputs {
+            kernel_defines.push("-DVORK_SKIP_LIT".into());
+        }
+        if programs.is_some() {
+            let outputs: &[&str] = match (main, entry.0) {
+                ("program_depth", "depth_fs" | "masked_fs") =>
+                    &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_geometry_opacity"],
+                _ if self.object_grey && !path_inputs =>
+                    &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_geometry_opacity"],
+                _ if self.base_color_emission && !path_inputs =>
+                    &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_base_color", "-DVORK_READ_emission_color", "-DVORK_READ_emission_luminance", "-DVORK_READ_geometry_opacity"],
+                // pack_response consumes reflected and diffuse response, roughness
+                // and normal. Emission contributes only to the discarded radiance.
+                (_, "controls_fs" | "transparent_controls_fs") =>
+                    &["-DVORK_SKIP_emission_color", "-DVORK_SKIP_emission_luminance"],
+                _ => &[],
+            };
+            kernel_defines.extend(outputs.iter().map(|flag| (*flag).to_owned()));
+        }
         if self.approximate_field_admission() && !staged_path {
             kernel_defines.push("-DVORK_APPROXIMATE_FIELD_ADMISSION".into());
         }
@@ -186,7 +283,20 @@ impl SlangScene {
         if self.queued {
             kernel_defines.push("-DVORK_QUEUED_PATH".into());
         }
-        if self.hit_attribute_table {kernel_defines.push("-DVORK_HIT_ATTRIBUTE_TABLE".into());}
+        // Reconstruct named inputs on demand from the immutable hit buffers.
+        let raster_hit_attributes = (1..=4).contains(&self.attributes)
+            && !self.field_controls && !self.procedural_hits
+            // A shadow candidate can change the current hit before a later lighting
+            // stage or lobe evaluates the original receiver again.
+            // With multiple evaluators, reloading vertices in each material body
+            // costs more than interpolating the shared hit once before dispatch.
+            && self.programs.as_ref().is_none_or(|p| {
+                p.camera.len() <= 1 && !p.capabilities.lit && !p.capabilities.lobes
+            })
+            && matches!(main, "gi_programs" | "reflections_programs" | "probe_programs");
+        if self.hit_attribute_table || raster_hit_attributes {
+            kernel_defines.push("-DVORK_HIT_ATTRIBUTE_TABLE".into());
+        }
         if self.mesh_surface_calls {kernel_defines.push("-DVORK_MESH_SURFACE_CALLS".into());}
         if self.no_spatial_lighting && matches!(kernel,Some(ProgramKernel::Decoupled {..} | ProgramKernel::Reflections {..})) {
             kernel_defines.push("-DVORK_NO_SPATIAL_LIGHTING".into());
@@ -207,7 +317,11 @@ impl SlangScene {
         if self.unit_boundary_ior {kernel_defines.push("-DVORK_UNIT_BOUNDARY_IOR".into());}
         if self.no_gltf_tint {kernel_defines.push("-DVORK_NO_GLTF_TINT".into());}
         if self.no_points {kernel_defines.push("-DVORK_NO_POINTS".into());}
-        if !self.gaussians {kernel_defines.push("-DVORK_NO_GAUSSIANS".into());}
+        if self.native_curves {
+            kernel_defines.push("-DVORK_NATIVE_CURVES".into());
+            if metal { kernel_defines.push("-DVORK_METAL_CURVES".into()); }
+        }
+        if !self.procedural_hits {kernel_defines.push("-DVORK_NO_PROCEDURAL_HITS".into());}
         if self.no_shadow_containment {kernel_defines.push("-DVORK_NO_SHADOW_CONTAINMENT".into());}
         if self.no_boundary_transactions && staged_path {kernel_defines.push("-DVORK_NO_BOUNDARY_TRANSACTIONS".into());}
         if !self.connection_transmission {kernel_defines.push("-DVORK_NO_CONNECTION_TRANSMISSION".into());}
@@ -231,7 +345,7 @@ impl SlangScene {
             if let Some(limit)=native.work_limit {kernel_defines.push(format!("-DVORK_MEDIUM_WORK_LIMIT={limit}"));}
             if native.dense_grids_only {kernel_defines.push("-DVORK_DENSE_GRIDS_ONLY=1".to_owned());}
             if !native.homogeneous && !native.emission_free {kernel_defines.push("-DVORK_MEDIUM_EMISSION".to_owned());}
-            if !native.homogeneous && native.finite_homogeneous && native.scattering_free && native.emission_free {kernel_defines.push("-DVORK_MEDIUM_ABSORPTION_ONLY".to_owned());}
+            if !native.homogeneous && native.finite_analytic && native.scattering_free && native.emission_free {kernel_defines.push("-DVORK_MEDIUM_ABSORPTION_ONLY".to_owned());}
             kernel_defines.extend(["-DVORK_PATH_MEDIA".to_owned(),format!("-DVORK_PATH_MEDIUM_BOUNDS={count}"),format!("-DVORK_PATH_HETEROGENEOUS={}",u8::from(!native.homogeneous))]);
         }
         // Secondary hits can reach every installed material. The same union
@@ -255,8 +369,8 @@ impl SlangScene {
 
         // Bound secondary material graphs at every quality. Keep O2 draft-only:
         // changing optimization changes final secondary sample results.
-        let surface_outlining = !metal && !self.field_controls && self.medium.is_none()
-            && matches!(kernel, Some(ProgramKernel::Gi {..} | ProgramKernel::Reflections {..}));
+        let secondary_kernel = matches!(kernel, Some(ProgramKernel::Gi {..} | ProgramKernel::Reflections {..}));
+        let surface_outlining = !metal && !self.field_controls && self.medium.is_none() && secondary_kernel;
         // Camera kernels otherwise duplicate the implicit grid walk at every
         // classify/evaluate call site. Keep their existing Slang boundaries.
         let camera_outlining = !metal && matches!(kernel, Some(ProgramKernel::Decoupled {..}));
@@ -274,8 +388,8 @@ impl SlangScene {
         if surface_outlining || camera_surface_outlining {kernel_defines.push("-DVORK_SURFACE_SLANG_OUTLINE".into());}
         let transport_outlining = path_inputs
             || surface_outlining;
-        if transport_outlining {
-            if !metal && staged_path {
+        if transport_outlining || medium_callable {
+            if !metal && (staged_path || medium_callable) {
                 // Slang 2026.21 only appends -Xspirv-opt flags to its preset.
                 // Select the empty preset to omit O2's early local promotion
                 // and keep its later ssa-rewrite. SPIRV-Tools has no such preset.
@@ -284,12 +398,14 @@ impl SlangScene {
                     kernel_defines.push("-Xspirv-opt".into());
                     kernel_defines.push(pass.into());
                 }
-            } else if path_inputs || self.bounded_secondary_compilation {
+            } else if path_inputs || medium_callable || self.bounded_secondary_compilation {
                 kernel_defines.push(NATIVE_OPTIMIZATION.to_owned());
             }
+        }
+        if transport_outlining {
             kernel_defines.push("-DVORK_PATH_SLANG_OUTLINE".into());
         }
-        if path_medium.is_some() {
+        if path_medium.is_some() || medium_callable {
             kernel_defines.extend(vork_slang::MEDIUM_FP_FLAGS.map(str::to_owned));
         }
         let mut program_modules = programs.map_or_else(Vec::new, |p| p.modules.clone());
@@ -317,6 +433,30 @@ impl SlangScene {
         }
         let full_candidates = self.full_candidate_inputs(all_programs.is_some_and(|p|p.capabilities.coverage || self.fibre));
         let secondary=entry.1=="compute" && (self.ray_refraction || ray_shadows && full_candidates);
+        // A secondary hit may call the same material under a different key.
+        // Only an exclusively primary evaluator inherits the camera key's reads.
+        if !secondary && !self.program_trace && primary.is_some() {
+            if let Some(ProgramKernel::Decoupled { stage: ShadeStage::EvaluateProgram(_), features, .. }) = kernel {
+                use crate::forward_variant::*;
+                if features & FEATURE_SPECIALIZED != 0 {
+                    // surface_response overwrites these outputs before any consumer
+                    // sees them. The program can still read them to compute live fields.
+                    for (feature, field) in [
+                        (FEATURE_COAT, "coat_weight"),
+                        (FEATURE_FUZZ, "fuzz_weight"),
+                        (FEATURE_TINT, "specular_color"),
+                        (FEATURE_ANISOTROPY, "specular_roughness_anisotropy"),
+                        (FEATURE_COAT_ANISOTROPY, "coat_roughness_anisotropy"),
+                        (FEATURE_FILM, "thin_film_weight"),
+                        (FEATURE_WEIGHTED_IOR, "specular_weight"),
+                    ] {
+                        if features & feature == 0 {
+                            kernel_defines.push(format!("-DVORK_SKIP_{field}"));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(extra) = casters.or(all_programs.filter(|_| primary.is_some() && secondary)) {
             for module in &extra.modules {
                 if let Some(existing)=program_modules.iter_mut().find(|(name,_)|name==&module.0) {*existing=module.clone();} else {program_modules.push(module.clone());}
@@ -349,7 +489,12 @@ impl SlangScene {
             program_modules.extend(native.modules.clone());
             program_modules.push(("path_medium_scene".into(),format!("import frame;\n{}",native.point)));
         }
-        let attributes=if main=="decoupled_visibility" && matches!(entry.0,"fs"|"single_fs") {0} else {self.attributes};
+        let attributes = if raster_hit_attributes
+            || (main == "decoupled_visibility" && matches!(entry.0, "fs" | "single_fs")) {
+            0
+        } else {
+            self.attributes
+        };
         let define = format!("-DVORK_ATTRIBUTES={attributes}");
         // Controls do not produce lighting; only compute consumers read probes.
         let probes = self.probes && entry.1 == "compute";
@@ -397,7 +542,7 @@ impl SlangScene {
             crate::forward_variant::hit_kernel_registers(kernel_module,
                 main == "probe_programs" || (self.probes && matches!(main,"gi_programs"|"reflections_programs")))
         } else {Vec::new()};
-        if metal && matches!(main, "path_raygen"|"path_material"|"path_camera_unit"|"path_environment_unit"|"path_propagation_unit") {
+        if metal && matches!(main, "path_raygen"|"path_coverage"|"path_material"|"path_camera_unit"|"path_environment_unit"|"path_propagation_unit") {
             native_registers=crate::forward_variant::hit_kernel_registers("path",false);
             native_registers.retain(|s| !s.starts_with("-DVORK_MATERIAL_") && !s.starts_with("-DVORK_SHADER_ERRORS_REGISTER="));
             native_registers.extend(crate::forward_variant::material_registers(22));
@@ -414,6 +559,7 @@ impl SlangScene {
             .chain(native_registers.iter().map(String::as_str))
             .chain(program_coverage.then_some("-DVORK_PROGRAM_COVERAGE"))
             .chain(self.attribute_coverage.then_some("-DVORK_ATTRIBUTE_COVERAGE"))
+            .chain(self.evaluated_coverage.then_some("-DVORK_EVALUATED_COVERAGE"))
             .chain(kernel_defines.iter().map(String::as_str))
             .chain(query_defines.iter().copied())
 
@@ -447,7 +593,7 @@ impl SlangScene {
             localize_blends:transport_outlining && !metal,
             // Callable material helpers can otherwise retain a driver call that faults
             // on the first dense-grid lookup (the water table on an L4).
-            driver_inline:(entry.1=="callable" || self.field_controls || surface_outlining || transport_outlining || camera_surface_outlining)
+            driver_inline:(secondary_kernel || entry.1=="callable" || self.field_controls || transport_outlining || camera_surface_outlining)
                 && !metal && (!camera_outlining || camera_surface_outlining && !self.field_controls),
         })
     }
@@ -589,9 +735,12 @@ impl SlangScene {
     /// a shipped surface. Feature specialization happens after this succeeds.
     fn shipped_surface_interface(&self, kernel: crate::pipelines::ProgramKernel, metal: bool, ray_shadows: bool) -> Option<(u32, bool)> {
         use crate::pipelines::ProgramKernel;
+        // Shipped reflections contain only triangle traversal. Curve intersections
+        // require the scene entry compiled with VORK_NATIVE_CURVES.
+        if self.native_curves && matches!(kernel, ProgramKernel::Reflections { .. }) {return None;}
         if self.software_raster && matches!(kernel,ProgramKernel::Decoupled {..}) {return None;}
         if self.surface_coverage && matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {..}) {return None;}
-        if metal || self.field_controls || self.attributes!=0 || self.aov_count!=0
+        if metal || self.evaluated_coverage || self.field_controls || self.attributes!=0 || self.aov_count!=0
             || self.camera_environment(ShaderInputs::General(Some(kernel))).is_some() || self.fibre
             || !self.no_shadow_containment || self.connection_transmission && (self.programs.is_some() || !ray_shadows)
             || self.table_programs(Some(kernel),ray_shadows).is_some() {return None;}
@@ -637,9 +786,8 @@ pub(crate) struct SlangForward {
     fibre: [OnceLock<wgpu::ShaderModule>;crate::fibre_transport::Stage::ALL.len()],
     scene: SlangScene,
     authored_controls: Mutex<std::collections::HashMap<(ForwardKey,u32),Arc<OnceLock<wgpu::ShaderModule>>>>,
-    /// The precompiled generic per fragment Stage (Stage::ALL), without and
-    /// with hashed coverage (ForwardKey::generic).
-    generic: [[OnceLock<wgpu::ShaderModule>; 2]; Stage::ALL.len()],
+    /// One generic shader module per controls fragment stage.
+    generic: [OnceLock<wgpu::ShaderModule>; Stage::ALL.len()],
     /// Disk-cache path for a variant's native code, by its module text.
     cache: Box<dyn Fn(blake3::Hash) -> PathBuf + Send + Sync>,
 }
@@ -668,6 +816,11 @@ struct StreamStage<'a> {
 }
 
 impl SlangForward {
+    #[cfg(test)]
+    pub(crate) fn native_triangle_closest(&self) -> bool {
+        self.scene.native_triangle_closest
+    }
+
     pub(crate) fn new(
         r: &crate::Renderer,
         ray_shadows: bool,
@@ -732,7 +885,7 @@ impl SlangForward {
         this
     }
     fn generic(&self,key:ForwardKey,shipped:Option<&'static native::Compiled>)->wgpu::ShaderModule {
-        self.generic[key.stage as usize][usize::from(key.hashed())].get_or_init(|| {
+        self.generic[key.stage as usize].get_or_init(|| {
             if let Some(shader)=shipped {
                 native::shader_module(&self.device,shader)
             } else {
@@ -792,6 +945,9 @@ impl SlangForward {
         let expected = self.scene.installed_inputs.as_ref().map(|_| identity.identity.clone());
         let (code, installed_identity) = programs::native_code(identity, prepared, inputs, &receipt_path, artifact, || compiler.prepare_identified_modules(&modules, main, &[entry], &args, &identities), |prepared| {
             let start = std::time::Instant::now();
+            if crate::setup_audit::enabled() && inputs.is_empty() && !args.contains(&"-I") {
+                anyhow::bail!("fixed raster stage {label} requires Slang compilation");
+            }
             let mut code = prepared.compile()?;
             crate::timing::creation(&self.device,label,"Slang",start.elapsed().as_secs_f64()*1000.,0.);
             if transforms.localize_blends {
@@ -810,13 +966,17 @@ impl SlangForward {
                 "native inputs for {label} changed after pipeline lookup; retry the command");
             inputs.lock().unwrap().record(&installed_identity)?;
         }
-        Ok(Lookup::Built(if self.metal {
+        let module = if self.metal {
             let source=String::from_utf8(code)?;
             vork_slang::metal_source::validate(&source)?;
             native::module(&self.device, label, None, Some(&source), threads)
         } else {
             native::module(&self.device, label, Some(&code), None, (0, 0, 0))
-        }))
+        };
+        if !inputs.is_empty() || args.contains(&"-I") {
+            crate::setup_audit::scene_dependent(&self.device, &module);
+        }
+        Ok(Lookup::Built(module))
         })
     }
 
@@ -828,7 +988,9 @@ impl SlangForward {
         // or link scene transport. Classification and composition do neither.
         if table && (self.scene.transport_programs(self.ray_shadows) || self.scene.connection_transmission || boundaries>0) {return None;}
         // Shipped camera kernels specialize for triangle-only scenes.
-        if self.scene.software_raster || self.scene.field_controls {return None;}
+        // Prefix scans material counts and writes indirect dispatch arguments. Its inputs
+        // are identical for field, software and triangle visibility producers.
+        if stage!=ShadeStage::Prefix && (self.scene.software_raster || self.scene.field_controls) {return None;}
         if self.scene.attributes>crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS as u32
             && !matches!(stage,ShadeStage::Index|ShadeStage::Classify|ShadeStage::Prefix|ShadeStage::Scatter) {return None;}
         // Composition evaluates an environment program along camera rays.
@@ -947,8 +1109,8 @@ impl SlangForward {
         Entry {main:if program.is_some() {key.name()} else {"scene_controls".into()},text:Some(key.module_with(source.map(|p|p.code.as_str()))),entry:key.entry(),threads:(0,0,0),kernel:None,program}
     }
 
-    fn generic_shader(&self,stage:Stage,hashed:bool)->Option<&'static native::Compiled> {
-        native::CONTROL_GENERICS.iter().find(|&&(a,d,s,h,_)|!self.scene.software_raster && !self.scene.field_controls && a==self.scene.attributes && d==self.scene.denoise && s==stage as usize && h==hashed).map(|v|v.4)
+    fn generic_shader(&self,stage:Stage)->Option<&'static native::Compiled> {
+        native::CONTROL_GENERICS.iter().find(|&&(a,d,s,_)|!self.scene.software_raster && !self.scene.field_controls && a==self.scene.attributes && d==self.scene.denoise && s==stage as usize).map(|v|v.3)
     }
 
     fn stream_key(&self,main:&str,entry:&'static str,base:&native::Compiled,lookup_only:bool)->anyhow::Result<blake3::Hash> {
@@ -1000,7 +1162,7 @@ impl SlangForward {
         let key=ForwardKey::new(stage,features);
         let fragment=match program {
             Some(program)=>ControlFragment::Program(key,program),
-            None=>ControlFragment::Generic(ForwardKey::generic(stage,key.hashed()),self.generic_shader(stage,key.hashed())),
+            None=>ControlFragment::Generic(ForwardKey::generic(stage),self.generic_shader(stage)),
         };
         (self.camera_vertex(),fragment)
     }
@@ -1256,6 +1418,33 @@ pub(crate) use vork_slang::spirv::allow_driver_inlining;
 mod tests {
     use super::*;
 
+    #[test]
+    fn medium_callable_uses_staged_math_and_optimization() {
+        let stages = SlangScene {
+            medium: Some(Arc::new(crate::medium::Native::default())),
+            ..Default::default()
+        };
+        let callable = SlangScene::default();
+        for metal in [false, true] {
+            let flags = |scene: &SlangScene, main, entry, inputs| {
+                scene.with_entry_inputs(metal, true, false, main, None, entry, inputs, None,
+                    |_, args, _, _, _| {
+                        args.iter().enumerate().filter(|&(index, arg)| {
+                            arg.starts_with("-O")
+                                || ["-fp-mode", "-Xspirv-opt"].contains(arg)
+                                || index > 0 && ["-fp-mode", "-Xspirv-opt"].contains(&args[index - 1])
+                        }).map(|(_, arg)| (*arg).to_owned()).collect::<Vec<_>>()
+                    })
+            };
+            let staged = flags(&stages, "path_raygen", ("path_raygen", if metal { "compute" } else { "raygeneration" }),
+                ShaderInputs::StagedPath { medium_bounds: Some(1) });
+            let separate = flags(&callable, "path_material", ("path_material", if metal { "compute" } else { "callable" }),
+                ShaderInputs::PathMediumCallable);
+            assert!(staged.ends_with(&["-fp-mode".into(), "precise".into()]));
+            assert_eq!(separate, staged);
+        }
+    }
+
     /// Install-only measurement on wgpu's no-op backend: no GPU or frame work.
     #[test]
     #[ignore = "CPU shader install benchmark; set VORK_INSTALL_SCENES to a JSON array of scene paths"]
@@ -1269,7 +1458,7 @@ mod tests {
             let mut scene=crate::load_with_settings(&path,settings.clone(),&profile,None)?;
             let options=match kind.as_str() {
                 "still"=>crate::shot::install_plan(&renderer,&mut scene,None,
-                    crate::ReadbackOutputs {color:true,..Default::default()},true,false,&[],vork_time::Request::Numeric(2.5),Default::default())?.options,
+                    crate::ReadbackOutputs {color:true,..Default::default()},true,false,vork_time::Request::Numeric(2.5),Default::default())?.options,
                 "check"=>crate::InstallOptions {variants:crate::pipelines::VariantCompile::Setup,..Default::default()},
                 _=>anyhow::bail!("VORK_INSTALL_KIND must be still or check"),
             };
@@ -1285,6 +1474,24 @@ mod tests {
             println!("CPU_INSTALL {}",serde_json::json!({"scene":path,"kind":kind,"install_ms":installed.install_time.as_secs_f64()*1000.,"pipeline_ms":installed.pipeline_ms,"frontend_passes":frontend,"codegen_passes":codegen,"frontend_busy_ms":busy(vork_slang::progress::Pass::FrontEnd),"codegen_busy_ms":busy(vork_slang::progress::Pass::CodeGeneration),"shader_creation":crate::timing::creations(&renderer.device).into_iter().skip(creations).collect::<Vec<_>>()}));
         }
         Ok(())
+    }
+
+    #[test]
+    fn raster_hit_requests_share_small_attribute_widths() {
+        let fingerprint = |attributes, module, entry| {
+            SlangScene { attributes, ..Default::default() }.test_entry_inputs(module, entry, None).1
+        };
+        for module in ["gi_programs", "reflections_programs", "probe_programs"] {
+            let hit = |width| fingerprint(width, module, (module, "compute"));
+            let shared = hit(1);
+            for width in 2..=4 {
+                assert_eq!(hit(width), shared, "{module}, width {width}");
+            }
+            assert_ne!(hit(0), shared);
+            assert_ne!(hit(5), shared);
+        }
+        let vertex = |width| fingerprint(width, "depth", ("main_vs", "vertex"));
+        assert_ne!(vertex(1), vertex(2));
     }
 
     /// Metal refuses an array as a vertex attribute or a fragment varying. A
@@ -1325,19 +1532,19 @@ mod tests {
         let instance = programs::instance(&scene, "probe")?.context("fixture material")?;
         let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, true))?;
         let programs = programs::install(&renderer, &scene,
-            std::iter::once(("probe", &instance)), path.parent().unwrap())?
+            std::iter::once(("probe", &instance)), path.parent().unwrap(), false)?
             .context("fixture programs")?;
         assert_eq!(programs.callable_slots(), vec![[1, 2, 3]],
             "surface plus coverage, emission and lit");
         let compiler = vork_slang::Compiler::discover();
-        let (_, units) = programs.path_stages(None)?;
+        let (_, units) = programs.path_stages(None, false)?;
         for unit in units {
             let unit = unit.context("generated callable")?;
             let source = crate::forward_variant::variant_module(0, false, false, true, None, &unit.code);
             let material = SlangScene {
                 programs: Some(Arc::new(unit)),
                 hit_attribute_table: true,
-                gaussians: true,
+                procedural_hits: true,
                 mesh_surface_calls: true,
                 ..Default::default()
             };
@@ -1387,6 +1594,24 @@ mod tests {
     }
 
     #[test]
+    fn filtered_metal_closest_emits_linkable_coverage_entry() -> anyhow::Result<()> {
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        renderer.adapter_info.backend = wgpu::Backend::Metal;
+        let mut scene = SlangScene::queued_mesh();
+        scene.native_triangle_closest = true;
+        scene.closest_filter_programs.insert(0);
+        let code = scene.path_stage_code(&renderer, &programs::Programs::default(), 2, false, None)?;
+        let source = crate::passes::path::metal::filtered_caller(
+            std::str::from_utf8(&code[0].bytes)?, std::str::from_utf8(&code[1].bytes)?, (64,16))?;
+        assert!(source.contains("vork_triangle_coverage"));
+        assert!(!source.contains("intersection_query<"));
+        if let Some(directory) = std::env::var_os("VORK_INSTALLED_METAL_DIR") {
+            std::fs::write(std::path::Path::new(&directory).join("closest.metal"), source)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn driver_inlining_clears_only_dont_inline() {
         let words = [0x07230203u32, 0x00010500, 0, 32, 0,
             (5 << 16) | 54, 1, 2, 0xe, 3, (1 << 16) | 56,
@@ -1413,7 +1638,7 @@ mod tests {
         for rays in [false,true] {
             let shader=SlangForward::new(&r,rays,false,SlangScene::default());
             assert_eq!(shader.camera_fixed(kernel).unwrap().name,
-                format!("camera_0_{}_classify",u8::from(rays)));
+                "camera_0_0_classify");
         }
         Ok(())
     }
@@ -1429,8 +1654,8 @@ impl SlangScene {
             ).expect("build-generated standard camera modules");
             Arc::new(crate::camera_program::Native {modules,standard_camera:true,..Default::default()})
         });
-        Self { mesh_surface_calls:true, gaussians:true, no_points:false, attributes:0, hit_attribute_table:true, aov_count:0,
-            surface_coverage:true, attribute_coverage:true, connection_transmission:true,
+        Self { mesh_surface_calls:true, procedural_hits:true, native_curves:true, no_points:false, attributes:0, hit_attribute_table:true, aov_count:0,
+            surface_coverage:true, attribute_coverage:true, evaluated_coverage:true, connection_transmission:true,
             batch_shadow_domains:true, shadow_capacity:4, camera:Some(CAMERA.clone()),..Default::default() }
     }
 
@@ -1446,17 +1671,43 @@ impl SlangScene {
 
     /// Build the path stages from the same installed proofs and resource ABI as compute.
     pub(crate) fn path_stage_code(&self, r: &crate::Renderer, programs: &programs::Programs, mode:u32, flight:bool, retained: Option<(&[crate::passes::path::StageCode], &[usize])>) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
-        // A resumed lit hook supplies its own closure after the surface proof.
-        let no_film = Self::stage_specializes_film(mode) && self.no_film && !programs.has_lit();
+        self.path_stage_units(&PathTarget::new(r), programs, mode, flight, retained, false)
+    }
+
+    pub(crate) fn path_stage_units(&self, target: &PathTarget, programs: &programs::Programs, mode: u32, flight: bool,
+        retained: Option<(&[crate::passes::path::StageCode], &[usize])>, direct: bool) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
+        self.build_path_stage_units(target, programs, mode, flight, retained, direct, false)
+            .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
+    }
+
+    pub(crate) fn check_path_stage(&self, target: &PathTarget, programs: &programs::Programs,
+        mode: u32, flight: bool) -> anyhow::Result<()> {
+        self.build_path_stage_units(target, programs, mode, flight, None, false, true)?;
+        Ok(())
+    }
+
+    fn build_path_stage_units(&self, target: &PathTarget, programs: &programs::Programs, mode: u32, flight: bool,
+        retained: Option<(&[crate::passes::path::StageCode], &[usize])>, direct: bool,
+        check: bool) -> anyhow::Result<Vec<Option<crate::passes::path::StageCode>>> {
+        // Only a reflecting lit closure can introduce a film response after surface evaluation.
+        let no_film = Self::stage_specializes_film(mode) && self.no_film && !programs.has_reflecting_lit();
         let medium_first_outputs = mode == crate::passes::path::MEDIUM_FIRST_OUTPUTS;
         let mode = if medium_first_outputs { 30 } else { mode };
         let material_stage = Self::stage_has_material_table(mode);
         let mut scene=Self::queued_mesh();
+        if mode == 0 { scene.native_curves = self.native_curves; }
+        // Fixed traversal engines decode the candidate geometry type at traversal.
+        // Setup and scene installs must share these engines across geometry mixes.
         let mut medium_bounds = None;
-        let units={
+        let (units, first_medium_unit) = {
             scene.mesh_surface_calls = true;
-            let requested = if material_stage {retained.map(|(_, slots)| slots)} else {Some(&[][..])};
-            let (mut shell,mut units)=programs.path_stages(requested)?;
+            // Every material-table stage uses the same surface callable bank.
+            // The check builds that bank with mode 0, which is always reachable.
+            let requested = if direct { None } else if material_stage && (!check || mode == 0) {
+                retained.map(|(_, slots)| slots)
+            } else { Some(&[][..]) };
+            let (mut shell,mut units)=programs.path_stages(requested, direct && mode == 0)?;
+            let first_medium_unit = units.len();
             if matches!(mode,25|30) {
                 shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
             }
@@ -1469,7 +1720,7 @@ impl SlangScene {
                         let mut unit=shell.clone();
                         unit.include.extend(native.includes.clone());
                         unit.modules.push((name.clone(),source.clone()));
-                        unit.code=format!("import medium_call; import vork_medium_point; import frame; import vork; import material; import {name}; [shader(\"callable\")] void path_material(inout MediumCall data) {{let m={entry}(data.local_position,frame.scene.x,data.base,data.position,data.wavelength);data.sample=MediumSample(m.absorption,m.scattering,m.emission,m.anisotropy);}}");
+                        unit.code=format!("import medium_call; import vork_medium_point; import frame; import vork; import material; import {name}; [shader(\"callable\")] void path_material(inout MediumCall data) {{let m={entry}(data.local_position,frame.scene.x,data.base,data.position,data.wavelength);data.sample=MediumSample(m.absorption,m.scattering,m.emission,medium_phase_parameter(m.anisotropy,m.diameter));}}");
                         units.push(Some(unit));
                     }
                 }
@@ -1477,11 +1728,27 @@ impl SlangScene {
                     point:include_str!("passes/path_medium_binding.slang").into(),world_only:true,opaque_views:false,local_lights:true,punctual_lights:true,..Default::default()
                 }));
             }
+            if direct {
+                scene.revision_files = self.revision_files.clone();
+                scene.installed_inputs = self.installed_inputs.clone();
+                let (payload_module, payload) = if mode == 0 { ("surface_call", "SurfaceCall") }
+                    else { ("medium_call", "MediumCall") };
+                programs::callable::direct_dispatch(&mut shell, &units, payload_module, payload)?;
+                if mode == 0 {
+                    shell.code = format!("import direct_dispatch;\n{}", shell.code.replace(
+                        "CallShader(record.tag.x-1u,data)", "direct_path_call(record.tag.x-1u,data)"));
+                } else {
+                    let medium = Arc::make_mut(scene.medium.as_mut().context("direct medium stage without a medium")?);
+                    medium.point = format!("import direct_dispatch;\n{}", medium.point.replace(
+                        "CallShader(material_words[frame.medium.x+14u]+id,data)", "direct_path_call(material_words[frame.medium.x+14u]+id,data)"));
+                }
+            }
             scene.programs=Some(Arc::new(shell));
-            units
+            (units, first_medium_unit)
         };
         let inline_flight = matches!(mode, 46 | 52) && self.propagation.is_some();
         if inline_flight {
+            scene.attribute_coverage = self.attribute_coverage;
             scene.propagation = self.propagation.clone();
             scene.revision_files = self.revision_files.clone();
             scene.installed_inputs = self.installed_inputs.clone();
@@ -1499,20 +1766,28 @@ impl SlangScene {
             }.to_string()
         };
         let stage_source = include_str!("passes/path_stages.slang");
-        let medium_sensor=mode==32 && self.camera.as_ref().is_some_and(|camera| camera.sensor);
+        let pane_source;
+        let pane_connection = mode == 0 && self.pane_connection;
+        let stage_source = if pane_connection {
+            pane_source = format!("#define VORK_PANE_CONNECTION 1\n#define VORK_PANE_SCALAR_MISMATCH(c) {}\n{stage_source}\n{}",
+                crate::materials::PANE_SCALAR_MISMATCH, include_str!("passes/pane_connection.slang"));
+            &pane_source
+        } else { stage_source };
+        let authored_sensor = self.camera.as_ref().is_some_and(|camera| camera.sensor);
+        let medium_sensor = mode == 32 && authored_sensor;
+        let flight_sensor = matches!(mode,49|51..=54) && authored_sensor;
         let mut invocation="catcher_without_cg=catcher_pass(); catcher_enabled=has_catcher_film();".to_owned();
-        if matches!(mode,49|51..=54) && self.camera.as_ref().is_some_and(|camera| camera.sensor) {
+        if flight_sensor {
             invocation.push_str("path_camera_callable_base=path_settings.authored_flight.y+1u;");
         } else if medium_sensor {
             invocation.push_str("path_camera_callable_base=material_words[frame.medium.x+17u];");
         }
-        let metal=r.adapter_info.backend==wgpu::Backend::Metal;
+        let metal = target.metal;
         let group_width = crate::passes::path::GROUP_WIDTH;
         // The indirect dimension kernel and stage entry use the same grid. Keep the source
         // portable between release preparation and real Metal devices.
         let group_row = if metal {
-            wgpu::Limits::default().max_compute_workgroups_per_dimension
-                .min(r.device.limits().max_compute_workgroups_per_dimension)
+            target.group_row
         } else { 1 };
         let wrapper=if metal {
             let entry=entry.replace("DispatchRaysIndex()", "id").replace("DispatchRaysDimensions().x", "path_settings.metal_dispatch.y");
@@ -1531,17 +1806,63 @@ impl SlangScene {
         let body=format!("import vork_constants; import staged_transport; import frame; import variant;\n{}\nstatic const uint group_width = {group_width}u, group_row = {group_row}u;\n{stage_source}\n{wrapper}",scene.programs.as_ref().context("missing surface programs")?.code);
         let raygen=body;
         let trace_libraries = std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some();
+        path_stage_event(|| serde_json::json!({"event": "path_stage_request", "mode": mode}));
+        let trace_compile = |main: &str, started: std::time::Instant| {
+            let seconds = started.elapsed().as_secs_f64();
+            if trace_libraries {
+                eprintln!("path stage build {main} {seconds:.3}s");
+            }
+            path_stage_event(|| serde_json::json!({
+                "event": "path_stage_compile", "entry": main, "mode": mode, "seconds": seconds,
+            }));
+        };
         let compile=|scene:&Self, inputs, main:&str, entry, source:&str| {
-            let code = scene.with_entry_inputs(metal, true,false,main,Some(source),entry,inputs,None,|modules,args,ids,inputs,transforms| {
+            let code = scene.with_entry_inputs(metal, true,false,main,Some(source),entry,inputs,None,|modules,args,ids,inputs,mut transforms| {
+                // Keep the general shadow blocker's hit and optical routines out of
+                // line. Surface shading samples the dielectric in its albedo integral,
+                // where a native call per quadrature point slows warm frames.
+                if main=="path_raygen" && mode==12 && !no_film {
+                    transforms.driver_inline=false;
+                }
                 let compiler=vork_slang::Compiler::discover();
-                let cache=|hash|r.disk_cache.path("path-stage",if main=="path_material" {2} else {1},hash);
+                let cache=|hash|target.disk_cache.path("path-stage",if main=="path_material" {2} else {1},hash);
                 let mut args=args.to_vec();
+                if metal && main=="path_raygen" && crate::proofs::Group::Coverage.disabled() {
+                    args.push("-DVORK_AUDIT_COVERAGE");
+                }
                 if !metal {args.extend(["-profile","spirv_1_5"]);}
-                if main=="path_raygen" && no_film {
+                if metal && main=="path_raygen" && mode==2 && self.native_triangle_closest {
+                    args.push("-DVORK_NATIVE_TRIANGLE_CLOSEST");
+                    if !self.closest_filter_programs.is_empty() { args.push("-DVORK_FILTERED_TRIANGLE_CLOSEST"); }
+                }
+                let fixed_engine = main == "path_raygen" && !args.contains(&"-I") && inputs.is_empty();
+                let mut surface_arg = None;
+                // Each specialized scatter body duplicates the pane traversal in the driver.
+                // The general scatter body covers every material mask with the same optics.
+                if main == "path_raygen" && mode == 0 && !pane_connection && (fixed_engine || direct) {
+                    let exhaustive = self.setup_surface_tier.unwrap_or_else(|| {
+                        !target.release_preparation && crate::disk_cache::read(
+                            &target.disk_cache.surface_tier(flight, no_film)
+                        ).is_some()
+                    });
+                    if exhaustive && !crate::proofs::Group::Response.disabled()
+                        && !crate::proofs::Group::Stages.disabled() {
+                        surface_arg = Some(args.len());
+                        args.push("-DVORK_SURFACE_FACTS");
+                    }
+                }
+                // The fact guard needs the full film response on a miss.
+                if main=="path_raygen" && no_film && surface_arg.is_none() {
                     args.push("-DVORK_NO_FILM");
                 }
                 if main=="path_raygen" && inline_flight {
                     args.push("-DVORK_INLINE_FLIGHT");
+                    if self.triangle_flight {
+                        args.push("-DVORK_TRIANGLE_FLIGHT");
+                        if !self.surface_coverage && !crate::proofs::Group::Coverage.disabled() {
+                            args.push("-DVORK_FULL_FLIGHT_COVERAGE");
+                        }
+                    }
                 }
                 if main=="path_raygen" && flight {
                     args.push("-DVORK_STAGED_PROPAGATION");
@@ -1562,38 +1883,66 @@ impl SlangScene {
                 let entries=[entry];
                 // Fixed stages with exclusively embedded imports can ship in the
                 // release bundle. The target flags and full module graph are the key.
-                if main == "path_raygen" && !args.contains(&"-I") && inputs.is_empty() {
-                    let mut hash = transforms.prefix((0,0,0));
-                    for part in args.iter().copied().chain(modules.iter().flat_map(|&(name, text)| [name, text])) {
-                        hash.update(&(part.len() as u64).to_le_bytes());
-                        hash.update(part.as_bytes());
+                if fixed_engine {
+                    let fixed = !direct && !inline_flight;
+                    let sensor_stage_53 = mode == 53 && self.camera.as_ref().is_some_and(|camera| camera.sensor);
+                    let code = |bytes| {
+                        let mut code = crate::passes::path::StageCode::new(bytes, fixed);
+                        code.sensor_stage_53 = sensor_stage_53;
+                        code
+                    };
+                    let engine_path = |args: &[&str]| {
+                        let mut hash = transforms.prefix((0,0,0));
+                        for part in args.iter().copied().chain(modules.iter().flat_map(|&(name, text)| [name, text])) {
+                            hash.update(&(part.len() as u64).to_le_bytes());
+                            hash.update(part.as_bytes());
+                        }
+                        target.disk_cache.path("path-engine", 1, hash.finalize())
+                    };
+                    let read_engine = |path: &Path| {
+                        if check { crate::disk_cache::read(path) }
+                        else { crate::disk_cache::read_artifact(path, Some) }
+                    };
+                    let mut path = engine_path(&args);
+                    if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
+                    // Setup receipts and portable code can be evicted independently.
+                    // Keep a missing optional engine off the first-picture compile path.
+                    if !direct && self.setup_surface_tier.is_none() && let Some(index) = surface_arg {
+                        args.remove(index);
+                        if no_film { args.insert(index, "-DVORK_NO_FILM"); }
+                        path = engine_path(&args);
+                        if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
                     }
-                    let path = r.disk_cache.path("path-engine", 1, hash.finalize());
-                    if let Some(bytes) = crate::disk_cache::read(&path) { return Ok(bytes.into()); }
+
+                    // Release preparation qualifies the fixed engine. An offline scene
+                    // check only compiles a caller if the scene changes its shader code.
+                    if check && !inline_flight && !medium_sensor && !flight_sensor
+                        && !(metal && mode == 2 && self.native_triangle_closest)
+                    {
+                        return Ok(None);
+                    }
+                    if fixed && crate::setup_audit::enabled() {
+                        let stage = if medium_first_outputs { crate::passes::path::MEDIUM_FIRST_OUTPUTS } else { mode };
+                        anyhow::bail!("fixed path stage {stage} requires Slang compilation: {}", path.display());
+                    }
+                    let flight = path_compile_lock(&path);
+                    let _flight = flight.lock().unwrap();
+                    if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
                     let start = std::time::Instant::now();
+                    if fixed && medium_first_outputs && self.setup_surface_tier.is_none() {
+                        vork_slang::progress::line("Render: compiling the medium first-output pipeline for first use".into());
+                    }
                     let mut bytes = compiler.compile_modules(modules, main, &entries, &args)?;
                     if transforms.localize_blends { bytes = compiler.localize_native_blends(&bytes)?; }
                     if transforms.driver_inline {
                         vork_slang::spirv::allow_driver_inlining(&mut bytes)?;
                     }
                     let _ = crate::disk_cache::write(&path, &bytes);
-                    if trace_libraries {
-                        eprintln!("path stage build {main} {:.3}s", start.elapsed().as_secs_f64());
-                    }
-                    return Ok(bytes.into());
+                    trace_compile(main, start);
+                    return Ok(Some(code(bytes)));
                 }
                 let receipt=programs::native_input_receipt_path(&cache,&compiler,modules,main,&entries,&args,ids,inputs)?;
-                // A receipt names one input request. Concurrent scene installs may share it.
-                static FLIGHTS:std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf,std::sync::Weak<std::sync::Mutex<()>>>>>=std::sync::LazyLock::new(Default::default);
-                let flight={
-                    let mut flights=FLIGHTS.lock().unwrap();
-                    flights.retain(|_,slot|slot.strong_count()>0);
-                    if let Some(slot)=flights.get(&receipt).and_then(|slot|slot.upgrade()) {slot} else {
-                        let slot=Arc::new(std::sync::Mutex::new(()));
-                        flights.insert(receipt.clone(),Arc::downgrade(&slot));
-                        slot
-                    }
-                };
+                let flight = path_compile_lock(&receipt);
                 let _flight=flight.lock().unwrap();
                 let started=std::time::Instant::now();
                 let (identity,prepared)=programs::native_input_identity(&cache,&compiler,modules,main,&entries,&args,ids,inputs)?;
@@ -1601,23 +1950,42 @@ impl SlangScene {
                     let mut hash=transforms.prefix((0,0,0)); hash.update(identity); cache(hash.finalize())
                 },||compiler.prepare_identified_modules(modules,main,&entries,&args,ids),|p|{
                     let mut bytes=p.compile()?;
-                    if trace_libraries {
-                        eprintln!("path stage build {main} {:.3}s", started.elapsed().as_secs_f64());
-                    }
+                    trace_compile(main, started);
                     if transforms.localize_blends {bytes=compiler.localize_native_blends(&bytes)?;}
                     if transforms.driver_inline {vork_slang::spirv::allow_driver_inlining(&mut bytes)?;}
                     finish_path_unit(&compiler, metal, main, bytes)
                 })?;
                 if let Some(installed)=&scene.installed_inputs {installed.lock().unwrap().record(&input)?;}
-                anyhow::Ok(crate::passes::path::StageCode::from(bytes))
+                anyhow::Ok(Some(crate::passes::path::StageCode::from(bytes)))
             })?;
-            if r.release_preparation && !metal {
+            if target.release_preparation && !metal && let Some(code) = &code {
                 vork_slang::spirv::check_shader_shape(&code.bytes)
                     .with_context(|| format!("stage {mode} {main} {}", code.digest))?;
             }
             anyhow::Ok(code)
         };
-        let slots: Vec<_> = (0..=if material_stage {units.len()} else {0}).collect();
+        if metal && mode == 2 && self.native_triangle_closest {
+            let inputs = ShaderInputs::StagedPath { medium_bounds: None };
+            let caller = compile(&scene,inputs,"path_raygen",("path_raygen","compute"),&raygen)?;
+            if self.closest_filter_programs.is_empty() { return Ok(vec![caller]); }
+            let mut coverage = self.clone();
+            coverage.mesh_surface_calls = false;
+            coverage.hit_attribute_table = true;
+            coverage.evaluated_coverage = true;
+            coverage.programs = if self.closest_filter_programs.iter().any(|&id| id != 0) {
+                Some(Arc::new(programs.camera_subset(&self.closest_filter_programs, self.aov_count)?))
+            } else { None };
+            let dispatch = coverage.programs.as_ref().map_or("typedef NoPrograms Programs;", |p| p.code.as_str());
+            let source = format!("import surface; import staged_transport; import ray_coverage;\n{dispatch}\n{}", include_str!("passes/closest_coverage.slang"));
+            let mut filter = compile(&coverage,inputs,"path_coverage",("path_coverage","compute"),&source)?;
+            if let Some(filter) = &mut filter { filter.fixed = coverage.programs.is_none(); }
+            return Ok(vec![caller,filter]);
+        }
+        let mut slots = vec![0];
+        if material_stage {
+            slots.extend(units.iter().enumerate().filter_map(|(i, unit)|
+                (!check || unit.is_some()).then_some(i + 1)));
+        }
         let compile_unit = |material:&Self,inputs,main:&str,source:&str| {
             if metal {
                 let begin=source.find("[shader(\"callable\")] void path_material(inout ").context("missing material entry")?;
@@ -1641,17 +2009,24 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
             compile(material,inputs,main,("path_material","callable"),source)
         };
         let build_slot = |&slot: &usize| {
-            if let Some((code, changed)) = retained && !changed.contains(&slot) { return Ok(code[slot].clone()); }
+            if let Some((code, changed)) = retained && !changed.contains(&slot) { return Ok(Some(code[slot].clone())); }
             if slot==0 {return compile(&scene,ShaderInputs::StagedPath { medium_bounds },"path_raygen",("path_raygen",if metal {"compute"} else {"raygeneration"}),&raygen);}
             let unit=units[slot-1].as_ref().expect("requested callable stage");
             let material=Self { revision_files:self.revision_files.clone(),installed_inputs:self.installed_inputs.clone(),
-                programs:Some(Arc::new(unit.clone())),aov_count:self.aov_count,attributes:0,hit_attribute_table:true,
-                program_trace:self.program_trace,textures:self.textures,samplers:self.samplers,
-                gaussians:true,mesh_surface_calls:scene.mesh_surface_calls,no_points:self.no_points,no_gltf_tint:self.no_gltf_tint,..Default::default() };
+                programs:Some(Arc::new(unit.clone())),aov_count:unit.aov_count,attributes:0,hit_attribute_table:true,
+                program_trace:unit.requires_trace,
+                procedural_hits:true,native_curves:self.native_curves,mesh_surface_calls:scene.mesh_surface_calls,..Default::default() };
             let source=crate::forward_variant::variant_module(0,false,false,true,None,&unit.code);
             let started = std::time::Instant::now();
-            let code = compile_unit(&material,ShaderInputs::General(None),"path_material",&source)?;
-            if trace_libraries {
+            // These evaluators can also be linked directly into the medium
+            // stage. Use its math and optimization settings at either entry.
+            let inputs = if slot > first_medium_unit {
+                ShaderInputs::PathMediumCallable
+            } else {
+                ShaderInputs::General(None)
+            };
+            let code = compile_unit(&material, inputs, "path_material", &source)?;
+            if trace_libraries && let Some(code) = &code {
                 eprintln!("path material input {slot} {} {:.6}s", code.digest, started.elapsed().as_secs_f64());
             }
             Ok(code)
@@ -1698,7 +2073,7 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
             && (matches!(mode,1|31) || camera.sensor && matches!(mode,32|36|42|43)) {
             let mut code = programs::parallel_map(&slots, build_slot)?;
             if let Some((previous,_)) = retained {
-                code.extend_from_slice(&previous[slots.len()..]);
+                code.extend(previous[slots.len()..].iter().cloned().map(Some));
                 return Ok(code);
             }
             for unit in &camera.units {

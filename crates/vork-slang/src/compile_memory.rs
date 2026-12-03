@@ -13,6 +13,9 @@ use crate::{
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+// The cold fog install reached 3.1 GB in the renderer while building stages.
+// Leave room for heavier material libraries and whole-stage links.
+const PATH_DRIVER_WORKING_SET: u64 = 6 * GIB;
 fn reserve(available: u64) -> u64 {
     (available / 8).clamp(256 * MIB, 2 * GIB)
 }
@@ -32,6 +35,7 @@ struct State {
     running: BTreeMap<u64, Request>,
     idle: BTreeSet<u32>,
     waiting_alone: usize,
+    path_workers: usize,
 }
 
 struct Request {
@@ -62,6 +66,13 @@ impl State {
             || available.is_none_or(|room| {
                 reserved.saturating_add(bytes) <= room.saturating_sub(reserve(room))
             })
+    }
+
+    fn fits_optional_path(&self, available: u64) -> bool {
+        let bytes = PATH_DRIVER_WORKING_SET;
+        self.path_workers < 4
+            && bytes <= available.saturating_sub(reserve(available))
+            && self.fits(bytes, false, Some(available))
     }
 
     fn retire_idle(&mut self) -> bool {
@@ -152,6 +163,16 @@ fn admit(bytes: u64, alone: bool) -> Permit {
     if alone {
         state.waiting_alone -= 1;
     }
+    register(admission, &mut state, bytes, alone, available)
+}
+
+fn register(
+    admission: &'static Admission,
+    state: &mut State,
+    bytes: u64,
+    alone: bool,
+    available: Option<u64>,
+) -> Permit {
     let id = state.next;
     state.next += 1;
     state.running.insert(
@@ -210,17 +231,24 @@ pub(crate) fn spirv_optimizer() -> Permit {
     admit(2 * GIB, false)
 }
 
-fn driver_working_set(entry: Option<&str>) -> u64 {
+fn driver_working_set(code_bytes: usize, entry: Option<&str>) -> u64 {
     match entry {
-        // Water Draft peaked at 13.19 GiB process RSS after refraction
-        // outlining. Reserve enough to keep two evaluators apart on a 32 GiB
-        // host regardless of their encoded input sizes.
-        Some("decoupled_programs") => 16 * GIB,
+        // Composition and small camera evaluators share this entry name with
+        // large refractive evaluators. Scale the reservation for the small
+        // modules; retain the Water Draft allowance at 4 MiB and above.
+        Some("decoupled_programs") => (code_bytes as u64)
+            .saturating_mul(4 * 1024)
+            .clamp(512 * MIB, 16 * GIB),
         Some("gi_programs" | "reflections_programs") => 6 * GIB,
-        // Native path creates are passed without an entry name. The cold
-        // fog install reached 3.1 GB in the renderer while building stages;
-        // leave room for heavier material libraries and whole-stage links.
-        None => 6 * GIB,
+        // On L4, a single 5.4–5.7 MB guarded Surface raygen reached
+        // 13.5–14.7 GiB RSS. Do not cap its reservation at 6 GiB.
+        Some("path_raygen") if code_bytes >= 4 * MIB as usize => (code_bytes as u64)
+            .saturating_mul(3 * 1024),
+        // Smaller native path builds and depth-only pipelines scale at about
+        // 1.5 GiB per MiB of SPIR-V on a 595 L4.
+        Some("path_raygen" | "path_material") | None => (code_bytes as u64)
+            .saturating_mul(1536)
+            .clamp(512 * MIB, PATH_DRIVER_WORKING_SET),
         // Classroom's control shaders were part of a 4.4 GiB process-tree
         // peak. Use that envelope for the material-evaluating control passes.
         Some("controls_fs" | "transparent_controls_fs") => 4 * GIB,
@@ -228,9 +256,66 @@ fn driver_working_set(entry: Option<&str>) -> u64 {
     }
 }
 
+/// Optional path driver work can wait for another exposure. Reserve before
+/// spawning its worker, including the native shader module build in the budget.
+pub enum PathAdmission {
+    Start(PathWorker),
+    Retry,
+    KeepGeneric,
+}
+
+pub fn try_path_driver() -> PathAdmission {
+    let admission = admission();
+    let Ok(mut state) = admission.state.try_lock() else { return PathAdmission::Retry };
+    let Some(sample) = admission.monitor.as_ref().and_then(Monitor::sample) else {
+        return PathAdmission::KeepGeneric;
+    };
+    let available = sample.available;
+    if !state.fits_optional_path(available) {
+        // Competing compiler work can retire before the next exposure. When
+        // the scene alone leaves too little room, finish on the generic stage.
+        return if state.path_workers == 0 && state.running.is_empty() && state.waiting_alone == 0 {
+            PathAdmission::KeepGeneric
+        } else {
+            PathAdmission::Retry
+        };
+    }
+    let mut permit = register(
+        admission,
+        &mut state,
+        PATH_DRIVER_WORKING_SET,
+        false,
+        Some(available),
+    );
+    permit.driver = true;
+    state.path_workers += 1;
+    PathAdmission::Start(PathWorker {
+        reservation: Some(permit),
+    })
+}
+
+/// A background stage keeps its worker slot while compiling its input units.
+/// Slang and Vulkan already reserve individual compiler calls.
+pub struct PathWorker {
+    reservation: Option<Permit>,
+}
+
+impl PathWorker {
+    pub fn use_per_call_admission(&mut self) {
+        self.reservation.take();
+    }
+}
+
+impl Drop for PathWorker {
+    fn drop(&mut self) {
+        drop(self.reservation.take());
+        admission().state.lock().unwrap().path_workers -= 1;
+    }
+}
+
 /// Reserve for the compiler stage before calling the driver.
-pub fn driver(_code_bytes: usize, entry: Option<&str>) -> Permit {
-    let mut permit = admit(driver_working_set(entry), false);
+pub fn driver(code_bytes: usize, entry: Option<&str>) -> Permit {
+    let mut permit = admit(driver_working_set(code_bytes, entry), false);
     permit.driver = true;
     permit
 }
@@ -415,6 +500,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_camera_modules_can_compile_together() {
+        let entry = Some("decoupled_programs");
+        let compose = driver_working_set(512 * 1024, entry);
+        let evaluator = driver_working_set(2 * MIB as usize, entry);
+        let water = driver_working_set(5 * MIB as usize, entry);
+        let mut state = State::default();
+        state.running.insert(
+            0,
+            Request {
+                bytes: evaluator,
+                alone: false,
+                floor: 2 * GIB,
+                pid: None,
+                stopped: None,
+            },
+        );
+        assert!(state.fits(compose + evaluator, false, Some(30 * GIB)));
+        assert_eq!(water, 16 * GIB);
+        state.running.get_mut(&0).unwrap().bytes = water;
+        assert!(!state.fits(water, false, Some(30 * GIB)));
+    }
+
+    #[test]
     fn shares_headroom_and_preserves_small_job_concurrency() {
         let mut state = State::default();
         for i in 0..8 {
@@ -433,6 +541,28 @@ mod tests {
         assert!(!state.fits(24 * GIB, false, Some(25 * GIB)));
         assert!(state.fits(24 * GIB, false, Some(64 * GIB)));
         assert!(!state.fits(0, true, Some(64 * GIB)));
+    }
+
+    #[test]
+    fn optional_path_workers_require_headroom_even_when_alone() {
+        let mut state = State::default();
+        assert!(!state.fits_optional_path(6 * GIB));
+        for id in 0..4 {
+            assert!(state.fits_optional_path(64 * GIB));
+            state.path_workers += 1;
+            state.running.insert(
+                id,
+                Request {
+                    bytes: PATH_DRIVER_WORKING_SET,
+                    alone: false,
+                    floor: GIB,
+                    pid: None,
+                    stopped: None,
+                },
+            );
+            assert!(!state.fits_optional_path(12 * GIB));
+        }
+        assert!(!state.fits_optional_path(64 * GIB));
     }
 
     #[test]

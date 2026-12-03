@@ -1,0 +1,15 @@
+{
+  "gpu": "radeon-pro-v710",
+  "driver": "radv mesa 25.2.8-0ubuntu0.24.04.5",
+  "settings": {
+    "compiler": "aco",
+    "stage": "raygen",
+    "pipeline": "library",
+    "recursion_depth": 1,
+    "max_payload": 0,
+    "max_hit_attribute": 8,
+    "specialization": "none",
+    "rtlib_sha256": "81191856f213d5bdd6bf08d72f0e54fa78376abbfcbd0cea01bd0f8eb198cc9c",
+    "layout_sha256": "fd4cbd4a78e3d6ae5fa2d83885361cf638322cde99821033cf001909666de89f"
+  }
+}

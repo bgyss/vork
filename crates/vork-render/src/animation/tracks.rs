@@ -523,6 +523,14 @@ struct AssetBindings {
     transforms: Vec<(usize, AssetTarget, bool)>,
     visibility: Vec<(usize, usize)>,
 }
+/// Ordered track addresses and bindings consumed by one offset node/asset set.
+pub(crate) struct NodeTracks {
+    layers: Vec<(usize, usize, Vec<usize>)>, // layer, first flat track, selected flat tracks
+    resets: Vec<usize>,
+    bindings: Vec<(usize, usize, usize, usize)>,
+    gated: Vec<usize>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Plan {
     pub layers: Vec<CompiledLayer>,
@@ -578,11 +586,7 @@ impl Plan {
             layers.push(Self::compile_layer(scene, base, workspace, &names, source, source.tracks.as_deref().unwrap_or(&[]), targets, None)?);
         }
         for owned in scene.node_owned_layers()? {
-            let source = v2::Layer {
-                source_span: None, source_clock_span: Vec::new(), name: owned.layer.name.clone(), tracks: None,
-                clip: owned.layer.clip.clone(), weight: owned.layer.weight, blend: owned.layer.blend,
-                offset: owned.layer.offset, speed: owned.layer.speed, looping: owned.layer.looping,
-            };
+            let source = v2::Layer::from_node(owned.layer);
             layers.push(Self::compile_layer(scene, base, workspace, &names, &source, owned.layer.tracks.as_deref().unwrap_or(&[]), owned.targets, Some(owned.path))?);
         }
         let (image_samplers, images_with_time, source_lengths) = clocks::scene_tables(scene, base, opened)?;
@@ -612,6 +616,20 @@ impl Plan {
                     || (kind==v2::StyleInterpolation::Paint && values.first().is_some_and(|v|v.is_array()))))))
                 || source_tracks.iter().any(|track| matches!(track.interpolation, v2::Interpolation::Step) || matches!(&track.values,v2::Values::Inline(values) if values.first().is_some_and(|v| v.is_boolean() || v.is_string())));
             let mut clock_endpoints=if time_slice {source.source_clock_span.clone()}else{Vec::new()};
+            let mut include = |clock: &vork_time::Clock| {
+                let time = clock.as_f32();
+                span = Some(span.map_or((time,time), |(lo,hi)| (lo.min(time),hi.max(time))));
+                if time_slice { clock_endpoints.push(clock.clone()); }
+            };
+            for clock in &source.partition_span.endpoints { include(clock); }
+            for buffer in &source.partition_span.buffers {
+                let (times,width) = numeric_buffer(scene,buffer,base,workspace)?;
+                ensure!(width == 1, "time buffer must be scalar");
+                for &time in times.first().into_iter().chain(times.last()) {
+                    ensure!(time.is_finite(), "time buffer must contain finite times");
+                    include(&vork_time::Clock::binary(time));
+                }
+            }
             for (track, target) in source_tracks.iter().zip(targets) {
                 use v2::{NodeProperty, TrackTarget};
                 let rotation = matches!(
@@ -744,6 +762,7 @@ impl Plan {
             }
             Ok(CompiledLayer {
                 source: v2::Layer {
+                    partition_span: source.partition_span.clone(),
                     source_span: source.source_span,
                     source_clock_span: source.source_clock_span.clone(),
                     name: source.name.clone(),
@@ -892,8 +911,9 @@ impl Plan {
             material_targets: None,
         });
     }
-    pub fn bind_asset(&mut self, doc: &gltf::Document, root: &str, asset: usize) -> Result<bool> {
+    pub fn bind_asset(&mut self, doc: &gltf::Document, root: &str, asset: usize, fbx: bool) -> Result<bool> {
         use v2::{NodeProperty, TrackTarget};
+        let mut identities = None;
         let mut any = false;
         for track in self.layers.iter_mut().flat_map(|l| &mut l.tracks) {
             let Some(TrackTarget::Imported {
@@ -908,33 +928,12 @@ impl Plan {
                 continue;
             }
             let path = || format!("[\"nodes\",{name:?},\"nodes\",{node:?}]");
-            let imported = if let Some(index) = node.strip_prefix('#').and_then(|index| index.parse::<usize>().ok()) {
-                doc.nodes()
-                    .nth(index)
-                    .with_context(|| {
-                        format!("track {}: imported node index out of range", path())
-                    })?
-            } else {
-                let nodes: Vec<_> = doc.nodes().filter(|n| n.name() == Some(node)).collect();
-                ensure!(
-                    nodes.len() == 1,
-                    "track {}: segment 3: {}",
-                    path(),
-                    if nodes.is_empty() {
-                        ::vork_scene::v2::diagnostics::unknown(
-                            "imported node",
-                            node,
-                            doc.nodes().filter_map(|n| n.name()),
-                        )
-                    } else {
-                        format!(
-                            "{} imported nodes are named {node:?}; use #index",
-                            nodes.len()
-                        )
-                    }
-                );
-                nodes[0].clone()
+            let identities = match &identities {
+                Some(ids) => ids,
+                None => identities.insert(crate::import::identity::nodes(doc, fbx)?),
             };
+            let index = identities.resolve(node).with_context(|| format!("track {}", path()))?;
+            let imported = doc.nodes().nth(index).context("missing imported track node")?;
             if matches!(property, NodeProperty::Visibility(v2::Ray::All)) {
                 ensure!(matches!(&track.channel, Channel::Discrete {values,..} if matches!(values[0], Sample::Bool(_))), "imported visible requires boolean values");
                 track.asset_visibility = Some((asset, imported.index()));
@@ -1269,6 +1268,17 @@ impl Plan {
         samples: &mut Samples,
         wanted: impl Fn(&PropertyTrack) -> bool,
     ) -> Result<()> {
+        self.sample_selected_request(time, request, samples, wanted, None)
+    }
+
+    fn sample_selected_request(
+        &self,
+        time: f32,
+        request: Option<&vork_time::Request>,
+        samples: &mut Samples,
+        wanted: impl Fn(&PropertyTrack) -> bool,
+        selected: Option<&NodeTracks>,
+    ) -> Result<()> {
         for (value, binding) in samples
             .material_values
             .iter_mut()
@@ -1276,6 +1286,9 @@ impl Plan {
         {
             value.clone_from(&binding.default);
         }
+        // The offset scratch is shared across different node/asset sets. A
+        // consumer of an imported pose must never see an earlier set's weights.
+        if selected.is_some() { samples.weights.fill(0.); }
         self.start_sample(samples, 0..self.layers.len());
         let scene = std::sync::OnceLock::new();
         let clocks = if self.has_clocks {
@@ -1286,12 +1299,12 @@ impl Plan {
             self.clocks(instant)?
         } else { Vec::new() };
         let times = exact::LayerTimes::new(self);
-        let mut first = 0;
-        for (layer_index, layer) in self.layers.iter().enumerate() {
+        let mut sample = |layer_index: usize, first: usize, indices: Option<&[usize]>| -> Result<()> {
+            let layer = &self.layers[layer_index];
             let owner = layer.owner_node.and_then(|n| clocks[self.domains.by_node[n]].as_ref());
             let local = times.numeric(layer, time, owner)?;
             let end = first + layer.tracks.len();
-            self.sample_layer(layer_index, first, local, (first..end).map(|flat| (flat, ())), |_, flat, track, ()| {
+            let read = |_: &Samples, flat: usize, track: &PropertyTrack, (): ()| {
                 let absent = self.subjects.get(flat).copied().flatten()
                     .is_some_and(|n| self.has_clocks && clocks[self.domains.by_node[n]].is_none());
                 if absent || !(track.weight_target.is_some() || wanted(track)) { return Ok(None); }
@@ -1305,8 +1318,23 @@ impl Plan {
                 };
                 let upper = track.discrete_keys.as_ref().zip(exact_local).map(|(keys, t)| keys.upper(t));
                 Ok(Some(TrackRead { upper, exact_local }))
-            }, samples)?;
-            first = end;
+            };
+            if let Some(indices) = indices {
+                self.sample_layer(layer_index, first, local, indices.iter().map(|&flat| (flat, ())), read, samples)
+            } else {
+                self.sample_layer(layer_index, first, local, (first..end).map(|flat| (flat, ())), read, samples)
+            }
+        };
+        if let Some(selected) = selected {
+            for (layer, first, indices) in &selected.layers {
+                sample(*layer, *first, Some(indices))?;
+            }
+        } else {
+            let mut first = 0;
+            for (i, layer) in self.layers.iter().enumerate() {
+                sample(i, first, None)?;
+                first += layer.tracks.len();
+            }
         }
         if moda_engine::prof::on() {
             moda_engine::prof::add_work("animation.node_domains", 0, clocks.len() as u64);
@@ -1505,14 +1533,60 @@ impl Plan {
     pub fn apply_nodes(&self, samples: &Samples, values: &mut [Option<super::super::EvalNode>]) {
         self.apply_nodes_where(samples, values, |_| true);
     }
-    pub fn apply_nodes_subset(
-        &self,
-        samples: &Samples,
-        values: &mut [Option<super::super::EvalNode>],
-        nodes: &[usize],
-    ) {
-        self.apply_nodes_where(samples, values, |node| nodes.binary_search(&node).is_ok());
+    pub(crate) fn node_tracks(&self, nodes: &[usize], assets: &[usize]) -> NodeTracks {
+        let wanted = |node| nodes.binary_search(&node).is_ok();
+        let mut first = 0;
+        let mut bindings = Vec::new();
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (layer_id, layer) in self.layers.iter().enumerate() {
+            let mut indices = Vec::new();
+            for (track_id, track) in layer.tracks.iter().enumerate() {
+                let flat = first + track_id;
+                let before = bindings.len();
+                for (binding_id, binding) in track.node_targets.iter().enumerate() {
+                    if wanted(binding.node) {
+                        bindings.push((layer_id, track_id, binding_id, flat));
+                    }
+                }
+                if bindings.len() != before || track.weight_target.is_some()
+                    || track.asset_visibility.is_some_and(|(asset, _)| assets.binary_search(&asset).is_ok())
+                    || track.asset_targets.iter().any(|target| assets.binary_search(&target.asset).is_ok()) {
+                    indices.push(flat);
+                }
+            }
+            // An owned layer can report a clock error even with no selected tracks.
+            if !indices.is_empty() || layer.owner_node.is_some() {
+                layers.push((layer_id, first, indices));
+            }
+            first += layer.tracks.len();
+        }
+        let resets = self.reset_bindings.iter().enumerate()
+            .filter_map(|(i, binding)| wanted(binding.node).then_some(i)).collect();
+        let gated = nodes.iter().copied().filter(|&i| self.clocks.get(i).is_some_and(|clock| clock.gated)).collect();
+        NodeTracks { layers, resets, bindings, gated }
     }
+
+    pub(crate) fn apply_selected_nodes(&self, samples: &Samples, values: &mut [Option<super::super::EvalNode>], tracks: &NodeTracks) {
+        for &index in &tracks.resets {
+            let binding = &self.reset_bindings[index];
+            reset_node(&mut values[binding.node].as_mut().unwrap().node, binding);
+        }
+        for &(layer_id, track_id, binding_id, flat) in &tracks.bindings {
+            let weight = samples.weights[flat];
+            if weight != 0. {
+                let layer = &self.layers[layer_id];
+                let binding = &layer.tracks[track_id].node_targets[binding_id];
+                apply_node(&mut values[binding.node].as_mut().unwrap().node, &binding.property,
+                    &samples.values[flat], weight, matches!(layer.source.blend, v2::Blend::Add));
+            }
+        }
+        for &node in &tracks.gated {
+            if self.absent(samples, node) {
+                if let Some(value) = values[node].as_mut() { value.node.visibility.visible = false; }
+            }
+        }
+    }
+
     fn apply_nodes_where(
         &self,
         samples: &Samples,
@@ -1687,8 +1761,8 @@ pub(super) fn numeric_buffer(
         .words
         .iter()
         .map(|v| match data.element_type {
-            v2::BufferType::I32 => (*v as i32) as f32,
-            v2::BufferType::U32 | v2::BufferType::Uvec4 => *v as f32,
+            v2::BufferType::I32 | v2::BufferType::Ivec2 | v2::BufferType::Ivec3 | v2::BufferType::Ivec4 => (*v as i32) as f32,
+            v2::BufferType::U32 | v2::BufferType::Uvec2 | v2::BufferType::Uvec3 | v2::BufferType::Uvec4 => *v as f32,
             _ => f32::from_bits(*v),
         })
         .collect();
@@ -1703,6 +1777,49 @@ struct NodeBinding {
     base: Sample,
 }
 impl Plan {
+    /// Replace values on an already bound translation channel. The clock, interpolation,
+    /// target and blend order remain those of the installation.
+    pub(crate) fn edit_translation(&mut self, layer_id: usize, old: &v2::Track, new: &v2::Track,
+        node: usize, base: [f32; 3]) -> Result<bool> {
+        let Some(layer) = self.layers.get_mut(layer_id) else { return Ok(false) };
+        let (v2::Keys::Inline(a), v2::Keys::Inline(b)) = (&old.keys, &new.keys) else { return Ok(false) };
+        if old.path != new.path || a.len() != b.len() || a.iter().zip(b).any(|(a,b)| a.first() != b.first())
+            || std::mem::discriminant(&old.interpolation) != std::mem::discriminant(&new.interpolation) {
+            return Ok(false);
+        }
+        let mut matches = layer.tracks.iter_mut().filter(|t| matches!(&t.node_targets[..],
+            [binding] if binding.node == node && binding.property == v2::NodeProperty::Translation));
+        let Some(track) = matches.next() else { return Ok(false) };
+        if matches.next().is_some() { return Ok(false); }
+        let Channel::Numeric(curve) = &mut track.channel else { return Ok(false) };
+        let (v2::Times::Inline(times), v2::Values::Inline(old_values), v2::Values::Inline(new_values)) =
+            (&old.times, &old.values, &new.values) else { return Ok(false) };
+        let previous = Curve::authored(old, false, times.clone(), old_values)?;
+        if curve.times[..] != previous.times[..] || curve.values[..] != previous.values[..]
+            || curve.interpolation != previous.interpolation { return Ok(false); }
+        let replacement = Curve::authored(new, false, times.clone(), new_values)?;
+        if replacement.width != 3 { return Ok(false); }
+        curve.values = replacement.values;
+        let Some(reset) = self.reset_bindings.iter_mut().find(|b| b.node == node && b.property == v2::NodeProperty::Translation)
+            else { return Ok(false) };
+        reset.base = Sample::numeric(base.to_vec());
+        Ok(true)
+    }
+
+    pub fn animated_radii(&self) -> std::collections::HashSet<usize> {
+        let mut nodes = std::collections::HashSet::new();
+        for track in self.layers.iter().flat_map(|layer| &layer.tracks) {
+            for binding in &track.node_targets {
+                if binding.property == v2::NodeProperty::Radius
+                    && matches!(&track.channel, Channel::Numeric(curve) if curve.values.iter().any(|&v| v != 0.))
+                {
+                    // Cubic curves store tangents alongside their keyed values.
+                    nodes.insert(binding.node);
+                }
+            }
+        }
+        nodes
+    }
     /// Whether a track animates this node's own translation, rotation or scale.
     pub fn transforms_node(&self, node: usize) -> bool {
         self.reset_bindings.iter().any(|b| b.node == node
@@ -1961,6 +2078,11 @@ fn node_numeric(
             apply(&mut node.transform.translation, Combine::Add);
             true
         }
+        (K::Camera { .. }, P::Target) => {
+            let Some(v2::AimTarget::Point(point)) = &mut node.target else { return false };
+            apply(point, Combine::Add);
+            true
+        }
         (_, P::Rotation) => {
             apply(node.transform.rotation_mut(), Combine::Rotation);
             true
@@ -2031,6 +2153,77 @@ mod quaternion_tests {
 #[cfg(test)]
 mod camera_cut_tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn placed_shot(children: Value, layers: Value) -> Value {
+        json!({"version":2,"composition":{"space":"2d"},"nodes":[{
+            "name":"shot","composition":{"space":"3d"},"children":children,"animation":layers
+        }]})
+    }
+    fn cameras() -> Value {
+        json!([{"type":"camera","name":"a"},{"type":"camera","name":"b"}])
+    }
+    fn cut(path: Value) -> Value {
+        json!({"path":path,"keys":[[0,"a"],[1,"b"]]})
+    }
+    fn compare_shots(canvas: Value, standalone: Value, samples: &[(f32, &str)]) -> Result<()> {
+        let read = |doc: Value| v2::Scene::from_json(&serde_json::to_vec(&doc)?);
+        let world = read(standalone)?;
+        let placed = read(canvas)?.world_part("shot", [64,32])?;
+        for scene in [world, placed] {
+            let plan = Plan::compile(&scene, std::path::Path::new("."))?;
+            for &(time, camera) in samples {
+                assert_eq!(plan.start_camera(&scene.render,time).as_deref(), Some(camera), "time {time}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn placed_cut_weight() -> Result<()> {
+        let mut canvas = placed_shot(cameras(), json!([]));
+        canvas["nodes"][0]["composition"]["camera"] = "a".into();
+        let mut layers = json!([
+            {"tracks":[{"path":["animation","enable","weight"],"keys":[[0,1]]}]},
+            {"name":"enable","weight":0,"tracks":[{"path":["animation","cut","weight"],"keys":[[0,0],[4,1]]}]},
+            {"name":"cut","weight":0,"tracks":[cut(json!(["render","camera"]))]}]);
+        let alone = json!({"version":2,"render":{"camera":"a"},"nodes":cameras(),"animation":layers});
+        layers[2]["tracks"][0]["path"] = json!(["nodes","shot","composition","camera"]);
+        canvas["animation"] = layers;
+        compare_shots(canvas, alone, &[(1.9,"a"),(2.1,"b")])
+    }
+    #[test]
+    fn placed_cut_loop() -> Result<()> {
+        let buffers = json!({"t":{"type":"f32","data":[0,4]},"v":{"type":"vec3","data":[[0,0,0],[1,0,0]]}});
+        let mut layers = json!([{"loop":true,"tracks":[cut(json!(["render","camera"])),
+            {"path":["nodes","a","translation"],"keys":{"times":"t","values":"v"}}]}]);
+        let alone = json!({"version":2,"nodes":cameras(),"animation":layers,"buffers":buffers});
+        layers[0]["tracks"][0]["path"] = json!(["composition","camera"]);
+        layers[0]["tracks"][1]["path"] = json!(["translation"]);
+        let mut canvas = placed_shot(cameras(), layers);
+        canvas["buffers"] = buffers;
+        compare_shots(canvas, alone, &[(0.99,"a"),(1.01,"b"),(3.99,"b"),(4.01,"a")])
+    }
+    #[test]
+    fn placed_cut_imported() -> Result<()> {
+        let nodes = json!([{"type":"asset","name":"rig","file":"camera.gltf"}]);
+        let mut layers = json!([{"tracks":[{"path":["render","camera"],"keys":[[0,"rig/shot"]]}]}]);
+        let alone = json!({"version":2,"nodes":nodes,"animation":layers});
+        layers[0]["tracks"][0]["path"] = json!(["composition","camera"]);
+        compare_shots(placed_shot(nodes,layers),alone,&[(0.,"rig/shot")])
+    }
+    #[test]
+    fn placed_cut_invalid_clip() {
+        let doc = placed_shot(json!([{"type":"camera","name":"a"}]),json!([{"clip":{"target":"missing","index":0}}]));
+        let err = v2::Scene::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("descendant asset node"));
+    }
+    #[test]
+    fn placed_cut_conflicting_owners() {
+        let mut doc = placed_shot(cameras(),json!([{"tracks":[cut(json!(["composition","camera"]))]}]));
+        doc["animation"] = json!([{"tracks":[cut(json!(["nodes","shot","composition","camera"]))]}]);
+        let err = v2::Scene::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("a property has one owner"));
+    }
     #[test]
     fn node_radius_blends_point_and_spot_emitters() {
         for shape in ["point", "spot"] {
@@ -2061,6 +2254,25 @@ mod camera_cut_tests {
             .collect();
         plan.mark_nodes(&mut nodes, 0)?;
         Ok(plan)
+    }
+    #[test]
+    fn retained_translation_updates_keys_and_weighted_base() -> Result<()> {
+        use serde_json::json;
+        let track = |end, x| json!({"path":["nodes","a","translation"],"keys":[[0,[1,0,0]],[end,[x,0,0]]]});
+        let old = track(1, 3);
+        let mut plan = plan(json!([{"weight":0.5,"tracks":[old]}]))?;
+        let old: v2::Track = vork_scene::v2::from_test_value(old)?;
+        let next = vork_scene::v2::from_test_value(track(1, 7))?;
+        let retimed = vork_scene::v2::from_test_value(track(2, 7))?;
+        assert!(!plan.edit_translation(0, &old, &retimed, 0, [2.,0.,0.])?);
+        assert!(plan.edit_translation(0, &old, &next, 0, [2.,0.,0.])?);
+        let mut samples = plan.samples();
+        plan.sample_into(0.5, &mut samples);
+        let mut nodes = vec![Some(crate::EvalNode { node: vork_scene::v2::from_test_value(json!({"type":"camera","name":"a"}))?,
+            world: glam::Mat4::IDENTITY, camera: None, dynamic: true, embedded: None, parent: None })];
+        plan.apply_nodes(&samples, &mut nodes);
+        assert_eq!(nodes[0].as_ref().unwrap().node.transform.translation, [3., 0., 0.]);
+        Ok(())
     }
     #[test]
     fn start_camera_uses_negative_offset_loop_and_ordered_layers() -> Result<()> {
@@ -2480,8 +2692,8 @@ mod asset_index_tests {
             ]}))?;
         let doc = gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},"nodes":[{"name":"joint"}]}"#)?;
         let mut plan = Plan::compile(&scene, std::path::Path::new("."))?;
-        plan.bind_asset(&doc.document, "a", 0)?;
-        plan.bind_asset(&doc.document, "b", 1)?;
+        plan.bind_asset(&doc.document, "a", 0, false)?;
+        plan.bind_asset(&doc.document, "b", 1, false)?;
         // Importing a later asset extends an earlier layer, shifting every
         // following layer's sample address before the index is finalized.
         plan.add_clip_curve(1, std::sync::Arc::new(Curve { times: vec![0.,2.].into(), values: vec![1.,1.,1.,2.,2.,2.].into(), width: 3,

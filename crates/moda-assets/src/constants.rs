@@ -90,12 +90,3 @@ pub const TEXTURE_PIXEL_RATIO: f64 = 2.0;
 /// chain over all of it — a main-thread hang, not just wasted memory
 /// (canvas c4d6996f, 2026-08-20).
 pub const SVG_RASTER_ZOOM_HEADROOM: f64 = 4.0;
-
-/// `PATH_RENDERER_DEFAULTS.DEFAULT_PATTERN_BOUNDS` (`WebGPUConstants.ts:165`).
-pub const DEFAULT_PATTERN_BOUNDS: [f32; 2] = [200.0, 200.0];
-
-/// `SHAPE_DEFAULTS.pattern.defaultOverlayOpacity` (`core/config/shapeDefaults.ts:168`).
-pub const DEFAULT_OVERLAY_OPACITY: f32 = 1.0;
-
-/// `BLEND_MODE_DISABLED` (`renderers/webgpu/constants/blendModes.ts:73`).
-pub const BLEND_MODE_DISABLED: f32 = -1.0;

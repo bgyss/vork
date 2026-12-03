@@ -6,7 +6,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Fixture(PathBuf);
+struct Fixture(PathBuf, PathBuf);
+const EXE: &str = env!("CARGO_BIN_EXE_vork");
 impl Fixture {
     fn new(name: &str, cache: &[u8]) -> Self {
         let root =
@@ -14,10 +15,27 @@ impl Fixture {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("vork")).unwrap();
         fs::write(root.join("vork/update-notice.json"), cache).unwrap();
-        Self(root)
+        let runtime = root.join("runtime");
+        fs::create_dir_all(runtime.join("shaders")).unwrap();
+        fs::write(runtime.join("shaders/manifest.json"), b"{}").unwrap();
+        fs::write(runtime.join("vork-release.json"), b"").unwrap();
+        let exe = runtime.join(std::path::Path::new(EXE).file_name().unwrap());
+        if fs::hard_link(EXE, &exe).is_err() {
+            fs::copy(EXE, &exe).unwrap();
+        }
+        // The Unix installer exposes a symlink to the packaged executable.
+        #[cfg(unix)]
+        let exe = {
+            let bin = root.join("bin");
+            fs::create_dir(&bin).unwrap();
+            let link = bin.join(exe.file_name().unwrap());
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            link
+        };
+        Self(root, exe)
     }
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vork"));
+        let mut cmd = Command::new(&self.1);
         cmd.env_remove("CI")
             .env_remove("VORK_NO_UPDATE_NOTIFIER")
             .env("XDG_CACHE_HOME", &self.0)
@@ -43,6 +61,21 @@ impl Fixture {
         }
         cmd.output().unwrap()
     }
+}
+
+#[test]
+fn source_build_skips_cached_notice_and_worker() {
+    let fixture = Fixture::new("source", &cache());
+    // A source build can have locally prepared shaders beside the executable.
+    fs::remove_file(fixture.0.join("runtime/vork-release.json")).unwrap();
+    let output = fixture.run(&["help"], None);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+
+    // This worker argument would emit a status if the cache were opened.
+    let output = fixture.run(&["--internal-update-notice-worker", "--verbose"], None);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

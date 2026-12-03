@@ -101,6 +101,9 @@ impl CpuScene {
                 continue;
             }
             let gltf = import::open(&path)?;
+            let mut resolved = overrides.clone();
+            import::identity::bind_node_overrides(&gltf.document, import::fbx::is_file(&path), &mut resolved)?;
+            let overrides = &resolved;
             let payload = import::buffers(&gltf.document, path.parent(), gltf.blob)?;
             let clips: Vec<_> = animation.clips_for_asset(&nodes[root].node.name).collect();
             let asset =
@@ -112,6 +115,12 @@ impl CpuScene {
                 assets.len(),
                 overrides,
             )?;
+            let prefix = if nodes[root].node.name.is_empty() {
+                format!("#{root}")
+            } else {
+                nodes[root].node.name.clone()
+            };
+            let names = import::identity::scene_names(&gltf.document, import::fbx::is_file(&path), &prefix)?;
             // Share the renderer's imported camera and light conversion, including its names and optics.
             let mut embedded = Vec::new();
             lights::import(
@@ -119,7 +128,7 @@ impl CpuScene {
                 root,
                 assets.len(),
                 nodes[root].world,
-                &nodes[root].node.name,
+                &names, &Default::default(),
                 overrides,
                 &mut embedded,
                 &mut Arc::make_mut(&mut scene).materials,
@@ -128,29 +137,19 @@ impl CpuScene {
                 .into_iter()
                 .map(|n| (n.embedded.unwrap().1, n))
                 .collect();
-            let prefix = if nodes[root].node.name.is_empty() {
-                format!("#{root}")
-            } else {
-                nodes[root].node.name.clone()
-            };
             let mut mapping = HashMap::new();
             fn visit(
                 node: gltf::Node<'_>,
                 parent: usize,
                 root: usize,
                 asset: usize,
-                prefix: &str,
+                names: &[String],
                 special: &mut HashMap<usize, EvalNode>,
                 mapping: &mut HashMap<usize, usize>,
                 out: &mut Vec<EvalNode>,
             ) -> Result<()> {
                 let index = out.len();
-                let name = format!(
-                    "{prefix}/{}",
-                    node.name()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("#{}", node.index()))
-                );
+                let name = &names[node.index()];
                 let (translation, rotation, scale) = node.transform().decomposed();
                 let mut evaluated = if let Some(n) = special.remove(&node.index()) {
                     n
@@ -174,7 +173,7 @@ impl CpuScene {
                 out.push(evaluated);
                 mapping.insert(node.index(), index);
                 for child in node.children() {
-                    visit(child, index, root, asset, prefix, special, mapping, out)?;
+                    visit(child, index, root, asset, names, special, mapping, out)?;
                 }
                 Ok(())
             }
@@ -189,7 +188,7 @@ impl CpuScene {
                     root,
                     root,
                     assets.len(),
-                    &prefix,
+                    &names,
                     &mut special,
                     &mut mapping,
                     &mut nodes,
@@ -241,27 +240,24 @@ impl CpuScene {
                     ),
                 }
             } else {
-                if !layouts.contains_key(&material.program) {
-                    let (source, origin) =
-                        programs::material_source(&scene, base, &material.program)?;
-                    let layout = vork_slang::Compiler::discover().reflect_inputs(
+                let source = programs::SurfaceSource::material(material);
+                if let std::collections::btree_map::Entry::Vacant(entry) = layouts.entry(source.clone()) {
+                    let compiler = source.compiler(&scene, &vork_slang::Compiler::discover())?;
+                    let (source, origin) = source.source(&scene, base)?;
+                    let layout = compiler.reflect_inputs(
                         &programs::abi(),
                         &source,
                         &origin,
                     )?;
-                    layouts.insert(material.program.clone(), layout);
+                    entry.insert(layout);
                 }
-                let layout = &layouts[&material.program];
+                let layout = &layouts[&source];
                 let field = layout
                     .fields
                     .iter()
                     .find(|f| f.name == *input)
                     .context("unknown material input")?;
-                let supplied = material
-                    .inputs
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
-                    .collect::<Result<BTreeMap<_, _>>>()?;
+                let supplied = programs::input_values(material)?;
                 let words = layout.pack(&supplied, |_, _| Ok(0))?;
                 storage = Some(field.ty);
                 enum_tokens = field.enumeration.as_ref().map(|e| {
@@ -317,18 +313,20 @@ impl CpuScene {
         })
     }
 
-    pub fn input_defaults(&self, program: &str) -> Result<BTreeMap<String, Option<Value>>> {
+    pub fn input_defaults(&self, name: &str, material: &vork_scene::v2::Material) -> Result<BTreeMap<String, Option<Value>>> {
         let mut cache = self.input_defaults.borrow_mut();
-        if !cache.contains_key(program) {
-            let (source, origin) = programs::material_source(&self.scene, &self.base, program)?;
-            let values = vork_slang::Compiler::discover().input_defaults(
+        if !cache.contains_key(name) {
+            let binding = programs::SurfaceSource::material(material);
+            let compiler = binding.compiler(&self.scene, &vork_slang::Compiler::discover())?;
+            let (source, origin) = binding.source(&self.scene, &self.base)?;
+            let values = compiler.input_defaults(
                 &programs::abi(),
                 &source,
                 &origin,
             )?;
-            cache.insert(program.to_owned(), values);
+            cache.insert(name.to_owned(), values);
         }
-        Ok(cache[program].clone())
+        Ok(cache[name].clone())
     }
 
     pub fn sample(&self, request: &vork_time::Request) -> Result<Pose> {

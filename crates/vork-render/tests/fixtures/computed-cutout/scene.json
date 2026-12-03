@@ -1,0 +1,149 @@
+{
+  "version": 2,
+  "composition": {
+    "space": "3d"
+  },
+  "render": {
+    "resolution": [64, 64],
+    "duration": 2,
+    "fps": 4
+  },
+  "buffers": {
+    "p": {
+      "type": "vec3",
+      "data": [
+        [-1.12, 0.02, 1],
+        [-0.4, 0.02, 1],
+        [-0.4, 0.94, 1],
+        [-1.12, 0.94, 1],
+        [0.4, 0.02, 1],
+        [1.12, 0.02, 1],
+        [1.12, 0.94, 1],
+        [0.4, 0.94, 1]
+      ]
+    },
+    "uv": {
+      "type": "vec2",
+      "data": [
+        [0.75, 0.5],
+        [0.75, 0.5],
+        [0.75, 0.5],
+        [0.75, 0.5],
+        [0.25, 0.5],
+        [0.25, 0.5],
+        [0.25, 0.5],
+        [0.25, 0.5]
+      ]
+    },
+    "i": {
+      "type": "u32",
+      "data": [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+    },
+    "wall": {
+      "type": "vec3",
+      "data": [
+        [-3, -3, -1],
+        [3, -3, -1],
+        [3, 3, -1],
+        [-3, 3, -1]
+      ]
+    },
+    "wi": {
+      "type": "u32",
+      "data": [0, 1, 2, 0, 2, 3]
+    }
+  },
+  "geometry": {
+    "cutout": {
+      "attributes": {
+        "POSITION": "p",
+        "TEXCOORD_0": "uv"
+      },
+      "indices": "i"
+    },
+    "wall": {
+      "attributes": {
+        "POSITION": "wall"
+      },
+      "indices": "wi"
+    }
+  },
+  "images": {
+    "mask": {
+      "file": "cutout.png",
+      "color_space": "Non-Color"
+    }
+  },
+  "materials": {
+    "move": {"program":"move","inputs":{"p":{"buffer":"p"},"uv":{"buffer":"uv"}}},
+    "cutout": {
+      "double_sided": true,
+      "inputs": {
+        "geometry_opacity": {
+          "image": "mask"
+        },
+        "alpha_cutoff": 0.5,
+        "base_weight": 0,
+        "specular_weight": 0,
+        "emission_color": [1, 0, 0],
+        "emission_luminance": 0.75
+      }
+    },
+    "wall": {
+      "inputs": {
+        "base_color": [0.65, 0.65, 0.65],
+        "specular_weight": 0
+      }
+    }
+  },
+  "programs": {
+    "move": {
+      "schedule": "frame",
+      "dispatch": 8,
+      "source": "struct Inputs {};\nvoid compute(ComputeContext c, Inputs i) {\n    uint v = c.id.x;\n    bool right = v >= 4u;\n    bool moved = c.time >= 0.5;\n    float x = (right ? 0.76 : -0.76) + ((v % 4u == 1u || v % 4u == 2u) ? 0.36 : -0.36);\n    float y = (v % 4u >= 2u) ? 0.94 : 0.02;\n    p_store(v, float3(x + (moved ? 0.20 : 0.), y, 1.));\n    uv_store(v, float2(right == moved ? 0.75 : 0.25, 0.5));\n}"
+    }
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "translation": [0, 0, 6],
+      "material": {
+        "program": "std/camera",
+        "inputs": {
+          "projection": "ortho",
+          "ortho_scale": 5
+        }
+      }
+    },
+    {
+      "type": "mesh",
+      "name": "cutout",
+      "geometry": "cutout",
+      "materials": [
+        "cutout"
+      ]
+    },
+    {
+      "type": "mesh",
+      "name": "wall",
+      "geometry": "wall",
+      "materials": [
+        "wall"
+      ]
+    },
+    {
+      "type": "light",
+      "name": "key",
+      "shape": "point",
+      "translation": [0, 3, 5],
+      "energy": 1800,
+      "radius": 0
+    },
+    {
+      "type": "light",
+      "name": "world",
+      "shape": "environment",
+      "energy": 0
+    }
+  ]
+}

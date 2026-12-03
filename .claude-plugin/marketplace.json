@@ -1,0 +1,20 @@
+{
+  "name": "vork",
+  "description": "vork, the 3D, VFX and motion graphics engine for AI agents.",
+  "owner": {
+    "name": "vork maintainers",
+    "url": "https://vork.world"
+  },
+  "plugins": [
+    {
+      "name": "vork",
+      "source": "./skills",
+      "skills": ".",
+      "description": "Make 3D stills, animation, VFX and motion graphics with vork. The skill teaches an agent to write a scene as code, render a preview, look at the frame and revise it.",
+      "homepage": "https://vork.world",
+      "repository": "https://github.com/voyager-so/vork",
+      "category": "creativity",
+      "keywords": ["3d", "vfx", "motion-graphics", "rendering", "animation", "video", "gpu"]
+    }
+  ]
+}

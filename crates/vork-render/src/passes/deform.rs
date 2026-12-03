@@ -52,7 +52,7 @@ fn pipeline_for(r: &Renderer, module: &std::sync::OnceLock<wgpu::ShaderModule>, 
         module: module.get_or_init(|| native::shader_module(&r.device, shader)),
         entry_point: Some("evaluate"),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     })
 }
 
@@ -76,40 +76,19 @@ pub(crate) fn header(deform: &Deform) -> [f32; 4] {
     ]
 }
 
-/// Each deformation leader's byte offset in the frame slot's deform pool, and
-/// the pool size. Offsets satisfy both storage-binding alignment (ray hits bind
-/// each range as a hit buffer) and whole DeformedVertex units (BLAS builds).
-pub(crate) fn pool_layout(draws: &[install::Draw], limits: &wgpu::Limits) -> (Vec<Option<u64>>, u64) {
-    pool_layout_for(draws,limits,None)
-}
-
-fn pool_layout_for(draws: &[install::Draw], limits: &wgpu::Limits, leaders: Option<&[usize]>) -> (Vec<Option<u64>>, u64) {
-    let stride = std::mem::size_of::<DeformedVertex>() as u64;
-    let storage = u64::from(limits.min_storage_buffer_offset_alignment);
-    let gcd = |mut a: u64, mut b: u64| {
-        while b != 0 {
-            (a, b) = (b, a % b);
+/// Only a final skin/morph stream can anchor a hit page. Another ordered
+/// stage may replace a draw's published stream before hits read it.
+pub(crate) fn page_layout(draws: &[install::Draw], limits: &wgpu::Limits)
+    -> Result<(Vec<Option<(usize, u64)>>, Vec<(usize, u64)>)>
+{
+    crate::geometry::evaluated_pages(draws.iter().map(|draw| {
+        let deform = draw.deform.as_ref()?;
+        let anchor = &draws[deform.leader];
+        if draw.computed || draw.displacement.is_some() || anchor.computed || anchor.displacement.is_some() {
+            return None;
         }
-        a
-    };
-    let alignment = storage / gcd(storage, stride) * stride;
-    let mut offsets: Vec<Option<u64>> = Vec::with_capacity(draws.len());
-    let mut size = 0u64;
-    for (index,draw) in draws.iter().enumerate() {
-        let Some(a) = draw.deform.as_ref() else {
-            offsets.push(None);
-            continue;
-        };
-        let leader=leaders.map_or(a.leader,|leaders|leaders[index]);
-        if leader < offsets.len() {
-            offsets.push(offsets[leader]);
-            continue;
-        }
-        let offset = size.next_multiple_of(alignment);
-        size = offset + u64::from(a.count) * stride;
-        offsets.push(Some(offset));
-    }
-    (offsets, size)
+        Some((deform.leader, u64::from(deform.count) * size_of::<DeformedVertex>() as u64))
+    }), limits, "deformed geometry")
 }
 
 #[derive(Clone)]
@@ -133,19 +112,34 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
             *found.entry((deform.job,input)).or_insert(index)
         }).collect::<Vec<_>>()
     });
-    let (offsets, pool_size) = if let Some(leaders)=&leaders {pool_layout_for(&s.draws,&d.limits(),Some(leaders))} else {pool_layout(&s.draws,&d.limits())};
+    let (ranges, pages) = page_layout(&s.draws, &d.limits())?;
     let chained_pipeline=has_inputs.then(||pipeline_for(r,&std::sync::OnceLock::new(),&native::DEFORM_CHAIN_EVALUATE));
-    // Raster vertex streams, BLAS builds and ray hits all read the one pool.
-    let pool = (pool_size > 0).then(|| {
-        crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor {
-            label: Some("frame-private deformation"),
-            size: pool_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::VERTEX
+    // Ray traversal consumes the current geometry at every shutter sample.
+    // Adjacent-frame poses feed raster motion and subsequent geometry stages.
+    // A single-view graph with neither reader needs no historical vertex pages.
+    use crate::graph::Pass;
+    let needs_history = !s.image_order.is_empty() || s.compute.is_some()
+        || s.displacement.is_some() || s.pipelines.software_raster
+        || [Pass::Depth, Pass::Visibility, Pass::Forward, Pass::TransparentControls, Pass::Fibre]
+            .into_iter().any(|pass| s.graph.runs(pass));
+    // The shader layout still declares a storage binding for historical writes.
+    // Dispatching only its current-pose row leaves this binding untouched.
+    let unused_history = (!needs_history).then(|| crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor {
+        label: Some("unused deformation history binding"), size: 4,
+        usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+    }));
+    let streams = |size| {
+        let make = |label, size| crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor {
+            label: Some(label), size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX
                 | crate::rt::geometry_usage(s.rays.is_some()),
             mapped_at_creation: false,
-        })
-    });
+        });
+        let history = unused_history.clone().unwrap_or_else(|| make("frame deformation endpoints", size * 2));
+        (make("frame deformation", size), history)
+    };
+    let pools: std::collections::HashMap<_, _> = pages.into_iter()
+        .map(|(anchor, size)| (anchor, streams(size))).collect();
     let mut palettes = std::collections::HashMap::new();
     let mut frames: Vec<Option<FrameDeform>> = Vec::with_capacity(s.draws.len());
     for (index, draw) in s.draws.iter().enumerate() {
@@ -153,7 +147,7 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
             frames.push(None);
             continue;
         };
-        let leader=leaders.as_ref().map_or(a.leader,|leaders|leaders[index]);
+        let leader=if ranges[index].is_some() { a.leader } else { leaders.as_ref().map_or(a.leader,|leaders|leaders[index]) };
         if leader < index {
             frames.push(frames[leader].clone());
             continue;
@@ -175,21 +169,17 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
                 mapped_at_creation: false,
             })
         };
-        let output = || {
-            buffer(
-                "frame-private previous deformation",
-                a.count as u64 * 2 * std::mem::size_of::<DeformedVertex>() as u64,
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::VERTEX
-                    | crate::rt::geometry_usage(s.rays.is_some()),
-            )
+        let size = u64::from(a.count) * size_of::<DeformedVertex>() as u64;
+        let ((current, previous), offset) = match ranges[index] {
+            Some((page, offset)) => (pools[&page].clone(), offset),
+            None => (streams(size), 0),
         };
-        let current = crate::geometry::VertexStream {
-            buffer: pool.clone().context("deform pool")?,
-            offset: offsets[index].context("deform pool range")?,
-            size: a.count as u64 * std::mem::size_of::<DeformedVertex>() as u64,
+        let current = crate::geometry::VertexStream { buffer: current, offset, size };
+        let previous = crate::geometry::VertexStream {
+            buffer: previous,
+            offset: if needs_history { offset * 2 } else { 0 },
+            size: if needs_history { size * 2 } else { 0 },
         };
-        let previous = output();
         let (params, previous_params) = palettes
             .entry((
                 a.native.as_ref().map(|binding| binding.mesh),
@@ -212,7 +202,9 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
                         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     )
                 };
-                (palette(), palette())
+                let current = palette();
+                let previous = if needs_history { palette() } else { current.clone() };
+                (current, previous)
             })
             .clone();
         let chained=inputs.get(index).and_then(Option::as_ref).map(|input| {
@@ -234,7 +226,7 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
                 entry(3, params.as_entire_binding()),
                 entry(4, current.binding()),
                 entry(5, previous_params.as_entire_binding()),
-                entry(6, previous.as_entire_binding()),
+                entry(6, previous.binding()),
             ],
         });
         frames.push(Some(FrameDeform {
@@ -270,12 +262,12 @@ pub(crate) fn dispatch_chained(encoder:&mut wgpu::CommandEncoder,s:&InstalledSce
             if frame.leader!=index {continue;}
             pass.set_pipeline(frame.chained.as_ref().map_or(default,|chained|&chained.pipeline));
             pass.set_bind_group(0,&frame.bind,&[]);
-            pass.dispatch_workgroups(deform.count.div_ceil(constants::DEFORM_GROUP),3,1);
+            pass.dispatch_workgroups(deform.count.div_ceil(constants::DEFORM_GROUP),frame.pose_rows(),1);
         }
     }
 }
 
-pub(crate) fn dispatch(encoder:&mut wgpu::CommandEncoder,s:&InstalledScene,skin:&[Option<FrameDeform>],queries:Option<&wgpu::QuerySet>) {
+pub(crate) fn dispatch(encoder:&mut wgpu::CommandEncoder,s:&InstalledScene,skin:&[Option<FrameDeform>],queries:Option<&wgpu::QuerySet>, dirty:impl Fn(usize)->bool) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("current and previous skinning + morphs"),
         timestamp_writes: queries.map(|queries|wgpu::ComputePassTimestampWrites {
@@ -290,11 +282,11 @@ pub(crate) fn dispatch(encoder:&mut wgpu::CommandEncoder,s:&InstalledScene,skin:
     pass.set_pipeline(pipeline);
     for (index, (draw, frame)) in s.draws.iter().zip(skin).enumerate() {
         if let (Some(a), Some(f)) = (&draw.deform, frame) {
-            if a.leader != index {
+            if a.leader != index || !dirty(index) {
                 continue;
             }
             pass.set_bind_group(0, &f.bind, &[]);
-            pass.dispatch_workgroups(a.count.div_ceil(constants::DEFORM_GROUP), 3, 1);
+            pass.dispatch_workgroups(a.count.div_ceil(constants::DEFORM_GROUP), f.pose_rows(), 1);
         }
     }
 }

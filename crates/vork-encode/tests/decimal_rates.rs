@@ -133,59 +133,26 @@ fn round_trip_rates(rates: &[(&str, &str)], native: bool) -> anyhow::Result<()> 
                     encoder.push(index, texture, &mut surface, &submission)?;
                 }
                 encoder.finish()?;
-                let probe = std::process::Command::new("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=avg_frame_rate,r_frame_rate,time_base,nb_frames,duration_ts:packet=pts,dts,duration",
-                    "-of",
-                    "default=noprint_wrappers=1",
-                ])
-                .arg(&path)
-                .output()?;
-                anyhow::ensure!(probe.status.success(), "ffprobe: {:?}", probe);
-                let output = String::from_utf8(probe.stdout)?;
-                println!("{path:?}: {output}");
-                assert!(
-                    output
-                        .lines()
-                        .any(|v| v == format!("avg_frame_rate={expected}"))
-                );
-                assert!(
-                    output
-                        .lines()
-                        .any(|v| v == format!("r_frame_rate={expected}"))
-                );
-                assert!(output.lines().any(|v| v == "nb_frames=32"));
-                let fps: vork_encode::Time = rate.parse()?;
-                assert!(
-                    output
-                        .lines()
-                        .any(|v| v == format!("time_base=1/{}", fps.numerator()))
-                );
-                assert!(
-                    output
-                        .lines()
-                        .any(|v| v == format!("duration_ts={}", 32 * fps.denominator()))
-                );
-                for (field, offset) in [("pts", 0), ("dts", 0), ("duration", 1)] {
-                    let values: Vec<i64> = output
-                        .lines()
-                        .filter_map(|line| line.strip_prefix(&format!("{field}=")))
-                        .map(|value| value.parse().unwrap())
-                        .collect();
-                    assert_eq!(values.len(), 32);
-                    for (index, value) in values.into_iter().enumerate() {
-                        let ticks = if offset == 1 { 1 } else { index as i64 };
-                        assert_eq!(
-                            value,
-                            ticks * fps.denominator(),
-                            "{rate} {extension} {field} frame {index}"
-                        );
+                let oracle =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/movie_clock.py");
+                let probe_clock = |expected, optimized| {
+                    let mut command = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+                    if optimized {
+                        command.env("PYTHONOPTIMIZE", "1");
                     }
+                    command.arg(&oracle).arg(&path).args([expected, "32", "--packets-only"]).output()
+                };
+                let probe = probe_clock(expected, false)?;
+                println!("{path:?}: {}", String::from_utf8_lossy(&probe.stdout));
+                anyhow::ensure!(
+                    probe.status.success(),
+                    "packet clock for {rate} {extension}: {}",
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+                if rate == "24" && matches!(backend, Backend::Readback) && *extension == "mp4" {
+                    let wrong = probe_clock("25/1", true)?;
+                    let stderr = String::from_utf8_lossy(&wrong.stderr);
+                    assert!(!wrong.status.success() && stderr.contains("AssertionError:"), "{stderr}");
                 }
             }
         }

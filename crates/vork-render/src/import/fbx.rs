@@ -1,0 +1,701 @@
+//! Lower ufbx's evaluated rest scene into the document consumed by asset installation.
+mod deform;
+mod shading;
+use anyhow::{Context, Result, ensure};
+use glam::{DMat4, DVec3};
+use serde_json::{Value, json};
+pub(crate) use shading::bind_surface;
+use shading::{Textures, shading};
+use std::{collections::{HashMap, HashSet}, path::Path};
+
+pub(crate) fn is_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("fbx"))
+}
+
+/// A UV fallback shares the source material's override address.
+pub(crate) fn source_slot(material: &gltf::Material) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct Variant {
+        source_slot: usize,
+    }
+    serde_json::from_str::<Variant>(material.extras().as_ref()?.get())
+        .ok()
+        .map(|v| v.source_slot)
+}
+
+fn source_id(element: &ufbx::Element) -> i64 {
+    element
+        .dom_node
+        .as_ref()
+        .and_then(|node| node.values.first())
+        .filter(|value| value.type_ == ufbx::DomValueType::Number)
+        .map_or(i64::from(element.element_id), |value| value.value_int)
+}
+
+fn segment(element: &ufbx::Element, duplicate: bool) -> String {
+    super::identity::segment(&element.name, source_id(element), duplicate)
+}
+
+fn matrix(m: ufbx::Matrix) -> DMat4 {
+    DMat4::from_cols_array(&[
+        m.m00, m.m10, m.m20, 0., m.m01, m.m11, m.m21, 0., m.m02, m.m12, m.m22, 0., m.m03, m.m13,
+        m.m23, 1.,
+    ])
+}
+
+fn local_trs(node: &ufbx::Node, world: DMat4) -> (DVec3, glam::DQuat, DVec3) {
+    let exact = matrix(node.node_to_world);
+    let local = if world.determinant() != 0. {
+        world.inverse() * exact
+    } else {
+        matrix(node.node_to_parent)
+    };
+    if local.determinant() != 0. {
+        let (s, r, t) = local.to_scale_rotation_translation();
+        (s, r.normalize(), t)
+    } else {
+        let trs = node.local_transform;
+        (
+            DVec3::new(trs.scale.x, trs.scale.y, trs.scale.z),
+            glam::DQuat::from_xyzw(
+                trs.rotation.x,
+                trs.rotation.y,
+                trs.rotation.z,
+                trs.rotation.w,
+            ),
+            DVec3::new(trs.translation.x, trs.translation.y, trs.translation.z),
+        )
+    }
+}
+
+fn loss(file: &Path, path: &str, field: &str, result: &str) {
+    crate::warnings::dropped_once(
+        "fbx_import",
+        json!({"file":crate::warnings::source_name(file),
+        "path":path,"field":field}),
+        result.to_owned(),
+    );
+}
+
+#[derive(Default)]
+struct Geometry {
+    bytes: Vec<u8>,
+    skins: Vec<Value>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+    meshes: Vec<Value>,
+}
+
+impl Geometry {
+    fn attribute<const N: usize>(
+        &mut self,
+        values: &[[f32; N]],
+        kind: &str,
+        bounds: bool,
+    ) -> usize {
+        let offset = self.bytes.len();
+        let mut lo = [f32::INFINITY; N];
+        let mut hi = [f32::NEG_INFINITY; N];
+        for value in values {
+            for (i, &f) in value.iter().enumerate() {
+                self.bytes.extend(f.to_le_bytes());
+                lo[i] = lo[i].min(f);
+                hi[i] = hi[i].max(f);
+            }
+        }
+        let mut accessor = json!({"bufferView":self.views.len(),"componentType":5126,"type":kind,"count":values.len()});
+        if bounds {
+            accessor["min"] = json!(lo.as_slice());
+            accessor["max"] = json!(hi.as_slice());
+        }
+        self.views
+            .push(json!({"buffer":0,"byteOffset":offset,"byteLength":self.bytes.len()-offset}));
+        self.accessors.push(accessor);
+        self.accessors.len() - 1
+    }
+
+    fn mesh(
+        &mut self,
+        mesh: &ufbx::Mesh,
+        bake: DMat4,
+        materials: &[u32],
+        uv_names: &[String],
+        skin: Option<&ufbx::SkinDeformer>,
+    ) -> Result<Option<usize>> {
+        let mut primitives = Vec::new();
+        let mut indices = vec![0; mesh.max_face_triangles * 3];
+        let normal_matrix = bake.inverse().transpose();
+        let reverse = bake.determinant() < 0.;
+        for part in &mesh.material_parts {
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut colors = Vec::new();
+            let mut tangents = Vec::new();
+            let mut control_points = Vec::new();
+            let mut normal_lengths = Vec::new();
+            let mut uvs = vec![Vec::new(); mesh.uv_sets.len()];
+            for &face in &part.face_indices {
+                if mesh.face_hole.get(face as usize) == Some(&true) {
+                    continue;
+                }
+                let count = mesh.triangulate_face(&mut indices, mesh.faces[face as usize]) as usize;
+                for triangle in indices[..count * 3].chunks_exact(3) {
+                    let mut corners = [triangle[0], triangle[1], triangle[2]];
+                    if reverse {
+                        corners.swap(1, 2);
+                    }
+                    for index in corners {
+                        let i = index as usize;
+                        if skin.is_some() || !mesh.blend_deformers.is_empty() {
+                            control_points.push(mesh.vertex_indices[i]);
+                        }
+                        let p = mesh.vertex_position[i];
+                        positions.push(
+                            bake.transform_point3(DVec3::new(p.x, p.y, p.z))
+                                .as_vec3()
+                                .to_array(),
+                        );
+                        if mesh.vertex_normal.exists && normal_matrix.is_finite() {
+                            let n = mesh.vertex_normal[i];
+                            let transformed = normal_matrix.transform_vector3(DVec3::new(n.x, n.y, n.z));
+                            if !mesh.blend_deformers.is_empty() {
+                                normal_lengths.push(transformed.length());
+                            }
+                            normals.push(transformed.normalize_or_zero().as_vec3().to_array());
+                        }
+                        if mesh.vertex_color.exists {
+                            let c = mesh.vertex_color[i];
+                            colors.push([c.x as f32, c.y as f32, c.z as f32, c.w as f32]);
+                        }
+                        if mesh.vertex_tangent.exists
+                            && mesh.vertex_bitangent.exists
+                            && let Some(normal) = normals.last()
+                        {
+                            let n = glam::Vec3::from_array(*normal).as_dvec3();
+                            let t = mesh.vertex_tangent[i];
+                            let b = mesh.vertex_bitangent[i];
+                            let t = bake.transform_vector3(DVec3::new(t.x, t.y, t.z));
+                            let t = (t - n * n.dot(t)).normalize_or_zero();
+                            let b = bake.transform_vector3(DVec3::new(b.x, b.y, b.z));
+                            // Emitted UVs reverse V, so increasing V follows the negative bitangent.
+                            let sign = if n.cross(t).dot(b) > 0. { -1. } else { 1. };
+                            tangents.push([t.x as f32, t.y as f32, t.z as f32, sign]);
+                        }
+                        for (set, values) in mesh.uv_sets.iter().zip(&mut uvs) {
+                            let uv = set.vertex_uv[i];
+                            values.push([uv.x as f32, 1. - uv.y as f32]);
+                        }
+                    }
+                }
+            }
+            if positions.is_empty() {
+                continue;
+            }
+            let mut triangles = vec![0u32; positions.len()];
+            let mut streams = vec![ufbx::VertexStream::new(&mut positions)];
+            if !normals.is_empty() {
+                streams.push(ufbx::VertexStream::new(&mut normals));
+            }
+            if !colors.is_empty() {
+                streams.push(ufbx::VertexStream::new(&mut colors));
+            }
+            if !tangents.is_empty() {
+                streams.push(ufbx::VertexStream::new(&mut tangents));
+            }
+            streams.extend(
+                uvs.iter_mut()
+                    .map(|uv| ufbx::VertexStream::new(uv.as_mut_slice())),
+            );
+            if !normal_lengths.is_empty() {
+                streams.push(ufbx::VertexStream::new(&mut normal_lengths));
+            }
+            if !control_points.is_empty() {
+                streams.push(ufbx::VertexStream::new(&mut control_points));
+            }
+            let unique =
+                ufbx::generate_indices(&mut streams, &mut triangles, Default::default())
+                    .map_err(|e| anyhow::anyhow!("index FBX mesh {}: {e:?}", mesh.element.name))?;
+            let offset = self.bytes.len();
+            for index in &triangles {
+                self.bytes.extend(index.to_le_bytes());
+            }
+            let indices = self.accessors.len();
+            self.accessors.push(json!({"bufferView":self.views.len(),"count":triangles.len(),"componentType":5125,"type":"SCALAR"}));
+            self.views
+                .push(json!({"buffer":0,"byteOffset":offset,"byteLength":triangles.len()*4}));
+            let mut attrs = json!({"POSITION":self.attribute(&positions[..unique],"VEC3",true)});
+            if !normals.is_empty() {
+                attrs["NORMAL"] = json!(self.attribute(&normals[..unique], "VEC3", false));
+            }
+            if !colors.is_empty() {
+                attrs["COLOR_0"] = json!(self.attribute(&colors[..unique], "VEC4", false));
+            }
+            if !tangents.is_empty() {
+                attrs["TANGENT"] = json!(self.attribute(&tangents[..unique], "VEC4", false));
+            }
+            for (i, uv) in uvs.iter().enumerate() {
+                let accessor = json!(self.attribute(&uv[..unique], "VEC2", false));
+                if i == 0 {
+                    attrs["TEXCOORD_0"] = accessor.clone();
+                }
+                if let Some(slot) = uv_names
+                    .iter()
+                    .position(|name| name == mesh.uv_sets[i].name.as_ref())
+                {
+                    attrs[format!("TEXCOORD_{}", slot + 1)] = accessor;
+                }
+            }
+            let mut primitive = json!({"attributes":attrs,"indices":indices});
+            deform::attributes(
+                self,
+                &mut primitive,
+                mesh,
+                &control_points[..control_points.len().min(unique)],
+                skin,
+                &normal_lengths,
+                bake,
+            );
+            if let Some(slot) = materials.get(part.index as usize) {
+                primitive["material"] = json!(slot);
+            }
+            primitives.push(primitive);
+        }
+        if primitives.is_empty() {
+            return Ok(None);
+        }
+        self.meshes
+            .push(json!({"name":mesh.element.name.as_ref(),"primitives":primitives}));
+        let names: Vec<_> = mesh
+            .blend_deformers
+            .iter()
+            .flat_map(|d| d.channels.iter())
+            .flat_map(|c| {
+                c.keyframes.iter().map(|k| {
+                    if c.keyframes.len() == 1 {
+                        c.element.name.as_ref()
+                    } else {
+                        k.shape.element.name.as_ref()
+                    }
+                })
+            })
+            .collect();
+        if !names.is_empty() {
+            self.meshes.last_mut().unwrap()["extras"] = json!({"targetNames":names});
+        }
+        Ok(Some(self.meshes.len() - 1))
+    }
+}
+
+pub(super) fn open(bytes: &[u8], file: &Path) -> Result<gltf::Gltf> {
+    open_resolved(bytes, file, None, true)
+}
+
+fn load(bytes: &[u8], file: &Path, dependencies_only: bool, animation: bool) -> Result<ufbx::SceneRoot> {
+    ufbx::load_memory(
+        bytes,
+        ufbx::LoadOpts {
+            target_axes: ufbx::axes_right_handed_y_up(),
+            target_unit_meters: 1.,
+            space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+            handedness_conversion_axis: ufbx::MirrorAxis::X,
+            file_format: ufbx::FileFormat::Fbx,
+            ignore_geometry: dependencies_only,
+            ignore_animation: !animation,
+            retain_dom: !dependencies_only,
+            generate_missing_normals: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "{} /: {e:?}. Repair the file or re-export as FBX.",
+            file.display()
+        )
+    })
+}
+
+pub(super) fn dependencies(
+    bytes: &[u8],
+    file: &Path,
+    base: &Path,
+) -> Result<Vec<std::path::PathBuf>> {
+    let scene = load(bytes, file, true, false)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for texture in scene
+        .materials
+        .iter()
+        .flat_map(|material| material.textures.iter().map(|binding| &binding.texture))
+    {
+        if texture.content.is_empty()
+            && let Some((name, _)) = shading::external_image(texture)
+        {
+            paths.insert(base.join(name));
+        }
+    }
+    for path in &paths {
+        if let Err(error) = crate::source_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            loss(
+                file,
+                &path.to_string_lossy(),
+                "external texture",
+                &format!("Could not open this FBX texture ({error}). Restore a readable regular image file."),
+            );
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+pub(crate) fn open_resolved(
+    bytes: &[u8],
+    file: &Path,
+    sources: Option<&crate::asset_revision::SourceFiles>,
+    animation: bool,
+) -> Result<gltf::Gltf> {
+    let scene = load(bytes, file, false, animation)?;
+    let mut geometry = Geometry::default();
+    let mut textures = Textures::default();
+    textures.sources = sources;
+    let mut materials = vec![Value::Null; scene.materials.len()];
+    let mut material_counts = HashMap::new();
+    for m in &scene.materials {
+        *material_counts.entry(m.element.name.as_ref()).or_insert(0) += 1;
+    }
+    let paths: Vec<_> = scene
+        .materials
+        .iter()
+        .map(|m| {
+            format!(
+                "/Materials/{}",
+                segment(&m.element, material_counts[m.element.name.as_ref()] > 1)
+            )
+        })
+        .collect();
+    let mut variants = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut roots = Vec::new();
+    let mut ids = HashMap::new();
+    let mut bindings = Vec::new();
+    let mut morph_sources = Vec::new();
+    let mut cache = HashMap::new();
+    let mut subdivided = HashMap::new();
+    let mut authored_names = None;
+    let mut queue = vec![(
+        &*scene.root_node,
+        String::new(),
+        None::<usize>,
+        DMat4::IDENTITY,
+    )];
+    while let Some((parent, path, parent_index, world)) = queue.pop() {
+        let mut counts = HashMap::new();
+        for child in &parent.children {
+            *counts.entry(child.element.name.as_ref()).or_insert(0) += 1;
+        }
+        for child in &parent.children {
+            let path = format!(
+                "{path}/{}",
+                segment(&child.element, counts[child.element.name.as_ref()] > 1)
+            );
+            let exact = matrix(child.node_to_world);
+            let (s, r, t) = local_trs(child, world);
+            let emitted = world * DMat4::from_scale_rotation_translation(s, r, t);
+            let mut node = json!({"name":path,"extras":{"source_id":source_id(&child.element)},"translation":t.to_array(),"rotation":r.to_array(),"scale":s.to_array()});
+            let mut attachments = Vec::new();
+            for mesh in child.all_attribs.iter().filter_map(|a| ufbx::as_mesh(a)) {
+                if mesh.num_line_faces + mesh.num_point_faces > 0 {
+                    loss(
+                        file,
+                        &path,
+                        "mesh faces",
+                        "Omitting line and point faces. Export them as a triangle mesh.",
+                    );
+                }
+                let mut bake = matrix(child.geometry_to_node);
+                if !emitted.abs_diff_eq(exact, 1e-10) {
+                    if emitted.determinant() != 0. {
+                        bake = emitted.inverse() * matrix(child.geometry_to_world);
+                    } else {
+                        loss(
+                            file,
+                            &path,
+                            "transform",
+                            "Showing the local transform approximation under a zero-scale parent. Bake the mesh in world space to preserve its shape.",
+                        );
+                    }
+                }
+                if bake.determinant() == 0. && mesh.vertex_normal.exists {
+                    loss(
+                        file,
+                        &path,
+                        "normals",
+                        "Using face normals after a zero-scale geometric transform. Apply the transform and regenerate normals in the source tool.",
+                    );
+                }
+                let mut slots: Vec<_> =
+                    child.materials.iter().map(|m| m.element.typed_id).collect();
+                let available: std::collections::HashSet<_> = mesh
+                    .uv_sets
+                    .iter()
+                    .map(|uv| uv.name.to_string())
+                    .chain(mesh.vertex_uv.exists.then(String::new))
+                    .collect();
+                for part in mesh
+                    .material_parts
+                    .iter()
+                    .filter(|part| part.num_triangles > 0)
+                {
+                    let Some(slot) = slots.get_mut(part.index as usize) else {
+                        continue;
+                    };
+                    let source = *slot as usize;
+                    let material = &scene.materials[source];
+                    let mut names: Vec<_> = material
+                        .textures
+                        .iter()
+                        .map(|binding| binding.texture.uv_set.as_ref())
+                        .map(|name| if name == "default" { "" } else { name })
+                        .filter(|name| available.contains(*name))
+                        .collect();
+                    names.sort_unstable();
+                    names.dedup();
+                    *slot = *variants.entry((source, names)).or_insert_with(|| {
+                        textures.available = Some(available.clone());
+                        textures.used_sets.clear();
+                        let mut variant = shading(
+                            file,
+                            &path,
+                            material,
+                            &mut geometry,
+                            &mut textures,
+                            scene.settings.unit_meters,
+                        );
+                        variant["name"] = json!(paths[source]);
+                        if materials[source].is_null() {
+                            materials[source] = variant;
+                            source as u32
+                        } else {
+                            variant["extras"]["source_slot"] = json!(source);
+                            let index = materials.len() as u32;
+                            materials.push(variant);
+                            index
+                        }
+                    });
+                }
+                let key = (
+                    mesh.element.typed_id,
+                    bake.to_cols_array().map(f64::to_bits),
+                    slots.clone(),
+                );
+                let smooth = mesh.subdivision_render_levels > 0
+                    && matches!(
+                        mesh.subdivision_display_mode,
+                        ufbx::SubdivisionDisplayMode::Smooth
+                            | ufbx::SubdivisionDisplayMode::HullAndSmooth
+                    );
+                let surface = if smooth {
+                    let result = subdivided.entry(mesh.element.typed_id).or_insert_with(|| {
+                        ufbx::subdivide_mesh(
+                            mesh,
+                            mesh.subdivision_render_levels as usize,
+                            ufbx::SubdivideOpts {
+                                evaluate_source_vertices: !mesh.blend_deformers.is_empty() || !mesh.skin_deformers.is_empty(),
+                                evaluate_skin_weights: !mesh.skin_deformers.is_empty(),
+                                boundary: mesh.subdivision_boundary,
+                                uv_boundary: mesh.subdivision_uv_boundary,
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    match result {
+                        Ok(surface) => &**surface,
+                        Err(reason) => {
+                            loss(
+                                file,
+                                &path,
+                                "subdivision",
+                                &format!(
+                                    "Showing the control cage ({reason:?}). Apply subdivision in the source tool."
+                                ),
+                            );
+                            mesh
+                        }
+                    }
+                } else {
+                    mesh
+                };
+                let skin = deform::skin(mesh, bake, file, &path);
+                let index = match cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        *e.insert(geometry.mesh(surface, bake, &slots, &textures.uv_sets, skin)?)
+                    }
+                };
+                if let Some(index) = index {
+                    attachments.push((
+                        index,
+                        mesh,
+                        skin.map(|skin| (skin.element.typed_id, bake)),
+                        deform::weights(surface),
+                    ));
+                }
+                if mesh.all_deformers.len() > mesh.skin_deformers.len() + mesh.blend_deformers.len()
+                {
+                    loss(
+                        file,
+                        &path,
+                        "deformers",
+                        "Showing rest geometry. Bake a static mesh to preserve a posed shape.",
+                    );
+                }
+            }
+            let index = nodes.len();
+            let mut mesh_children = Vec::new();
+            if attachments.len() > 1
+                && attachments
+                    .iter()
+                    .all(|(_, _, skin, weights)| skin.is_none() && weights.is_empty())
+            {
+                let primitives: Vec<_> = attachments
+                    .iter()
+                    .flat_map(|(index, ..)| {
+                        geometry.meshes[*index]["primitives"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .cloned()
+                    })
+                    .collect();
+                node["mesh"] = json!(geometry.meshes.len());
+                geometry
+                    .meshes
+                    .push(json!({"name":path,"primitives":primitives}));
+            } else if !attachments.is_empty() {
+                // glTF skins and morph weights belong to a node. Give additional
+                // deformed meshes their own local identity transform under it.
+                attachments.sort_by_key(|(_, mesh, ..)| {
+                    !child
+                        .mesh
+                        .as_ref()
+                        .is_some_and(|m| m.element.typed_id == mesh.element.typed_id)
+                });
+                for (offset, (mesh_index, mesh, skin, weights)) in
+                    attachments.into_iter().enumerate()
+                {
+                    let target = index + offset;
+                    let target_node = if offset == 0 {
+                        &mut node
+                    } else {
+                        let mesh_id = source_id(&mesh.element);
+                        let shared_extra = mesh.element.instances.iter().filter(|owner| {
+                            owner.mesh.as_ref().is_some_and(|primary| {
+                                primary.element.typed_id != mesh.element.typed_id
+                            })
+                        }).nth(1).is_some();
+                        let (leaf, id) = if shared_extra {
+                            // The owner and mesh IDs together identify a placement.
+                            let mut leaf = format!("Mesh ({}, {mesh_id})", source_id(&child.element));
+                            let authored_names = authored_names.get_or_insert_with(|| {
+                                scene.nodes.iter().map(|n| n.element.name.as_ref())
+                                    .chain(scene.meshes.iter().map(|m| m.element.name.as_ref()))
+                                    .collect::<HashSet<_>>()
+                            });
+                            while authored_names.contains(leaf.as_str()) {
+                                leaf.push('_');
+                            }
+                            (leaf, None)
+                        } else {
+                            (segment(&mesh.element, true), Some(mesh_id))
+                        };
+                        mesh_children.push(json!({"name":format!("{path}/{leaf}"),"extras":{"source_id":id}}));
+                        mesh_children.last_mut().unwrap()
+                    };
+                    target_node["mesh"] = json!(mesh_index);
+                    if let Some((skin, bake)) = skin {
+                        bindings.push((target, skin, bake));
+                    }
+                    if !weights.is_empty() {
+                        target_node["weights"] = json!(weights);
+                        morph_sources.push((target, mesh.element.typed_id as usize));
+                    }
+                }
+                if !mesh_children.is_empty() {
+                    node["children"] =
+                        json!((index + 1..=index + mesh_children.len()).collect::<Vec<_>>());
+                }
+            } else if matches!(
+                child.attrib_type,
+                ufbx::ElementType::NurbsSurface
+                    | ufbx::ElementType::NurbsCurve
+                    | ufbx::ElementType::LineCurve
+            ) {
+                loss(
+                    file,
+                    &path,
+                    "geometry",
+                    "Keeping the transform and omitting the curve or surface. Tessellate it to a mesh in the source tool.",
+                );
+            } else if child.camera.is_some() || child.light.is_some() {
+                loss(
+                    file,
+                    &path,
+                    "attribute",
+                    "Only the transform is imported. Place a camera or light at this node.",
+                );
+            }
+            ids.insert(child.element.typed_id, index);
+            nodes.push(node);
+            nodes.extend(mesh_children);
+            if let Some(i) = parent_index {
+                let children = &mut nodes[i]["children"];
+                if children.is_null() {
+                    *children = json!([]);
+                }
+                children.as_array_mut().unwrap().push(json!(index));
+            } else {
+                roots.push(index);
+            }
+            queue.push((child, path, Some(index), emitted));
+        }
+    }
+    ensure!(
+        !nodes.is_empty(),
+        "{} /: empty FBX scene. Export a mesh or transform hierarchy.",
+        file.display()
+    );
+    for material in &scene.materials {
+        let slot = material.element.typed_id as usize;
+        if materials[slot].is_null() {
+            textures.available = Some(Default::default());
+            textures.used_sets.clear();
+            materials[slot] = shading(
+                file,
+                &paths[slot],
+                material,
+                &mut geometry,
+                &mut textures,
+                scene.settings.unit_meters,
+            );
+        }
+    }
+    if let Some(error) = textures.error.take() {
+        return Err(error);
+    }
+    deform::bind(&mut geometry, &mut nodes, &scene, &ids, bindings);
+    let animations = if animation { deform::animations(&mut geometry, &nodes, &scene, &ids, &morph_sources, file)? } else { Vec::new() };
+    let mut doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":roots}],"nodes":nodes,
+        "animations":animations,"skins":geometry.skins,"images":textures.images,"samplers":textures.samplers,"textures":textures.textures,"materials":materials,"meshes":geometry.meshes,"accessors":geometry.accessors,"bufferViews":geometry.views});
+    if !geometry.bytes.is_empty() {
+        doc["buffers"] = json!([{"byteLength":geometry.bytes.len()}]);
+    }
+    let document = gltf::Document::from_json(serde_json::from_value(doc)?)
+        .context("lower FBX geometry for asset installation")?;
+    Ok(gltf::Gltf {
+        document,
+        blob: Some(geometry.bytes),
+    })
+}
+
+#[cfg(test)]
+mod tests;

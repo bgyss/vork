@@ -892,7 +892,7 @@ impl TextDraw {
             .depth_stencil
             .as_ref()
             .map(|d| wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
+                format: crate::depth::FORMAT,
                 depth_write_enabled: Some(d.depth_write_enabled),
                 depth_compare: Some(match d.depth_compare.as_str() {
                     "less" => wgpu::CompareFunction::Less,

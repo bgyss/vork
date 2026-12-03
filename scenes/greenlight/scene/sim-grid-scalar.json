@@ -44,10 +44,6 @@
     },
     "write": {
       "source": "struct Inputs {};void compute(ComputeContext c,Inputs i) {float q=c.dt==0?.75:2.;field_store(c.id.x,q);q*=.25;other_store(c.id.x,q);}",
-      "bindings": {
-        "field": "field",
-        "other": "other"
-      },
       "dispatch": 8,
       "schedule": "simulation"
     }
@@ -67,6 +63,13 @@
         "field": {
           "grid": "other"
         }
+      }
+    },
+    "write": {
+      "program": "write",
+      "inputs": {
+        "field": {"buffer": "field"},
+        "other": {"buffer": "other"}
       }
     }
   },

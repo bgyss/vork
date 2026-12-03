@@ -2,12 +2,16 @@
 //!
 //! Language-independent JSON fragments from the same implementation as @voyager-so/vork.
 //! The embedded engine has no host bindings, filesystem or network access.
+pub mod scatter;
+pub mod terrain;
 mod expand;
 pub use expand::{expand_scene, expand_scene_with, load_scene};
 pub mod environment;
 mod extrude;
 pub mod moda;
 mod sky;
+mod skin_curves;
+pub use skin_curves::{SKIN_CURVES_PROGRAM, SURFACE_CURVES_PROGRAM};
 mod sweep;
 mod text;
 pub use text::input_help as text_input_help;
@@ -49,9 +53,9 @@ fn evaluate_uncached(function: &str, argument: &str,
     evaluate_observed(function, argument, observed, || None, |_| {})
 }
 
-/// Only the embedded geometry builders have closed inputs. The caller owns the
-/// key (including these sources and the complete call), storage and eviction.
-/// Native builders keep their ordinary path, including text's font reads.
+/// The embedded geometry builders and terrain have closed inputs. The caller
+/// owns the key (including these sources and the complete call), storage and
+/// eviction. File-dependent builders such as text bypass the cache.
 pub fn evaluate_with_cache(
     function: &str,
     argument: &str,
@@ -78,12 +82,24 @@ pub fn evaluate_observed(
             return Ok(serde_json::to_string(&scene)?);
         }
         "sky" => return sky::evaluate(argument),
+        "skin-curves" => return skin_curves::evaluate(argument),
         "text" => return text::evaluate(argument, observed),
         "extrude" => return extrude::evaluate(argument),
         "sweep" => return sweep::evaluate(argument),
         _ => {}
     }
-    if let Some(result) = read() { return Ok(result); }
+    if let Some(result) = read() {
+        return Ok(result);
+    }
+    let result = match function {
+        "geo/terrain" => terrain::evaluate(argument),
+        _ => evaluate_embedded(function, argument),
+    }?;
+    write(&result);
+    Ok(result)
+}
+
+fn evaluate_embedded(function: &str, argument: &str) -> Result<String> {
     let runtime = rquickjs::Runtime::new().context("initialize standard-library engine")?;
     let context =
         rquickjs::Context::full(&runtime).context("initialize standard-library context")?;
@@ -93,7 +109,7 @@ pub fn evaluate_observed(
         serde_json::to_string(function)?,
         serde_json::to_string(argument)?
     );
-    let result = context.with(|ctx| {
+    context.with(|ctx| {
         ctx.eval::<String, _>(script).map_err(|error| {
             let exception = ctx.catch();
             let message = exception
@@ -102,14 +118,49 @@ pub fn evaluate_observed(
                 .unwrap_or_else(|| error.to_string());
             anyhow::anyhow!("standard-library function failed: {message}")
         })
-    })?;
-    write(&result);
-    Ok(result)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_cache_reuses_the_bake_and_rebuilds_changed_heights() {
+        let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let hits = std::cell::Cell::new(0);
+        let load_height = |argument: &str| {
+            let result = evaluate_with_cache(
+                "geo/terrain",
+                argument,
+                || {
+                    let result = cache.borrow().get(argument).cloned();
+                    if result.is_some() {
+                        hits.set(hits.get() + 1);
+                    }
+                    result
+                },
+                |result| {
+                    cache
+                        .borrow_mut()
+                        .insert(argument.to_owned(), result.to_owned());
+                },
+            )
+            .unwrap();
+            let fragment: Value = serde_json::from_str(&result).unwrap();
+            fragment["buffers"]["hill_mesh_POSITION"]["data"][0][1]
+                .as_f64()
+                .unwrap()
+        };
+        let original = r#"{"name":"hill","height":[[1,2],[3,4]],"spacing":1}"#;
+        let changed = r#"{"name":"hill","height":[[5,2],[3,4]],"spacing":1}"#;
+        let initial_height = load_height(original);
+        assert!((load_height(original) - initial_height).abs() < 1e-9);
+        assert_eq!(hits.get(), 1, "the second load should hit the cache");
+        assert!((load_height(changed) - initial_height - 4.0).abs() < 1e-9);
+        assert_eq!(hits.get(), 1, "changed terrain options should miss the cache");
+        assert_eq!(cache.borrow().len(), 2);
+    }
 
     #[test]
     fn closed_geometry_reuses_exact_results_without_hiding_changed_or_invalid_calls() {

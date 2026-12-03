@@ -11,9 +11,19 @@ pub struct RenderWarning {
     /// Omitted/substituted behaviour.
     pub dropped: String,
 }
+
+/// Capture the render warnings belonging to one developer-worker request.
+#[cfg(feature = "test-support")]
+pub fn capture_render_warnings<T>(render: impl FnOnce() -> T) -> (T, Vec<RenderWarning>) {
+    let collector = Collector::default();
+    let _scope = collector.enter();
+    (render(), collector.snapshot())
+}
 #[derive(Clone, Debug, PartialEq)]
 enum Notice {
     Warning(RenderWarning),
+    FirstWarning(RenderWarning),
+    WarningOnce(RenderWarning),
     Diagnostic(String),
     Refreshable(WarningSource, Vec<RenderWarning>),
 }
@@ -28,7 +38,7 @@ pub(crate) enum WarningSource {
 impl Notice {
     fn warnings(&self) -> &[RenderWarning] {
         match self {
-            Self::Warning(warning) => std::slice::from_ref(warning),
+            Self::Warning(warning) | Self::FirstWarning(warning) | Self::WarningOnce(warning) => std::slice::from_ref(warning),
             Self::Diagnostic(_) => &[],
             Self::Refreshable(_, warnings) => warnings,
         }
@@ -83,7 +93,18 @@ impl Collector {
         // Keep duplicate emissions flowing to the request for warning tracking.
         // Structured warnings are reported once, at their first occurrence.
         let mut notices = self.recorded.notices.lock().unwrap();
-        let seen = |warning| notices.iter().any(|entry| entry.warnings().contains(warning));
+        if let Notice::WarningOnce(warning) = &notice
+            && notices.iter().flat_map(Notice::warnings).any(|entry| entry.code == warning.code)
+        {
+            return;
+        }
+        let seen = |warning: &RenderWarning| {
+            notices.iter().flat_map(Notice::warnings).any(|existing| {
+                if matches!(notice, Notice::FirstWarning(_)) {
+                    existing.code == warning.code && existing.requested == warning.requested
+                } else { existing == warning }
+            })
+        };
         if let Some(parent) = &self.parent {
             parent.record(notice.clone());
         } else if !self.quiet {
@@ -95,7 +116,7 @@ impl Collector {
             }
         }
         // Retain producer positions even when they currently emit nothing.
-        if !matches!(&notice, Notice::Warning(warning) if seen(warning)) {
+        if !matches!(&notice, Notice::Warning(warning) | Notice::FirstWarning(warning) if seen(warning)) {
             notices.push(notice);
         }
     }
@@ -191,8 +212,16 @@ pub(crate) fn diagnostic(message: &str) {
 pub(crate) fn dropped(code: &'static str, requested: serde_json::Value, dropped: String) {
     emit(Notice::Warning(RenderWarning { code, requested, dropped }));
 }
+pub(crate) fn dropped_once(code: &'static str, requested: serde_json::Value, dropped: String) {
+    emit(Notice::WarningOnce(RenderWarning { code, requested, dropped }));
+}
 pub(crate) fn approximated(code: &'static str, requested: serde_json::Value, approximation: String) {
     dropped(code, requested, approximation);
+}
+
+/// Keep the first observation of a warning identity, including its sample time.
+pub(crate) fn first_approximation(code: &'static str, requested: serde_json::Value, dropped: String) {
+    emit(Notice::FirstWarning(RenderWarning { code, requested, dropped }));
 }
 
 pub(crate) fn refreshable(source: WarningSource, warnings: Vec<RenderWarning>) {
@@ -209,12 +238,38 @@ fn emit(notice: Notice) {
     }
 }
 
+enum Presentation {
+    DetailAndSummary,
+    LineAndSummary,
+    LineOnly,
+}
+
+fn presentation(code: &str) -> Presentation {
+    match code {
+        "nonfinite_samples"
+        | "previs_material_emission"
+        | "camera_inside_mesh"
+        | "light_encloses_scene"
+        | "near_black_frame"
+        | "motion_blur_unavailable" => Presentation::LineOnly,
+        "raster_approximation" | "openpbr_approximation" => Presentation::LineAndSummary,
+        _ => Presentation::DetailAndSummary,
+    }
+}
+
+pub fn warning_in_summary(code: &str) -> bool {
+    !matches!(presentation(code), Presentation::LineOnly)
+}
+
 fn print_warning(warning: &RenderWarning) {
-    if matches!(warning.code, "nonfinite_samples" | "previs_material_emission" | "openpbr_approximation") {
+    if !matches!(presentation(warning.code), Presentation::DetailAndSummary) {
         eprintln!("WARNING: {}", warning.dropped);
     } else {
         // No ANSI or TTY detection: the same conspicuous record survives logs.
-        eprintln!("\nWARNING: REQUESTED EFFECT DROPPED [{}]\n  requested: {}\n  dropped: {}\n", warning.code, warning.requested, warning.dropped);
+        eprintln!(
+            "\nWARNING: REQUESTED EFFECT DROPPED [{}]\n  requested: {}\n  dropped: {}\n",
+            warning.code, warning.requested, warning.dropped
+        );
     }
 }
 

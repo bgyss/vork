@@ -48,6 +48,7 @@ fn node(pose: &Pose, index: usize) -> Result<Value> {
 
 fn material(
     scene: &CpuScene,
+    name: &str,
     source: &vork_scene::v2::Material,
     tail: Option<&str>,
 ) -> Result<Value> {
@@ -72,7 +73,7 @@ fn material(
             .map(|t| t.split('.').next().unwrap());
         let all = tail.is_none() || tail == Some("inputs");
         if all || wanted.is_some_and(|name| !source.inputs.contains_key(name)) {
-            for (name, default) in scene.input_defaults(&source.program)? {
+            for (name, default) in scene.input_defaults(name, source)? {
                 if source.inputs.contains_key(&name) || (!all && wanted != Some(name.as_str())) {
                     continue;
                 }
@@ -109,7 +110,7 @@ pub(super) fn read(
     if let Some(path) = path.strip_prefix("materials.") {
         let (name, tail) = named(path, pose.materials.keys().map(String::as_str))
             .context("ask: field needs a named material and a property")?;
-        return lookup(material(scene, &pose.materials[name], Some(tail))?, tail);
+        return lookup(material(scene, name, &pose.materials[name], Some(tail))?, tail);
     }
     let mut value = serde_json::to_value(&scene.scene)?;
     value["$schema"] = json!(scene.scene.schema);
@@ -140,7 +141,7 @@ pub(super) fn read(
         return Ok(Value::Object(
             pose.materials
                 .iter()
-                .map(|(name, m)| Ok((name.clone(), material(scene, m, None)?)))
+                .map(|(name, m)| Ok((name.clone(), material(scene, name, m, None)?)))
                 .collect::<Result<_>>()?,
         ));
     }

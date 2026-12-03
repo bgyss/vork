@@ -24,3 +24,16 @@ pub(crate) fn record(identity: &vork_slang::InputIdentity) -> anyhow::Result<()>
     if let Some(inputs) = current() { inputs.lock().unwrap().record(identity)?; }
     Ok(())
 }
+
+/// A retained child can still own native compiler workers from its installation.
+/// Import their receipt into the candidate that is about to publish the picture.
+pub(crate) fn include_installed(child: Option<&Capture>) -> anyhow::Result<()> {
+    if let Some(parent) = current() {
+        let child = child.ok_or_else(|| anyhow::anyhow!("embedded world has no compiler input receipt"))?;
+        if !Arc::ptr_eq(&parent, child) {
+            let reads = child.lock().unwrap().clone();
+            parent.lock().unwrap().include(&reads)?;
+        }
+    }
+    Ok(())
+}

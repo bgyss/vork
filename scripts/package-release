@@ -13,8 +13,10 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+from build_receipt import read_build_receipt
+from release_platforms import PLATFORMS, WINDOWS
 from shader_bundle import package as package_shaders, verify_archive_seeds
-from release_inventory import archive_inputs, example_payload
+from release_inventory import RELEASE_MANIFEST, archive_inputs, example_payload, stage_library_inputs
 from runtime_platform import check_runtime_platform, macos_manifest
 
 def digest(path):
@@ -25,7 +27,7 @@ def digest(path):
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--binary', type=Path, required=True)
-p.add_argument('--platform', choices=['darwin-arm64', 'linux-x64', 'windows-x64'], required=True)
+p.add_argument('--platform', choices=PLATFORMS, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--shader-cache', type=Path, help='Portable bundle from scripts/prepare-shaders; defaults to shaders beside the binary')
 p.add_argument('--slang-toolchain', type=Path, required=True, help='Pinned Slang toolchain directory; its compiler, runtime libraries and notices ship')
@@ -43,7 +45,7 @@ if len(reported) < 2 or reported[0] != 'vork' or reported[1] != cargo_version:
 commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
 if reported != ['vork', cargo_version, '(commit', commit + ';', 'API', 'v2)']:
     p.error(f'binary source identity {reported!r} does not match full source commit {commit}')
-windows = a.platform.startswith('windows')
+windows = a.platform == WINDOWS
 if windows and not (a.msvc_runtime and a.msvc_runtime.is_dir()):
     p.error('windows-x64 needs --msvc-runtime: OIDN imports the VC++ runtime, which ships app-local beside it')
 compiler = a.slang_toolchain / ('bin/slangc.exe' if windows else 'bin/slangc')
@@ -161,11 +163,9 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     if a.platform == 'linux-x64':
         build_receipt = a.binary.resolve().with_name('vork-build.json')
         try:
-            receipt = json.loads(build_receipt.read_text())
+            receipt = read_build_receipt(a.binary.resolve(), binary_sha256=digest(stage / 'vork'), required=True)
         except (OSError, ValueError) as error:
             p.error(f'Linux distribution requires a build receipt: {error}')
-        if receipt['binary_sha256'] != digest(stage / 'vork'):
-            p.error('Linux build receipt does not match the staged executable')
         required = json.loads((ROOT / 'dist/linux-build.json').read_text())['native_footage_reader']
         if required and receipt['native_footage_reader'] != required:
             p.error(f'Linux distribution requires a {required} build receipt')
@@ -204,6 +204,14 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
                             ignore=shutil.ignore_patterns(*entry.get('ignore', [])))
         else:
             shutil.copy2(source, target)
+    try:
+        library_inputs = stage_library_inputs(stage / ('vork.exe' if windows else 'vork'), ROOT, stage)
+        manifest = stage / RELEASE_MANIFEST
+        release_metadata = json.loads(manifest.read_text(encoding='utf-8'))
+        release_metadata['library_inputs'] = library_inputs
+        manifest.write_text(json.dumps(release_metadata, indent=2) + '\n', encoding='utf-8')
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        p.error(str(error))
     # Match the public source payload, never sweep the private checkout or downloads.
     for relative in example_payload():
         path = Path(relative)
@@ -226,7 +234,7 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     archive_metadata = {key: metadata[key] for key in ('name', 'version', 'type', 'license', 'engines')}
     archive_metadata['exports'] = archive_exports(metadata['exports'])
     (stage / 'sdk/package.json').write_text(json.dumps(archive_metadata, indent=2) + '\n', encoding='utf-8')
-    # integrations/ (the GPL Blender bridge) is a separate component and never ships in an archive.
+    # Separately licensed integrations stay out of release archives.
     if any('integrations' in f.relative_to(stage).parts for f in stage.rglob('*')):
         p.error('release archive must not include integrations/')
     if a.platform == 'darwin-arm64':

@@ -50,7 +50,7 @@ float3 emitter_mesh_first_radiance<V:IVariant,P:IProgram>(HitSurface source) {
 // A picked single lobe already contains the complete surface emission. A lit
 // replacement and a multi-lobe pick still need the original indexed closures.
 float3 hit_radiance<V:IVariant,P:IProgram>(HitSurface source) {
-#if defined(VORK_NO_GAUSSIANS) && !defined(VORK_PROGRAM_TRACE)
+#if defined(VORK_NO_PROCEDURAL_HITS) && !defined(VORK_PROGRAM_TRACE)
     if (V.has_scattering && source.s.lobes==1u && !(P.lit && P.lit_material(source.v))) {
         return emitter_mesh_sum<V,P>(source);
     }

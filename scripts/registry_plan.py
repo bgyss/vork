@@ -19,12 +19,13 @@ import subprocess
 import time
 from urllib.parse import quote
 
+from release_platforms import NPM_MAIN, NPM_NATIVE
+
 NPM_REGISTRY = 'https://registry.npmjs.org'
 PYPI_REGISTRY = 'https://upload.pypi.org/legacy/'
 NPM_VISIBILITY_TIMEOUT = 2700
 REGISTRY_REQUEST_TIMEOUT = 60
-NPM_PACKAGES = ('@voyager-so/vork-linux-x64', '@voyager-so/vork-darwin-arm64',
-                '@voyager-so/vork-windows-x64', '@voyager-so/vork', 'create-vork')
+NPM_PACKAGES = (*NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
 PYPI_PROJECTS = ('vork',)
 PACKAGES = NPM_PACKAGES + PYPI_PROJECTS
 

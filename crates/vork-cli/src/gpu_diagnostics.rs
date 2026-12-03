@@ -1,5 +1,4 @@
-//! Best-effort Linux ICD diagnostics after GPU initialization fails. Never selects
-//! a driver or changes renderer behavior.
+//! Linux ICD diagnostics and EGL retry for loaders without direct driver loading.
 #[cfg(not(target_os = "linux"))]
 pub fn report() -> Option<String> {
     None
@@ -7,29 +6,13 @@ pub fn report() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub fn report() -> Option<String> {
-    use std::{env, fs, path::PathBuf};
+    use std::{env, path::PathBuf};
     let files: Vec<PathBuf> = if let Some(value) =
         env::var_os("VK_DRIVER_FILES").or_else(|| env::var_os("VK_ICD_FILENAMES"))
     {
         env::split_paths(&value).collect()
     } else {
-        let mut dirs = vec![
-            PathBuf::from("/etc/vulkan/icd.d"),
-            PathBuf::from("/usr/share/vulkan/icd.d"),
-            PathBuf::from("/usr/local/share/vulkan/icd.d"),
-        ];
-        if let Some(home) = env::var_os("HOME") {
-            dirs.push(PathBuf::from(home).join(".local/share/vulkan/icd.d"));
-        }
-        dirs.into_iter()
-            .flat_map(|dir| {
-                fs::read_dir(dir)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-            })
-            .collect()
+        default_manifests().collect()
     };
     let mut problems = Vec::new();
     for path in files {
@@ -37,15 +20,139 @@ pub fn report() -> Option<String> {
             problems.push(format!("Vulkan driver file {}: {problem}", path.display()));
         }
     }
-    eprintln!("If the GPU is visible (for example in nvidia-smi) but Vulkan sees only a software adapter, check the ICD driver file and its library, not just GPU passthrough. Run `VK_LOADER_DEBUG=error,warn vork setup` for loader diagnostics. See docs/REMOTE-GPU.md#vulkan-driver-discovery.");
+    eprintln!(
+        "If the GPU is visible (for example in nvidia-smi) but Vulkan sees only a software adapter, check the ICD driver file and its library, not just GPU passthrough. Run `VK_LOADER_DEBUG=error,warn vork setup` for loader diagnostics. See docs/REMOTE-GPU.md#vulkan-driver-discovery."
+    );
     (!problems.is_empty()).then(|| problems.join("\n"))
 }
 
 #[cfg(target_os = "linux")]
-fn inspect(path: &std::path::Path) -> Option<String> {
+fn default_manifests() -> impl Iterator<Item = std::path::PathBuf> {
+    use std::{env, fs, path::PathBuf};
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut roots = vec![PathBuf::from("/etc"), PathBuf::from("/usr/local/etc")];
+    for (variable, default) in [
+        ("XDG_CONFIG_DIRS", "/etc/xdg"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+    ] {
+        let dirs = env::var_os(variable).filter(|value| !value.is_empty());
+        roots.extend(env::split_paths(&dirs.unwrap_or_else(|| default.into())));
+    }
+    for (variable, default) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+    ] {
+        let dir = env::var_os(variable).filter(|value| !value.is_empty());
+        roots.extend(
+            dir.map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|home| home.join(default))),
+        );
+    }
+    roots
+        .into_iter()
+        .flat_map(|root| {
+            fs::read_dir(root.join("vulkan/icd.d"))
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+}
+
+#[cfg(target_os = "linux")]
+fn manifest_library(path: &std::path::Path) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let library = manifest.get("ICD")?.get("library_path")?.as_str()?;
-    let mut resolved = std::path::PathBuf::from(library);
+    Some(
+        manifest
+            .get("ICD")?
+            .get("library_path")?
+            .as_str()?
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn glx_only_manifests(files: impl Iterator<Item = std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut glx = Vec::new();
+    for file in files {
+        let Some(library) = manifest_library(&file) else {
+            continue;
+        };
+        let Some(name) = std::path::Path::new(&library)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        if name == "libEGL_nvidia.so" || name.starts_with("libEGL_nvidia.so.") {
+            return Vec::new();
+        }
+        if name == "libGLX_nvidia.so" || name.starts_with("libGLX_nvidia.so.") {
+            glx.push(file);
+        }
+    }
+    glx.sort();
+    glx.dedup();
+    glx
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn retry_with_egl() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::{env, io::Write, os::unix::process::CommandExt, process::Command};
+    let Some(journal) = env::var_os(crate::supervise::JOURNAL) else {
+        return Ok(());
+    };
+    if vork_render::explicit_driver_selection()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return Ok(());
+    }
+    let files = glx_only_manifests(default_manifests());
+    if files.is_empty() {
+        return Ok(());
+    }
+    let Some(default_error) = vork_render::legacy_vulkan_failure() else {
+        return Ok(());
+    };
+
+    let manifests = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "Vulkan: default discovery with NVIDIA GLX ICD ({manifests}) failed: {default_error:#}. The loader lacks VK_LUNARG_direct_driver_loading. Retrying with libEGL_nvidia.so.0 through a temporary ICD manifest."
+    );
+    let retry = || -> anyhow::Result<()> {
+        // The supervisor removes the journal after the worker exits. Exec keeps
+        // its existing PID, pipes and deadline while the loader reads a fresh
+        // process environment. The override also prevents another retry.
+        let mut manifest = tempfile::Builder::new()
+            .prefix("nvidia-egl-")
+            .suffix(".json")
+            .tempfile_in(journal)?;
+        manifest.write_all(br#"{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0","api_version":"1.3.0"}}"#)?;
+        let (_, path) = manifest.keep()?;
+        Err(Command::new(env::current_exe()?)
+            .args(env::args_os().skip(1))
+            .env("VK_DRIVER_FILES", &path)
+            .env("VK_ICD_FILENAMES", &path)
+            .exec()
+            .into())
+    };
+    retry()
+        .context("NVIDIA EGL ICD retry failed")
+        .context(vork_render::failure::FailureKind::Device)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect(path: &std::path::Path) -> Option<String> {
+    let library = manifest_library(path)?;
+    let mut resolved = std::path::PathBuf::from(&library);
     // Bare sonames use the dynamic linker's search path; relative paths containing
     // a slash are relative to the manifest, per the Vulkan loader contract.
     if resolved.is_relative() && library.contains('/') {
@@ -88,7 +195,7 @@ fn probe_library(path: &std::path::Path) -> Result<(), String> {
             ) -> *mut libc::c_void;
             let get_proc: GetProc = std::mem::transmute(symbol);
             if get_proc(std::ptr::null_mut(), c"vkCreateInstance".as_ptr()).is_null() {
-                Err("driver does not expose vkCreateInstance (this can happen with libGLX_nvidia.so.0 in headless containers; see the EGL ICD setup in docs/REMOTE-GPU.md)".into())
+                Err("driver does not expose vkCreateInstance (this can happen with libGLX_nvidia.so.0 in headless containers)".into())
             } else {
                 Ok(())
             }
@@ -101,6 +208,28 @@ fn probe_library(path: &std::path::Path) -> Result<(), String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn glx_manifest_is_eligible_with_software_but_not_egl() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |name, library| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                serde_json::json!({"ICD": {"library_path": library}}).to_string(),
+            )
+            .unwrap();
+            path
+        };
+        let glx = manifest("nvidia.json", "/usr/lib/libGLX_nvidia.so.620.70.10");
+        let software = manifest("software.json", "libvulkan_software_fixture.so");
+        let egl = manifest("egl.json", "libEGL_nvidia.so.0");
+        assert_eq!(
+            glx_only_manifests([glx.clone(), software.clone()].into_iter()),
+            [glx.clone()]
+        );
+        assert!(glx_only_manifests([glx, software, egl].into_iter()).is_empty());
+    }
+
     #[test]
     fn broken_manifest_names_file_library_and_loader_cause() {
         let dir = std::env::temp_dir().join(format!("vork-icd-{}", std::process::id()));

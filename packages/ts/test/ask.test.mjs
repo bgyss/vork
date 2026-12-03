@@ -1,10 +1,11 @@
 import {writeExecutable} from './executable-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 
 const ENGINE = `#!/usr/bin/env node
 const readline=require('readline');
@@ -42,4 +43,18 @@ test('ask preserves batches and exact times through CLI and session, then recove
     await assert.rejects(s.ask(q),/closed/);`;
   execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable},stdio:'pipe'});
  } finally {await rm(directory,{recursive:true,force:true});}
+});
+
+test('asset info matches the CLI fixture', {skip: !process.env.VORK_ASK_TEST_BIN}, async () => {
+ const fixture=new URL('../../../crates/vork-cli/tests/fixtures/ask-asset/',import.meta.url);
+ const expected=JSON.parse(await readFile(new URL('expected.json',fixture),'utf8'));
+ expected.warnings[0].requested.file=fileURLToPath(new URL('front.glb',fixture));
+ const module=new URL('../dist/index.js',import.meta.url).href;
+ const source=`import {ask} from ${JSON.stringify(module)};
+   import assert from 'node:assert/strict';
+   assert.deepEqual(ask(${JSON.stringify(fileURLToPath(new URL('scene.json',fixture)))},
+     [{asset:'front.glb',read:'info'}]), ${JSON.stringify([expected])});`;
+ execFileSync(process.execPath,['--input-type=module','-e',source],{
+  env:{...process.env,VORK_BIN:process.env.VORK_ASK_TEST_BIN,VORK_GPU:'no-such-device'},stdio:'pipe'
+ });
 });

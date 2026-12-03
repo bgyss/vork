@@ -4,14 +4,6 @@
 use super::{OpenPbrKind, OpenPbrParam};
 /// Blender 5.2.1 EEVEE offline render accumulation samples.
 pub const RENDER_SAMPLES: u32 = 64;
-/// Shipped camera budgets with OIDN denoising.
-pub const DRAFT_SAMPLES: u32 = 4;
-pub const FINAL_SAMPLES: u32 = 8;
-/// Usable level-2 camera budget, independent of denoising.
-pub const PATH_SAMPLES: u32 = 64;
-/// Budgets when no fast GPU denoiser exists: more samples replace OIDN's cleanup.
-pub const DRAFT_SAMPLES_WITHOUT_DENOISER: u32 = 16;
-pub const FINAL_SAMPLES_WITHOUT_DENOISER: u32 = 32;
 /// Previs spends four camera samples on silhouette coverage and ray shadows.
 pub const PREVIS_SAMPLES: u32 = 4;
 /// Built-in `--channels` output tokens in default order (the renderer parses

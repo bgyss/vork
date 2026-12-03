@@ -12,6 +12,8 @@ import wave
 import zlib
 
 CASES = ("first", "second", "scene", "asset", "override", "build", "mix", "other-mix")
+PROGRAM_CASES = ("program-first", "program-second", "program-root", "program-import", "program-mix", "program-missing")
+FOG_CASES = ("fog-first", "fog-second", "fog-density", "fog-camera", "fog-mix")
 FRAME_COUNT = 4
 RATE = "30000/1001"
 
@@ -47,6 +49,48 @@ def render(case, binary, out, other_build):
         scene["nodes"][1]["fill"] = "#f5ab35"
     if case == "other-mix":
         scene["nodes"][2]["audio"]["gain"] = 0.5
+    if case in PROGRAM_CASES:
+        scene["programs"] = {"grade": {"file": "grade.slang"}}
+        scene["materials"] = {"grade": {"program": "grade"}}
+        scene["composition"]["compositor"] = ["grade"]
+        scale = "0.5" if case == "program-root" else "1.0"
+        red = "0.9" if case == "program-import" else "0.3"
+        (base / "grade.slang").write_text(
+            "import vork; import palette;\n"
+            "struct Inputs {};\n"
+            f"float4 composite(CompositeContext c, Inputs i) {{ return float4({scale} * color(), 1.0); }}\n"
+        )
+        (base / "palette.slang").write_text(
+            "module palette; import colors;\npublic float3 color() { return gradeColor(); }\n"
+        )
+        (base / "colors.slang").write_text(
+            f"module colors; public float3 gradeColor() {{ return float3({red}, 0.6, 0.8); }}\n"
+        )
+    if case in FOG_CASES:
+        scene = {
+            "version": 2,
+            "render": {"resolution": [128, 64], "fps": RATE, "duration": "1001/7500",
+                       "camera": "wide"},
+            "geometry": {
+                "card": {"attributes": {"POSITION": {
+                    "type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [0, 1, 0]],
+                }}},
+            },
+            "materials": {
+                "mist": {"program": "std/height_fog", "inputs": {
+                    "density": 0.7 if case == "fog-density" else 0.2,
+                    "color": [0.5, 0.6, 0.8], "falloff": 0.0,
+                }},
+            },
+            "nodes": [
+                {"type": "camera", "name": "wide", "translation": [0, 0, 5]},
+                {"type": "camera", "name": "close", "translation": [0, 0, 3]},
+                {"type": "light", "shape": "environment", "medium": "mist", "energy": 0.5},
+                {"type": "light", "shape": "sun", "energy": 1},
+                {"type": "mesh", "geometry": "card"},
+                {"audio": {"file": "tone.wav"}},
+            ],
+        }
     (base / "scene.json").write_text(json.dumps(scene))
     tile = base / "tile.png"
     image(tile, (55, 192, 142))
@@ -54,23 +98,40 @@ def render(case, binary, out, other_build):
     if case == "asset":
         image(tile, (152, 56, 203))
     os.utime(tile, ns=(original.st_atime_ns, 1000000000000000000))
+    if case == "program-missing":
+        tile.unlink()
 
     with wave.open(str(base / "tone.wav"), "wb") as tone:
         tone.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
         tone.writeframes(struct.pack("<96h", *([4000] * 48 + [-4000] * 48)) * 70)
 
     args = ["--profile", "std/draft"]
+    if case in FOG_CASES:
+        args = ["--profile", "std/path", "--set", "samples=2"]
+        if case != "fog-camera":
+            args += ["--set", "camera=close"]
     if case == "override":
         args += ["--set", "seed=1"]
     if case.endswith("mix"):
         args += ["--out", base / "mix.wav", "--export-identity"]
     else:
-        start = 0 if case == "first" else 2
+        start = 0 if case in ("first", "program-first", "program-missing", "fog-first") else 2
         args += ["--out", base / "clip.mp4", "--no-audio", "--frame-start", str(start),
                  "--frame-end", str(start + 1)]
     if case == "build":
         binary = other_build
-    subprocess.run([binary, "render", base / "scene.json", *args], check=True)
+    if case == "program-second":
+        args += ["--export-identity"]
+    cmd = [binary, "render", base / "scene.json", *args]
+    if case == "program-missing":
+        result = subprocess.run(cmd, text=True, capture_output=True)
+        assert result.returncode != 0 and "cannot establish export identity" in result.stderr, result.stderr
+        assert "tile.png" in result.stderr, result.stderr
+        assert not (base / "clip.mp4").exists()
+        assert not (base / "clip.mp4.meta.json").exists()
+        print(result.stderr.strip())
+    else:
+        subprocess.run(cmd, check=True)
 
 
 def packets(path):
@@ -81,42 +142,76 @@ def packets(path):
     return [packet["data_hash"] for packet in json.loads(info)["packets"]]
 
 
+def join(stitch, joined, first, part, audio=None, *, expected=None):
+    cmd = [sys.executable, stitch, "--frames", str(FRAME_COUNT), "--out", joined, first, part]
+    if audio:
+        cmd += ["--audio", audio]
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    if expected is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1 and expected in result.stderr, result.stderr
+
+
+def check_programs(out, stitch):
+    first = out / "program-first" / "clip.mp4"
+    second = out / "program-second" / "clip.mp4"
+    joined = out / "program-joined.mp4"
+    wav = out / "program-mix" / "mix.wav"
+    join(stitch, joined, first, second, wav)
+    assert packets(joined) == packets(first) + packets(second)
+    good_output = joined.read_bytes()
+    for case in ("program-root", "program-import"):
+        join(stitch, joined, first, out / case / "clip.mp4", expected="export identity differs")
+    assert joined.read_bytes() == good_output
+    print("Matching file programs joined with WAV and unchanged H.264 packets. "
+          "Changed root and transitive import refused.")
+
+
+def check_fog(out, stitch):
+    first = out / "fog-first" / "clip.mp4"
+    second = out / "fog-second" / "clip.mp4"
+    joined = out / "fog-joined.mp4"
+    wav = out / "fog-mix" / "mix.wav"
+    join(stitch, joined, first, second, wav)
+    assert packets(joined) == packets(first) + packets(second)
+    good_output = joined.read_bytes()
+    for case in ("fog-density", "fog-camera"):
+        join(stitch, joined, first, out / case / "clip.mp4", expected="export identity differs")
+    assert joined.read_bytes() == good_output
+    print("Matching world fog and camera override joined with WAV and unchanged H.264 packets. "
+          "Changed fog density and camera refused.")
+
+
 def check(out, stitch):
     first = out / "first" / "clip.mp4"
     second = out / "second" / "clip.mp4"
     joined = out / "joined.mp4"
     wav = out / "mix" / "mix.wav"
 
-    def join(part, audio=None, *, expected=None):
-        cmd = [sys.executable, stitch, "--frames", str(FRAME_COUNT), "--out", joined, first, part]
-        if audio:
-            cmd += ["--audio", audio]
-        result = subprocess.run(cmd, text=True, capture_output=True)
-        if expected is None:
-            assert result.returncode == 0, result.stderr
-        else:
-            assert result.returncode == 1 and expected in result.stderr, result.stderr
+    def join_part(part, audio=None, *, expected=None):
+        join(stitch, joined, first, part, audio, expected=expected)
 
-    join(second)
-    join(second, wav)
+    join_part(second)
+    join_part(second, wav)
     assert packets(joined) == packets(first) + packets(second)
     good_output = joined.read_bytes()
     for case in ("scene", "asset", "override", "build"):
-        join(out / case / "clip.mp4", expected="export identity differs")
-    join(second, out / "other-mix" / "mix.wav", expected="export identity differs")
+        join_part(out / case / "clip.mp4", expected="export identity differs")
+    join_part(second, out / "other-mix" / "mix.wav", expected="export identity differs")
     for correct, other in [(second, out / "scene" / "clip.mp4"), (wav, out / "other-mix" / "mix.wav")]:
         wrong = out / ("mispaired" + correct.suffix)
         shutil.copyfile(other, wrong)
         shutil.copyfile(str(correct) + ".meta.json", str(wrong) + ".meta.json")
         if correct == wav:
-            join(second, wrong, expected="payload digest differs")
+            join_part(second, wrong, expected="payload digest differs")
         else:
-            join(wrong, expected="payload digest differs")
+            join_part(wrong, expected="payload digest differs")
     legacy = out / "old.mp4"
     metadata = json.loads(second.with_name("clip.mp4.meta.json").read_text())
     del metadata["export_identity"]
     legacy.with_name("old.mp4.meta.json").write_text(json.dumps(metadata))
-    join(legacy, expected="no supported export identity")
+    join_part(legacy, expected="no supported export identity")
     assert joined.read_bytes() == good_output
     print("Matching chunks and WAV joined with unchanged H.264 packets. "
           "Scene, asset, override, build, WAV and legacy sidecar cases refused.")
@@ -128,12 +223,13 @@ def main():
     parser.add_argument("--other-build", type=Path, help="Executable with a different embedded build version for the build case")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--stitch", type=Path)
-    parser.add_argument("case", choices=(*CASES, "check"))
+    checks = {"check": check, "check-programs": check_programs, "check-fog": check_fog}
+    parser.add_argument("case", choices=(*CASES, *PROGRAM_CASES, *FOG_CASES, *checks))
     args = parser.parse_args()
-    if args.case == "check":
+    if args.case in checks:
         stitch = args.stitch or (Path(__file__).resolve().parents[3]
                                  / "skills" / "vork" / "scripts" / "chunk-export.py")
-        check(args.out.resolve(), stitch.resolve())
+        checks[args.case](args.out.resolve(), stitch.resolve())
     else:
         if args.case == "build" and args.other_build is None:
             parser.error("the build case needs --other-build")

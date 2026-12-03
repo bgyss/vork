@@ -1,6 +1,10 @@
 //! Font outlines are authoring-time geometry. The renderer never sees a font or glyph.
 //! Moda's text engine (crate `moda-text`, the 2D canvas's text) lays the text out and gives each
 //! glyph's outline; this builder fills and extrudes them.
+#[path = "orientation.rs"]
+pub(super) mod orientation;
+
+use orientation::orient;
 use crate::moda;
 use anyhow::{Context, Result, ensure};
 use lyon_path::{
@@ -163,8 +167,11 @@ pub(crate) fn contains(contour: &[Point], p: Point) -> bool {
         .zip(contour.iter().cycle().skip(1))
         .take(contour.len())
     {
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
+        if (a.y > p.y) != (b.y > p.y) {
+            let side = orient(*a, *b, p);
+            if side != 0 && (side > 0) == (b.y > a.y) {
+                inside = !inside;
+            }
         }
     }
     inside
@@ -193,7 +200,7 @@ pub(crate) fn simplify(contour: &mut Vec<Point>, threshold: f32) {
 /// Lyon joins vertices that share a sweep line with zero-area triangles, leaving the
 /// neighbouring triangle's long edge across them. Drop those triangles and split the
 /// long edge at their middle vertex, so the caps meet the walls edge for edge.
-fn conform(caps: &mut VertexBuffers<Point, u32>) {
+fn conform(caps: &mut VertexBuffers<Point, u32>) -> Result<()> {
     type Splits = std::collections::HashMap<(u32, u32), u32>;
     // Corners from `a` towards `b`, excluding `b`, following nested splits.
     fn edge(splits: &Splits, a: u32, b: u32, out: &mut Vec<u32>) {
@@ -210,44 +217,51 @@ fn conform(caps: &mut VertexBuffers<Point, u32>) {
     let mut triangles = Vec::new();
     for t in caps.indices.chunks_exact(3) {
         let mut t = [t[0], t[1], t[2]];
-        if (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])) != 0. {
+        let side = orient(p(t[0]), p(t[1]), p(t[2]));
+        if side != 0 {
+            if side < 0 {
+                t.swap(1, 2);
+            }
             triangles.push(t);
         } else {
-            t.sort_by(|&a, &b| p(a).x.total_cmp(&p(b).x).then(p(a).y.total_cmp(&p(b).y)));
-            splits.insert((t[0].min(t[2]), t[0].max(t[2])), t[1]);
-        }
-    }
-    let mut indices = Vec::new();
-    let mut centres = Vec::new();
-    for t in triangles {
-        let sides = [0, 1, 2].map(|i| {
-            let mut corners = Vec::new();
-            edge(&splits, t[i], t[(i + 1) % 3], &mut corners);
-            corners
-        });
-        let split: Vec<_> = (0..3).filter(|&i| sides[i].len() > 1).collect();
-        if split.is_empty() {
-            indices.extend(t);
-            continue;
-        }
-        // Fan from the corner opposite a single split side, else from the centroid.
-        let apex = if split.len() == 1 {
-            t[(split[0] + 2) % 3]
-        } else {
-            let [a, b, c] = t.map(p);
-            centres.push(point((a.x + b.x + c.x) / 3., (a.y + b.y + c.y) / 3.));
-            (vertices.len() + centres.len() - 1) as u32
-        };
-        let ring = sides.concat();
-        for i in 0..ring.len() {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            if a != apex && b != apex {
-                indices.extend([apex, a, b]);
+            t.sort_by(|&a, &b| {
+                (p(a).x + 0.).total_cmp(&(p(b).x + 0.))
+                    .then_with(|| (p(a).y + 0.).total_cmp(&(p(b).y + 0.)))
+            });
+            if p(t[0]) != p(t[1]) && p(t[1]) != p(t[2]) {
+                splits.insert((t[0].min(t[2]), t[0].max(t[2])), t[1]);
             }
         }
     }
-    caps.vertices.extend(centres);
+    if splits.is_empty() {
+        caps.indices = triangles.into_iter().flatten().collect();
+        return Ok(());
+    }
+    let mut indices = Vec::new();
+    for t in triangles {
+        let mut ring = Vec::new();
+        for i in 0..3 {
+            edge(&splits, t[i], t[(i + 1) % 3], &mut ring);
+        }
+        // The ring is a convex triangle with vertices along its sides. Clip
+        // convex ears while leaving a non-collinear remainder. Every triangle
+        // uses existing vertices, so even a very thin cap needs no rounded
+        // centroid to use as a fan apex.
+        while ring.len() > 3 {
+            let n = ring.len();
+            let ear = (0..n).find_map(|i| {
+                let [a, b, c] = [ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]];
+                (orient(p(a), p(b), p(c)) > 0
+                    && ring.iter().any(|&q| orient(p(a), p(c), p(q)) > 0))
+                    .then_some((i, [a, b, c]))
+            }).context("tessellate split cap triangle")?;
+            indices.extend(ear.1);
+            ring.remove(ear.0);
+        }
+        indices.extend(ring);
+    }
     caps.indices = indices;
+    Ok(())
 }
 /// Non-zero fill of closed polyline contours into cap triangles whose edges meet the
 /// contours edge for edge (see `conform`).
@@ -272,7 +286,7 @@ pub(crate) fn fill(contours: &[Vec<Point>], tolerance: f32) -> Result<VertexBuff
             .with_sweep_orientation(lyon_tessellation::Orientation::Horizontal),
         &mut BuffersBuilder::new(&mut caps, |v: FillVertex| v.position()),
     )?;
-    conform(&mut caps);
+    conform(&mut caps)?;
     Ok(caps)
 }
 fn validate_options(o: &Options) -> Result<()> {
@@ -581,24 +595,19 @@ fn geometry(o: Options, label: &str, bytes: &[u8]) -> Result<Value> {
             mesh.vertex([p.x, p.y, sign * depth], [0., 0., sign]);
         }
         for tri in caps.indices.chunks_exact(3) {
-            mesh.tri(base + tri[0], base + tri[1], base + tri[2]);
+            let (b, c) = if sign > 0. { (tri[1], tri[2]) } else { (tri[2], tri[1]) };
+            mesh.i.extend([base + tri[0], base + b, base + c]);
         }
     }
     if depth > 0. {
         for contour in &contours {
-            let area: f32 = contour
-                .iter()
-                .zip(contour.iter().cycle().skip(1))
-                .take(contour.len())
-                .map(|(a, b)| a.x * b.y - b.x * a.y)
-                .sum();
             let hole = contours
                 .iter()
                 .filter(|other| !std::ptr::eq(*other, contour) && contains(other, contour[0]))
                 .count()
                 % 2
                 == 1;
-            let sign = if (area > 0.) != hole { 1. } else { -1. };
+            let sign = if (orientation::area_sign(contour) > 0) != hole { 1. } else { -1. };
             let normals: Vec<_> = (0..contour.len())
                 .map(|i| {
                     let prev = contour[(i + contour.len() - 1) % contour.len()];
@@ -824,6 +833,16 @@ pub(crate) mod tests {
         .map_err(|e| e.to_string())?;
         watertight(&g, "text")
     }
+    #[test]
+    fn conform_keeps_thin_triangle_winding() {
+        let mut caps = VertexBuffers {
+            vertices: vec![point(0., 0.), point(10000., 10001.), point(20001., 20003.)],
+            indices: vec![0, 1, 2],
+        };
+        conform(&mut caps).unwrap();
+        assert_eq!(caps.indices, [0, 2, 1]);
+    }
+
     /// Welded geometry uses every directed edge once and its reverse once, without
     /// zero-area triangles, and is wound outward. A cap triangle outside the outline
     /// leaves an open edge and reuses another.
@@ -850,12 +869,15 @@ pub(crate) mod tests {
             ];
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            if u[1] * w[2] == u[2] * w[1]
-                && u[2] * w[0] == u[0] * w[2]
-                && u[0] * w[1] == u[1] * w[0]
-            {
-                slivers += 1;
-            }
+            let degenerate = if a[2] == b[2] && a[2] == c[2] {
+                let [a, b, c] = [a, b, c].map(|p| point(p[0] as f32, p[1] as f32));
+                orient(a, b, c) == 0
+            } else {
+                u[1] * w[2] == u[2] * w[1]
+                    && u[2] * w[0] == u[0] * w[2]
+                    && u[0] * w[1] == u[1] * w[0]
+            };
+            slivers += usize::from(degenerate);
             volume += a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2];
             for (x, y) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 *edges.entry((id[x], id[y])).or_default() += 1;

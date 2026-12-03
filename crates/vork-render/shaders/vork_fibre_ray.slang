@@ -1,3 +1,10 @@
+import curve_candidate;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#ifdef VORK_METAL_CURVES
+import curve_query;
+#endif
+#endif
 import vork_visibility;
 import hit_geometry;
 // Physical-fibre receiver visibility. Resolve the closest linked boundary before
@@ -15,16 +22,40 @@ public float3 fibre_ray_visibility(RaytracingAccelerationStructure scene,RayGeom
         float3x4 inverse;
         float distance;
         {
+#ifdef VORK_METAL_CURVES
+            MetalCurveQuery query;
+#else
             RayQuery<RAY_FLAG_NONE> query;
-            // An all-caster query can find its closest boundary directly. Linked
-            // queries commit only eligible candidates before resolving closest.
-            let flags=select(all_casters,RAY_FLAG_FORCE_OPAQUE,RAY_FLAG_FORCE_NON_OPAQUE);
-            query.TraceRayInline(scene,flags,REG_RAY_SHADOW,ray);
+#endif
+            query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,ray);
+            let g=geometry;
+            var best=ray.TMax;
+            var curve_hit=RayIntersection(0u,0u,0u,float2(0.));
             while (query.Proceed()) {
-                if (links_intersect(shadow_ray_groups(query.CandidateInstanceID()),groups)) {query.CommitNonOpaqueTriangleHit();}
+                if (!all_casters && !links_intersect(shadow_ray_groups(query.CandidateInstanceID()),groups)) continue;
+                if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                    query.CommitNonOpaqueTriangleHit();
+                    continue;
+                }
+#ifdef VORK_NATIVE_CURVES
+                RayIntersection candidate;
+                float candidate_distance;
+        if (!decode_surface_candidate(g,scene,query,REG_RAY_SHADOW,ray,candidate,candidate_distance)) continue;
+                if (candidate_distance < best) {
+                    curve_hit=candidate;
+                    best=candidate_distance;
+#ifdef VORK_METAL_CURVES
+                    query.commit_curve();
+#else
+                    query.CommitProceduralPrimitiveHit(candidate_distance);
+#endif
+                }
+#endif
             }
-            if (query.CommittedStatus()==COMMITTED_NOTHING) {return transmission;}
-            hit=RayIntersection(query.CommittedInstanceIndex(),query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics());
+            if (query.CommittedStatus()==COMMITTED_NOTHING) return transmission;
+            if (query.CommittedStatus()==COMMITTED_TRIANGLE_HIT)
+                hit=RayIntersection(query.CommittedInstanceIndex(),query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics());
+            else hit=curve_hit;
             inverse=query.CommittedWorldToObject3x4();
             distance=query.CommittedRayT();
         }

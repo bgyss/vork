@@ -24,14 +24,8 @@
   },
   "materials": {
     "fog": {
-      "program": "fog",
-      "inputs": {
-        "scattering": [0.02, 0.02, 0.02],
-        "absorption": [0.0, 0.0, 0.0],
-        "base_height": 75.0,
-        "falloff": 0.11,
-        "anisotropy": 0.78
-      }
+      "program": "std/height_fog",
+      "inputs": {"color":[0.02,0.02,0.02],"absorption_color":[0.0,0.0,0.0],"base_height":75.0,"falloff":0.11,"anisotropy":0.78,"density":1.0}
     },
     "cam": {
       "program": "std/camera",

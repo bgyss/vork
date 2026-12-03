@@ -189,6 +189,7 @@ fn main() {
     // implementations. These sources are separate from renderer cache inputs.
     for tree in [
         "native/hwdecode",
+        "native/curves",
         "../moda-assets/src",
         "../moda-color/src",
         "../moda-engine/src",

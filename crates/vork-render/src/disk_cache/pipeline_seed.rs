@@ -11,27 +11,55 @@ use std::{
 };
 
 fn backend_key(device: &wgpu::Device) -> Option<Vec<u8>> {
-    use wgpu::hal::Device as _;
     // SAFETY: only query the validation key of the live device, through its guard.
     #[cfg(any(target_os = "linux", windows))]
     if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
-        let driver = hal.pipeline_cache_validation_key()?;
-        // Vulkan exposes a separate opaque compatibility UUID. Drivers can
-        // silently ignore incompatible cache bytes even on pipeline creation success.
         // SAFETY: the physical device belongs to this live HAL device's instance.
         let properties = unsafe {
             hal.shared_instance()
                 .raw_instance()
                 .get_physical_device_properties(hal.raw_physical_device())
         };
-        return Some([driver, properties.pipeline_cache_uuid].concat());
+        return Some(vulkan_key(&properties).to_vec());
     }
     #[cfg(target_os = "macos")]
     if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        use wgpu::hal::Device as _;
         // Metal's adapter description omits the OS build. The archive key includes it.
         return hal.pipeline_cache_validation_key().map(Vec::from);
     }
     None
+}
+
+// Keep the driver's version and its separate opaque cache compatibility UUID.
+#[cfg(any(target_os = "linux", windows))]
+fn vulkan_key(properties: &ash::vk::PhysicalDeviceProperties) -> [u8; 32] {
+    let mut key = [0; 32];
+    key[..4].copy_from_slice(&properties.driver_version.to_be_bytes());
+    key[16..].copy_from_slice(&properties.pipeline_cache_uuid);
+    key
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_packaged_seed(adapter: &wgpu::Adapter) -> bool {
+    // SAFETY: query properties through the live HAL adapter's instance.
+    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false; };
+    let properties = unsafe {
+        hal.shared_instance().raw_instance().get_physical_device_properties(hal.raw_physical_device())
+    };
+    let Some(build) = image_id::running() else { return false; };
+    let Some(directory) = seed_directory() else { return false; };
+    let key = seed_identity(build, device_identity(&adapter.get_info()), &vulkan_key(&properties));
+    [PipelineFamily::General, PipelineFamily::QueuedPath].into_iter().any(|family| {
+        directory.join(blob_name(key, family)).with_extension("vorkseed").is_file()
+    })
+}
+
+fn seed_identity(build: blake3::Hash, adapter: blake3::Hash, driver: &[u8]) -> blake3::Hash {
+    // The ledger includes recipe names. Bind them to the final link,
+    // including the shader data and the code that constructs descriptors.
+    blake3::Hasher::new().update(b"native-pipeline-link-v1\0")
+        .update(build.as_bytes()).update(adapter.as_bytes()).update(driver).finalize()
 }
 
 /// The renderer owns one writer per compiler generation. Background saves
@@ -56,6 +84,17 @@ pub(crate) enum PipelineFamily {
 }
 
 const BLOB_SUFFIX: &str = ".pipeline-v3.entry";
+
+fn blob_name(key: blake3::Hash, family: PipelineFamily) -> String {
+    // The filename suffix separates the families. The digest identifies
+    // the same executable, device and driver in both release seeds.
+    let suffix = match family {
+        PipelineFamily::General => "",
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        PipelineFamily::QueuedPath => ".queued-path",
+    };
+    format!("{key}{suffix}{BLOB_SUFFIX}")
+}
 
 pub(super) fn advisory_entry(path: &Path) -> bool {
     path.file_name()
@@ -178,21 +217,29 @@ fn read_pair(blob: &Path, ledger: &Path) -> Option<Pair> {
 /// A donor is offered directly from its immutable package mapping. Its native
 /// pair becomes writable store state only after create_pipeline_cache succeeds.
 pub(crate) enum PipelineInput {
-    Local(Pair),
+    Local { pair: Pair, covers_donor: bool },
     Donor(Seed),
 }
 
 impl PipelineInput {
+    pub(crate) fn is_populated_donor(&self) -> bool {
+        matches!(self, Self::Donor(_)) && !self.keys().is_empty()
+    }
+
+    pub(crate) fn covers_packaged_seed(&self) -> bool {
+        self.is_populated_donor() || matches!(self, Self::Local { covers_donor: true, .. })
+    }
+
     fn encoded_blob(&self) -> &[u8] {
         match self {
-            Self::Local((data, _)) => &data.0,
+            Self::Local { pair: (data, _), .. } => &data.0,
             Self::Donor(seed) => seed.entry(seed.members.len() - 1),
         }
     }
 
     fn keys(&self) -> &[u8] {
         match self {
-            Self::Local((_, keys)) => keys,
+            Self::Local { pair: (_, keys), .. } => keys,
             Self::Donor(seed) => &seed.entry(seed.members.len() - 2)[64..],
         }
     }
@@ -255,7 +302,10 @@ impl Store {
         family: PipelineFamily,
     ) -> Option<(PathBuf, Weak<NativeWriter>, Option<PipelineInput>)> {
         let driver = backend_key(device)?;
+        #[cfg(windows)]
         let build = image_id::running(self)?;
+        #[cfg(not(windows))]
+        let build = image_id::running()?;
         let (blob, ledger) = self.seed_paths(build, device_identity(adapter), &driver, family);
         let input = self.select_pipeline(&blob, &ledger, seed_directory, None);
         let writer = NativeWriter::new(blob.clone(), ledger);
@@ -278,6 +328,7 @@ impl Store {
                 && rejected.as_ref().map(|d| &d[..]) != Some(digest)
         };
         let local = read_pair(blob, ledger).filter(|(data, _)| usable(&data.0[..32]));
+        let mut covers_donor = false;
         let donor = directory().and_then(|dir| {
             let source = dir.join(blob.file_name()?).with_extension("vorkseed");
             let mut file = fs::File::open(&source).ok()?;
@@ -301,14 +352,13 @@ impl Store {
                     && self.reserve(DONOR_HINT_BYTES, &[&record_path], &[], false)
                         .unwrap_or(false)
             };
-            // If local coverage is sufficient, full validation is only useful
-            // when its result can be saved. Recheck the budget under the lock
-            // at publication, without holding it while hashing the donor.
+            // Reuse a verified advertisement when its keys are covered.
+            // Hash a new donor outside the store lock.
             if local.as_ref().is_some_and(|(_, keys)| keys.len() >= key_bytes)
                 && advertised_keys(&mut file, key_bytes).is_some_and(|keys| local_covers(&keys))
-                && (previous.is_some()
-                    || !lock_store(&self.root).is_ok_and(|_guard| can_publish_hint()))
+                && previous.is_some()
             {
+                covers_donor = key_bytes != 0;
                 return None;
             }
             // Verify this new snapshot even if the local cache covers it.
@@ -325,12 +375,14 @@ impl Store {
                     key_bytes: Some(key_bytes),
                 }.write(&record_path);
             }
-            (!local_covers(donor.keys())).then_some(donor)
+            let covered = local_covers(donor.keys());
+            covers_donor = covered && key_bytes != 0;
+            (!covered).then_some(donor)
         });
         donor.or_else(|| {
             local
                 .or_else(|| self.restore_generation(blob, ledger, usable))
-                .map(PipelineInput::Local)
+                .map(|pair| PipelineInput::Local { pair, covers_donor })
         })
     }
 
@@ -374,7 +426,7 @@ impl Store {
             &writer.ledger,
             || match input {
                 PipelineInput::Donor(_) => None,
-                PipelineInput::Local(_) => seed_directory(),
+                PipelineInput::Local { .. } => seed_directory(),
             },
             Some(digest),
         )
@@ -406,22 +458,7 @@ impl Store {
         driver: &[u8],
         family: PipelineFamily,
     ) -> (PathBuf, PathBuf) {
-        let mut key = blake3::Hasher::new();
-        // The ledger includes recipe names. Bind them to the final link,
-        // including the shader data and the code that constructs descriptors.
-        key.update(b"native-pipeline-link-v1\0");
-        key.update(build.as_bytes());
-        key.update(adapter.as_bytes());
-        key.update(driver);
-        let suffix = match family {
-            PipelineFamily::General => "",
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            PipelineFamily::QueuedPath => {
-                key.update(b"\0queued-path");
-                ".queued-path"
-            }
-        };
-        let blob = self.root.join(format!("{}{suffix}{BLOB_SUFFIX}", key.finalize()));
+        let blob = self.root.join(blob_name(seed_identity(build, adapter, driver), family));
         let ledger = ledger_path(&blob).unwrap();
         (blob, ledger)
     }
@@ -660,8 +697,7 @@ fn seed_members(
     }
     let (header, mut rest) = rest.split_at_checked(len)?;
     let manifest: Manifest = serde_json::from_slice(header).ok()?;
-    let min_entries = if blob.ends_with(".queued-path.pipeline-v3.entry") { 2 } else { 3 };
-    if manifest.version != 2 || manifest.entries.len() < min_entries {
+    if manifest.version != 2 || manifest.entries.len() < 2 {
         return None;
     }
     let mut entries = Vec::new();
@@ -858,7 +894,10 @@ mod tests {
         store.accepted_pipeline(&donor);
         drop(donor);
         assert_eq!(&*read_pair(&blob, &ledger).unwrap().0, b"donor");
-        assert!(matches!(select(), PipelineInput::Local(_)));
+        let local = select();
+        assert!(local.covers_packaged_seed());
+        assert!(!local.is_populated_donor());
+        drop(local);
         fs::remove_file(&blob).unwrap();
         let retained = admitted(&store, &blob, &ledger, None).unwrap();
         assert_eq!(
@@ -953,7 +992,7 @@ mod tests {
         let local = store
             .select_pipeline(&blob, &ledger, || Some(directory.clone()), None)
             .unwrap();
-        assert!(matches!(local, PipelineInput::Local(_)));
+        assert!(matches!(local, PipelineInput::Local { .. }));
         let input = store
             .select_pipeline(
                 &blob,

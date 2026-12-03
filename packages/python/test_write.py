@@ -122,8 +122,8 @@ class WriteScene(unittest.TestCase):
     def test_resource_slots_match_inline_lowering(self):
         buffer = {'type': 'f32', 'file': 'data.bin', 'count': 1}
         image = {'file': 'texture.png'}
-        material = {'program': {'file': 'shader.slang', 'bindings': {'data': buffer}},
-                    'inputs': {'texture': {'image': image}, 'density': {'grid': buffer}}}
+        material = {'program': {'file': 'shader.slang'},
+                    'inputs': {'data': {'buffer': buffer}, 'texture': {'image': image}, 'density': {'grid': buffer}}}
         scene = {'version': 2, 'nodes': [
             {'type': 'mesh', 'geometry': {'indices': buffer, 'widths': buffer, 'curve_vertex_counts': buffer,
                 'attributes': {'POSITION': buffer}, 'morphs': [{'POSITION': buffer, 'NORMAL': buffer}]},

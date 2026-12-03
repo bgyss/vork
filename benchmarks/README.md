@@ -32,50 +32,39 @@ and record that choice. `--resolution 320x180 --repetitions 1` is a smoke run on
 separately from final/path. No timings are projections. Inspect every image and
 report failures, hardware, driver, build, cache state and quality differences.
 
-The helper targets Blender 5.2.1: preparation uses its Track To enums and
-video settings, resolves fixed and named camera/light targets, and stops on
-Python errors before attempting a render. All ten scenes have been prepared on
-5.2.1; this is workflow validation, not a fresh reproduction of the historical
-GPU timings. Fetch the pinned assets first as above.
+## Recorded Blender comparisons
 
-To create and time Blender inputs, use the separately licensed
-[Blender benchmark helper](../integrations/blender/benchmark.py). It imports the
-same scene assets and copies the camera and lights from these scene files. Its
-import/save preparation is outside timing; each render launches a fresh process.
-Run it with system Python (the helper launches Blender):
+An internal tool prepared Blender projects from the same assets, cameras and
+lights. Preparation was verified for all ten scenes on Blender 5.2.1. That check
+covered preparation only. The Blender projects and preparation tool are private,
+so the published inputs support reruns of the vork side of the comparison.
 
-```sh
-python3 integrations/blender/benchmark.py --blender blender --out /tmp/blender-benchmark
-```
-
-Use `--cycles-device METAL` on Apple Silicon or `CUDA` if OptiX is unavailable.
-The helper renders Blender frame 0 to match vork time 0 by default. It also
-translates the supplied camera/material tracks and clip selection for full-video
-runs. glTF material translation, shutter integration and renderer sampling still
-differ. Re-measure both tools together; do not mix results from different builds or settings.
+Import and save were outside the measured time. Each render used a fresh
+process, with Blender frame 0 aligned to vork time 0 for stills. For full clips,
+the tool translated camera and material tracks and clip selection. glTF material
+translation, shutter integration and renderer sampling differ.
 
 
 ## Full preview clips
 
-Both runners accept `--scenes B-blocking,B-push-in` to select inputs and `--video`
-to render all 240 frames. The default is every `B-*.json`. Run previews separately:
+The vork runner accepts `--scenes B-blocking,B-push-in` to select inputs and
+`--video` to render all 240 frames. The default is every `B-*.json`.
 
 ```sh
 python3 benchmarks/run.py --profiles previs --video --out /tmp/vork-preview
-python3 integrations/blender/benchmark.py --engines BLENDER_EEVEE,BLENDER_WORKBENCH --video --out /tmp/blender-preview
 ```
 
-EEVEE uses 64 samples and ray tracing; Workbench is a studio preview without the
-same lighting or shadows. Encoding paths differ. Keep these qualifications next
-to any ratio; numerical settings do not establish equal quality. Inspect the
-outputs before publishing. Commands include process startup and video encoding;
-preparation, setup and the warmup command are recorded separately.
+The recorded EEVEE runs use 64 samples and ray tracing. Workbench is a studio
+preview without the same lighting or shadows. Encoding paths differ. Keep these
+qualifications next to any ratio. Numerical settings do not establish equal
+quality. Inspect the outputs before publishing. The measured clip commands
+include process startup and video encoding, with preparation, setup and warmup
+recorded separately.
 
 ## Million birds
 
 [The bird benchmark](birds/README.md) ships all four shot templates and the
-corresponding compute programs: original birds2, then skim, dive and reveal. It
-runs complete vork movies and hands actual baked flock checkpoints to Blender.
-Its Blender adapters remain under `integrations/blender/`. Blender sparse-frame
-projections and excluded simulation cost are explicit. Current draft and final
-numbers are in [RESULTS.md](RESULTS.md).
+corresponding compute programs for birds2, skim, dive and reveal. The page shows
+how to render the full vork clips and explains how the recorded Blender
+sparse-frame projections exclude simulation cost. [RESULTS.md](RESULTS.md) records the `std/draft` and
+`std/final` measurements from build `81ae2b075` under their original preset names.

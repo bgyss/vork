@@ -1,3 +1,6 @@
+#ifdef VORK_NATIVE_CURVES
+import dielectric_scene;
+#endif
 // Hit kernels own their query globals; imported raster helpers are eliminated.
 #ifdef VORK_HIT_KERNEL
 #define RASTER_REGISTER(slot)
@@ -92,7 +95,17 @@ export float3 shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeom
 import hair_lighting;
 export float3 shadow_ray_fibre_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,uint sample_index,uint sample_count) {
     let direction=ray.Direction;
-    let surface=hit_surface<Unspecialized,ScenePrograms,ReceiverGeometry>(geometry,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,frame.lens.zw);
+    HitSurface surface;
+#ifdef VORK_NATIVE_CURVES
+    if (hit.barycentrics.x==-2.) {
+        DielectricHit boundary={};
+        boundary.object=hit.instance_custom_data;boundary.instance=hit.instance_index;boundary.primitive=hit.primitive_index;
+        boundary.barycentrics=hit.barycentrics;boundary.gaussian_point=ray.Origin+distance*direction;boundary.world_to_object=inverse;
+        surface=dielectric_surface<Unspecialized,ScenePrograms,ReceiverGeometry>(geometry,boundary,direction,frame.lens.zw,Lobe(0u,0.));
+        if(surface.s.discarded) return float3(1.);
+    } else
+#endif
+    surface=hit_surface<Unspecialized,ScenePrograms,ReceiverGeometry>(geometry,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,frame.lens.zw);
     if (surface.s.is_hair) {
         if (distance>ray.TMax) {return float3(1.);}
         return surface.entering ? strand_forward_at(surface.s.hair0,surface.s.hair1,surface.s.strand,surface.s.geometric,-direction) : float3(1.);

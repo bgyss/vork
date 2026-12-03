@@ -24,7 +24,8 @@ def main():
     # though finish.slang returns opaque alpha. The CLI reserves MP4 for
     # scenes with opaque backgrounds, so encode the final graph pixels here.
     with tempfile.TemporaryDirectory(prefix='artifact-frames-', dir=media) as frames:
-        subprocess.run([a.vork, 'render', str(scene), '--out', frames + '/'], check=True)
+        subprocess.run([a.vork, 'render', str(scene), '--profile', 'std/path',
+                        '--out', frames + '/'], check=True)
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-framerate', '25',
                         '-i', str(Path(frames) / '%06d.png'), '-c:v', 'libx264',
                         '-crf', '17', '-preset', 'slow', '-pix_fmt', 'yuv420p',

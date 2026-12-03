@@ -451,6 +451,33 @@ pub fn map_acceleration_structure_descriptor<'a>(
             )));
             descriptor.into_super()
         }
+        crate::AccelerationStructureEntries::Curves { controls, indices, control_count, segment_count } => {
+            use objc2_metal::{MTLAccelerationStructureCurveGeometryDescriptor, MTLCurveBasis,
+                MTLCurveEndCaps, MTLCurveType};
+            let curve = MTLAccelerationStructureCurveGeometryDescriptor::new();
+            // The core validates both full buffer ranges before build encoding.
+            unsafe {
+                curve.setControlPointBuffer(Some(&controls.raw));
+                curve.setControlPointCount(*control_count as usize);
+                curve.setControlPointStride(16);
+                curve.setRadiusBuffer(Some(&controls.raw));
+                curve.setRadiusBufferOffset(12);
+                curve.setRadiusStride(16);
+                curve.setIndexBuffer(Some(&indices.raw));
+                curve.setSegmentCount(*segment_count as usize);
+                curve.setSegmentControlPointCount(4);
+            }
+            curve.setControlPointFormat(MTLAttributeFormat::Float3);
+            curve.setRadiusFormat(MTLAttributeFormat::Float);
+            curve.setIndexType(MTLIndexType::UInt32);
+            curve.setCurveType(MTLCurveType::Flat);
+            curve.setCurveBasis(MTLCurveBasis::Bezier);
+            curve.setCurveEndCaps(MTLCurveEndCaps::Disk);
+            curve.setOpaque(true);
+            let descriptor = MTLPrimitiveAccelerationStructureDescriptor::new();
+            descriptor.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&[curve.into_super()])));
+            descriptor.into_super()
+        }
         crate::AccelerationStructureEntries::AABBs(entries) => {
             let geometry_descriptors = entries
                 .iter()

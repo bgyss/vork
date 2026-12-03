@@ -3,24 +3,24 @@ image.color_space overrides embedded colour tags. Untagged Radiance HDR (.hdr)
 and OpenEXR (.exr) use Linear Rec.709. Untagged PNG and TIFF use sRGB at both
 8 and 16 bits, and untagged JPEG uses sRGB. IES stores linear intensity.
 Use Non-Color for data.
-To tile, scale and rotate a texture, set wrap_s and wrap_t to repeat and
-transform UVs and both UV derivatives in a surface program. Pass them to
-std.texture's texture_footprint and sample with texture_sample. For a rotated
-Non-Color normal map, use texture_normal with derived=true to rebuild its
-tangent frame from the transformed derivatives.
-  vork render examples/recipes/texture-transform.json --profile std/path --out textures.png
 Canvas PQ/HLG footage maps to SDR (100-nit nominal white) via FFmpeg’s clip tone map
 in linear light before working-space conversion; requires zscale and tonemap. Other tagged HDR images and unsupported
 wide-gamut footage need explicit color_space.
 Camera textures inherit shot profile/timing. Worlds and canvases can nest; bind
 a canvas picture via image.render.root and image.render.resolution to a mesh
 material. Resolution is fixed.
-A canvas inside a canvas cannot set viewBox or preserveAspectRatio.
+For nested canvas fields, see vork help nodes.
 Missing sampled images (including environments) warn with the filename and use one magenta texel;
 corrupt images, IES and colour-transform data refuse. 16-bit integer and float
 inputs skip block compression and use half-float precision.
-Sound: vork help render.
+Texture transforms, footage and capture sampling: vork help images --all. Sound: vork help render --all.
 <!-- all -->
+To tile, scale and rotate a texture, set wrap_s and wrap_t to repeat and
+transform UVs and both UV derivatives in a surface program. Pass them to
+std.texture's texture_footprint and sample with texture_sample. For a rotated
+Non-Color normal map, use texture_normal with derived=true to rebuild its
+tangent frame from the transformed derivatives.
+  vork render examples/recipes/texture-transform.json --profile std/path --out textures.png
 image.file supports .mov/.mp4/.mkv/.webm (install ffmpeg and ffprobe), or %d/%04d
 frame patterns. VP8/VP9 alpha uses FFmpeg libvpx.
 <!-- generated-limits:start -->

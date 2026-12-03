@@ -10,7 +10,7 @@ pub struct Image {
     #[schemars(extend("x-source" = "vork (footage clock)", "x-help-path" = "image.time", "x-help" = "number|rational string|null; seconds from first displayed frame; null follows scene time; animatable; subframes hold; out-of-range holds ends"))]
     pub time: Option<vork_time::Clock>,
     #[serde(default)]
-    #[schemars(extend("x-source" = "vork (nested scene-linear render)", "x-help-path" = "image.render", "x-help" = "ImageRender; renders a camera view into the texture; inherits integrator, fps, AOVs; sampling budget follows quality/cost level; closed shutter; scene-linear premultiplied RGBA", "x-help-extra" = "image.render restrictions: shared parent pose; aperture sampling is renderer-selected; geometry_opacity/alpha_cutoff/geometry_normal/environment image inputs unsupported"))]
+    #[schemars(extend("x-source" = "vork (nested scene-linear render)", "x-help-path" = "image.render", "x-help" = "ImageRender; renders a camera view into the texture; inherits the parent’s profile settings, including its sample budget and any --set samples override; inherits fps and AOVs; closed shutter; scene-linear premultiplied RGBA", "x-help-extra" = "image.render restrictions: shared parent pose; aperture sampling is renderer-selected; geometry_opacity/alpha_cutoff/geometry_normal/environment image inputs unsupported"))]
     pub render: Option<ImageRender>,
     /// A rendered image's composition: its image graph, run on the capture before it is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,23 +46,13 @@ impl Image {
     /// `parent`. None for an image that is not rendered.
     pub fn resolved_render(&self, parent: &Render) -> Option<Render> {
         let render = self.render.as_ref()?;
-        let integrator = parent.settings.integrator.clone();
         Some(Render {
             camera: render.camera.clone(),
             root: render.root.clone(),
             resolution: render.resolution,
             background: render.background.clone(),
             compositor: self.compositor().to_vec(),
-            settings: Settings {
-                explicit_denoise: parent.settings.explicit_denoise,
-                bounded_secondary_compilation: parent.settings.bounded_secondary_compilation,
-                approximate_field_boundaries: parent.settings.approximate_field_boundaries,
-                previs: parent.settings.previs,
-                reconstruct: parent.settings.reconstruct,
-                seed: parent.settings.seed,
-                samples: parent.settings.samples,
-                ..Settings::with_integrator(integrator)
-            },
+            settings: parent.settings.clone(),
             fps: parent.fps,
             aovs: parent.aovs.clone(),
             ..Render::default()
@@ -200,10 +190,6 @@ pub enum MinFilter {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
-    #[serde(default)]
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "program.bindings", "x-help" = "<binding>_load(i), _store(i,v), _count; dense grids also expose _dims; u32 _atomic_min(i,v) returns prior value (OOB: UINT_MAX); mat4 = VorkMat4 {c0..c3 columns}; out-of-range loads 0, stores ignored"))]
-    #[schemars(with = "Table<NameOr<Buffer>>")]
-    pub bindings: Table<String>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "program.schedule", "x-help" = "install|frame|simulation; frame uses output FPS; simulation uses scene.simulation pass order; each material instance dispatches with its inputs"))]
     pub schedule: Option<ComputeSchedule>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "program.dispatch", "x-help" = "item count or [x,y,z] threads; install/init dt=0; frame schedule frame 0 dt=0; simulation ticks use fixed dt"))]
@@ -282,7 +268,7 @@ pub struct Material {
     #[schemars(with = "NameOr<Program>")]
     pub program: String,
     #[serde(default)]
-    #[schemars(extend("x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; transmission_scatter and transmission_scatter_anisotropy use Beer-only transmission; zero is neutral, other values warn per material\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
+    #[schemars(extend("x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
     pub inputs: Table<Input>,
     #[serde(default = "material_double_sided")]
     #[schemars(extend("x-source" = "Blender renders both sides; imported glTF retains doubleSided", "x-help-path" = "material.double_sided", "x-help" = "bool; false culls back faces"))]
@@ -292,6 +278,10 @@ pub struct Material {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork (dielectric medium ownership)", "x-help-path" = "material.priority", "x-help" = "integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only"))]
     pub priority: i32,
+    /// Upper bound on absorption plus scattering over all positions, shutter times and channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "PBRT v4 extinction majorant", "x-help-path" = "material.extinction_majorant", "x-help" = "optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted"))]
+    pub extinction_majorant: Option<f32>,
     /// Meaning of geometry_opacity; the renderer owns its integration method.
     #[serde(default)]
     #[schemars(extend("x-source" = "vork surface presence semantics", "x-help-path" = "material.opacity", "x-help" = "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration"))]
@@ -305,6 +295,13 @@ pub enum MaterialImplementation<'a> {
 }
 
 impl Material {
+    pub fn buffer_inputs(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.inputs.iter().filter_map(|(name, input)| match input {
+            Input::Buffer(binding) => Some((name, &binding.buffer)),
+            _ => None,
+        })
+    }
+
     pub fn implementation(&self) -> MaterialImplementation<'_> {
         match self.program.as_str() {
             "std/openpbr" => MaterialImplementation::OpenPbr,
@@ -323,6 +320,7 @@ pub enum Input {
     Number(#[serde(deserialize_with="super::numeric")] f32),
     Vector(#[serde(deserialize_with="super::numeric")] Vec<f32>),
     Bool(bool),
+    Buffer(BufferBinding),
     Geometry(GeometryBinding),
     Texture(TextureBinding),
     Attribute(AttributeBinding),
@@ -332,6 +330,14 @@ pub enum Input {
     Step(StepBinding),
     /// An enum token of the program's reflected input type.
     Token(String),
+}
+/// A named scene buffer selected by this program instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BufferBinding {
+    #[schemars(with = "NameOr<Buffer>")]
+    #[schemars(extend("x-source" = "vork program buffer", "x-help-path" = "material.buffer.buffer", "x-help" = "buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored"))]
+    pub buffer: String,
 }
 /// Read-only evaluated geometry of a named mesh object, sampled by the compute clock.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -407,11 +413,35 @@ pub struct AttributeBinding {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-/// An image handle. Sampling and transformations belong to the receiving program.
+/// An image handle. Standard material inputs can multiply the sampled image by an attribute and a factor.
 pub struct TextureBinding {
     #[schemars(extend("x-source" = "vork", "x-help-path" = "material.texture.image", "x-help" = "image-name|inline image; the program owns sampling and UV transforms"))]
     #[schemars(with = "NameOr<Image>")]
     pub image: String,
+    /// Named geometry or instance attribute to multiply with the image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
+    /// Selects the sampled image channel, including when multiplied by an attribute.
+    #[schemars(extend("x-help-path" = "material.texture.channel", "x-help" = "r|g|b|a|rgb; selects the sampled image channel before multiplication by an attribute"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+    /// Linear multiplier, with the width of the destination input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factor: Option<Factor>,
+}
+impl Input {
+    pub fn attribute_binding(&self) -> Option<std::borrow::Cow<'_, AttributeBinding>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Attribute(binding) => Some(Cow::Borrowed(binding)),
+            Self::Texture(binding) => Some(Cow::Owned(AttributeBinding {
+                attribute: binding.attribute.as_ref()?.clone(),
+                channel: None,
+                factor: binding.factor.clone(),
+            })),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

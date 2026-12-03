@@ -330,6 +330,9 @@ impl Resources {
     pub(crate) fn test_visits(&self) -> usize {
         self.plan.as_ref().map_or(0, |plan| plan.visits.load(std::sync::atomic::Ordering::Relaxed))
     }
+    pub(crate) fn reads_host_objects(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| !plan.cpu.is_empty())
+    }
     pub(crate) fn commands(&self) -> Option<&wgpu::Buffer> {
         self.plan.as_ref().map(|plan| &plan.commands)
     }
@@ -878,7 +881,7 @@ pub(crate) fn pipelines<'a>(r: &Renderer, p: &'a crate::pipelines::CachedPipelin
                     module: &module,
                     entry_point: Some(code.entry),
                     compilation_options: Default::default(),
-                    cache: r.cache.as_ref(),
+                    cache: r.compiler.cache(),
                 })
             })
         })

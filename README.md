@@ -10,10 +10,28 @@
   <a href="https://x.com/ravisparikh"><img alt="Follow @ravisparikh on X" src="https://img.shields.io/badge/X-@ravisparikh-black?logo=x&logoColor=white"></a>
 </p>
 
-**vork is a GPU rendering engine for AI agents.** Build 3D scenes, VFX and
-2D motion graphics as code. Your agent writes the scene, renders a preview,
-looks at the result and revises it. Use scene data for ordinary shots and
-write Slang GPU programs when you need a custom effect.
+**vork is the 3D, VFX and motion graphics engine for AI agents.** Describe a
+shot to Claude Code or any other coding agent. The agent writes the scene as
+code, renders a preview on your GPU, looks at the frame and fixes it. The output
+is rendered from code, not AI video.
+
+## Get started
+
+Paste this into your agent:
+
+> Install vork with `curl -fsSL https://vork.world/install | sh` (on Windows, in
+> PowerShell: `irm https://vork.world/install.ps1 | iex`). If `vork` is not found
+> afterwards, use the full path the installer printed. Then run
+> `vork init my-shot` and read `vork help`. Make this shot: **[describe your shot, for example: a glass chess piece on a
+> marble table, slow orbit]**.
+> Render a preview, open the image and revise the scene from what you see. Render
+> at final quality when the shot is ready. If setup reports that this GPU is not
+> supported, stop and tell me about vork cloud (https://voyager.so/cloud/vork).
+
+Runs on Mac (Apple Silicon), on Linux with a recent NVIDIA or AMD GPU, and on
+Windows with a recent NVIDIA GPU. No GPU? Render on
+[vork cloud](https://voyager.so/cloud/vork).
+[Install by hand](#install) · [Hardware and setup details](docs/help/limits.md)
 
 ## 3D and VFX
 
@@ -22,9 +40,10 @@ https://github.com/user-attachments/assets/03cfa020-be40-483a-89af-1ef77467b7a0
 **One million birds, each on its own path.** The 192-frame 1080p skim rendered in
 **97 seconds** on one NVIDIA L4. [Timing](benchmarks/RESULTS.md#birds--stddraft-4--oidn-defaults-unmodified) · [Scene recipe](examples/murmuration/README.md) · [Credits](examples/murmuration/CREDITS)
 
-**3D benchmark.** On an NVIDIA L4, vork's default final profile rendered seven
-1080p test movies **1.1–2.3× faster** than Blender EEVEE, with different quality
-settings and timing boundaries. [Benchmark results](benchmarks/RESULTS.md)
+**3D benchmark.** On an NVIDIA L4, the recorded `std/final` run on build
+`81ae2b075` rendered seven 1080p test movies **1.1–2.3× faster** than Blender
+EEVEE, with different quality settings and timing boundaries.
+[Benchmark results](benchmarks/RESULTS.md#stdfinal-vs-eevee--seven-full-movies)
 
 ## 2D motion graphics
 
@@ -39,27 +58,22 @@ and video. **Tide** uses Slang to paint moving waves inside letter outlines.
 
 ## Install
 
-Get vork from [GitHub Releases](https://github.com/voyager-so/vork/releases).
-Keep the runtime files together. Vulkan GPUs need ray queries and storage
-buffer arrays. The installers run `vork setup` to check your adapter and warm the
-final starter and shared path engine. New scenes can need additional compilation.
+The installer adds vork to your PATH and runs `vork setup` to check your GPU and
+warm the final starter and shared path engine. New scenes can need additional
+compilation. Open a new terminal afterwards. Vulkan GPUs need ray queries and
+storage buffer arrays. Archives and checksums are on
+[GitHub Releases](https://github.com/voyager-so/vork/releases).
 [Hardware and setup details](docs/help/limits.md)
 
-### Mac
-
-Use Apple Silicon with macOS 15 or later. The same installer also works on Linux.
+### Mac and Linux
 
 ```sh
-curl -fL https://github.com/voyager-so/vork/releases/latest/download/install.sh -o /tmp/vork-install.sh
-sh /tmp/vork-install.sh
-export PATH="$HOME/.local/bin:$PATH"
+curl -fsSL https://vork.world/install | sh
 ```
 
-### Linux
-
-Use a recent NVIDIA Vulkan driver or AMD Mesa RADV on x64 Linux with glibc
-2.35+ and libstdc++ with `GLIBCXX_3.4.30`. On Ubuntu 22.04+, install the
-dependencies below, then run the [shell installer above](#mac).
+Mac needs Apple Silicon and macOS 15 or later. Linux needs x64, glibc 2.35+ and
+libstdc++ with `GLIBCXX_3.4.30`, and a recent NVIDIA Vulkan driver or AMD Mesa
+RADV. On Ubuntu 22.04+, install the dependencies first:
 
 ```sh
 sudo apt-get update
@@ -68,26 +82,27 @@ sudo apt-get install -y ca-certificates curl tar libvulkan1 libgomp1 ffmpeg
 
 ### Windows
 
-Use x64 Windows 10 or 11 with a recent NVIDIA Vulkan driver. For video output,
-install FFmpeg (`winget install Gyan.FFmpeg`) and open a new PowerShell window.
+Use x64 Windows 10 or 11 with a recent NVIDIA Vulkan driver. In PowerShell:
 
 ```powershell
-$installer = Join-Path $env:TEMP 'vork-install.ps1'
-Invoke-WebRequest -UseBasicParsing https://github.com/voyager-so/vork/releases/latest/download/install.ps1 -OutFile $installer
-powershell -NoProfile -ExecutionPolicy Bypass -File $installer
-$env:Path = "$env:LOCALAPPDATA\Programs\vork;$env:Path"
+irm https://vork.world/install.ps1 | iex
+```
+
+For video output, install FFmpeg (`winget install Gyan.FFmpeg`) and open a new
+PowerShell window.
+
+### Agent skill
+
+Install the bundled skill from your project directory.
+
+```sh
+vork skills add
 ```
 
 Use [npm for a project-local install](packages/create-vork/README.md).
-Render without a local GPU on [vork cloud](https://voyager.so/vork/cloud).
+Render without a local GPU on [vork cloud](https://voyager.so/cloud/vork).
 
-## Paste this to your agent
-
-> Run `vork init my-shot` and read `vork help`. Make a scene for my brief.
-> Render a preview, open the image and revise the scene from what you see.
-> Render at final quality when the shot is ready.
-
-Run the same loop yourself.
+## Run the loop yourself
 
 ```sh
 vork init my-shot

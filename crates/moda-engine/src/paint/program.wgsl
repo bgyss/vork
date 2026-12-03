@@ -1,18 +1,9 @@
-// Same byte layout as SolidPathInstance; both kinds use the placement column.
-struct PaintRecord {
-    bounds: vec4f,
-    opacity: vec4f,
-    slot: u32, inputs: u32, clock: u32, depth: f32,
-    clip: vec4f,
-}
-@group(1) @binding(0) var<storage,read> paths: array<PaintRecord>;
-@group(1) @binding(1) var<storage,read> models: array<mat4x4f>;
 struct MaskUniforms { enabled: u32, origin: vec2f, invSize: vec2f }
 @group(2) @binding(0) var maskSampler: sampler;
 @group(2) @binding(1) var maskTexture: texture_2d<f32>;
 @group(2) @binding(2) var<uniform> mask: MaskUniforms;
 struct PaintVertex {
-    @builtin(position) pixel: vec4f,
+    @invariant @builtin(position) pixel: vec4f,
     @location(0) local: vec2f,
     @location(1) strokeUV: vec2f,
     @location(2) world: vec2f,
@@ -44,6 +35,11 @@ fn bandPaint(v: PaintVertex) -> vec4f {
     return checkedPathPaint(bandPaint(v), bitcast<u32>(path.opacity.z), v.stroke > 0.5, path.inputs);
 }
 
+// Only the triangle that claims stencil can write this sample's error flag.
+@fragment fn checkStrokeCoverage(v: PaintVertex) -> @location(0) vec4f {
+    return vec4f(select(0., 1., nonFinitePathPaint(bandPaint(v))));
+}
+
 @fragment fn fragmentMain(v: PaintVertex) -> @location(0) vec4f {
     let path = paths[v.instance];
     let paint = bandPaint(v);
@@ -56,3 +52,5 @@ fn bandPaint(v: PaintVertex) -> vec4f {
     if coverage <= 0. || outsideRectClip(v.pixel.xy, v.clip) { discard; }
     return paint * coverage;
 }
+
+@fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

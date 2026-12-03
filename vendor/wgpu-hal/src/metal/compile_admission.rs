@@ -59,7 +59,7 @@ const INTERRUPTED: &str =
 
 /// One failed attempt, classified from the native error before it became text.
 pub(super) struct Failure {
-    message: String,
+    pub(super) message: String,
     interrupted: bool,
 }
 
@@ -289,29 +289,21 @@ impl Admission {
 /// recording a compiled pipeline in a binary archive whose lock was taken. It
 /// keeps what that compilation was admitted with, and can be repeated for the
 /// retry after a service interruption.
-pub(super) struct Deferred {
+pub(super) struct Deferred<T> {
     label: Option<String>,
     source_bytes: u64,
     interruption: Option<String>,
-    work: alloc::boxed::Box<dyn Fn() -> Result<(), Failure>>,
+    work: alloc::boxed::Box<dyn Fn() -> Result<T, Failure>>,
 }
 
-impl Deferred {
-    pub(super) fn new(label: Option<&str>, source_bytes: u64, work: impl Fn() -> Result<(), Failure> + 'static) -> Self {
+impl<T> Deferred<T> {
+    pub(super) fn new(label: Option<&str>, source_bytes: u64, work: impl Fn() -> Result<T, Failure> + 'static) -> Self {
         Self { label: label.map(String::from), source_bytes, interruption: None, work: alloc::boxed::Box::new(work) }
     }
     pub(super) fn after_interruption(mut self, failure: Failure) -> Self {
         debug_assert!(failure.interrupted);
         self.interruption = Some(failure.message);
         self
-    }
-    #[cfg(test)]
-    pub(super) fn label(&self) -> Option<&str> {
-        self.label.as_deref()
-    }
-    #[cfg(test)]
-    pub(super) fn source_bytes(&self) -> u64 {
-        self.source_bytes
     }
 }
 
@@ -322,16 +314,19 @@ impl Admission {
     /// The caller must not hold a permit of this admission: admission waits
     /// for the work in flight to finish, which would include the caller's own.
     /// Work that fails is only missing from its archive; its pipeline exists.
-    pub(super) fn record(&self, deferred: impl IntoIterator<Item = Deferred>) {
-        for Deferred { label, source_bytes, interruption, work } in deferred {
-            let label = label.as_deref();
-            let result = match interruption {
-                Some(message) => self.retry(label, source_bytes, message, work),
-                None => self.compile(label, source_bytes, work),
-            };
-            if let Err(error) = result {
-                warn_archive_refusal(label, &error);
-            }
+    #[cfg(test)]
+    fn record(&self, deferred: impl IntoIterator<Item = Deferred<()>>) {
+        for work in deferred {
+            let _ = self.record_one(work);
+        }
+    }
+
+    pub(super) fn record_one<T>(&self, deferred: Deferred<T>) -> Result<T, String> {
+        let Deferred { label, source_bytes, interruption, work } = deferred;
+        let label = label.as_deref();
+        match interruption {
+            Some(message) => self.retry(label, source_bytes, message, work),
+            None => self.compile(label, source_bytes, work),
         }
     }
 }
@@ -603,10 +598,10 @@ mod tests {
         assert_eq!((state.estimated, state.running, state.recovering), (0, 0, 0));
     }
 
-    /// An interrupted deferred recording gets the same single retry alone. One
-    /// the archive refuses is dropped, and the recordings after it still run.
+    /// An interrupted deferred recording gets the same single retry alone.
+    /// Other errors are returned to the checkpoint caller.
     #[test]
-    fn an_interrupted_deferred_recording_retries_alone_and_a_refused_one_is_dropped() {
+    fn deferred_recordings_retry_interruptions_and_report_other_errors() {
         let admission = admission(2);
         let attempts = Arc::new(AtomicUsize::new(0));
         admission.record([Deferred::new(Some("deferred"), HEAVY_SOURCE, {
@@ -622,24 +617,14 @@ mod tests {
         })]);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-        let (refused, next) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        admission.record([
-            Deferred::new(None, 1_000, {
-                let refused = refused.clone();
-                move || {
-                    refused.fetch_add(1, Ordering::SeqCst);
-                    Err(Failure { message: DIAGNOSTIC.into(), interrupted: is_interruption(DIAGNOSTIC) })
-                }
-            }),
-            Deferred::new(None, 1_000, {
-                let next = next.clone();
-                move || {
-                    next.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            }),
-        ]);
-        assert_eq!((refused.load(Ordering::SeqCst), next.load(Ordering::SeqCst)), (1, 1));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let attempts = refused.clone();
+        let error = admission.record_one(Deferred::new(None, 1_000, move || -> Result<(), Failure> {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Failure { message: DIAGNOSTIC.into(), interrupted: is_interruption(DIAGNOSTIC) })
+        })).unwrap_err();
+        assert_eq!(error, DIAGNOSTIC);
+        assert_eq!(refused.load(Ordering::SeqCst), 1);
         let state = admission.state.lock().unwrap();
         assert_eq!((state.estimated, state.running, state.recovering), (0, 0, 0));
         assert!(state.waiting.is_empty());

@@ -13,6 +13,26 @@ pub(crate) struct Mesh {
     point_template: Vec<u32>,
     point_attributes: Option<wgpu::Buffer>,
 }
+
+/// Analytic point sources retain one template vertex. The current page starts
+/// with two header words and ends with the template normal and UV. Its endpoint
+/// page reserves twice the current size, even though the endpoints omit that
+/// template. Each source point also keeps the displacement attribute layout.
+pub(crate) fn analytic_point_capacity(binding_limit: u64, attributes: usize) -> u64 {
+    let template_bytes = (2 + 3 + 2) * std::mem::size_of::<u32>() as u64;
+    let page_capacity = (binding_limit / 2).saturating_sub(template_bytes) / DeformedVertex::BYTES;
+    let attribute_stride = (11 + attributes as u64 * 4) * std::mem::size_of::<f32>() as u64;
+    page_capacity.min(binding_limit / attribute_stride)
+}
+
+#[test]
+fn analytic_point_capacity_reserves_the_displacement_bindings() {
+    assert_eq!(analytic_point_capacity(135, 0), 0);
+    assert_eq!(analytic_point_capacity(136, 0), 1);
+    assert_eq!(analytic_point_capacity(1024, 2), 12);
+    assert_eq!(analytic_point_capacity(1024, 16), 3);
+}
+
 impl Mesh {
     fn output_size(&self)->u64 {if self.point_vertices==0 {u64::from(self.count)*40} else {self.point_template.len() as u64*4}}
     fn history_size(&self)->u64 {u64::from(self.count/self.point_vertices.max(1))*80}
@@ -238,13 +258,14 @@ impl Pipeline {
                     threads,
                 )
             };
+            crate::setup_audit::scene_dependent(&r.device, &shader);
             Ok(r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("material displacement"),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: r.cache.as_ref(),
+                cache: r.compiler.cache(),
             }))
         };
         Ok(Self {
@@ -282,37 +303,9 @@ pub(crate) fn page_layout(
     draws: &[install::Draw],
     limits: &wgpu::Limits,
 ) -> Result<(Vec<Option<(usize, u64)>>, Vec<(usize, u64)>)> {
-    let alignment = u64::from(limits.min_storage_buffer_offset_alignment) * 5;
-    let capacity =
-        (u64::from(limits.max_storage_buffer_binding_size) / 2).min(limits.max_buffer_size / 2);
-    let mut ranges = Vec::with_capacity(draws.len());
-    let mut pages: Vec<(usize, u64)> = Vec::new();
-    for (i, draw) in draws.iter().enumerate() {
-        let Some(mesh) = &draw.displacement else {
-            ranges.push(None);
-            continue;
-        };
-        if let Some(leader) = draw.displacement_leader.filter(|&leader| leader < i) {
-            ranges.push(ranges[leader]);
-            continue;
-        }
-        let bytes = mesh.output_size();
-        ensure!(
-            bytes <= capacity,
-            crate::gpu_memory::device_limit("displaced geometry", format_args!("{} endpoint bytes",bytes*2), format_args!("{} endpoint bytes",capacity*2), "reduce displacement subdivision or split geometry into smaller objects")
-        );
-        if pages
-            .last()
-            .is_none_or(|(_, size)| size.next_multiple_of(alignment) + bytes > capacity)
-        {
-            pages.push((i, 0));
-        }
-        let (leader, size) = pages.last_mut().unwrap();
-        let offset = size.next_multiple_of(alignment);
-        ranges.push(Some((*leader, offset)));
-        *size = offset + bytes;
-    }
-    Ok((ranges, pages))
+    geometry::evaluated_pages(draws.iter().enumerate().map(|(i, draw)| {
+        Some((draw.displacement_leader.unwrap_or(i), draw.displacement.as_ref()?.output_size()))
+    }), limits, "displaced geometry")
 }
 
 pub(crate) fn resources(
@@ -389,6 +382,7 @@ pub(crate) fn resources(
                     label:Some("point displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
                 frames[i] = Some(Frame {
                     geometry: EvaluatedGeometry {
+                        curves:None,
                         point_poses: None, point_domain: (mesh.point_vertices!=0).then_some((mesh.count/mesh.point_vertices.max(1),mesh.point_vertices)), gpu_bounds,
                         attributes: mesh.point_attributes.clone(),
                         previous_attributes: None,
@@ -503,7 +497,7 @@ impl Canonical {
         let code=format!("@group(0) @binding(0) var<storage,read> bounds:array<u32>; @group(0) @binding(1) var<storage,read_write> errors:array<atomic<u32>>; @compute @workgroup_size(1) fn main() {{if(bounds[{}u]!=0u) {{atomicMax(&errors[0],{}u);atomicMin(&errors[1],{object}u);}}}}",batch.bounds_offset/4+6,vork_slang::registry::GEOMETRY_NONFINITE);
         let diagnostics=compute::pipeline_layout(r,&code,"canonical geometry diagnostics",&[Some(true),Some(false)],"main");
         Self {diagnostics,pipeline:[pipeline.initialize.clone(),pipeline.evaluate.clone(),pipeline.finish.clone()],batch,
-            geometry:EvaluatedGeometry {point_poses:None,point_domain:None,gpu_bounds:None,output:geometry::VertexStream {buffer:output,offset:0,size},
+            geometry:EvaluatedGeometry {curves:None,point_poses:None,point_domain:None,gpu_bounds:None,output:geometry::VertexStream {buffer:output,offset:0,size},
                 previous_output:geometry::VertexStream {buffer:previous,offset:0,size:size*2},attributes:None,previous_attributes:None},
             material,object_header}
     }
@@ -585,7 +579,7 @@ pub(crate) fn evaluate(
                 pose: pose as u32,
                 dispatch_width: batch.groups[0] * constants::DEFORM_GROUP,
                 reserved: u32::from(batch.evaluated),
-                object_header: [objects[s.draws[i].object as usize].metadata[2], 0, batch.attributes.as_ref().map_or(0,|a|a.pose_stride), 0],
+                object_header: [objects[s.draws[i].object as usize].metadata[2], 0, batch.attributes.as_ref().map_or(0,|a|a.pose_stride), u32::from(s.draws[i].procedural_points.is_some())],
                 to_stream,
                 from_stream,
                 addresses: [

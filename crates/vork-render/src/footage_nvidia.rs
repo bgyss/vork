@@ -313,7 +313,7 @@ impl Session {
     pub(super) fn convert(&mut self, matrix: i32) -> Result<wgpu::Texture> {
         let decoder = self.decoder();
         if let Some(submission_index) = self.pending.clone() {
-            crate::gpu_memory::wait_for_device(&self.gpu, &self.queue, Some(submission_index))?;
+            crate::gpu_memory::wait_for_device(&self.gpu, &self.queue, Some(submission_index), None)?;
             self.pending = None;
         }
         ensure!(

@@ -81,5 +81,5 @@ Std evaluation input (not an OpenPBR Closure field):
 Approximation-only OpenPBR inputs (accepted and validated; zero is neutral):
 
 | `base_diffuse_roughness` | float | [0, 1] | | 0 | | Diffuse roughness; approximated with Lambert diffuse | Approximation only |
-| `transmission_scatter` | color3 | [0, 1]³ | | (0, 0, 0) | | Interior scattering albedo; approximated with Beer-only transmission | Approximation only |
-| `transmission_scatter_anisotropy` | float | [-1, 1] | | 0 | | Henyey-Greenstein anisotropy; approximated without interior scattering | Approximation only |
+| `transmission_scatter` | color3 | [0, 1]³ | | (0, 0, 0) | | Scattering coefficient times transmission_depth; raster approximates with Beer-only transmission | Approximation only |
+| `transmission_scatter_anisotropy` | float | [-1, 1] | | 0 | | Henyey-Greenstein anisotropy of the transmission medium; raster omits interior scattering | Approximation only |

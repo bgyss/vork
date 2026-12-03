@@ -8,7 +8,7 @@ from typing import Any, Mapping, Optional, Sequence, Union
 from ._call_keys import CALL_KEYS as _CALL_KEYS
 from ._engine import engine as _engine
 
-# The reply field carrying the reuse class (reused, updated, reinstalled or recompiled); named once so a rename is one edit.
+# The reply field carrying the reuse class (reused, updated, reinstalled, reloaded, replaced or recompiled); named once so a rename is one edit.
 _REUSE_FIELD = 'reuse'
 
 
@@ -24,10 +24,10 @@ class Session:
     """open a scene, render, close. To edit, open again with the whole edited scene;
     the worker compares it with the open one and reuses what it can. Requests run in order.
 
-    open returns {'revision', 'reuse' (reused, updated, reinstalled or recompiled), 'changed'
+    open returns {'revision', 'reuse' (reused, updated, reinstalled, reloaded, replaced or recompiled), 'changed'
     (authored track paths that differed; a number is an unnamed list position)}. render
-    returns the render result (warnings, exposure) plus revision, reuse, installs and
-    provisional. VORK_BIN selects the executable.
+    returns warnings, exposure, revision, reuse, installs and provisional.
+    VORK_BIN selects the executable.
     """
 
     def __init__(self, *, gpu: Optional[Union[int, str]] = None):

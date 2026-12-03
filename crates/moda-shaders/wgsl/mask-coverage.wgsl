@@ -150,7 +150,9 @@ fn gradientWord(word: u32) -> f32 {
           coverage = coverage * ancestor;
 
           // Nothing to composite.
-          if (paint.a < 0.001) { discard; }
+          if (paint.a < 0.001) { return vec4f(0.0); }
 
           return vec4<f32>(coverage, 0.0, 0.0, paint.a);
         }
+
+@fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

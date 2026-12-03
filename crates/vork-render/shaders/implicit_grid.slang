@@ -106,6 +106,9 @@ struct ImplicitGridHit {
     bool found;
     bool valid;
     bool boundary;
+    // The march reached its cell limit unfinished (also invalid): the caller
+    // reports REG_LOOP_SITE_FIELD_MARCH (loop_report) instead of an invalid field.
+    bool exhausted;
     float distance;
     float3 gradient;
     uint3 cell;
@@ -128,7 +131,7 @@ float implicit_boundary_value<G:IImplicitGrid>(G grid,float threshold,float3 p) 
 // the caller's parameterization preserves world ray distances under affine TRS.
 ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
     float3 origin,float3 direction,float minimum,float maximum) {
-    ImplicitGridHit hit={false,true,false,maximum,float3(0.),uint3(0u)};
+    ImplicitGridHit hit={false,true,false,false,maximum,float3(0.),uint3(0u)};
     uint3 dims=grid.dimensions();
     if(any(dims<uint3(2u)) || !isfinite(threshold) || !all(isfinite(origin))
         || !all(isfinite(direction)) || !isfinite(minimum) || !isfinite(maximum)
@@ -166,7 +169,12 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
     }
     cell=clamp(cell,int3(-1),int3(dims)-1);
     uint entry_axes=0u;float3 entry_local=0.;
-    for(;;) {
+    // Every visit that does not return advances at least one axis, and each
+    // axis moves one way through cells -1..dims-1: at most dims.x+dims.y+dims.z
+    // advances follow the first cell. Block skips only take fewer visits.
+    let cell_limit=dims.x+dims.y+dims.z+2u;
+    for(uint cells=0u;;cells++) {
+        if(cells>=cell_limit) {hit.valid=false;hit.exhausted=true;return hit;}
         // Recompute boundary parameters from the original ray, avoiding drift
         // from repeatedly adding a rounded cell stride across a large grid.
         let stride=threshold==0. && all(cell>=int3(0)) && all(cell<int3(dims)-1) ? grid.cell_step(uint3(cell)) : 1u;

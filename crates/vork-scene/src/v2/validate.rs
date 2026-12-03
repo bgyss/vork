@@ -5,9 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 impl BufferType {
     pub fn width(&self) -> usize {
         match self {
-            Self::Vec2 => 2,
-            Self::Vec3 => 3,
-            Self::Vec4 | Self::Uvec4 => 4,
+            Self::Ivec2 | Self::Uvec2 | Self::Vec2 => 2,
+            Self::Ivec3 | Self::Uvec3 | Self::Vec3 => 3,
+            Self::Ivec4 | Self::Vec4 | Self::Uvec4 => 4,
             Self::Mat4 => 16,
             _ => 1,
         }
@@ -20,6 +20,11 @@ impl Scene {
         g: &Geometry,
         lookup: &impl Fn(&str) -> Result<&'a Buffer>,
     ) -> Result<()> {
+        if g.take.is_some() || g.generation.is_some() || g.output.is_some() {
+            ensure!([&g.take, &g.generation, &g.output].iter().all(|s|s.as_deref().is_some_and(|v|!v.is_empty())),
+                "geometry {name}: take, output and generation are required together");
+            ensure!(matches!(g.topology,Topology::Implicit|Topology::Points|Topology::Triangles), "geometry {name}: expected an implicit field, triangles or points for take playback");
+        }
         let lookup = |buffer: &str| {
             lookup(buffer).with_context(|| {
                 if self.buffers.contains_key(buffer) {
@@ -29,6 +34,7 @@ impl Scene {
                 }
             })
         };
+        ensure!(g.basis.is_none() || matches!(g.topology, Topology::Curves), "geometry {name}: basis requires curves topology");
         if matches!(g.topology, Topology::Implicit) {
             ensure!(g.attributes.len()==1 && g.indices.is_none() && g.material_ranges.is_empty() && g.morphs.is_empty() && g.subdivision.is_none() && g.face_vertex_counts.is_none() && g.crease_edge.is_empty() && g.widths.is_none() && g.curve_vertex_counts.is_none(), "geometry {name}: implicit requires exactly one grid and no mesh modifiers");
             let b=lookup(g.attributes.values().next().unwrap())?;
@@ -257,10 +263,10 @@ impl Scene {
                     );
                     for n in &numbers {
                         let valid = match b.element_type {
-                            BufferType::U32 | BufferType::Uvec4 => {
+                            BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4 => {
                                 n.as_u64().is_some_and(|n| u32::try_from(n).is_ok())
                             }
-                            BufferType::I32 => n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+                            BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 => n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
                             _ => n.as_f64().is_some_and(|n| (n as f32).is_finite()),
                         };
                         ensure!(valid, "buffer {name}: invalid scalar");
@@ -273,31 +279,20 @@ impl Scene {
             ensure!(p.source_origin.is_none() || p.source.is_some(),"program {name}: source_origin requires inline source");
             ensure!(p.source_origin.as_ref().is_none_or(|origin|!origin.is_empty() && Path::new(origin).file_name().is_some()),"program {name}: source_origin must name a virtual source file");
             if p.is_compute() {
+                let mut instances = self.materials.values().filter(|m| m.program == *name).peekable();
+                ensure!(instances.peek().is_some() && instances.all(|m| m.buffer_inputs().next().is_some()),
+                    "compute {name}: bind at least one buffer in material.inputs on each instance");
                 ensure!(
                     p.schedule.is_some() && p.dispatch.is_some(),
                     "compute {name}: schedule and dispatch required"
                 );
-                ensure!(!p.bindings.is_empty(), "compute {name}: bindings required");
                 ensure!(
                     p.dispatch.unwrap().threads().iter().all(|n| *n > 0),
                     "compute {name}: dispatch dimensions must be positive"
                 );
-                for (binding, buffer) in &p.bindings {
-                    ensure!(
-                        !binding.is_empty()
-                            && binding
-                                .bytes()
-                                .enumerate()
-                                .all(|(i, b)| b.is_ascii_alphabetic()
-                                    || b == b'_'
-                                    || (i > 0 && b.is_ascii_digit())),
-                        "compute {name}: invalid binding identifier {binding}"
-                    );
-                    ensure!(lookup(buffer)?.grid.is_none(), "compute {name}: grid buffers are immutable volume fields");
-                }
             } else {
                 ensure!(
-                    p.bindings.is_empty() && p.schedule.is_none() && p.dispatch.is_none(),
+                    p.dispatch.is_none(),
                     "program {name}: compute bindings/dispatch require a schedule"
                 );
             }
@@ -314,13 +309,13 @@ impl Scene {
             for pass in &passes {
                 let p = self.programs.get(*pass).with_context(|| format!("simulation: {}", diagnostics::unknown("program", pass, self.programs.keys().map(String::as_str))))?;
                 ensure!(p.schedule == Some(ComputeSchedule::Simulation), "simulation pass {pass}: schedule must be simulation");
-                ensure!(p.bindings.values().all(|b| state.contains(b)), "simulation pass {pass}: every binding must be declared in state");
+                ensure!(self.materials.values().filter(|m| &m.program == *pass).all(|m| m.buffer_inputs().all(|(_, b)| state.contains(b))), "simulation pass {pass}: every binding must be declared in state");
             }
             for (name, p) in &self.programs {
                 if p.schedule == Some(ComputeSchedule::Simulation) {
                     ensure!(passes.contains(name), "simulation program {name} is absent from init/steps");
-                } else if p.is_compute() {
-                    ensure!(p.bindings.values().all(|b| !state.contains(b)), "compute {name}: simulation state has a single writer schedule");
+                } else if p.schedule == Some(ComputeSchedule::Install) {
+                    ensure!(self.materials.values().filter(|m| &m.program == name).all(|m| m.buffer_inputs().all(|(_, b)| !state.contains(b))), "compute {name}: simulation state has a single writer schedule");
                 }
             }
         } else {
@@ -330,10 +325,8 @@ impl Scene {
         })();
         if let Err(error) = result {errors.push(error);}
         let computed: std::collections::BTreeSet<&str> = self
-            .programs
-            .values()
-            .filter(|p| p.is_compute())
-            .flat_map(|p| p.bindings.values().map(String::as_str))
+            .compute_materials()
+            .flat_map(|(_, m, p)| m.buffer_inputs().filter_map(move |(_, b)| self.compute_binding_writable(p, b).then_some(b.as_str())))
             .collect();
         let immutable = |buffer: &str, consumer: &str| -> Result<()> {
             ensure!(lookup(buffer)?.dims.is_none(), "dense grid {buffer} cannot be used by install-time {consumer}");
@@ -343,11 +336,23 @@ impl Scene {
             );
             Ok(())
         };
-        errors.extend(self.geometry.values().map(|geometry| -> Result<()> {
+        errors.extend(self.geometry.iter().map(|(name, geometry)| -> Result<()> {
             let dynamic = !matches!(geometry.topology, Topology::Volume | Topology::Implicit) && (geometry.attributes.values().chain(geometry.widths.iter()).chain(geometry.ids.iter()).any(|b| computed.contains(b.as_str())) || geometry.count.is_some() || geometry.status.is_some());
             if dynamic {
-                ensure!(matches!(geometry.topology, Topology::Triangles | Topology::Points), "computed geometry requires triangles or points");
-                ensure!(geometry.subdivision.is_none() && geometry.face_vertex_counts.is_none(), "computed geometry requires fixed triangle topology without subdivision; place subdivision after the compute stage");
+                ensure!(matches!(geometry.topology, Topology::Triangles | Topology::Points | Topology::Curves), "computed geometry requires triangles, points or curves");
+                ensure!(geometry.subdivision.is_none(), "geometry {name:?} field subdivision: subdivision of a compute-bound cage is unsupported. Pre-subdivide and triangulate the mesh, then make the compute program write the refined vertices.");
+                ensure!(geometry.face_vertex_counts.is_none(), "geometry {name:?} field face_vertex_counts: triangulate the mesh before binding it to compute.");
+                if matches!(geometry.topology, Topology::Curves) {
+                    for (_, buffer) in geometry.attributes.iter().filter(|(attr, _)| attr.as_str() != "POSITION") {
+                        immutable(buffer, "curve attributes")?;
+                    }
+                    if let Some(position) = geometry.attributes.get("POSITION") {
+                        for (_, _, program) in self.compute_materials().filter(|(_, m, p)| self.compute_binding_writable(p, position) && m.buffer_inputs().any(|(_, b)| b == position)) {
+                            ensure!(program.schedule == Some(ComputeSchedule::Frame),
+                                "curve POSITION buffer {position} requires a frame-scheduled producer");
+                        }
+                    }
+                }
             }
             if let Some(ids) = &geometry.ids {
                 ensure!(matches!(geometry.topology,Topology::Points),"geometry.ids requires points");
@@ -467,6 +472,17 @@ impl Scene {
             if let Err(error) = result { errors.push(anyhow::anyhow!("{error:#}; material {name}: choose a material program (vork help programs --all)")); }
             for (key, value) in &m.inputs {
                 let result = (|| -> Result<()> {
+                if m.program == "std/height_fog" && !self.programs.contains_key(&m.program)
+                    && let Some(message) = crate::migration::known_message(&format!("height_fog.{key}"), &[]) {
+                    bail!("material {name}: {message}");
+                }
+                if m.program == "std/hair" {
+                    ensure!(!key.starts_with("bound_color_"), "material {name}: use the color input for a hair color binding");
+                    if key == "color" && let Input::Texture(_) = value {
+                        validate_openpbr_value(OpenPbrParam::find("base_color").unwrap(), value)
+                            .map_err(|issue| anyhow::anyhow!("material {name}: hair color: {issue}"))?;
+                    }
+                }
                 // A rejected camera binding cannot interpret its inputs as a surface.
                 if m.implementation() == super::MaterialImplementation::OpenPbr && !camera_materials.contains(name.as_str()) {
                     let p =
@@ -475,6 +491,13 @@ impl Scene {
                         .map_err(|issue| anyhow::anyhow!("material {name}: {issue}"))?;
                 }
                 match value {
+                    Input::Buffer(binding) => {
+                        ensure!(!key.is_empty() && key.bytes().enumerate().all(|(i, b)|
+                            b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())),
+                            "material {name}: invalid buffer input identifier {key}");
+                        ensure!(lookup(&binding.buffer)?.grid.is_none(),
+                            "material {name}: input {key}: sparse volume grids require a grid input");
+                    }
                     Input::Geometry(GeometryBinding {geometry}) => {
                         ensure!(self.programs.get(&m.program).is_some_and(|program|program.is_compute()),
                             "material {name}: input {key}: Geometry requires a compute program; bind the collider on the geometry producer");
@@ -495,6 +518,9 @@ impl Scene {
                     _ => {}
                 }
                 if let Input::Texture(t) = value {
+                    ensure!(m.program == "std/openpbr" || (m.program == "std/hair" && key == "color")
+                        || (t.attribute.is_none() && t.factor.is_none() && t.channel.is_none()),
+                        "material {name}: input {key}: image products require a standard surface input");
                     ensure!(
                         self.images.contains_key(&t.image),
                         "{}",
@@ -574,7 +600,7 @@ impl Scene {
                         for m in materials {
                             if let Some(material) = scene.materials.get(m) {
                                 for (input, value) in &material.inputs {
-                                    if let Input::Attribute(binding) = value {
+                                    if let Some(binding) = value.attribute_binding() {
                                         let vertex = g.attributes.get(&binding.attribute);
                                         let instance = instances.as_ref().and_then(|i| i.attributes.get(&binding.attribute));
                                         ensure!(vertex.is_none() || instance.is_none(), "attribute {:?} exists on both geometry and instances", binding.attribute);
@@ -585,7 +611,7 @@ impl Scene {
                                         ensure!(source.grid.is_none() && source.dims.is_none(), "surface attribute bindings cannot read volume grids; use a medium program");
                                         let ty = source.element_type;
                                         ensure!(
-                                            matches!(
+                                            instance.is_some() && ty.width() <= 4 || matches!(
                                                 ty,
                                                 BufferType::F32
                                                     | BufferType::Vec2
@@ -627,13 +653,21 @@ impl Scene {
                                     "instance count requires a u32 buffer"
                                 );
                                 ensure!(
-                                    scene.programs.values().any(|p| p.is_compute()
-                                        && p.bindings.values().any(|b| b == count)),
+                                    scene.compute_materials().any(|(_, m, p)| p.is_compute()
+                                        && scene.compute_binding_writable(p, count)
+                                        && m.buffer_inputs().any(|(_, b)| b == count)),
                                     "instance count requires a compute binding"
                                 );
                             }
-                            ensure!(!i.attributes.is_empty(), "instances.attributes must contain at least one buffer column (TRANSLATION vec3, ROTATION vec4 xyzw, SCALE vec3, or a custom attribute); columns must have equal lengths");
-                            let count = i.attributes.values().filter_map(|name| scene.buffers.get(name).and_then(|b| b.len())).next();
+                            ensure!(
+                                !i.attributes.contains_key("id"),
+                                "{}", crate::migration::message("instances.attributes.id", &[])
+                            );
+                            ensure!(i.ids.is_some() || !i.attributes.is_empty(), "instances.attributes must contain at least one buffer column (TRANSLATION vec3, ROTATION vec4 xyzw, SCALE vec3, or a custom attribute); columns must have equal lengths");
+                            if let Some(ids) = &i.ids {
+                                ensure!(scene.buffers.get(ids).is_some_and(|b| b.element_type == BufferType::U32 && b.grid.is_none()), "instances.ids requires a u32 row buffer");
+                            }
+                            let count = i.ids.iter().chain(i.attributes.values()).filter_map(|name| scene.buffers.get(name).and_then(|b| b.len())).next();
                             for (attribute, b) in &i.attributes {
                                 let buffer = scene.buffers.get(b).with_context(|| {
                                     diagnostics::unknown(
@@ -642,6 +676,7 @@ impl Scene {
                                         scene.buffers.keys().map(String::as_str),
                                     )
                                 })?;
+                                ensure!(buffer.grid.is_none(), "instances.attributes.{attribute}: expected a row buffer, found a volume grid");
                                 let expected = match attribute.as_str() {
                                     "TRANSLATION" | "SCALE" => Some(BufferType::Vec3),
                                     "ROTATION" => Some(BufferType::Vec4),
@@ -767,7 +802,11 @@ impl Scene {
                                 "light image reference is invalid"
                             );
                         }
-                        ensure!(!matches!(shape,LightShape::Environment) || shadowed_by.is_none(),"environment shadowed_by belongs on a declared light");
+                        ensure!(
+                            !matches!(shape, LightShape::Environment) || shadowed_by.is_none(),
+                            "light {:?}: environment lights do not take shadowed_by; set it on the sun or local lights instead",
+                            n.name
+                        );
                         ensure!(!matches!(shape,LightShape::Environment) || image.is_none(),"environment images are ordinary program inputs");
                         if let Some(name)=image {
                             if !matches!(shape,LightShape::Environment) {
@@ -909,6 +948,14 @@ impl Scene {
         if readers.is_empty() { return Ok(()); }
         visit(drawing, &self.nodes, None, &readers)
     }
+    /// Number of available authored cameras when neither a named camera nor a replace cut selects one.
+    pub(super) fn unselected_camera_count(&self, render: &Render) -> Option<usize> {
+        if render.camera.is_some() || self.animation.iter().any(|layer| layer.blend == Blend::Replace
+            && layer.tracks.iter().flatten().any(|track| track.path == ["render", "camera"])) { return None; }
+        let mut count = 0;
+        self.visit_space_nodes(|node, _| count += usize::from(matches!(node.kind, NodeKind::Camera { .. })));
+        Some(count)
+    }
     pub(super) fn validate_render(&self, r: &Render, nodes: &NodeIndex<'_>) -> Result<()> {
         self.validate_render_selection(r,nodes,true)
     }
@@ -922,21 +969,8 @@ impl Scene {
         }
         if let Some(name) = &r.camera {
             validate_camera(name, nodes)?;
-        } else {
-            fn count(nodes: &[Node]) -> usize {
-                nodes
-                    .iter()
-                    .map(|n| {
-                        usize::from(matches!(n.kind, NodeKind::Camera { .. })) + count(&n.children)
-                    })
-                    .sum()
-            }
-            let cameras = count(&self.nodes);
-            ensure!(
-                !require_camera || cameras <= 1 || self.animation.iter().any(|layer| layer.blend == Blend::Replace
-                    && layer.tracks.iter().flatten().any(|track| track.path == ["render", "camera"])),
-                "a scene with {cameras} cameras requires render.camera"
-            );
+        } else if let Some(cameras) = self.unselected_camera_count(r) {
+            ensure!(!require_camera || cameras <= 1, "a scene with {cameras} cameras requires render.camera");
         }
         if let Some(root) = &r.root {
             ensure!(
@@ -1123,7 +1157,18 @@ fn validate_openpbr_value(p: &OpenPbrParam, value: &Input) -> std::result::Resul
         Input::Number(x) if p.kind == OpenPbrKind::Float => return numeric(p.name, Some(*x), None),
         Input::Vector(v) if p.kind == OpenPbrKind::Color3 => return numeric(p.name, None, Some(v)),
         Input::Vector(v) if p.kind == OpenPbrKind::Vector3 => return numeric(p.name, None, Some(v)),
-        Input::Texture(_) if p.kind != OpenPbrKind::Bool => return Ok(()),
+        Input::Texture(t) if p.kind != OpenPbrKind::Bool => {
+            if p.kind == OpenPbrKind::Float && matches!(t.channel, Some(Channel::Rgb)) {
+                return Err(issue(&format!("{}.channel", p.name), InputReason::Expected("a scalar channel")));
+            }
+            if let Some(binding) = value.attribute_binding() {
+                return validate_openpbr_value(p, &Input::Attribute(binding.into_owned()));
+            }
+            if p.kind == OpenPbrKind::Vector3 && (t.factor.is_some() || t.channel.is_some()) {
+                return Err(issue(p.name, InputReason::Expected(expected)));
+            }
+            &t.factor
+        }
         Input::Attribute(t) if matches!(p.kind, OpenPbrKind::Float | OpenPbrKind::Color3) => {
             if t.attribute.is_empty() {
                 return Err(issue(&format!("{}.attribute", p.name), InputReason::Expected("a nonempty attribute name")));
@@ -1400,7 +1445,7 @@ mod hemisphere_tests {
                 };
                 for with_factor in [false, true] {
                     let mut value = serde_json::json!({binding:"source"});
-                    if with_factor && binding=="attribute" { value["factor"] = factor.clone(); }
+                    if with_factor && (binding=="attribute" || p.kind != OpenPbrKind::Vector3) { value["factor"] = factor.clone(); }
                     let input = crate::v2::from_test_value(value).unwrap();
                     let accepted = p.kind != OpenPbrKind::Bool
                         && !(binding == "attribute" && p.kind == OpenPbrKind::Vector3);
@@ -1594,7 +1639,8 @@ mod hemisphere_tests {
         }
         let input: Scene = crate::v2::from_test_value(serde_json::json!({"version":2,"nodes":[
             {"type":"camera"},{"type":"light","shape":"environment","shadowed_by":[]}]})).unwrap();
-        assert!(input.validate().unwrap_err().to_string().contains("declared light"));
+        let error = input.validate().unwrap_err().to_string();
+        assert!(error.contains("environment lights do not take shadowed_by; set it on the sun or local lights"), "{error}");
     }
 
     #[test]
@@ -1741,6 +1787,28 @@ mod environment_program_tests {
 mod cage_tests {
     use super::*;
     #[test]
+    fn compute_bound_cage_diagnostic_is_independent_of_stage_order() {
+        use serde_json::json;
+        let base = json!({"materials":{"move":{"program":"move","inputs":{"p":{"buffer":"p"}}}},"version":2,"nodes":[{"type":"camera"}],
+            "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}},
+            "programs":{"move":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){p_store(c.id.x,p_load(c.id.x));}",
+                "schedule":"frame","dispatch":3}},
+            "geometry":{"sea":{"attributes":{"POSITION":"p"}}}});
+        for ordered in [false, true] {
+            let mut value = base.clone();
+            if ordered { value["geometry_stages"] = json!(["compute","deform","displace"]); }
+            let check = |v| crate::v2::from_test_value::<Scene>(v).unwrap().validate();
+            check(value.clone()).unwrap();
+            value["geometry"]["sea"]["face_vertex_counts"] = json!([3]);
+            let error = check(value.clone()).unwrap_err().to_string();
+            assert!(error.contains("geometry \"sea\" field face_vertex_counts: triangulate"), "{error}");
+            value["geometry"]["sea"]["subdivision"] = json!({"render_levels":1});
+            let error = check(value).unwrap_err().to_string();
+            assert!(error.contains("geometry \"sea\" field subdivision: subdivision of a compute-bound cage is unsupported. Pre-subdivide and triangulate"), "{error}");
+        }
+    }
+
+    #[test]
     fn polygon_counts_and_crease_endpoints_are_validated() {
         let mut value = serde_json::json!({
             "version":2,"nodes":[{"type":"camera","name":"camera","material":{"program":"std/camera","inputs":{"projection":"persp"}}}],
@@ -1770,9 +1838,9 @@ mod simulation_tests {
     use super::*;
     #[test]
     fn simulation_rejects_invalid_clocks_passes_and_shared_writers() -> Result<()> {
-        let base=serde_json::json!({"version":2,"nodes":[{"type":"camera"}],
+        let base=serde_json::json!({"materials":{"step":{"program":"step","inputs":{"state":{"buffer":"state"}}}},"version":2,"nodes":[{"type":"camera"}],
             "buffers":{"state":{"type":"u32","data":[0]}},
-            "programs":{"step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}","schedule":"simulation","dispatch":1,"bindings":{"state":"state"}}},
+            "programs":{"step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}","schedule":"simulation","dispatch":1}},
             "simulation":{"t0":0,"dt":0.01,"seed":7,"state":["state"],"init":["step"],"steps":["step"]}});
         let valid=|v:serde_json::Value|->Result<()> {crate::v2::from_test_value::<Scene>(v)?.validate()};
         valid(base.clone())?;
@@ -1783,7 +1851,19 @@ mod simulation_tests {
             let mut v=base.clone();v["simulation"][key]=serde_json::json!(["missing"]);assert!(valid(v).is_err());
             let mut v=base.clone();v["simulation"][key]=serde_json::json!([]);assert!(valid(v).is_err());
         }
-        let mut v=base.clone();v["programs"]["other"]=v["programs"]["step"].clone();v["programs"]["other"]["schedule"]="frame".into();assert!(valid(v).is_err());
+        let mut v = base.clone();
+        v["programs"]["other"] = serde_json::json!({
+            "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { uint value = state_load(0); }",
+            "schedule": "frame", "dispatch": 1
+        });
+        v["materials"]["other"] = serde_json::json!({"program":"other","inputs":{"state":{"buffer":"state"}}});
+        let frame: Scene = crate::v2::from_test_value(v.clone())?;
+        frame.validate()?;
+        assert!(!frame.compute_binding_writable(&frame.programs["other"], "state"));
+
+        v["programs"]["other"]["schedule"] = "install".into();
+        let error = valid(v).expect_err("install programs cannot bind simulation state");
+        assert!(error.to_string().contains("simulation state has a single writer schedule"), "{error:#}");
         let mut v=base;v.as_object_mut().unwrap().remove("simulation");assert!(valid(v).is_err());
         Ok(())
     }

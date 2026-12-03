@@ -31,7 +31,7 @@ impl Pipelines {
         let module = crate::native::shader_module(&r.device, shader);
         let finish = r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(shader.name), layout: Some(&pipeline_layout), module: &module,
-            entry_point: Some(shader.entry), compilation_options: Default::default(), cache: r.cache.as_ref(),
+            entry_point: Some(shader.entry), compilation_options: Default::default(), cache: r.compiler.cache(),
         });
         Self { layout, finish }
     }
@@ -40,6 +40,7 @@ pub(crate) struct Stage {
     pipelines: std::sync::Arc<Pipelines>,
     binding: wgpu::BindGroup,
     groups: [u32; 3],
+    params: wgpu::Buffer,
 }
 impl Stage {
     pub(crate) fn new(
@@ -49,7 +50,7 @@ impl Stage {
         let pipelines = r.pipelines.reconstruction
             .get_or_init(|| std::sync::Arc::new(Pipelines::new(r))).clone();
         let params = crate::gpu_memory::buffer_init(&r.device, "final reconstruction parameters",
-            bytemuck::cast_slice(&[size[0], size[1], samples, 0]), wgpu::BufferUsages::UNIFORM);
+            bytemuck::cast_slice(&[size[0], size[1], samples, 0]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let binding = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("final reconstruction"), layout: &pipelines.layout,
             entries: &[
@@ -58,7 +59,10 @@ impl Stage {
                 entry(2, output.as_entire_binding()),
             ],
         });
-        Ok(Self { pipelines, binding, groups: [size[0].div_ceil(8), size[1].div_ceil(8), 1] })
+        Ok(Self { pipelines, binding, params, groups: [size[0].div_ceil(8), size[1].div_ceil(8), 1] })
+    }
+    pub(crate) fn normalize_prefix(&self, queue: &wgpu::Queue, samples: u32) {
+        queue.write_buffer(&self.params, 8, bytemuck::bytes_of(&samples));
     }
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, queries: Option<&wgpu::QuerySet>) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

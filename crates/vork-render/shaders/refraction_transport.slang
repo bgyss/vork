@@ -1,3 +1,6 @@
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 // Interface-by-interface raster continuation. Geometry, occupancy and tint are
 // shared with path transport; local receiver lighting uses the forward evaluator.
 import vork_constants;
@@ -19,6 +22,7 @@ import path_boundary;
 import camera_config;
 import bsdf;
 import path_sampler;
+import loop_bound;
 #ifndef VORK_REFRACTION_BOUNDARIES
 #define VORK_REFRACTION_BOUNDARIES 0
 #endif
@@ -26,6 +30,11 @@ import path_sampler;
 // keeps main's filtered map approximation at the actual receiver, never the
 // camera slot's coverage offsets (which belong to a different surface).
 struct RefractionShadows<V:IVariant,P:IProgram> : IShadows {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
+        return RasterShadows<V>.curve_origin(object,strand,world,error,outward,direction);
+    }
+#endif
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 error,float3 probe) {return RasterShadows<V>.probe_visible(world,normal,error,probe);}
     static const bool subsurface=V.subsurface;
@@ -56,6 +65,9 @@ DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 di
         h.t=t;h.instance=candidate.instance_index;h.object=candidate.instance_custom_data;h.primitive=candidate.primitive_index;
         h.barycentrics=candidate.barycentrics;h.world_to_object=query.CandidateWorldToObject3x4();
     }
+#ifdef VORK_NATIVE_CURVES
+    h=merge_curve_hits<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,h,ray,event,only_object,pixel);
+#endif
     return merge_field_hits<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),h,frame.field_geometry.xy,origin,direction,ray.TMax,event,only_object);
 }
 float3 refraction_environment(uint object,float3 direction,float roughness,uint event) {
@@ -94,7 +106,11 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
     }
     var events=0u;var undeflected=true;
     var sampler=path_sampler(seed,sample_index,frame.integrator.z,camera_config.seed);
-    for(;;) {
+    // Interface events and skipped hits share one work allowance; both loops
+    // leave through return or break when the walk finishes.
+    uint steps=0u;
+    for(;;steps++) {
+        if(loop_exhausted(steps,REG_REFRACTION_WALK_STEPS,REG_LOOP_SITE_REFRACTION_WALK)) {occupancy.clear();return radiance;}
         let c=s.closure;
         // The scene-wide proof removes unreachable solid transactions while
         // retaining the same thin-interface BSDF and sampler sequence.
@@ -160,7 +176,8 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
         var origin=surface_ray_origin(v.world,error,geometric,outgoing);
         direction=outgoing;
         let next_event=false_hit ? incoming_event : sample.event;
-        for(;;) {
+        for(;;steps++) {
+            if(loop_exhausted(steps,REG_REFRACTION_WALK_STEPS,REG_LOOP_SITE_REFRACTION_WALK)) {occupancy.clear();return radiance;}
             let hit=refraction_boundary<V,P>(origin,direction,pixel,next_event);
             if(hit.t<0.) {occupancy.clear();return radiance+throughput*refraction_environment(v.object,direction,0.,next_event);}
             sampler.vertex++;let pick=path_scatter(sampler).w;

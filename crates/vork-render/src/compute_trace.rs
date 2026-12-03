@@ -13,7 +13,7 @@ pub(crate) struct Scene<'a> {
 }
 pub(crate) struct Queries {
     pub identity:blake3::Hash,
-    _snapshot:rt::ComputeSnapshot,
+    snapshot:rt::ComputeSnapshot,
     diagnostics:wgpu::Buffer,
     global:wgpu::BindGroup,
     tables:wgpu::BindGroup,
@@ -42,6 +42,7 @@ impl Queries {
     pub(crate) fn new(r:&Renderer,filters:&[vork_slang::QueryFilter],source:&vork_scene::v2::Scene,scene:Scene<'_>,roots:&[install::MeshRoot],draws:&[install::Draw])->Result<Self> {
         let mut identity=blake3::Hasher::new();identity.update(scene.identity.expect("query snapshot identity").as_bytes());identity.update(bytemuck::cast_slice(scene.objects));
         let snapshot=rt::ComputeSnapshot::new(r,filters,source,scene.nodes,roots,draws,scene.objects,scene.materials,scene.integrator)?;
+        identity.update(&[u8::from(snapshot.has_curves)]);
         let diagnostics=init(&r.device,"compute query diagnostics",bytemuck::cast_slice(&materials::SHADER_DIAGNOSTICS_INIT),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
         let mut words=vec![0u32;scene.word_base];words.extend_from_slice(scene.words);if words.is_empty() {words.push(0);}
         let words=init(&r.device,"compute query identities",bytemuck::cast_slice(&words),wgpu::BufferUsages::STORAGE);
@@ -72,7 +73,7 @@ impl Queries {
                 atomicAdd(&destination[{high}],hi+u32(previous>0xffffffffu-lo));
             }}"#);
         let publish=compute::pipeline_layout(r,&source,"compute query diagnostics",&[Some(false),Some(false)],"main");
-        Ok(Self {identity:identity.finalize(),_snapshot:snapshot,diagnostics,global,tables,hits,layouts:[global_layout,table_layout,hit_layout],publish})
+        Ok(Self {identity:identity.finalize(),snapshot,diagnostics,global,tables,hits,layouts:[global_layout,table_layout,hit_layout],publish})
     }
     pub(crate) fn bind<'a>(&'a self,pass:&mut wgpu::ComputePass<'a>) {
         pass.set_bind_group(0,&self.global,&[]);pass.set_bind_group(2,&self.tables,&[]);pass.set_bind_group(3,&self.hits,&[]);
@@ -86,7 +87,7 @@ impl Queries {
         ensure!(!metal,"compute trace native Metal execution is not qualified yet");
         let dense:std::collections::BTreeMap<_,_>=types.iter().map(|(binding,_)|*binding).collect::<std::collections::BTreeSet<_>>().into_iter().enumerate().map(|(slot,binding)|(binding,slot)).collect();
         let binding=dense.get(&prepared.input_binding).copied().unwrap_or(0);
-        let mut header=prepared.header.clone();
+        let mut header=prepared.native_header.clone();
         for binding in 0..prepared.input_binding {
             // Native modules bypass Naga's resource remap. Match Vulkan's dense
             // slots while leaving eliminated declarations at unused unique slots.
@@ -102,9 +103,10 @@ impl Queries {
         let geometric=modules.iter_mut().find(|m|m.0=="geometric_trace").unwrap();geometric.1=geometric.1.replace("import material;","import compute_trace_tables;");
         modules.push(("compute_trace_tables".into(),TABLES.into()));modules.push(("compute_inputs".into(),inputs));
         modules.push(("compute_query_provider".into(),PROVIDER.into()));
-        modules.push(("compute_query_main".into(),format!("import compute_query_provider;\n{}",prepared.artifact.slang.replacen(&prepared.header,&header,1))));
+        modules.push(("compute_query_main".into(),format!("import compute_query_provider;\n{}",prepared.artifact.slang.replacen(&prepared.native_header,&header,1))));
         let modules:Vec<_>=modules.iter().map(|(n,s)|(n.as_str(),s.as_str())).collect();
         let mut args=vec!["-target","spirv","-O2","-matrix-layout-row-major","-emit-spirv-directly","-fvk-use-entrypoint-name"];
+        if self.snapshot.has_curves { args.push("-DVORK_NATIVE_CURVES"); }
         let include=prepared.origin.parent().unwrap_or(std::path::Path::new("."));let include=include.to_string_lossy();args.extend(["-I",include.as_ref()]);
         let compiler=vork_slang::Compiler::discover();
         let cache=|hash|r.disk_cache.path("slang-variant",1,hash);
@@ -118,9 +120,10 @@ impl Queries {
             |prepared|prepared.compile())?;
         crate::programs::session_inputs::record(&identity)?;
         let module=native::module(&r.device,"compute geometric query",Some(&code),None,(0,0,0));
+        crate::setup_audit::scene_dependent(&r.device, &module);
         let entries:Vec<_>=types.iter().map(|(binding,ty)|pipelines::buffer_entry(*binding,wgpu::ShaderStages::COMPUTE,ty.map_or(wgpu::BufferBindingType::Uniform,|read_only|wgpu::BufferBindingType::Storage {read_only}))).collect();
         let compute_layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("compute query buffers"),entries:&entries});
         let layout=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("compute query layout"),bind_group_layouts:&[Some(&self.layouts[0]),Some(&compute_layout),Some(&self.layouts[1]),Some(&self.layouts[2])],immediate_size:0});
-        Ok(r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("compute geometric query"),layout:Some(&layout),module:&module,entry_point:Some("vork_entry"),compilation_options:Default::default(),cache:r.cache.as_ref()}))
+        Ok(r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("compute geometric query"),layout:Some(&layout),module:&module,entry_point:Some("vork_entry"),compilation_options:Default::default(),cache:r.compiler.cache()}))
     }
 }

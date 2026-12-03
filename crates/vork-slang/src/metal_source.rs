@@ -29,12 +29,13 @@ pub fn finalize<S: AsRef<OsStr>>(args: &[S], code: Vec<u8>) -> Result<Vec<u8>> {
     // scene-linked path stages never returned from a dispatch on M5 Max
     // (#2580, bisected there) and the GPU watchdog can freeze the machine.
     // The 3D revert to 0.6.1 (#2708) dropped this; restored here.
+    let source = source.replace("\r\n", "\n");
     let source = source.replace("__attribute__((noinline))\n", "").replace("__attribute__((noinline))", "");
     Ok(source.into_bytes())
 }
 
 /// Tokens with their byte offsets; comments, strings and preprocessor lines are skipped.
-fn tokens(source: &str) -> Vec<(usize, &str)> {
+pub(super) fn tokens(source: &str) -> Vec<(usize, &str)> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;

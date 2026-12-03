@@ -169,6 +169,7 @@ pub mod paint;
 // ---------------------------------------------------------------------------
 
 pub struct DegradedEngine {
+    authored_fonts: Option<std::sync::Arc<crate::authored_fonts::AuthoredFonts>>,
     /// Exact scene and system colour faces, in fallback order, for a canvas font host.
     emoji_fonts: Option<EmojiFonts>,
     inner: Mutex<EngineInner>,
@@ -444,9 +445,12 @@ fn baked_catalog() -> Option<&'static BakedCatalog> {
 }
 
 fn read_baked_catalog() -> Option<BakedCatalog> {
-    let dir = resolve_catalog_dir()?;
-    let raw = crate::host::read_file_string(&dir.join("MANIFEST.json")).ok()?;
-    let manifest = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    read_baked_from(resolve_catalog_dir()?, |path| crate::host::read_file_shared(path).ok())
+}
+
+fn read_baked_from(dir: PathBuf, mut read: impl FnMut(&std::path::Path) -> Option<std::sync::Arc<Vec<u8>>>) -> Option<BakedCatalog> {
+    let raw = read(&dir.join("MANIFEST.json"))?;
+    let manifest = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
     let keys = manifest.get("keys")?.as_object()?;
 
     let mut by_path = HashMap::new();
@@ -454,7 +458,7 @@ fn read_baked_catalog() -> Option<BakedCatalog> {
     for (_, entry) in fallback_set_first(keys) {
         let Some(rel) = entry.get("ttfPath").and_then(|p| p.as_str()) else { continue };
         by_path.entry(rel).or_insert_with(|| {
-            let bytes = std::sync::Arc::new(crate::host::read_file_bytes(&dir.join(rel)).ok()?);
+            let bytes = read(&dir.join(rel))?;
             sources.push(bytes.clone());
             Some(bytes)
         });
@@ -861,6 +865,7 @@ impl DegradedEngine {
         drop_static_faces_a_variable_face_draws(&mut db);
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
         DegradedEngine {
+            authored_fonts: None,
             emoji_fonts: None,
             inner: Mutex::new(EngineInner {
                 font_system,
@@ -876,6 +881,15 @@ impl DegradedEngine {
             catalog_loaded,
             catalog_bytes,
         }
+    }
+
+    pub(crate) fn from_authored(fonts: std::sync::Arc<crate::authored_fonts::AuthoredFonts>, canvas: bool) -> Self {
+        let (db, faces) = fonts.database();
+        let mut engine = Self::from_db(db);
+        engine.authored_fonts = Some(fonts);
+        // The authored database already contains every eligible colour face.
+        engine.emoji_fonts = canvas.then(|| EmojiFonts::new(faces, true));
+        engine
     }
 
     /// This engine's fonts as a fontdb for SVG `<text>` (resvg lays out SVG images' text through it):
@@ -976,7 +990,8 @@ impl DegradedEngine {
     /// content size at the node's wrap width, plus 6px horizontal texture
     /// padding each side. Returns (width_logical, height_logical).
     pub fn canvas_logical_size(&self, spec: &TextNodeSpec) -> (f64, f64) {
-        self.logical_size(spec, &self.font_paragraphs(&spec.html))
+        self.font_paragraphs(&spec.html)
+            .map_or((0., 0.), |paragraphs| self.logical_size(spec, &paragraphs))
     }
 
     fn logical_size(&self, spec: &TextNodeSpec, paragraphs: &[Paragraph]) -> (f64, f64) {
@@ -1131,7 +1146,7 @@ impl DegradedEngine {
         raster_scale: RasterScale,
         working: Option<moda_shaders::working_color::Conversion>,
     ) -> Result<Option<DegradedRaster>, String> {
-        let mut paragraphs = self.font_paragraphs(&spec.html);
+        let mut paragraphs = self.font_paragraphs(&spec.html)?;
         self.validate_paragraphs(&paragraphs)?;
         apply_fill_override(&mut paragraphs, spec.fill_override.as_deref());
         let geometry = self.raster_geometry(spec, &paragraphs);
@@ -1736,7 +1751,9 @@ impl DegradedEngine {
             let list = attrs_list_for(&inner.font_system, &run.text, &attrs);
             let shape = ShapeLine::new(&mut inner.font_system, &run.text, &list, Shaping::Advanced, 8);
             for glyph in shape.spans.iter().flat_map(|s| &s.words).flat_map(|w| &w.glyphs) {
-                if glyph.glyph_id == 0 {
+                let outside_face = self.authored_fonts.is_some() && matched_face(inner.font_system.db(), &attrs)
+                    .is_some_and(|face| face.id != glyph.font_id);
+                if glyph.glyph_id == 0 || outside_face {
                     for ch in run.text[glyph.start..glyph.end].chars() {
                         if !missing.contains(ch) {
                             missing.push(ch);
@@ -1753,12 +1770,9 @@ impl DegradedEngine {
 
     /// A style boundary inside a colour glyph belongs after that glyph. Keep its base's style
     /// and each character's original source index on the complex-script layout and raster lane.
-    fn font_paragraphs(&self, html: &str) -> Vec<Paragraph> {
+    fn font_paragraphs(&self, html: &str) -> Result<Vec<Paragraph>, String> {
         let mut paragraphs = parse_rich_text_to_paragraphs(html);
-        if self.emoji_fonts.is_none() {
-            return paragraphs;
-        }
-        for paragraph in &mut paragraphs {
+        for paragraph in paragraphs.iter_mut().filter(|_| self.emoji_fonts.is_some()) {
             let text: String = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
             let mut clusters = crate::emoji::split_text_into_segments_with_ranges(&text).into_iter()
                 .filter_map(|(range, segment)| match segment {
@@ -1792,7 +1806,35 @@ impl DegradedEngine {
             }
             paragraph.runs = resolved;
         }
-        paragraphs
+        if let Some(fonts) = &self.authored_fonts {
+            for paragraph in &mut paragraphs {
+                let mut resolved = Vec::new();
+                for run in std::mem::take(&mut paragraph.runs) {
+                    let Some(families) = fonts.families(&run.style.font_family).filter(|_| run.style.emoji.is_none()) else {
+                        resolved.push(run);
+                        continue;
+                    };
+                    let weight = match run.style.font_weight.as_str() {
+                        "bold" => 700.,
+                        weight => weight.parse().unwrap_or(400.),
+                    };
+                    let chunks = fonts.resolve(families, &run.text, weight, &run.style.font_style, &run.style.font_features)?;
+                    let mut offset = 0;
+                    for (range, key) in chunks {
+                        let text = run.text[range].to_owned();
+                        let end = offset + text.chars().count();
+                        let mut style = run.style.source_slice(offset..end);
+                        style.font_family = crate::authored_fonts::exact_family(&key);
+                        style.font_weight = key.weight.to_string();
+                        style.font_style = key.style;
+                        resolved.push(crate::types::InlineRun { text, style });
+                        offset = end;
+                    }
+                }
+                paragraph.runs = resolved;
+            }
+        }
+        Ok(paragraphs)
     }
 
     /// The lines [`Self::render_node`] draws, as JSON in the vector layout dump's shape
@@ -1802,7 +1844,7 @@ impl DegradedEngine {
     /// with right-to-left text come back `"bidi": true` (their segments are in logical order, not drawn order).
     pub fn layout_json(&self, spec: &TextNodeSpec) -> Result<serde_json::Value, String> {
         use serde_json::{json, Value};
-        let paragraphs = self.font_paragraphs(&spec.html);
+        let paragraphs = self.font_paragraphs(&spec.html)?;
         self.validate_paragraphs(&paragraphs)?;
         let geometry = self.raster_geometry(spec, &paragraphs);
         let (width_logical, height_logical) = (geometry.width, geometry.height);
@@ -2359,7 +2401,9 @@ fn attrs_for_style<'a>(style: &'a InlineStyle, aliases: &'a HashMap<String, Stri
         "normal" | "" => 400,
         w => crate::jsnum::js_parse_int(w).unwrap_or(400).clamp(1, 1000),
     };
-    let s = if style.font_style.contains("italic") || style.font_style.contains("oblique") {
+    let s = if style.font_style == "oblique" {
+        Style::Oblique
+    } else if style.font_style.contains("italic") || style.font_style.contains("oblique") {
         Style::Italic
     } else {
         Style::Normal
@@ -3137,7 +3181,7 @@ mod tests {
         engine.emoji_fonts = Some(EmojiFonts::new(Default::default(), true));
         let paragraphs = engine.font_paragraphs(
             "<p><span style='color:blue'>ش👨</span><span>‍👩</span><span style='color:red'>‍👧‍👦س</span></p>"
-        );
+        ).unwrap();
         let runs = &paragraphs[0].runs;
         assert_eq!(runs.len(), 3);
         assert_eq!((runs[0].text.as_str(), runs[0].style.color.as_str()), ("ش", "blue"));

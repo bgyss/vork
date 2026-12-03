@@ -209,6 +209,8 @@ pub struct Device {
     raw: Box<dyn hal::DynDevice>,
     pub(crate) adapter: Arc<Adapter>,
     pub(crate) queue: OnceCellOrLock<Weak<Queue>>,
+    /// Large batches on the device's single queue share bounded AS build workspace.
+    pub(crate) batch_scratch: once_cell::sync::OnceCell<Box<dyn hal::DynBuffer>>,
     pub(crate) zero_buffer: ManuallyDrop<Box<dyn hal::DynBuffer>>,
     pub(crate) empty_bgl: ManuallyDrop<Box<dyn hal::DynBindGroupLayout>>,
     /// The `label` from the descriptor used to create the resource.
@@ -326,6 +328,9 @@ impl Drop for Device {
             timestamp_normalizer.dispose(self.raw.as_ref());
         }
         unsafe {
+            if let Some(scratch) = self.batch_scratch.take() {
+                self.raw.destroy_buffer(scratch);
+            }
             self.raw.destroy_buffer(zero_buffer);
             self.raw.destroy_bind_group_layout(empty_bgl);
             self.raw
@@ -522,6 +527,7 @@ impl Device {
             raw: raw_device,
             adapter: adapter.clone(),
             queue: OnceCellOrLock::new(),
+            batch_scratch: once_cell::sync::OnceCell::new(),
             zero_buffer: ManuallyDrop::new(zero_buffer),
             empty_bgl: ManuallyDrop::new(empty_bgl),
             default_external_texture_params_buffer: ManuallyDrop::new(

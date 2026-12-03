@@ -2,7 +2,9 @@
 //! formats; this module owns location, integrity, atomic publication and eviction.
 mod image_id;
 mod pipeline_seed;
-pub(crate) use pipeline_seed::{NativeWriter, PipelineFamily};
+pub(crate) use pipeline_seed::{NativeWriter, PipelineFamily, PipelineInput};
+#[cfg(target_os = "linux")]
+pub(crate) use pipeline_seed::has_packaged_seed;
 
 use crate::constants::{DISK_CACHE_BUDGET, DISK_CACHE_HEADROOM_DIVISOR};
 use std::{
@@ -42,6 +44,9 @@ impl Store {
         };
         store.trim();
         store
+    }
+    pub(crate) fn surface_tier(&self, flight: bool, no_film: bool) -> PathBuf {
+        self.path("surface-tier", 2, blake3::hash(&[flight.into(), no_film.into()]))
     }
     pub fn path(&self, kind: &str, version: u32, hash: blake3::Hash) -> PathBuf {
         let mut key = blake3::Hasher::new();
@@ -335,6 +340,13 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
     read_with_shaders(path, shipped_shaders)
 }
 
+/// Record a cache hit only when a caller consumes a compiled artifact.
+pub(crate) fn read_artifact<T>(path: &Path, decode: impl FnOnce(Vec<u8>) -> Option<T>) -> Option<T> {
+    let artifact = decode(read(path)?)?;
+    vork_slang::progress::artifact_cache_hit();
+    Some(artifact)
+}
+
 /// Release assets are an immutable base of the same content-addressed store.
 /// Never accept driver blobs, known-pipeline ledgers or preprocessing entries
 /// from a different machine. Missing or damaged assets compile on demand.
@@ -368,7 +380,7 @@ fn read_with_shaders<'a>(path: &Path, shaders: impl FnOnce() -> Option<&'a Path>
 fn portable_name(name: &str) -> bool {
     let Some((key, kind)) = name.split_once('.') else { return false; };
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(kind, "path-engine-v1.entry" | "slang-variant-v1.entry" | "slang-program-v2.entry"
+        && matches!(kind, "path-engine-v1.entry" | "path-stage-v1.entry" | "path-stage-v2.entry" | "slang-variant-v1.entry" | "slang-program-v2.entry"
             | "slang-resolve-v2.entry" | "aov-resolve-v1.entry" | "slang-closed-input-v1.entry")
 }
 
@@ -793,7 +805,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vork-shipped-shaders-{}", std::process::id()));
         let store = Store::for_test(root.join("cache"));
         let shaders = root.join("shaders");
-        for kind in ["slang-variant", "slang-program", "slang-resolve", "aov-resolve", "slang-closed-input", "slang-input", "pipeline", "pipeline-keys", "shader-warm"] {
+        for kind in ["path-stage", "slang-variant", "slang-program", "slang-resolve", "aov-resolve", "slang-closed-input", "slang-input", "pipeline", "pipeline-keys", "shader-warm"] {
             let version = if matches!(kind, "slang-resolve" | "slang-program") {2} else {1};
             let path = store.path(kind, version, blake3::hash(b"fixture"));
             // A shipped asset is the store entry, packed.
@@ -804,7 +816,7 @@ mod tests {
             lzma_rs::xz_compress(&mut fs::read(&entry).unwrap().as_slice(), &mut packed).unwrap();
             fs::write(&shipped, &packed).unwrap();
             fs::remove_file(&entry).unwrap();
-            let portable = matches!(kind, "slang-variant" | "slang-program" | "slang-resolve" | "aov-resolve" | "slang-closed-input");
+            let portable = matches!(kind, "path-stage" | "slang-variant" | "slang-program" | "slang-resolve" | "aov-resolve" | "slang-closed-input");
             assert_eq!(read_with_shaders(&path, || Some(&shaders)), portable.then(|| b"shipped".to_vec()));
             write(&path, b"local").unwrap();
             assert_eq!(read_with_shaders(&path, || panic!("local hit resolved a package path")).unwrap(), b"local");

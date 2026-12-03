@@ -83,6 +83,7 @@ api! {
     release_device: "oidnReleaseDevice" (Handle) -> ();
     error: "oidnGetDeviceError" (Handle, *mut *const c_char) -> i32;
     new_buffer: "oidnNewBuffer" (Handle, usize) -> Handle;
+    new_buffer_with_storage: "oidnNewBufferWithStorage" (Handle, usize, i32) -> Handle;
     release_buffer: "oidnReleaseBuffer" (Handle) -> ();
     write: "oidnWriteBuffer" (Handle, usize, usize, *const c_void) -> ();
     read: "oidnReadBuffer" (Handle, usize, usize, *mut c_void) -> ();
@@ -104,10 +105,17 @@ impl std::fmt::Display for OutOfMemory {
 }
 impl std::error::Error for OutOfMemory {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    Host,
+    Shared,
+}
+
 struct Device {
     api: Api,
     handle: usize,
     gpu: bool,
+    transfer: Transfer,
 }
 impl Device {
     /// Failing to open OIDN is a setup failure; later OIDN errors are device failures.
@@ -152,16 +160,17 @@ impl Device {
     }
     fn open_for(renderer: Option<&Renderer>) -> Result<Self> {
         let api = Self::load_api()?;
-        let selected = renderer.and_then(|r| gpu::select(&api, r).ok());
+        let selected = renderer.filter(|r| r.failed_gpu_denoiser.get().is_none()).and_then(|r| gpu::select(&api, r).ok());
         if let Some(renderer) = renderer { renderer.errors.check()?; }
-        let device = selected.unwrap_or_else(|| unsafe { (api.new_device)(1) });
-        Self::adopt(api, device, selected.is_some())
+        let (device, transfer) = selected.unwrap_or_else(|| (unsafe { (api.new_device)(1) }, Transfer::Host));
+        Self::adopt(api, device, selected.is_some(), transfer)
     }
-    fn adopt(api: Api, device: Handle, gpu: bool) -> Result<Self> {
+    fn adopt(api: Api, device: Handle, gpu: bool, transfer: Transfer) -> Result<Self> {
         let engine = Self {
             api,
             handle: device as usize,
             gpu,
+            transfer,
         };
         engine.check_untagged()?;
         ensure!(!device.is_null(), "OIDN returned no supported device");
@@ -187,8 +196,14 @@ impl Device {
         }
         Ok(())
     }
-    fn buffer(self: &Arc<Self>, bytes: usize) -> Result<Buffer> {
-        let handle = unsafe { (self.api.new_buffer)(self.handle as Handle, bytes) };
+    fn buffer(self: &Arc<Self>, bytes: usize, device_local: bool) -> Result<Buffer> {
+        let handle = if device_local {
+            // OIDN_STORAGE_DEVICE keeps the filter working set in VRAM even on
+            // drivers whose default user buffer lives in host-visible memory.
+            unsafe { (self.api.new_buffer_with_storage)(self.handle as Handle, bytes, 2) }
+        } else {
+            unsafe { (self.api.new_buffer)(self.handle as Handle, bytes) }
+        };
         let buffer = Buffer {engine: self.clone(), handle: handle as usize, bytes};
         self.check()?;
         if handle.is_null() { return Err(anyhow::anyhow!("OIDN returned null buffer").context(crate::failure::FailureKind::Device)); }
@@ -233,7 +248,7 @@ impl Engine {
     }
     fn reserve<'a>(device: &Arc<Device>, slot: &'a mut Option<Buffer>, bytes: usize) -> Result<&'a Buffer> {
         if slot.as_ref().is_none_or(|buffer| buffer.bytes < bytes) {
-            *slot = Some(device.buffer(bytes)?);
+            *slot = Some(device.buffer(bytes, false)?);
         }
         Ok(slot.as_ref().unwrap())
     }
@@ -439,7 +454,7 @@ pub(crate) struct Stage {
     staging: Option<wgpu::Buffer>,
     guides: wgpu::Buffer,
     guide_alpha: bool,
-    use_guides: bool,
+    pub(crate) use_guides: bool,
     pub(crate) spectral: bool,
     feedback: Option<Feedback>,
 }
@@ -482,25 +497,34 @@ pub(crate) fn ensure_runtime(r: &Renderer) -> Result<()> {
 /// Open this adapter's GPU denoiser, or say why it has none, without opening a
 /// CPU device the caller may not want. Only one-time device creation costs time.
 pub(crate) fn open_fast(r: &Renderer) -> std::result::Result<(), String> {
+    if let Some(reason) = r.failed_gpu_denoiser.get() { return Err(reason.clone()); }
     let mut engine = r.denoiser.lock().map_err(|_| "OIDN engine lock poisoned".to_string())?;
     if let Some(engine) = engine.as_ref() {
         return if engine.device.gpu { Ok(()) } else { Err("OIDN opened on the CPU".into()) };
     }
     let start = std::time::Instant::now();
     let api = Device::load_api().map_err(|error| format!("{error:#}"))?;
-    let handle = gpu::select(&api, r)?;
-    let opened = Device::adopt(api, handle, true).and_then(Engine::with_device).map_err(|error| format!("{error:#}"))?;
+    let (handle, transfer) = gpu::select(&api, r)?;
+    let opened = Device::adopt(api, handle, true, transfer).and_then(Engine::with_device).map_err(|error| format!("{error:#}"))?;
     crate::timing::creation(&r.device, "OIDN GPU", "denoiser device", 0., start.elapsed().as_secs_f64()*1000.);
     *engine = Some(opened);
     Ok(())
 }
 
-/// Apply the default denoising choice for this device at render start. Called only
-/// for a library draft or final profile whose call did not ask for denoising itself.
-pub(crate) fn resolve_default(r: &Renderer, settings: &mut vork_scene::Settings, profile: &str, level: u8, keep_samples: bool) -> Result<()> {
-    let Some(reason) = resolve_default_with(settings, level, keep_samples, || open_fast(r)) else { return Ok(()) };
+/// Resolve the raster profile’s denoiser fallback when the call leaves denoising at its default.
+pub(crate) fn resolve_default(r: &Renderer, settings: &mut vork_scene::Settings, profile: &str, fallback_samples: u32, keep_samples: bool) -> Result<()> {
+    if let Some(reason) = r.failed_gpu_denoiser.get() {
+        r.errors.check()?;
+        let explicit = settings.explicit_denoise;
+        settings.disable_denoiser();
+        settings.explicit_denoise = explicit;
+        if !keep_samples { settings.samples = fallback_samples; }
+        eprintln!("{profile} uses film reconstruction at {} samples after GPU OIDN failed: {reason}", settings.samples);
+        return Ok(());
+    }
+    let Some(reason) = resolve_default_with(settings, fallback_samples, keep_samples, || open_fast(r)) else { return Ok(()) };
     r.errors.check()?;
-    eprintln!("No fast GPU denoiser for {} ({reason}): {profile} renders {} samples without denoising. --set denoise=true uses the slow CPU denoiser anyway; --set samples=N sets the budget.",
+    eprintln!("No fast GPU denoiser for {} ({reason}): {profile} renders {} samples with film reconstruction. --set denoise=true allows CPU OIDN where available. --set samples=N sets the budget.",
         r.adapter_info.name, settings.samples);
     Ok(())
 }
@@ -509,13 +533,13 @@ pub(crate) fn resolve_default(r: &Renderer, settings: &mut vork_scene::Settings,
 /// and lets tests exercise the same default decision without a GPU or OIDN.
 fn resolve_default_with(
     settings: &mut vork_scene::v2::Settings,
-    level: u8,
+    fallback_samples: u32,
     keep_samples: bool,
     open: impl FnOnce() -> std::result::Result<(), String>,
 ) -> Option<String> {
     if settings.integrator.denoiser().is_none() { return None; }
     let Err(reason) = open() else { return None };
-    settings.without_fast_denoiser(level, keep_samples);
+    settings.without_fast_denoiser(fallback_samples, keep_samples);
     Some(reason)
 }
 
@@ -523,6 +547,20 @@ fn resolve_default_with(
 mod capability_tests {
     use super::resolve_default_with;
     use vork_scene::v2::{CallOverrides, Profile};
+
+    #[test]
+    fn unavailable_gpu_oidn_keeps_custom_profile_samples_and_call_precedence() {
+        let profile = Profile::parse("budget.json", br#"{"version":1,"base":"std/final","settings":{"samples":128}}"#).unwrap();
+        for (call_samples, expected) in [(None, 128), (Some(16), 16)] {
+            let call = CallOverrides::resolve(call_samples.map(|samples| ("samples".into(), serde_json::json!(samples)))).unwrap();
+            let mut settings = profile.resolve(&call.settings).unwrap();
+            let fallback = profile.default_denoise_fallback(&settings, &call).unwrap();
+            assert!(resolve_default_with(&mut settings, fallback, profile.keeps_sample_budget_on_fallback(&call),
+                || Err("injected unavailable device".into())).is_some());
+            assert!(settings.integrator.denoiser().is_none() && settings.reconstruct);
+            assert_eq!(settings.samples, expected);
+        }
+    }
 
     #[test]
     fn injected_capability_results_preserve_default_and_explicit_budgets() {
@@ -534,21 +572,72 @@ mod capability_tests {
                 } else { Default::default() };
                 let settings = profile.resolve(&call.settings).unwrap();
                 let mut available = settings.clone();
-                assert!(resolve_default_with(&mut available, profile.level, explicit, || Ok(())).is_none());
+                assert!(resolve_default_with(&mut available, settings.fallback_samples.unwrap(), explicit, || Ok(())).is_none());
                 assert_eq!(available, settings);
                 let mut unavailable = settings.clone();
-                assert_eq!(resolve_default_with(&mut unavailable, profile.level, explicit,
+                assert_eq!(resolve_default_with(&mut unavailable, settings.fallback_samples.unwrap(), explicit,
                     || Err("injected unavailable device".into())).as_deref(), Some("injected unavailable device"));
                 assert!(unavailable.integrator.denoiser().is_none());
-                assert_eq!(unavailable.samples, if explicit {7} else if name == "std/draft" {16} else {32});
+                assert!(unavailable.reconstruct);
+                assert_eq!(unavailable.samples, if explicit {7} else {32});
             }
             let call = CallOverrides::resolve([("denoise".into(), serde_json::json!(false))]).unwrap();
             let mut disabled = profile.resolve(&call.settings).unwrap();
             let original = disabled.clone();
-            assert!(resolve_default_with(&mut disabled, profile.level, false,
+            assert!(resolve_default_with(&mut disabled, 32, false,
                 || panic!("explicit denoise=false must not probe capabilities")).is_none());
             assert_eq!(disabled, original);
         }
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn unavailable_gpu_denoiser_uses_film_reconstruction() -> anyhow::Result<()> {
+        let renderer = crate::test_renderer()?;
+        let profile = Profile::load("std/final")?;
+        let mut document: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/shadow-filter/near-blocker.json"
+        ))?;
+        document["render"]["resolution"] = serde_json::json!([64, 65]);
+        for sample_override in [None, Some(7), Some(1)] {
+            let call = CallOverrides::resolve(sample_override.map(|samples| {
+                ("samples".into(), serde_json::json!(samples))
+            }))?;
+            let mut settings = profile.resolve(&call.settings)?;
+            let budget = profile.default_denoise_fallback(&settings, &call).unwrap();
+            assert_eq!(
+                resolve_default_with(&mut settings, budget, sample_override.is_some(), || {
+                    Err("injected unavailable device".into())
+                }).as_deref(),
+                Some("injected unavailable device"),
+            );
+            assert_eq!(settings.samples, sample_override.unwrap_or(32));
+            assert!(settings.reconstruct);
+
+            let mut scene = crate::test_scene(document.clone(), std::path::Path::new("."))?;
+            scene.render.settings = settings;
+            let mut installed = renderer.install(scene, std::path::Path::new("."))?;
+            let mut frame = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            let view = frame.view.decoupled.as_ref().expect("decoupled camera view");
+            assert!(!view.spatial_lighting, "sample override {sample_override:?}");
+            assert_eq!(
+                crate::passes::decoupled::classified(view),
+                sample_override != Some(1),
+                "visibility classification for sample override {sample_override:?}",
+            );
+            assert!(frame.view.post.reconstruction.is_some());
+            assert!(frame.view.post.denoiser.is_none());
+            let output = installed.render_frame(&renderer, &mut frame, 0.)?;
+            let pixels = output.linear_rgba.expect("float readback");
+            assert_eq!(pixels.len(), 64 * 65);
+            assert!(pixels.iter().flatten().all(|channel| channel.is_finite()));
+            assert!(pixels.iter().any(|pixel| pixel[..3].iter().any(|channel| *channel > 0.)));
+            if let Some(dir) = std::env::var_os("VORK_TEST_OUTPUT") {
+                let path = std::path::Path::new(&dir).join(format!("fallback-film-{}.png", sample_override.unwrap_or(32)));
+                image::save_buffer(path, &output.rgba, 64, 65, image::ColorType::Rgba8)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -609,6 +698,17 @@ impl Stage {
             }),
         });
     }
+    /// Denoising writes the filtered sum back for downstream compositors.
+    /// Save the linear sum when another request may extend this exposure.
+    pub(crate) fn save_sum(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder) -> (wgpu::Buffer, wgpu::Buffer) {
+        let saved = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+            label: Some("undenoised exposure prefix"), size: self.accumulation.size(),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&self.accumulation, 0, &saved, 0, saved.size());
+        (saved, self.accumulation.clone())
+    }
     pub(crate) fn run(
         &self,
         r: &Renderer,
@@ -633,7 +733,20 @@ impl Stage {
                 timing.wait_ms += start.elapsed().as_secs_f64()*1000.;
                 if feedback.rejected() { return Ok(()); }
             }
-            return gpu.run(self, r, encoder, samples, input_scale, timing, segments);
+            let result = gpu.run(self, r, encoder, samples, input_scale, timing, segments);
+            if let Err(error) = &result {
+                let rejected = matches!(error.downcast_ref::<vork_encode::gpu_memory::NativeStatus>(),
+                    Some(vork_encode::gpu_memory::NativeStatus::Oidn(1 | 2 | 3 | 5 | 6)));
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                let rejected = rejected || error.downcast_ref::<ash::vk::Result>() ==
+                    Some(&ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+                if rejected {
+                    r.errors.check()?;
+                    r.failed_gpu_denoiser.get_or_init(|| format!("{error:#}"));
+                    r.denoiser.lock().unwrap().take();
+                }
+            }
+            return result;
         }
         let staging = self.staging.as_ref().context("OIDN CPU staging missing")?;
         let start = std::time::Instant::now();

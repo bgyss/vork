@@ -334,12 +334,17 @@ import reflection_receiver;
 import reflection_bsdf;
 import closure;
 import vork_constants;
+import emitter_mesh_proposal;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
 [[vk::binding(1,0)]] RWStructuredBuffer<uint> calls;
 struct MockTrace : IReflectionTrace {
-    static float connection_probability() {return .5;}
-    static float3 direct(ReflectionSite site,uint2 cell,uint index,float3 incident) {calls[0]++;return float3(.3);}
-    static float3 trace(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf) {calls[0]++;return site.receiver.reflected;}
+    static bool sample_emitter(inout ReflectionSite site,uint2 cell,uint index,float3 incident,out EmitterTriangle selected,out float3 ray,out float pdf) {
+        selected={};ray=float3(0.,0.,1.);pdf=1.;return true;
+    }
+    static float3 direction(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf,bool connection,EmitterTriangle selected) {
+        calls[0]++;
+        return connection ? float3(.3) : site.receiver.reflected;
+    }
 };
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 gid:SV_DispatchThreadID) {
     Closure c={};c.base_color=float3(1.);c.base_weight=1.;c.base_metalness=1.;c.specular_weight=1.;c.specular_color=float3(1.);c.specular_ior=1.5;
@@ -599,6 +604,97 @@ float3 evaluate(Closure c,float3 view,float3 light) {
     }
 
 
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn rectangle_proposal_matches_directional_integral_and_replay_pdf() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let source = r#"
+import emitter;
+import vork_prelude;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 id : SV_DispatchThreadID) {
+    let grazing = id.x < 2u;
+    let swap = id.x == 1u;
+    let world = float3(0.);
+    LightValues light = {};
+    light.position = grazing ? float4(3750.,2500.,-1.,3.) : float4(1.,.5,-2.,3.);
+    light.direction = float4(0.,0.,1.,0.);
+    light.radiance = float4(1.);
+    light.emitter_u = swap ? float4(0.,5000.,0.,0.) : float4(grazing ? 2500. : 2.,0.,0.,0.);
+    light.emitter_v = swap ? float4(2500.,0.,0.,0.) : float4(0.,grazing ? 5000. : 2.,0.,0.);
+    let proposal = emitter_proposal(light,world,true);
+    float4 counts = float4(0.);
+    float4 measure = float4(0.);
+    uint invalid = 0u;
+    for (uint y = 0u; y < 64u; ++y) {
+        for (uint x = 0u; x < 64u; ++x) {
+            let u = (float2(x,y)+.5)/64.;
+            let sample = emitter_sample_li<Key>(light,0u,world,u,0u,proposal);
+            let replay = emitter_eval_proposal_li<Key>(light,world,sample.direction,proposal);
+            if (sample.pdf <= 0. || !isfinite(sample.pdf) || sample.pdf != replay.pdf) {
+                ++invalid;
+                continue;
+            }
+            let point = sample.direction * sample.distance;
+            let bin = uint(point.x > light.position.x) + 2u * uint(point.y > light.position.y);
+            counts[bin] += 1./4096.;
+            measure[bin] += 1./(4096.*sample.pdf);
+        }
+    }
+    result[3u*id.x] = float4(proposal.rectangle.solid_angle,float(invalid),0.,0.);
+    result[3u*id.x+1u] = counts;
+    result[3u*id.x+2u] = measure;
+}
+"#;
+        let source = crate::forward_variant::variant_module(0, false, false, false, None, source);
+        let entries = [pipelines::buffer_entry(
+            0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false },
+        )];
+        let pipeline = crate::medium::test_pipeline(
+            &renderer, &source, &crate::medium::Native::default(), &entries, (1, 1, 1),
+        )?;
+        let output = crate::init(&renderer.device, "rectangle proposal distribution", &[0u8; 9 * 16],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let bind = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[entry(0, output.as_entire_binding())],
+        });
+        let values = compute_vec4_count(&renderer, &pipeline, &bind, &output, 3, 9)?;
+        let solid_angle = |x0: f64, x1: f64, y0: f64, y1: f64, z: f64| {
+            let corner = |x: f64, y: f64| (x * y).atan2(z * (x * x + y * y + z * z).sqrt());
+            corner(x1, y1) - corner(x0, y1) - corner(x1, y0) + corner(x0, y0)
+        };
+        for (case, output) in values.chunks_exact(3).enumerate() {
+            let grazing = case < 2;
+            let (xs, ys, z) = if grazing {
+                ([2500., 3750., 5000.], [0., 2500., 5000.], 1.)
+            } else {
+                ([0., 1., 2.], [-0.5, 0.5, 1.5], 2.)
+            };
+            let whole = solid_angle(xs[0], xs[2], ys[0], ys[2], z);
+            assert_eq!(output[0][1], 0., "case {case}: invalid sample or mismatched replay");
+            let omega = f64::from(output[0][0]);
+            if grazing {
+                assert_eq!(omega, 0., "case {case}: spherical PDF used for {whole} sr");
+            } else {
+                assert!((omega / whole - 1.).abs() < 0.001, "case {case}: {omega} vs {whole}");
+            }
+            for bin in 0..4 {
+                let (x, y) = (bin % 2, bin / 2);
+                let expected = solid_angle(xs[x], xs[x + 1], ys[y], ys[y + 1], z);
+                let expected_count = if grazing { 0.25 } else { expected / whole };
+                let count = f64::from(output[1][bin]);
+                let measured = f64::from(output[2][bin]);
+                assert!((count - expected_count).abs() < 0.02, "case {case}, bin {bin}: {count} vs {expected_count}");
+                assert!((measured / expected - 1.).abs() < 0.05, "case {case}, bin {bin}: {measured} vs {expected}");
+            }
+        }
+        Ok(())
+    }
 
     /// A tiny bright source must be integrated by both proposals, without a
     /// radiance clamp or a persistent bias when its guide is much broader.

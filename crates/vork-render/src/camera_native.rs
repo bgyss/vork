@@ -12,6 +12,10 @@ use std::fmt::Write;
 // Camera samples and retained-map intervals use ordered arithmetic in shipped
 // and runtime variants. Metal carries this contract into its native compiler.
 pub const COMPILER_FLAGS: &[&str] = &["-fp-mode", "precise"];
+#[allow(dead_code)] // Used by build_slang.rs.
+pub fn binning_entry(stage: &str) -> bool {
+    matches!(stage, "index" | "classify" | "prefix" | "scatter")
+}
 pub const CONFIG_BINDING:u32=11;
 /// Shared camera cache covers triangle-only scenes; fields compile at install.
 #[allow(dead_code)] // Used by build_slang.rs.
@@ -40,9 +44,12 @@ pub struct BufferTable {
 }
 pub const TABLES:[BufferTable;3]=[
     BufferTable {name:"camera_read_words",element:"uint",read_only:true,binding:2,resources:&["slots","draw_table","object_draws","environment_images"]},
-    BufferTable {name:"camera_write_words",element:"uint",read_only:false,binding:3,resources:&["reflection_guides","subsurface_records","evaluation_metadata","evaluation_bins","evaluation_allocator"]},
+    BufferTable {name:"camera_write_words",element:"uint",read_only:false,binding:3,resources:&["reflection_guides","subsurface_records","evaluation_metadata","evaluation_bins","evaluation_allocator","composition_order","composition_weights"]},
     BufferTable {name:"camera_write_vectors",element:"float4",read_only:false,binding:4,resources:&["aov_values","refraction_receivers"]},
 ];
+/// Each evaluation vector: its xyz field and its w component, in record order.
+const EVALUATION_FIELDS:[(&str,&str);14]=[("response.color","e.response.roughness"),("response.baseline.diffuse","e.ray_distance"),("response.reflected","e.response.reflection.data[11].x"),("response.diffuse","0."),("response.normal","V.has_reflections ? e.response.reflection.data[11].y : 0."),("world","e.barycentrics.x"),("geometric","e.barycentrics.y"),("alpha.xyz","e.alpha.w"),("diffusion.light","0."),("diffusion.ambient","0."),("diffusion.radius","0."),("diffusion.albedo","0."),("diffusion.light_albedo","0."),("diffusion.ambient_albedo","0.")];
+fn evaluation_field(w:&str)->usize {EVALUATION_FIELDS.iter().position(|(_,field)|*field==w).expect("evaluation field")}
 #[allow(dead_code)] // Used by build_slang.rs.
 pub fn evaluation_source(source:&str)->String {
     let mut source=source.to_owned();
@@ -86,12 +93,18 @@ void evaluation_store(uint page,uint at,float4 value) {
 #endif
 }
 "#);
+    // Composition orders layers by these two fields alone.
+    code.push_str(r#"
+uint2 evaluation_place(uint index) {return uint2(index/camera_config.capacity,(index%camera_config.capacity)*camera_config.words);}
+float evaluation_alpha(uint index) {let p=evaluation_place(index);return evaluation_load(p.x,p.y+ALPHA_FIELDu).w;}
+float evaluation_ray_distance(uint index) {let p=evaluation_place(index);return evaluation_load(p.x,p.y+DISTANCE_FIELDu).w;}
+"#.replace("ALPHA_FIELD",&evaluation_field("e.alpha.w").to_string()).replace("DISTANCE_FIELD",&evaluation_field("e.ray_distance").to_string()).as_str());
     for write in [false,true] {
         let (result,name,arg)=if write {("void","write",",EvaluatedSlot e")} else {("EvaluatedSlot","read","")};
         writeln!(code,"{result} evaluation_{name}<V:IVariant>(uint index{arg}) {{uint page=index/camera_config.capacity;uint at=(index%camera_config.capacity)*camera_config.words;\n").unwrap();
         if !write {code.push_str("EvaluatedSlot e=(EvaluatedSlot)0;\n");}
 
-            let fields=[("response.color","e.response.roughness"),("response.baseline.diffuse","e.ray_distance"),("response.reflected","e.response.reflection.data[11].x"),("response.diffuse","0."),("response.normal","V.has_reflections ? e.response.reflection.data[11].y : 0."),("world","e.barycentrics.x"),("geometric","e.barycentrics.y"),("alpha.xyz","e.alpha.w"),("diffusion.light","0."),("diffusion.ambient","0."),("diffusion.radius","0."),("diffusion.albedo","0."),("diffusion.light_albedo","0."),("diffusion.ambient_albedo","0.")];
+            let fields=EVALUATION_FIELDS;
             for (i,(field,w)) in fields.iter().enumerate() {
                 if i==8 {code.push_str("if(VORK_CAMERA_DIFFUSION!=0u) {\n");}
                 let gate=match i {2=>Some("V.has_reflections"),3=>Some("V.has_indirect_controls"),4=>Some("V.has_camera_receivers || V.has_reflections"),5|6=>Some("V.has_camera_receivers || V.subsurface || camera_config.diffusion!=0u"),7=>Some("VORK_CAMERA_TRANSPARENT!=0"),_=>None};
@@ -114,7 +127,11 @@ void evaluation_store(uint page,uint at,float4 value) {
             code.push_str("}\n");
         code.push_str(if write {"}\n"} else {"return e;}\n"});
     }
-    source.replace("// EVALUATION_STORAGE",&code)
+    // Runtime camera variants consume the same generated module as the shipped
+    // shaders. Embed these headers there so variants need only that module.
+    source.replace("// EVALUATION_STORAGE", &code)
+        .replace("#include \"incident_records.slangh\"", include_str!("../shaders/incident_records.slangh"))
+        .replace("#include \"incident_gather.slangh\"", include_str!("../shaders/incident_gather.slangh"))
 }
 
 /// Shipped camera entries: classification, composition and generic table evaluators.

@@ -13,28 +13,33 @@
 //! A 2D canvas's installation is its document and GPU side (`canvas::Kept`): the
 //! same document renders again without setup, and compatible edits update its rows.
 mod published_files;
+mod topology;
 use crate::asset_revision::FileVersion;
 #[cfg(test)]
 use crate::asset_revision::file_versions;
 use published_files::PublishedFiles;
 use moda_text::degraded::FontInputs;
-use super::{RetainedState, Shot};
+use super::{Installation, RetainedState, Shot};
 use crate::{InstalledScene, Renderer};
 use anyhow::{Context, Result};
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Instant};
 use vork_scene::{Node, NodeKind, Scene};
 
 /// What an `open` kept, or how a render obtained its installation. The receipt
 /// key is `REUSE_KEY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reuse {
-    /// The retained installation is kept as it is: the document is identical.
+    /// The retained installation is kept as it is, or the output needs no installation.
     Reused,
     /// The retained installation, with changed values written into it.
     Updated,
     /// The installation was dropped (or none was retained); the next render installs on the retained device.
     Reinstalled,
-    /// Reinstalled, and a program body changed, so the install compiles.
+    /// An edited revision needed a new installation.
+    Reloaded,
+    /// Open switched to a different scene source.
+    Replaced,
+    /// A program change required a new installation and ran Slang code generation during open.
     Recompiled,
 }
 impl Reuse {
@@ -43,6 +48,8 @@ impl Reuse {
             Self::Reused => "reused",
             Self::Updated => "updated",
             Self::Reinstalled => "reinstalled",
+            Self::Reloaded => "reloaded",
+            Self::Replaced => "replaced",
             Self::Recompiled => "recompiled",
         }
     }
@@ -67,11 +74,15 @@ pub struct Opened {
     /// animation-track grammar (`["nodes","key","energy"]`), with a number for an
     /// unnamed list position and `["file", relative]` for a changed external file.
     pub changed: Vec<serde_json::Value>,
+    pub preparation: serde_json::Value,
 }
 
 pub struct Worker {
+    exposure_generation: u64,
+    has_prefix: bool,
+    progressive_slot: Option<Box<crate::FrameSlot>>,
     loss: crate::failure::SessionLoss,
-    renderer: Option<Renderer>,
+    renderer: Option<Arc<Renderer>>,
     open: Option<Open>,
     /// Installations renders have drawn from.
     installs: u64,
@@ -88,12 +99,15 @@ struct Open {
     path: PathBuf,
     base: PathBuf,
     /// The authored document as last opened.
-    document: serde_json::Value,
+    document: Arc<serde_json::Value>,
     /// The document decoded (std-expanded) for comparison and dependency tracking.
     decoded: Decoded,
     revision: u64,
     rejected_inputs: Option<blake3::Hash>,
     installed: Option<Installed>,
+    // One inactive world from this exact publication. Its profile selects a
+    // candidate only; shot still checks the complete delivery identity.
+    inactive: Option<(String, Installed)>,
 }
 #[derive(Clone, Default)]
 struct RevisionSources {
@@ -111,8 +125,10 @@ struct RevisionSources {
 }
 /// The typed value and the observations that produced it have one lifetime.
 #[derive(Clone)]
-struct Decoded {
+pub(super) struct Decoded {
     scene: Arc<Scene>,
+    // Share the last successful preflight across requests for this typed revision.
+    validated_overrides: Arc<std::sync::Mutex<Option<(crate::canvas::LookOverrides, bool)>>>,
     digest: blake3::Hash,
     // A file's source locations belong to its original bytes, even after a
     // later expansion refresh. In-memory documents have canonical locations.
@@ -134,11 +150,24 @@ impl Decoded {
             Some(bytes) => bytes.as_slice(),
             None => { canonical = serde_json::value_to_vec(document)?; &canonical }
         };
-        let scene = decode(authored, path)?;
-        Ok(Self { digest: crate::identity::digest(&scene)?, scene: Arc::new(scene), file_bytes, expansion })
+        let scene = crate::decode_scene_value(authored, path, || Ok(document.clone()))
+            .with_context(|| format!("load scene {}", path.display())).map_err(crate::failure::scene)?;
+        Ok(Self { digest: crate::identity::digest(&scene)?, scene: Arc::new(scene),
+            validated_overrides: Default::default(), file_bytes, expansion })
     }
     fn current(&self) -> bool { self.expansion.lock().unwrap().valid() }
     fn host_inputs(&self) -> vork_inputs::Receipt { self.expansion.lock().unwrap().host.fork() }
+
+    pub(super) fn validate_overrides(&self, call: &vork_scene::CallOverrides,
+        defaults: vork_scene::v2::DeliveryDefaults, delivery: Option<[u32; 2]>, audio_only: bool) -> Result<()> {
+        let key = (crate::canvas::LookOverrides::new(call, defaults, delivery), audio_only);
+        let mut validated = self.validated_overrides.lock().unwrap();
+        if *validated != Some(key) {
+            super::effective_scene(self.scene.clone(), call, defaults, delivery, audio_only, false)?;
+            *validated = Some(key);
+        }
+        Ok(())
+    }
 }
 
 /// A shot materializes a private scene only when its call needs to rewrite or install it.
@@ -147,11 +176,16 @@ pub(super) struct SessionInput<'a> {
     scene: &'a Arc<Scene>,
     sources: &'a RevisionSources,
     pub(super) published_canvas: bool,
+    pub(super) camera_validated: bool,
     pub(super) world_look: Option<&'a mut Option<super::AdmittedLook>>,
 }
 impl SessionInput<'_> {
     pub(super) fn scene(&self) -> Result<Arc<Scene>> {
         self.sources.published.install_scene(self.scene, self.base, self.sources.reusable.as_deref())
+    }
+
+    pub(super) fn authored_camera(&self) -> Option<&str> {
+        self.scene.render.camera.as_deref()
     }
 }
 /// What an installation holds on the device.
@@ -161,19 +195,61 @@ enum Kept {
     /// A 2D canvas's document and GPU side; it carries its own identity.
     Canvas(Box<crate::canvas::Kept>),
 }
+#[derive(Default)]
+struct Prepared {
+    installed: Option<Installed>,
+    install_ms: Option<f64>,
+    updated: bool,
+}
+
 struct Installed {
     kept: Kept,
     world_look: Option<super::AdmittedLook>,
-    pending: Reuse,
     /// Whether `installs` has counted it (a render drew from it).
     counted: bool,
+}
+
+/// Own the inactive world through the incoming render's peak allocations.
+struct InactiveInstallation<T> {
+    slot: Arc<std::sync::Mutex<Option<T>>>,
+    _registration: crate::residency::Registration,
+}
+impl<T: Send + 'static> InactiveInstallation<T> {
+    fn new(value:T, ledger:&Arc<crate::residency::Ledger>) -> Self {
+        let slot=Arc::new(std::sync::Mutex::new(Some(value)));
+        let owner=slot.clone();
+        let registration=ledger.register(move || owner.lock().unwrap().take().is_some());
+        Self {slot,_registration:registration}
+    }
+    fn take(self) -> Option<T> { self.slot.lock().unwrap().take() }
+}
+
+#[test]
+fn inactive_profile_yields_only_when_incoming_allocation_needs_capacity() {
+    let ledger=Arc::new(crate::residency::Ledger::default());
+    for incoming in [10,11] {
+        let held=Arc::new(());
+        let inactive=InactiveInstallation::new(held.clone(),&ledger);
+        let allocate=|| {
+            let used=if Arc::strong_count(&held)>1 {6} else {0};
+            (used+incoming<=16).then_some(()).ok_or(())
+        };
+        ledger.retry(allocate,|_|true,||Ok(())).unwrap();
+        assert_eq!(inactive.take().is_some(),incoming==10);
+    }
 }
 
 impl Default for Worker {
     fn default() -> Self { Self::new() }
 }
 impl Worker {
-    pub fn new() -> Self { Self { loss: Default::default(), renderer: None, open: None, installs: 0, template: None } }
+    pub fn new() -> Self { Self { exposure_generation: 0, has_prefix: false, progressive_slot: None, loss: Default::default(), renderer: None, open: None, installs: 0, template: None } }
+    pub fn delivery_scene(&self) -> Option<super::DeliveryScene> {
+        self.open.as_ref().map(|open| super::DeliveryScene::for_read_ahead(&open.decoded.scene))
+    }
+
+    /// Changes when a new output or revision is published, or a continuation takes the retained frame.
+    pub fn exposure_generation(&self) -> u64 { self.exposure_generation }
     pub fn gpu_loss(&self) -> &crate::failure::SessionLoss { &self.loss }
     /// Installations renders have drawn from.
     pub fn installs(&self) -> u64 { self.installs }
@@ -189,8 +265,7 @@ impl Worker {
         let _programs = programs.as_ref().map(vork_slang::RevisionFiles::enter);
         if open.reader.get().is_none() {
             let resources = open.sources.published.query_scene(&open.decoded.scene, &open.base, open.sources.reusable.is_some()).map_err(crate::failure::scene)?;
-            let reader = crate::ask::Reader::new(open.decoded.scene.clone(), &open.base, open.sources.published.media.pins(), Some(resources))
-                .map_err(crate::failure::scene)?;
+            let reader = crate::ask::Reader::new(open.decoded.scene.clone(), &open.base, open.sources.published.media.pins(), Some(resources));
             let _ = open.reader.set(reader);
         }
         open.reader.get().unwrap().ask(questions)
@@ -212,6 +287,7 @@ impl Worker {
     }
 
     fn open_candidate(&mut self, source: Source) -> Result<Opened> {
+        let start = Instant::now();
         let mut phase = crate::timing::open_phases();
         let host = vork_inputs::Receipt::default();
         let _host = host.enter();
@@ -219,12 +295,16 @@ impl Worker {
         let (path, base, document, file_bytes) = match source {
             Source::File(path) => {
                 let bytes = std::fs::read(path).with_context(|| format!("load scene {}", path.display()))?;
-                let document = vork_scene::v2::diagnostics::read_document(&bytes).map_err(crate::failure::scene)
-                    .with_context(|| format!("load scene {}", path.display()))?;
+                let document = match &self.open {
+                    Some(open) if open.path.as_os_str() == path.as_os_str()
+                        && open.decoded.file_bytes.as_deref() == Some(&bytes) => open.document.clone(),
+                    _ => Arc::new(vork_scene::v2::diagnostics::read_document(&bytes).map_err(crate::failure::scene)
+                        .with_context(|| format!("load scene {}", path.display()))?),
+                };
                 let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
                 (path.to_path_buf(), base, document, Some(Arc::new(bytes)))
             }
-            Source::Document { document, base } => (base.join("(document)"), base.to_path_buf(), document, None),
+            Source::Document { document, base } => (base.join("(document)"), base.to_path_buf(), Arc::new(document), None),
         };
         let fonts = self.open.as_ref().map(|open| open.sources.fonts.refreshed()).unwrap_or_default();
         let _fonts = fonts.enter();
@@ -233,7 +313,7 @@ impl Worker {
         let decoded = match &self.open {
             Some(open) if open.path.as_os_str() == path.as_os_str()
                 && match (&open.decoded.file_bytes, &file_bytes) {
-                    (Some(old), Some(new)) => old == new,
+                    (Some(_), Some(_)) => Arc::ptr_eq(&open.document, &document),
                     (None, None) => open.document == document,
                     _ => false,
                 }
@@ -279,27 +359,56 @@ impl Worker {
                     }
                 }
             }
-            let identical = same_files && open.decoded.digest == decoded.digest;
-            // An explicit default is not a change.
+            let identical = same_files && open.decoded.digest == decoded.digest
+                && open.decoded.scene.omitted_delivery() == decoded.scene.omitted_delivery();
+            // Normalized equality includes omissions that affect profile delivery.
             if identical { changed.clear(); }
             let recompile = changed.iter().any(|path| touches_program(path));
             // Only a retained installation can prove a value edit. In particular,
             // camera checks use the views installed for that delivery.
             let same_installed_files = same_files && open.base == base && previous.is_some() && open.sources.compiler_current(&open.decoded.scene);
+            // A replacement module may have a different file name. Every
+            // other installed input must still have its original version.
+            let replaced_module = if let [change] = changed.as_slice()
+                && let Some([table, name, field]) = change.as_array().map(Vec::as_slice)
+                && table == "programs" && field == "file" && let Some(name) = name.as_str()
+                && let Some(old) = open.decoded.scene.programs.get(name).and_then(|p| p.file.as_ref())
+                && let Some(new) = scene.programs.get(name).and_then(|p| p.file.as_ref())
+                && let Some((a, b)) = open.sources.reusable.as_ref().zip(files.as_ref()) {
+                let old = base.join(old);
+                let new = base.join(new);
+                decoded_current && previous.is_some() && open.sources.fonts.same(&fonts)
+                    && open.sources.compiler_current(&open.decoded.scene)
+                    && sources.absent == open.sources.absent
+                    && sources.painted_sequences.same(&open.sources.painted_sequences)
+                    && a.iter().filter(|(p, _)| p != &old && p != &new)
+                        .eq(b.iter().filter(|(p, _)| p != &old && p != &new))
+                    // Either file may also be an image, buffer or compiler
+                    // import. Any version seen in both revisions must agree.
+                    && [old, new].iter().all(|p| match (a.iter().find(|(path, _)| path == p), b.iter().find(|(path, _)| path == p)) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => true,
+                    })
+            } else { false };
             same_canvas_sources = scene.is_canvas() && same_installed_files;
             reuse = match &open.installed {
                 Some(_) if same_installed_files && identical => Reuse::Reused,
                 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-                Some(installed) if same_installed_files && recompile => {
+                Some(installed) if (same_installed_files || replaced_module) && recompile && !scene.is_canvas() => {
                     match installed.plan_source(&open.decoded.scene, scene, &changed, &base,
                         self.renderer.as_ref().expect("installed device"))? {
                         Some(update) => { updates = Some(update); Reuse::Updated }
                         None => Reuse::Recompiled,
                     }
                 }
-                Some(installed) if same_installed_files && !recompile => match installed.plan(&open.decoded.scene, scene)? {
+                Some(installed) if same_installed_files && !recompile && !scene.is_canvas() => match installed.plan(&open.decoded.scene, scene, &changed, &base, self.renderer.as_ref().expect("installed device"))? {
                     ValueEdit::Write(plan) => { updates = Some(plan); Reuse::Updated }
-                    ValueEdit::Reinstall(_reason) => Reuse::Reinstalled,
+                    ValueEdit::Reinstall(reason) => {
+                        if std::env::var_os("VORK_TRACE_OPEN").is_some() {
+                            eprintln!("session reinstall: {reason}");
+                        }
+                        Reuse::Reinstalled
+                    },
                 },
                 _ if recompile => Reuse::Recompiled,
                 _ => Reuse::Reinstalled,
@@ -317,10 +426,14 @@ impl Worker {
             }
         }
         phase("compare revisions and plan updates");
-        let prepared = if matches!(reuse, Reuse::Reused | Reuse::Updated) { None }
-            else { self.prepare(&decoded.scene, &base, &path, files.as_deref(), reuse,
+        if !matches!(reuse, Reuse::Reused | Reuse::Updated) && let Some(open) = &mut self.open {
+            open.inactive = None;
+        }
+        let prepared = if matches!(reuse, Reuse::Reused | Reuse::Updated) { Prepared::default() }
+            else { self.prepare(self.template.clone().as_ref(), &decoded.scene, &base, &path, files.as_deref(),
                     &sources.published, &sources.published.media, host_current && decoded_current, if same_canvas_sources { &changed } else { &[] })? };
-        if prepared.as_ref().is_some_and(|i| i.pending == Reuse::Updated) { reuse = Reuse::Updated; }
+        let Prepared { installed: prepared, install_ms, updated } = prepared;
+        if updated { reuse = Reuse::Updated; }
         phase("prepare candidate");
         // Publish. The previous installation is dropped here, after the candidate's.
         let mut sources = sources;
@@ -332,10 +445,16 @@ impl Worker {
         // Native pipeline workers and the retained world share this receipt. Merge into
         // that owner only after the candidate succeeds. This keeps one file witness per
         // unchanged compiler input across edits, including workers still holding the Arc.
-        if let Some(surface) = updates.as_ref().and_then(|updates| updates.surface.as_ref()) {
+        if let Some(surface) = updates.as_ref().and_then(|updates| updates.source.as_ref()) {
             let observed = surface.compiler.lock().unwrap();
             surface.installed_compiler.lock().unwrap().include(&observed)?;
         }
+        let inactive = self.open.as_mut().filter(|prior| reuse == Reuse::Reused
+            && Arc::ptr_eq(&decoded.scene, &prior.decoded.scene)
+            && sources.published.same_paths(&prior.sources.published))
+            .and_then(|prior| prior.inactive.take());
+        let replaced = self.open.as_ref().is_some_and(|previous|
+            previous.path != path && previous.decoded.file_bytes.is_some() && decoded.file_bytes.is_some());
         let (revision, installed) = match self.open.take() {
             Some(previous) => (previous.revision + 1, match (reuse, previous.installed) {
                 (Reuse::Reused, mut installed) => {
@@ -347,9 +466,8 @@ impl Worker {
                     }
                     installed
                 },
-                (Reuse::Updated, Some(mut installed)) => {
+                (Reuse::Updated, Some(mut installed)) if updates.is_some() => {
                     installed.write(updates.take().expect("planned update"), scene, &self.renderer.as_ref().expect("installed device").uploads);
-                    installed.pending = Reuse::Updated;
                     installed.world_look = None;
                     Some(installed)
                 }
@@ -361,23 +479,41 @@ impl Worker {
         if let Some(compiler) = installed.as_ref().and_then(Installed::compiler_inputs) {
             sources.compiler = Some(compiler.clone());
         }
-        self.open = Some(Open { path, base, document, decoded, sources, revision, rejected_inputs: None, installed, reader: Default::default() });
+        self.exposure_generation += 1;
+        self.has_prefix = false;
+        self.progressive_slot = None;
+        self.open = Some(Open { path, base, document, decoded, sources, revision, rejected_inputs: None, installed, inactive, reader: Default::default() });
         phase("publish and drop previous install");
-        Ok(Opened { revision, reuse, changed })
+        let end = Instant::now();
+        let compiler = crate::timing::session_compiler(start, end);
+        if reuse == Reuse::Recompiled && compiler["slang_code_generation"]["count"] == 0 {
+            reuse = Reuse::Reinstalled;
+        }
+        if replaced {
+            reuse = Reuse::Replaced;
+        } else if revision > 1 && reuse == Reuse::Reinstalled {
+            reuse = Reuse::Reloaded;
+        }
+        let preparation = serde_json::json!({
+            "revision": revision, "wall_ms": (end - start).as_secs_f64() * 1000.,
+            "install_count": usize::from(install_ms.is_some()), "install_ms": install_ms.unwrap_or(0.),
+            "compiler": compiler,
+        });
+        Ok(Opened { revision, reuse, changed, preparation })
     }
 
     /// A known delivery can be prepared transactionally. Before the first render,
     /// publish the structurally validated sources and let the shot choose the device.
-    fn prepare(&mut self, decoded: &Arc<Scene>, base: &Path, path: &Path,
-        files: Option<&[(PathBuf, FileVersion)]>, pending: Reuse, published: &PublishedFiles, media: &crate::footage::Opened, host_current: bool, canvas_changes: &[serde_json::Value]) -> Result<Option<Installed>> {
-        let Some(template) = self.template.clone() else { return Ok(None); };
+    fn prepare(&mut self, delivery: Option<&Shot>, decoded: &Arc<Scene>, base: &Path, path: &Path,
+        files: Option<&[(PathBuf, FileVersion)]>, published: &PublishedFiles, media: &crate::footage::Opened, host_current: bool, canvas_changes: &[serde_json::Value]) -> Result<Prepared> {
+        let Some(template) = delivery else { return Ok(Prepared::default()); };
         // A candidate reads its canvases' image files again, as a fresh process would: Moda's image store is
         // the process's and is keyed by path, and a file may have changed since it was read. Any installation
         // can hold a canvas (the document itself, or a canvas picture in a 3D world), so every candidate
         // starts from an empty store. The previous installation stays, and when the candidate fails the
         // store it drew from is put back, so the previous revision renders on from what it had.
         let canvas_update = decoded.is_canvas() && template.edit.is_none()
-            && host_current && self.open.as_ref().is_some_and(|open| open.base.as_os_str() == base.as_os_str() && open.installed.as_ref().is_some_and(|i|
+            && host_current && self.open.as_ref().is_some_and(|open| open.sources.compiler_current(&open.decoded.scene) && open.base.as_os_str() == base.as_os_str() && open.installed.as_ref().is_some_and(|i|
                 matches!(i.kept, Kept::Canvas(_)) && open.sources.reusable.as_deref().zip(files).is_some_and(|(previous, files)| {
                     // Snapshots give unchanged static assets the same private paths. Movie revisions are
                     // bound by their own handles and can be replaced independently of the canvas.
@@ -385,13 +521,13 @@ impl Worker {
                     previous.iter().filter(static_file).eq(files.iter().filter(static_file))
                 })));
         let images = if canvas_update { moda_assets::engine_seam::installed() } else { crate::canvas_draw::forget_images() };
-        let prepared = self.prepare_candidate(&template, decoded, base, path, files, pending, published, media, canvas_update, host_current, canvas_changes);
+        let prepared = self.prepare_candidate(template, decoded, base, path, files, published, media, canvas_update, host_current, canvas_changes);
         if prepared.is_err() { crate::canvas_draw::restore_images(images); }
         prepared
     }
 
     fn prepare_candidate(&mut self, template: &Shot, decoded: &Arc<Scene>, base: &Path, path: &Path,
-        files: Option<&[(PathBuf, FileVersion)]>, pending: Reuse, published: &PublishedFiles, media: &crate::footage::Opened, canvas_update: bool, host_current: bool, canvas_changes: &[serde_json::Value]) -> Result<Option<Installed>> {
+        files: Option<&[(PathBuf, FileVersion)]>, published: &PublishedFiles, media: &crate::footage::Opened, canvas_update: bool, host_current: bool, canvas_changes: &[serde_json::Value]) -> Result<Prepared> {
         let usage = |error: anyhow::Error| error.context(crate::failure::FailureKind::Usage);
         let captured_scene = published.install_scene(decoded, base, files)?;
         // The same derivation the shot performs before it installs.
@@ -400,41 +536,38 @@ impl Worker {
         let settings = profile.resolve(&overrides.settings).map_err(usage)?;
         #[cfg(any(test, feature = "test-support"))]
         let settings = vork_scene::test_settings(&settings, &template.test_techniques)?;
-        let default_denoise = (vork_scene::libraries::profile(&profile.name).is_some() && profile.level <= 1 && !overrides.settings.contains_key("denoise"))
-            .then(|| (profile.name.clone(), profile.level, overrides.settings.contains_key("samples")));
+        let default_denoise = profile.default_denoise_fallback(&settings, &overrides)
+            .map(|samples| (profile.name.clone(), samples, profile.keeps_sample_budget_on_fallback(&overrides)));
         let warnings = crate::warnings::Collector::quiet().with_sources(&published.media.files);
         let _warning_scope = warnings.enter();
         let ((mut scene, _), admission_warnings) = crate::warnings::Notices::capture(||
             super::admit_validated_with_settings(captured_scene, path, settings, &profile.name, template.edit, crate::InputIdentity::Reuse, media)).map_err(crate::failure::scene)?;
-        if overrides.resolution.is_some() || overrides.fps.is_some() {
-            if let Some(resolution) = overrides.resolution { Arc::make_mut(&mut scene).render.resolution = resolution; }
-            if let Some(fps) = overrides.fps { Arc::make_mut(&mut scene).render.fps = fps; }
-            scene.validate().map_err(crate::failure::scene)?;
-        }
+        let defaults = profile.delivery_defaults();
+        scene = super::effective_scene(scene, &overrides, defaults, None, false, false)?;
         let target = crate::output_device::target(&template.out)?;
         crate::output_device::admit(&scene, &template.out, target).map_err(crate::failure::scene)?;
-        if let Some(resolution) = template.resolution { Arc::make_mut(&mut scene).render.resolution = resolution; }
+        if let Some(resolution) = template.resolution { super::set_output_resolution(Arc::make_mut(&mut scene), resolution); }
         let outputs = crate::png_output::Outputs::new(super::resolve_outputs(template.outputs.clone(), &scene.render.aovs));
         let has_format = |p: &PathBuf, ext: &str| !super::directory_marked(p) && p.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext));
         let video = template.out.iter().any(|p| super::video_destination(p));
         let directory_paths: Vec<&PathBuf> = template.out.iter().filter(|p| !super::video_destination(p)).map(|p| &p.file).collect();
         let clip_frames = super::clip_frame_count(&scene.render)?;
         let implicit_still = template.at.is_none() && template.frame_start.is_none() && template.frame_end.is_none() && clip_frames > 1
-            && !directory_paths.is_empty() && directory_paths.iter().all(|p| has_format(p, "png"));
+            && (template.reply_pixels.is_some() || (!directory_paths.is_empty() && directory_paths.iter().all(|p| has_format(p, "png"))));
         let still = template.at.is_some() || implicit_still;
         let first_frame = template.frame_start.unwrap_or(0);
         let frames = if still && !video { 1 } else { template.frame_end.unwrap_or(clip_frames.saturating_sub(1)) + 1 - first_frame.min(clip_frames) };
         let still_pass = video && template.at.is_some() && !directory_paths.is_empty();
-        let readback = outputs.readback(directory_paths.iter().any(|p| !has_format(p, "exr")), directory_paths.iter().any(|p| has_format(p, "exr")), target.png_depth(template.png_depth));
+        let readback = outputs.readback(template.reply_pixels.is_some() || directory_paths.iter().any(|p| !has_format(p, "exr")), directory_paths.iter().any(|p| has_format(p, "exr")), target.png_depth(template.png_depth));
         let install_readback = if still_pass || !(template.gpu_only || (video && directory_paths.is_empty())) { readback } else { Default::default() };
         let initial_time = if video || !still { vork_time::Request::Frame(first_frame as u32, scene.render.fps) }
             else { template.at.as_ref().map(vork_time::Request::from).unwrap_or(vork_time::Request::Numeric(0.)) };
         let promoted = self.candidate_device(&scene, host_current)?;
-        let renderer = promoted.as_ref().or(self.renderer.as_ref()).expect("a candidate has a device");
-        let result = (|| -> Result<Option<Installed>> {
+        let renderer = promoted.as_ref().or(self.renderer.as_deref()).expect("a candidate has a device");
+        let result = (|| -> Result<Prepared> {
             // A canvas: the document and GPU side a render builds before its first frame.
             if scene.is_canvas() {
-                let call = crate::canvas::LookOverrides::new(&overrides, template.resolution);
+                let call = crate::canvas::LookOverrides::new(&overrides, defaults, template.resolution);
                 if canvas_update && promoted.is_none() {
                     let open = self.open.as_mut().expect("retained canvas");
                     let previous_files = open.sources.reusable.as_ref().expect("retained sources");
@@ -447,41 +580,59 @@ impl Worker {
                     if canvas.revise(renderer, scene.clone(), base, call, media, &unchanged, canvas_changes, open.sources.compiler.as_ref())
                         .map_err(crate::failure::scene).with_context(|| format!("update scene {}", path.display()))? {
                         canvas.admission_warnings = admission_warnings;
-                        installed.pending = Reuse::Updated;
-                        return Ok(previous.take());
+                        return Ok(Prepared { installed: previous.take(), updated: true, ..Default::default() });
                     }
                 }
                 if canvas_update { crate::canvas_draw::forget_images(); }
-                let mut kept = crate::canvas::Kept::prepare(renderer, scene, base, call, target, media)
+                let previous = self.open.as_ref().filter(|_| canvas_update && promoted.is_none() && !canvas_changes.is_empty());
+                let retained = previous.and_then(|open| {
+                    let Kept::Canvas(kept) = &open.installed.as_ref()?.kept else { return None };
+                    Some(kept.as_ref())
+                });
+                if retained.is_some() && let Some(prior) = previous.and_then(|open| open.sources.compiler.as_ref())
+                    && let Some(current) = crate::programs::session_inputs::current() {
+                    current.lock().unwrap().include(&prior.lock().unwrap())?;
+                }
+                let start = Instant::now();
+                let mut kept = crate::canvas::Kept::prepare_revision(renderer, scene, base, call, target, media, retained)
                     .with_context(|| format!("install scene {}", path.display()))?;
+                let install_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+                let updated = retained.is_some_and(|old| kept.retains_worlds_of(old));
                 kept.admission_warnings = admission_warnings;
                 if files.is_none() || template.edit.is_some() {
                     drop(kept);
                     renderer.wait(None)?;
-                    return Ok(None);
+                    return Ok(Prepared { install_ms, ..Default::default() });
                 };
-                return Ok(Some(Installed { kept: Kept::Canvas(Box::new(kept)), world_look: None, pending, counted: false }));
+                let counted = updated && previous.and_then(|open| open.installed.as_ref()).is_some_and(|installed| installed.counted);
+                let installed = Some(Installed { kept: Kept::Canvas(Box::new(kept)), world_look: None, counted });
+                return Ok(Prepared { installed, install_ms, updated });
             }
-            let mut plan = super::install_plan(renderer, &scene, default_denoise.as_ref(), install_readback, frames == 1, video || template.gpu_only, &outputs.0, initial_time, target)?;
+            let mut plan = super::install_plan(renderer, &scene, default_denoise.as_ref(), install_readback, frames == 1, video || template.gpu_only, initial_time, target)?;
+            plan.options.keep_camera_diagnostics = true;
+            plan.options.request_denoise = true;
             plan.options.opened = media.clone();
             plan.options.previous_resources = Some(self.open.as_ref().and_then(|open| open.installed.as_ref()).and_then(Installed::static_resources).unwrap_or_default());
             let world_look = (files.is_some() && template.edit.is_none()
                 && template.resolution.is_none_or(|size| size.iter().all(|&n| n > 0)))
                 .then(|| super::AdmittedLook::new(scene.clone(),
-                    crate::canvas::LookOverrides::new(&overrides, template.resolution), admission_warnings));
+                    crate::canvas::LookOverrides::new(&overrides, defaults, template.resolution), admission_warnings));
+            let start = Instant::now();
             let mut installed = super::install_world(renderer, Arc::unwrap_or_clone(scene), base, plan.options)
                 .with_context(|| format!("install scene {}", path.display()))?;
+            let install_ms = Some(start.elapsed().as_secs_f64() * 1000.);
             super::check_timeline(&installed)?;
-            // Dependencies that cannot be enumerated (programs, media, simulation)
+            // Dependencies that cannot be enumerated
             // are read again by every render, as a one-shot would: the candidate
             // proved the document installs and is dropped, kept by nothing.
             if files.is_none() || template.edit.is_some() {
                 drop(installed);
                 renderer.wait(None)?;
-                return Ok(None);
+                return Ok(Prepared { install_ms, ..Default::default() });
             };
             retain_authored_bindings(&mut installed, decoded)?;
-            Ok(Some(Installed { kept: Kept::World(installed, plan.delivery), world_look, pending, counted: false }))
+            let installed = Some(Installed { kept: Kept::World(installed, plan.delivery), world_look, counted: false });
+            Ok(Prepared { installed, install_ms, updated: false })
         })();
         // A device failure (lost device, out of memory), in the install or the
         // wait that drops a candidate, leaves no renderer to trust, as after a
@@ -504,8 +655,8 @@ impl Worker {
             return if renderer.provides(needs) && host_current { Ok(None) } else { renderer.beside(needs).map(Some).map_err(crate::failure::setup) };
         }
         // An installation only exists together with the renderer that made it.
-        if let Some(open) = &mut self.open { open.installed = None; }
-        self.renderer = Some(Renderer::providing_in(None, needs, self.loss.clone()).map_err(crate::failure::setup)?);
+        if let Some(open) = &mut self.open { open.inactive = None; open.installed = None; }
+        self.renderer = Some(Arc::new(Renderer::providing_in(None, needs, self.loss.clone()).map_err(crate::failure::setup)?));
         Ok(None)
     }
 
@@ -513,13 +664,13 @@ impl Worker {
     /// retained device. The installation on the old device goes first, then the old device.
     fn promote(&mut self, promoted: Option<Renderer>) {
         let Some(promoted) = promoted else { return };
-        if let Some(open) = &mut self.open { open.installed = None; }
-        self.renderer = Some(promoted);
+        if let Some(open) = &mut self.open { open.inactive = None; open.installed = None; }
+        self.renderer = Some(Arc::new(promoted));
     }
 
     /// Drop the device and, with it, the installation; the document and revision stay.
     fn discard_device(&mut self) {
-        if let Some(open) = &mut self.open { open.installed = None; }
+        if let Some(open) = &mut self.open { open.inactive = None; open.installed = None; }
         self.renderer = None;
     }
 
@@ -527,10 +678,19 @@ impl Worker {
     /// `document` are set here. Returns the shot report and how the installation was obtained.
     pub fn render(&mut self, shot: Shot) -> Result<(serde_json::Value, Reuse)> {
         self.loss.check()?;
+        let start = Instant::now();
         let result = self.render_inner(shot);
-        crate::failure::after_gpu(&self.loss, result)
+        let (mut report, reuse, new_install) = crate::failure::after_gpu(&self.loss, result)?;
+        let end = Instant::now();
+        report["_internal"] = serde_json::json!({
+            "revision": self.revision(), "reuse": reuse.name(),
+            "install_count": usize::from(new_install),
+            "install_ms": if new_install { report["install_ms"].clone() } else { 0.into() },
+            "compiler": crate::timing::session_compiler(start, end),
+        });
+        Ok((report, reuse))
     }
-    fn render_inner(&mut self, mut shot: Shot) -> Result<(serde_json::Value, Reuse)> {
+    fn render_inner(&mut self, mut shot: Shot) -> Result<(serde_json::Value, Reuse, bool)> {
         #[cfg(feature = "frame-profile")]
         let _profile_event = crate::frame_profile::event("request", shot.frame_start.unwrap_or(0) as u32, shot.at.as_ref().map_or(0., |t| t.as_f32()));
         let open = self.open.as_mut().context("no scene is open; send open first").context(crate::failure::FailureKind::Usage)?;
@@ -542,13 +702,11 @@ impl Worker {
         // a display the open scene cannot encode for: a refusal leaves the device and the installation kept.
         // A caller's rewrite runs later and may change the scene, as it may change its sources below: the
         // shot then admits the rewritten scene itself, where its errors are every rewritten scene's.
+        shot.validate_request_options()?;
         let target = crate::output_device::target(&shot.out)?;
         // Replay the publication while the live inputs still match the
         // refused edit. A subsequent edit can be admitted by the next render.
-        if open.rejected_inputs.is_some_and(|stamp| open.sources.live_stamp() != stamp) {
-            open.rejected_inputs = None;
-        }
-        let rollback = open.rejected_inputs.is_some();
+        let rollback = open.rejected_inputs.is_some_and(|stamp| open.sources.live_stamp() == stamp);
         let host_current = rollback || open.sources.host_current();
         let host = if host_current { open.sources.host.fork() } else { Default::default() };
         let _host = host.enter();
@@ -580,6 +738,7 @@ impl Worker {
         let scene = decoded.scene.as_ref();
         let _compiler_scope = compiler_scope(scene);
         if !edited { crate::output_device::admit(scene, &shot.out, target).map_err(crate::failure::scene)?; }
+        if !edited { shot.validate_scene_options(super::DeliveryScene::from_scene(scene), Some(&decoded))?; }
         // Discover the live closure, then bind its versions (including the media
         // handles just opened). Only the shot admits or replays this snapshot.
         let mut discovery_failed = false;
@@ -610,76 +769,151 @@ impl Worker {
         let same_files = can_reuse && (current_canvas || sources.same_files(&open.sources));
         let comparable = same_files && (current_canvas || open.sources.compiler_current(&open.decoded.scene));
         let current = current_canvas || (!scene.is_canvas() && comparable && sources.published.same_paths(&open.sources.published));
-        let same_content = decoded_current && open.decoded.digest == decoded.digest;
+        let same_content = decoded_current && open.decoded.digest == decoded.digest
+            && open.decoded.scene.omitted_delivery() == decoded.scene.omitted_delivery();
         let same_install = open.installed.is_some() && comparable && same_content;
+        if shot.sample_window.is_some_and(|window| window.first > 0) && !(same_install && current) {
+            return Err(anyhow::anyhow!("continuation inputs changed; start a new exposure").context(crate::failure::FailureKind::Usage));
+        }
         let media = sources.published.media.pins();
-        // The device and installation leave together. A failed render keeps
-        // the CPU publication for queries and drops the device.
-        // A discovery failure usually refuses in shot admission, before device
-        // work. Keep the published installation available through that refusal.
-        let renderer = self.renderer.take_if(|_| !discovery_failed).filter(|_| host_current);
-        let pages = open.installed.as_ref().filter(|_| renderer.is_some()).and_then(Installed::static_resources).unwrap_or_default();
-        let installed = open.installed.take_if(|_| !discovery_failed).filter(|_| renderer.is_some());
+        let camera = vork_scene::CallOverrides::resolve(shot.settings.clone())
+            .context(crate::failure::FailureKind::Usage)?.camera;
+        let camera_validated = !edited && camera.is_some();
+        if let Some(camera) = camera.as_deref().filter(|_| camera_validated) {
+            crate::camera_program::validate_selection_in(scene, &open.base, camera, &media.files)?;
+        }
+        let window = shot.sample_window;
+        let continuing = window.is_some_and(|w| w.first > 0);
+        // A new output can fail after drawing (e.g. MP4 alpha validation).
+        // Give it independent GPU state while a delivered prefix can still
+        // be continued. Canvas prefixes live inside their installation.
+        let staging = self.has_prefix && !continuing;
+        let compiler = if scene.is_canvas() && (same_install || rollback) {
+            open.sources.begin_canvas_render(crate::programs::session_inputs::current(), staging)?
+        } else { crate::programs::session_inputs::current() };
+        let _inputs = crate::programs::session_inputs::enter(compiler.clone());
+        let renderer = if staging {
+            self.renderer.clone()
+        } else {
+            self.renderer.take_if(|_| !discovery_failed)
+        }.filter(|_| host_current);
+        let pages = open.installed.as_ref().filter(|_| renderer.is_some() && !staging)
+            .and_then(Installed::static_resources).unwrap_or_default();
+        fn profile(shot: &Shot) -> &str {
+            shot.profile.as_ref().map_or(vork_scene::DEFAULT_PROFILE, |p| &p.name)
+        }
+        // Charge all device usage, including shared pages and driver allocations.
+        // Reserve at least half the usable heap for future work and cap the
+        // combined working set at 12 GiB whenever an inactive world is held.
+        fn within_retention_budget(device: &wgpu::Device) -> bool {
+            crate::residency::camera_usage_headroom(device)
+                .is_some_and(|(used, free)| used <= 12 << 30 && used <= free)
+        }
+        let requested = profile(&shot);
+        let mut inactive = if staging { None } else { open.inactive.take() };
+        let device = renderer.as_ref().map(|r| r.device.clone());
+        if !same_install || !current || rollback || scene.is_canvas()
+            || !device.as_ref().is_some_and(within_retention_budget) {
+            inactive = None;
+        } else if !staging && let Some(last) = self.template.as_ref().map(profile) && last != requested {
+            let resumed = inactive.take().filter(|(name, install)| name == requested
+                && install.compiler_inputs().is_none_or(|inputs| inputs.lock().unwrap().valid()));
+            inactive = open.installed.take().map(|install| (last.to_owned(), install));
+            open.installed = resumed.map(|(_, install)| install);
+        }
+        let installed = open.installed.take_if(|_| !staging && !discovery_failed).filter(|_| renderer.is_some());
         let mut previous = installed.filter(|_| same_install);
         let mut world_look = previous.as_mut().and_then(|installed| installed.world_look.take()).filter(|_| current);
         let render_scene = SessionInput { base: &open.base, scene: &decoded.scene, sources: &sources,
             published_canvas: current && scene.is_canvas(),
+            camera_validated,
             world_look: (!scene.is_canvas() && files.is_some()).then_some(&mut world_look) };
-        let (pending, counted) = previous.as_ref().map_or((None, true), |installed| (Some(installed.pending), installed.counted));
-        // An installation built by this render reads its canvases' image files again, as `prepare` does for a
-        // candidate. No installation is alive here to need the earlier contents: a failed render drops device
-        // and installation.
-        if previous.is_none() { crate::canvas_draw::forget_images(); }
+        let counted = previous.as_ref().is_none_or(|installed| installed.counted);
+        // Like an open candidate, a new installation reads canvas images again.
+        let images = previous.is_none().then(crate::canvas_draw::forget_images);
         let (installed, canvas) = match previous.map(|installed| installed.kept) {
             Some(Kept::World(scene, delivery)) => (Some((scene, delivery)), None),
             Some(Kept::Canvas(kept)) => (None, Some(kept)),
             None => (None, None),
         };
+        let previous_camera = installed.as_ref().map(|(scene, _)| scene.scene().render.camera.clone());
         let previous_samples = installed.as_ref().map(|(scene, _)| scene.render().settings.samples);
-        let retained = renderer.map(|renderer| RetainedState { renderer, installed, canvas });
-        // On an error the device and installation went down with the shot; the
-        // next request opens a fresh device rather than trusting partial state.
+        let progressive_slot = if continuing {
+            self.exposure_generation += 1;
+            self.has_prefix = false;
+            self.progressive_slot.take()
+        } else {
+            None
+        };
+        let retained = renderer.map(|renderer| RetainedState { renderer, installed, canvas, progressive_slot });
         // Only options that rendered become the identity the next open prepares
         // under: refused options would make every later open fail on them.
-        let compiler = if scene.is_canvas() && (same_install || rollback) {
-            open.sources.begin_canvas_render(crate::programs::session_inputs::current())?
-        } else { crate::programs::session_inputs::current() };
-        let _inputs = crate::programs::session_inputs::enter(compiler.clone());
-        let template = shot.clone();
-        let rendered = {
+        let mut template = shot.clone();
+        // Reopening a document prepares its authored view. A request-scoped
+        // selector may name a camera the new revision removes.
+        template.settings.remove("camera");
+        template.sample_window = None;
+        template.stop = None;
+        template.reply_pixels = shot.reply_pixels.as_ref().map(|_| Default::default());
+        // An outgoing installation competes as an ordinary evictable owner during
+        // allocation. Only a cache miss under pressure sacrifices profile reuse.
+        let inactive = inactive.zip(device.as_ref()).and_then(|((name, installation), device)| {
+            let Kept::World(world, delivery) = installation.kept else { return None };
+            let held = InactiveInstallation::new(world, &crate::gpu_memory::ledger(device));
+            Some(move || Some((name, Installed { kept: Kept::World(held.take()?, delivery), ..installation })))
+        });
+        let result = {
             profile_span!(_profile, "request_render_inclusive");
-            shot.render_retained_decoded(retained, render_scene, pages, media, self.loss.clone())?
+            shot.render_retained_decoded(retained, render_scene, pages, media, self.loss.clone())
         };
+        if staging && !result.as_ref().is_ok_and(|rendered| rendered.report["interrupted"] != true)
+            && let Some(images) = images {
+            crate::canvas_draw::restore_images(images);
+        }
+        let mut rendered = result?;
         let report = rendered.report.clone();
+        if staging && report["interrupted"] == true {
+            return Ok((report, Reuse::Reinstalled, rendered.installation == Installation::New));
+        }
+        if !continuing { self.exposure_generation += 1; }
+        self.has_prefix = report["interrupted"] != true && window.is_some_and(|w| w.end < w.budget);
+        self.progressive_slot = if self.has_prefix { rendered._slots.pop().map(Box::new) } else { None };
+        if staging {
+            open.installed = None;
+            open.inactive = None;
+        }
         if discovery_failed {
             open.installed = None;
         }
         self.template = Some(template);
-        let reuse = if report["install_reused"] == true {
-            if !counted { self.installs += 1; }
-            if previous_samples.zip(rendered._scene.as_ref())
-                .is_some_and(|(samples, scene)| samples != scene.render().settings.samples) {
+        let new_install = rendered.installation == Installation::New;
+        self.installs += u64::from(new_install || (rendered.installation == Installation::Reused && !counted));
+        let reuse = match rendered.installation {
+            Installation::New => Reuse::Reinstalled,
+            Installation::Reused if rendered._scene.as_ref().is_some_and(|scene|
+                previous_samples.is_some_and(|samples| samples != scene.render().settings.samples)
+                    || previous_camera.is_some_and(|camera| camera != scene.scene().render.camera)) => {
                 Reuse::Updated
-            } else {
-                pending.unwrap_or(Reuse::Reused)
             }
-        } else {
-            self.installs += 1;
-            Reuse::Reinstalled
+            Installation::None | Installation::Reused => Reuse::Reused,
         };
         let retained = rendered.into_retained_state();
         if let Some(retained) = retained {
+            if device.as_ref() == Some(&retained.renderer.device) && inactive.is_some()
+                && within_retention_budget(&retained.renderer.device) {
+                open.inactive = inactive.and_then(|resume| resume());
+            }
             self.renderer = Some(retained.renderer);
             let kept = match (retained.installed, retained.canvas) {
                 (Some((mut scene, delivery)), _) => {
-                    if report["install_reused"] != true { retain_authored_bindings(&mut scene, &decoded.scene)?; }
+                    if new_install { retain_authored_bindings(&mut scene, &decoded.scene)?; }
                     Some(Kept::World(scene, delivery))
                 }
                 (None, Some(canvas)) => Some(Kept::Canvas(canvas)),
                 (None, None) => None,
             };
             if let Some(kept) = kept.filter(|_| files.is_some()) {
-                let installed = Installed { kept, world_look, pending: Reuse::Reused, counted: true };
+                let installed = Installed { kept, world_look, counted: true };
                 let covered = !rollback || match &installed.kept {
                     Kept::Canvas(_) => compiler.as_ref().is_none_or(|capture| {
                         let observed = capture.lock().unwrap();
@@ -695,6 +929,7 @@ impl Worker {
                 }
             }
         }
+        if !rollback { open.rejected_inputs = None; }
         if publish {
             let mut sources = sources;
             sources.host = host;
@@ -708,11 +943,11 @@ impl Worker {
             open.decoded = decoded;
             open.sources = sources;
         }
-        Ok((report, reuse))
+        Ok((report, reuse, new_install))
     }
 
     /// Release the document and its installation; the device stays for a later open.
-    pub fn close(&mut self) { self.open = None; }
+    pub fn close(&mut self) { self.exposure_generation += 1; self.has_prefix = false; self.progressive_slot = None; self.open = None; }
 
     /// Leave on disk whatever pipelines the worker's renderer has finished, before a process that skips
     /// teardown exits (`Renderer::finish_pipeline_save`).
@@ -722,6 +957,7 @@ impl Worker {
 }
 
 /// Decode the authored document as the renderer will (std expansion, authored locations).
+#[cfg(test)]
 fn decode(authored: &[u8], path: &Path) -> Result<Scene> {
     crate::decode_scene_document(authored, path)
         .with_context(|| format!("load scene {}", path.display())).map_err(crate::failure::scene)
@@ -824,24 +1060,31 @@ fn compiler_scope(scene: &Scene) -> crate::programs::session_inputs::Scope {
     crate::programs::session_inputs::enter(capture)
 }
 
-enum ValueEdit {
+pub(crate) enum ValueEdit {
     Write(Updates),
     Reinstall(&'static str),
 }
 
-struct SurfaceEdit {
+struct ProgramEdit {
     program_name: String,
-    program: Arc<vork_slang::Program>,
-    trace: crate::passes::path::SourceUpdate,
-    bindings: Vec<(String, Option<CachedSurfaceWrite>)>,
+    change: ProgramChange,
     compiler: crate::programs::session_inputs::Capture,
     installed_compiler: crate::programs::session_inputs::Capture,
+}
+
+enum ProgramChange {
+    Surface {
+        program: Arc<vork_slang::Program>,
+        trace: crate::passes::path::SourceUpdate,
+        bindings: Vec<(String, Option<CachedSurfaceWrite>)>,
+    },
+    Medium { trace: Box<crate::passes::path::Trace>, writes: Vec<(usize, u32)> },
 }
 
 struct BindingWrite {
     name: String,
     offset: usize,
-    words: Vec<u32>,
+    edit: crate::materials::BindingEdit,
     surface: Option<CachedSurfaceWrite>,
 }
 
@@ -870,8 +1113,79 @@ impl CachedSurfaceWrite {
     }
 }
 
-struct Updates {
-    surface: Option<SurfaceEdit>,
+struct MotionEdit {
+    animation: Arc<crate::animation::Plan>,
+    tracks: Vec<(usize, usize, vork_scene::v2::Track)>,
+    translations: std::collections::BTreeMap<String, [f32; 3]>,
+    nodes: Vec<crate::install::EvalNode>,
+}
+
+impl MotionEdit {
+    fn set_translations(nodes: &mut [Node], values: &std::collections::BTreeMap<String, [f32; 3]>) {
+        for node in nodes {
+            if let Some(value) = values.get(&node.name) { node.transform.translation = *value; }
+            Self::set_translations(&mut node.children, values);
+        }
+    }
+
+    /// A translation on an already moving node uses the installed pose evaluator and
+    /// acceleration update. Check projected geometry with the proposed motion before publishing.
+    fn plan(world: &InstalledScene, before: &Scene, next: &Scene) -> Result<Option<Self>> {
+        if world.path.is_none() || world.probes.is_some() || world.displacement.is_some()
+            || world.fibre.is_some() || !world.image_order.is_empty()
+            || world.nodes.iter().any(|n| matches!(n.node.kind, NodeKind::Camera {focus_object: Some(_), ..}))
+            || before.animation.len() != next.animation.len() {
+            return Ok(None);
+        }
+        let mut tracks = Vec::new();
+        let mut translations = std::collections::BTreeMap::new();
+        let mut animation = None;
+        fn translation(nodes: &[Node], name: &str) -> Option<[f32; 3]> {
+            nodes.iter().find_map(|n| if n.name == name { Some(n.transform.translation) }
+                else { translation(&n.children, name) })
+        }
+        let mut normalized = before.clone();
+        for (layer, (a, b)) in normalized.animation.iter_mut().zip(&next.animation).enumerate() {
+            let (Some(previous), Some(proposed)) = (&mut a.tracks, &b.tracks) else { continue };
+            for (old, new) in previous.iter_mut().zip(proposed) {
+                let [root, name, field] = &old.path[..] else { continue };
+                if root != "nodes" || field != "translation" || old.path != new.path
+                    || serde_json::to_value(&old.keys)? == serde_json::to_value(&new.keys)? { continue; }
+                let Some(index) = world.nodes.iter().position(|n| n.node.name == *name && n.dynamic) else { return Ok(None) };
+                let Some(base) = translation(&next.nodes, name) else { return Ok(None) };
+                let Some(installed_tracks) = world.scene.animation.get(layer).and_then(|l| l.tracks.as_ref()) else { return Ok(None) };
+                let Some(installed_id) = installed_tracks.iter().position(|t| t.path == old.path) else { return Ok(None) };
+                if serde_json::to_value(&installed_tracks[installed_id])? != serde_json::to_value(&*old)? { return Ok(None); }
+                let plan = animation.get_or_insert_with(|| (*world.animation).clone());
+                if !plan.edit_translation(layer, old, new, index, base)? { return Ok(None); }
+                translations.insert(name.clone(), base);
+                tracks.push((layer, installed_id, new.clone()));
+                *old = new.clone();
+            }
+        }
+        let Some(animation) = animation else { return Ok(None) };
+        Self::set_translations(&mut normalized.nodes, &translations);
+        if serde_json::to_value(&normalized)? != serde_json::to_value(next)? { return Ok(None); }
+
+        let mut nodes = world.nodes.clone();
+        for node in &mut nodes {
+            if let Some(value) = translations.get(&node.node.name) { node.node.transform.translation = *value; }
+        }
+        if !world.curve_sides.is_empty() && crate::curves::project(&world.scene, &nodes, &world.curve_projection,
+            &animation, &world.camera_views)? != world.curve_sides { return Ok(None); }
+        let mut worlds: Vec<_> = nodes.iter().map(|n| n.world).collect();
+        crate::values::sample_pose_inputs(&nodes, &world.assets, &animation, &world.targets, &world.initial_pose_time,
+            &mut animation.samples(), &mut crate::values::sample_storage(&nodes), &mut worlds)?;
+        for (node, pose) in nodes.iter_mut().zip(worlds) { node.world = pose; }
+        Ok(Some(Self { animation: Arc::new(animation), tracks, translations, nodes }))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Updates {
+    topology: Option<Box<topology::Edit>>,
+    motion: Option<MotionEdit>,
+    source: Option<ProgramEdit>,
     camera_exterior: Option<bool>,
     poses: Vec<(usize,vork_scene::v2::Transform,glam::Mat4)>,
     optics: Vec<(usize,Vec<u32>)>,
@@ -945,16 +1259,16 @@ impl RevisionSources {
     /// Leave an immutable rollback receipt in the CPU publication. The running
     /// look and the native workers on its retained target now share the original
     /// capture, so each compiler read checks for conflicts where it is consumed.
-    fn begin_canvas_render(&mut self, staged: Option<crate::programs::session_inputs::Capture>)
+    fn begin_canvas_render(&mut self, staged: Option<crate::programs::session_inputs::Capture>, isolated: bool)
         -> Result<Option<crate::programs::session_inputs::Capture>> {
         let Some(owner) = self.compiler.as_mut() else { return Ok(staged) };
         let frozen = Arc::new(std::sync::Mutex::new(owner.lock().unwrap().clone()));
-        let active = std::mem::replace(owner, frozen);
-        if let Some(observed) = staged.filter(|other| !Arc::ptr_eq(&active, other)) {
+        let active = if isolated { &frozen } else { &*owner };
+        if let Some(observed) = staged.filter(|other| !Arc::ptr_eq(active, other)) {
             let admission = observed.lock().unwrap().clone();
             active.lock().unwrap().include(&admission)?;
         }
-        Ok(Some(active))
+        Ok(Some(if isolated { frozen } else { std::mem::replace(owner, frozen) }))
     }
 
     fn compiler_current(&self, scene: &Scene) -> bool {
@@ -1157,25 +1471,40 @@ impl Installed {
         let Some(path) = world.path.as_ref().filter(|p| p.has_callable_bank()) else { return fallback("no retained callable bank") };
         let [change] = changed else { return fallback("mixed changes") };
         let Some(parts) = change.as_array() else { return fallback("unknown change path") };
-        if parts.len() != 3 || parts[0] != "programs" || parts[2] != "source" { return fallback("not an inline source edit"); }
+        if parts.len() != 3 || parts[0] != "programs" || !(parts[2] == "source" || parts[2] == "file") { return fallback("not a module source edit"); }
         let Some(name) = parts[1].as_str() else { return fallback("unknown program") };
-        if before.has_composition_parts() || world.compute.is_some() || !world.image_order.is_empty()
-            || world.displacement.is_some() || world.scene.programs.get(name).is_none()
-            || next.programs.get(name).is_none_or(|p| p.is_compute() || p.source.is_none()) {
+        if before.simulation.is_some() || before.has_composition_parts() || world.compute.as_ref().is_some_and(|c| c.has_trace_snapshot()) || !world.image_order.is_empty()
+            || world.scene.programs.get(name).is_none()
+            || next.programs.get(name).is_none_or(|p| p.is_compute()) {
             return fallback("another consumer may evaluate the program");
         }
         let users: Vec<_> = world.scene.materials.iter().filter(|(_, m)| m.program == name).collect();
+        if users.iter().any(|(_, m)| m.buffer_inputs().next().is_some()) { return fallback("surface buffer descriptors require installation"); }
         let Some((first, _)) = users.first() else { return fallback("no installed surface instances") };
-        let Some((_, crate::materials::BindingSignature::Program(old, ..), _, first_record)) = world.editable_bindings.get(*first) else { return fallback("no private surface binding") };
-        // A shared compiler identity can serve other authored names. Updating that slot
-        // would also change those materials. A fresh installation splits the alias.
-        if world.editable_bindings.iter().any(|(m, (_, p, _, _))| matches!(p,crate::materials::BindingSignature::Program(p, ..) if Arc::ptr_eq(p,old)) && world.scene.materials[m].program != name) { return fallback("shared program identity"); }
-        let mut abi = crate::programs::abi();
-        abi.aov_count = next.render.aovs.len();
+        let abi = crate::programs::abi();
         let compiler = vork_slang::Compiler::discover();
         let (source, origin) = crate::programs::material_source(next, base, name)?;
         let identity = crate::programs::program_identity(&renderer.disk_cache, &compiler, &abi, &source, &origin)?;
         let stages = crate::programs::mesh_stage_proof(&renderer.disk_cache, &compiler, &abi, &source, &origin, &identity, name, Some(&renderer.device))?;
+        if let Some(layout) = &world.medium_edit
+            && users.iter().all(|(material, _)| layout.contains(material)) {
+            if !stages.medium || stages.surface || stages.displacement { return fallback("medium stages changed"); }
+            let mut scene = world.scene.clone();
+            scene.programs.insert(name.to_owned(), next.programs[name].clone());
+            let Some((native, writes)) = layout.replacement(renderer, &scene, base, &world.animation, world.medium_base)?
+                else { return fallback("medium instance layout changed") };
+            let Some(trace) = path.replace_medium(renderer, native)? else { return fallback("medium transport capabilities changed") };
+            let Some(installed_compiler) = world.compiler_inputs.clone() else { return fallback("missing installed compiler receipt") };
+            return Ok(Some(Updates { topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), poses: Vec::new(), optics: Vec::new(),
+                camera_exterior: None, source: Some(ProgramEdit { program_name: name.to_owned(),
+                    change: ProgramChange::Medium { trace: Box::new(trace), writes },
+                    compiler: crate::programs::session_inputs::current().expect("program edit capture"), installed_compiler }) }));
+        }
+        let Some((_, crate::materials::BindingSignature::Program(old, ..), _, first_record)) = world.editable_bindings.get(*first) else { return fallback("no private surface binding") };
+        // A shared compiler identity can serve other authored names. Updating that slot
+        // would also change those materials. A fresh installation splits the alias.
+        if world.editable_bindings.iter().any(|(m, (_, p, _, _))| matches!(p,crate::materials::BindingSignature::Program(p, ..) if Arc::ptr_eq(p,old)) && world.scene.materials[m].program != name) { return fallback("shared program identity"); }
+        if old.capabilities.displacement { return fallback("edited program supplies installed displacement"); }
         if !stages.surface || stages.medium || stages.displacement {
             return fallback("mesh stages changed");
         }
@@ -1199,7 +1528,11 @@ impl Installed {
             if !Arc::ptr_eq(previous, old) { return fallback("multiple installed identities"); }
             let Some(instance) = crate::programs::instance(next, material)? else { return fallback("missing instance") };
             let words = program.inputs.effect_words(&instance.inputs, &Default::default())?;
-            let facts = crate::programs::ProgramFacts::from_probe(&program.effect_probe()?, &words, unit_alpha_words);
+            let probe = program.effect_probe()?;
+            if probe.spectral_requirement(&words) != old.effect_probe()?.spectral_requirement(&words) {
+                return fallback("camera spectral requirements changed");
+            }
+            let facts = crate::programs::ProgramFacts::from_probe(&probe, &words, unit_alpha_words);
             if facts != *installed_facts { return fallback("bound closure facts changed"); }
             let write = cached.then(|| {
                 let words = world.material_table.words(*offset, old.inputs.words);
@@ -1212,17 +1545,33 @@ impl Installed {
         phase("check installed layout and per-instance transport facts");
         let Some(trace) = path.replace_surface(renderer, old, program.clone())? else { return fallback("no matching callable slot") };
         phase("build changed callable groups and link");
-        Ok(Some(Updates { nodes: Vec::new(), bindings: Vec::new(), poses:Vec::new(), optics:Vec::new(), camera_exterior: None, surface: Some(SurfaceEdit {
-            program_name: name.to_owned(), program, trace, bindings, compiler: capture, installed_compiler,
+        Ok(Some(Updates { topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), poses:Vec::new(), optics:Vec::new(), camera_exterior: None, source: Some(ProgramEdit {
+            program_name: name.to_owned(), change: ProgramChange::Surface { program, trace, bindings }, compiler: capture, installed_compiler,
         }) }))
     }
 
     /// Compare the proposed writes with the decisions made while installing the world.
-    fn plan(&self, before: &Scene, next: &Scene) -> Result<ValueEdit> {
+    fn plan(&self, before: &Scene, next: &Scene, changed_paths: &[serde_json::Value], base: &Path, renderer: &Renderer) -> Result<ValueEdit> {
         let Kept::World(installed, _) = &self.kept else {
             return Ok(ValueEdit::Reinstall("canvas rows require delivery resolution"));
         };
-        if !installed.footage.is_empty() || installed.compute.is_some() {
+        if changed_paths.first().is_some_and(|path| path.get(0).is_some_and(|root| root == "buffers"))
+            && let Some(edit) = topology::Edit::plan(installed, before, next, changed_paths, base, renderer)? {
+            return Ok(ValueEdit::Write(Updates { topology: Some(Box::new(edit)), ..Default::default() }));
+        }
+        installed.plan_values(before, next, changed_paths.iter().any(|path| path.get(0).is_some_and(|root| root == "animation")))
+    }
+
+    fn write(&mut self, updates: Updates, next: &Scene, uploads: &crate::upload::Uploads) {
+        let Kept::World(installed, _) = &mut self.kept else { unreachable!("planned world edit") };
+        installed.write_values(updates, next, uploads);
+    }
+}
+
+impl InstalledScene {
+    pub(crate) fn plan_values(&self, before: &Scene, next: &Scene, animation_changed: bool) -> Result<ValueEdit> {
+        let installed = self;
+        if !installed.footage.is_empty() || (installed.compute.is_some() && before.simulation.is_none()) {
             return Ok(ValueEdit::Reinstall("installation owns evaluated media or compute state"));
         }
         if before.has_composition_parts() {
@@ -1234,9 +1583,44 @@ impl Installed {
         let mut bindings = Vec::new();
         let changed: Vec<_> = next.materials.iter().filter_map(|(name, material)|
             before.materials.get(name).filter(|old| old.inputs != material.inputs).map(|_| name.as_str())).collect();
-        let Some(nodes) = changes_with_bindings(before, next, &installed.editable_camera_poses, &installed.animation, &changed)? else {
+        // Compute reads buffers, bound program inputs, clock, and sampled or queried
+        // geometry. Only static light color and energy are outside all of these.
+        let simulation = before.simulation.is_some();
+        let (cameras, materials): (&[bool], &[&str]) = if simulation { (&[], &[]) }
+            else { (&installed.editable_camera_poses, &changed) };
+        let Some(nodes) = changes_with_bindings(before, next, cameras, &installed.animation, materials)? else {
+            if simulation { return Ok(ValueEdit::Reinstall("edit may change a simulation input")); }
+            if animation_changed
+                && let Some(motion) = MotionEdit::plan(installed, before, next)? {
+                return Ok(ValueEdit::Write(Updates { topology: None, motion: Some(motion), nodes: Vec::new(),
+                    bindings: Vec::new(), optics: Vec::new(), poses: Vec::new(), camera_exterior: None, source: None }));
+            }
             return Ok(ValueEdit::Reinstall("edit changes the scene beyond material and static node values"));
         };
+        if !nodes.is_empty() && !installed.pane_suns.is_empty() {
+            let mut before = false;
+            let mut after = false;
+            for &id in &installed.pane_suns {
+                if installed.nodes[id].dynamic {
+                    before = true;
+                    after = true;
+                    break;
+                }
+                let NodeKind::Light { energy, color, .. } = &installed.nodes[id].node.kind else { unreachable!() };
+                let powered = crate::lights::sun_powered(*energy, *color);
+                before |= powered;
+                // changes_with_bindings emits updates in scene traversal order.
+                after |= if let Ok(index) = nodes.binary_search_by_key(&id, |(node, _)| *node) {
+                    let fields = &nodes[index].1;
+                    crate::lights::sun_powered(serde_json::from_value(fields["energy"].clone())?,
+                        serde_json::from_value(fields["color"].clone())?)
+                } else { powered };
+                if before && after { break; }
+            }
+            if before != after {
+                return Ok(ValueEdit::Reinstall("edited suns change pane connection availability"));
+            }
+        }
         if !nodes.is_empty() && installed.warnings.contains_code("environment_render_image")
             && environment_subtree_changed(&before.nodes, &next.nodes)
         {
@@ -1264,8 +1648,9 @@ impl Installed {
                     }
                     continue;
                 }
-                if installed.displacement.is_some() || installed.has_media {
-                    return Ok(ValueEdit::Reinstall("material may also feed geometry, media or a nested world"));
+                // Installation only grants private bindings to materials without a medium stage.
+                if installed.displacement.is_some() {
+                    return Ok(ValueEdit::Reinstall("material may also feed displaced geometry"));
                 }
                 let Some((offset, signature, cached, record)) = installed.editable_bindings.get(name) else {
                     return Ok(ValueEdit::Reinstall("material has no private static surface binding"));
@@ -1279,16 +1664,16 @@ impl Installed {
                 }) {
                     return Ok(ValueEdit::Reinstall("resource or token binding changed"));
                 }
-                let Some(words) = signature.edit(old, next, name, |length| installed.material_table.words(*offset, length))? else {
+                let Some(edit) = signature.edit(old, next, name, |length| installed.material_table.words(*offset, length))? else {
                     return Ok(ValueEdit::Reinstall("material installation dependencies changed"));
                 };
                 let surface = cached.then(|| {
                     let crate::materials::BindingSignature::Program(program, ..) = signature else {
                         unreachable!("only authored surfaces have packed answers")
                     };
-                    cached_surface_write(installed, *record, *offset, program.constant_surface(&crate::programs::abi(), &words))
+                    cached_surface_write(installed, *record, *offset, program.constant_surface(&crate::programs::abi(), &edit.words))
                 });
-                bindings.push(BindingWrite { name: name.to_owned(), offset: *offset, words, surface });
+                bindings.push(BindingWrite { name: name.to_owned(), offset: *offset, edit, surface });
             }
         }
         let mut poses = Vec::new();
@@ -1328,23 +1713,41 @@ impl Installed {
                     .chain(installed.camera_views.values().flatten().copied())
                     .chain(installed.scene.images.values().filter_map(|i|i.render.as_ref()).map(|v|v.resolution)).collect();
                 let balls = crate::camera_program::origin_balls(&installed.camera_programs,&proposed,
-                    &installed.edit_animated_inputs,&resolutions,
+                    &installed.edit_animated_inputs,&resolutions,installed.film_radius,
                     |id|crate::passes::path::position_at_rest(id,&proposed,&installed.animation,&installed.targets))?;
                 camera_exterior = Some(crate::passes::path::camera_exterior(&installed.camera_solids,balls.as_deref()));
             }
         }
-        Ok(ValueEdit::Write(Updates { nodes, bindings, optics, poses, camera_exterior, surface: None }))
+        Ok(ValueEdit::Write(Updates { topology: None, motion: None, nodes, bindings, optics, poses, camera_exterior, source: None }))
+    }
+
+    /// Refresh diagnostics from the same resolved scene as the proposed writes.
+    pub(crate) fn edit_notices(updates: &Updates, next: &Scene, notices: &mut crate::warnings::Notices) {
+        use crate::warnings::WarningSource;
+        for binding in &updates.bindings {
+            notices.replace_warnings(&WarningSource::OpenPbr(binding.name.clone()),
+                || crate::materials::openpbr_warnings(next, &binding.name, &Default::default()));
+        }
+        if !updates.nodes.is_empty() {
+            notices.replace_warnings(&WarningSource::LightVisibility, || crate::lights::visibility_warnings(&next.nodes));
+        }
     }
 
     /// Write planned value changes into the installation (`plan` proved them).
-    fn write(&mut self, updates: Updates, next: &Scene, uploads: &crate::upload::Uploads) {
-        use crate::warnings::WarningSource;
-        let Kept::World(installed, _) = &mut self.kept else { unreachable!("plan offers updates for 3D installations only") };
+    pub(crate) fn write_values(&mut self, updates: Updates, next: &Scene, uploads: &crate::upload::Uploads) {
+        Self::edit_notices(&updates, next, &mut self.warnings);
+        if let Some(edit) = updates.topology { edit.publish(self, next, uploads); return; }
+        let installed = self;
         fn field<T: serde::de::DeserializeOwned>(fields: &serde_json::Value, name: &str) -> T {
             serde_json::from_value(fields[name].clone()).expect("planned update values come from a decoded scene")
         }
         if !updates.optics.is_empty() || updates.nodes.iter().any(|(_,fields)| fields.get("translation").is_some()) {
             installed.transients.submit.lock().unwrap().invalidate_captures();
+        }
+        if updates.motion.is_some() || !updates.poses.is_empty()
+            || updates.source.is_some() || !updates.bindings.is_empty()
+        {
+            installed.camera_obstructions = Default::default();
         }
         if let Some(exterior) = updates.camera_exterior {
             installed.camera_exterior = exterior;
@@ -1356,7 +1759,11 @@ impl Installed {
             camera.words = words;
             installed.scene.materials.get_mut(&camera.material).unwrap().inputs.clone_from(&next.materials[&camera.material].inputs);
         }
-        if updates.surface.is_some() || !updates.bindings.is_empty() {
+        if updates.source.is_some() || !updates.bindings.is_empty() {
+            // A retained ray slot owns proposal weights derived from material records.
+            if installed.rays.as_ref().is_some_and(|rays| rays.emitter_weights.is_some()) {
+                installed.ray_history = None;
+            }
             installed.transients.submit.lock().unwrap().invalidate_captures();
             if let Some(shadows) = installed.shadows.get() {
                 let mut changes = shadows.changes.lock().unwrap();
@@ -1364,21 +1771,48 @@ impl Installed {
                 changes.changed(crate::values::LightingKey::Fibre, &[]);
             }
         }
-        if let Some(edit) = updates.surface {
-            installed.path.as_mut().unwrap().publish_surface(edit.trace);
-            for (name, write) in edit.bindings {
-                let binding = installed.editable_bindings.get_mut(&name).unwrap();
-                if let crate::materials::BindingSignature::Program(p, ..) = &mut binding.1 { *p=edit.program.clone(); }
-                if let Some(write) = write { write.publish(installed, uploads, &name); }
+        if let Some(edit) = updates.source {
+            match edit.change {
+                ProgramChange::Surface { program, trace, bindings } => {
+                    installed.path.as_mut().unwrap().publish_surface(trace);
+                    for (name, write) in bindings {
+                        let binding = installed.editable_bindings.get_mut(&name).unwrap();
+                        if let crate::materials::BindingSignature::Program(p, ..) = &mut binding.1 { *p=program.clone(); }
+                        if let Some(write) = write { write.publish(installed, uploads, &name); }
+                    }
+                }
+                ProgramChange::Medium { trace, writes } => {
+                    installed.path.as_mut().unwrap().publish_medium(*trace);
+                    for (offset, word) in writes { installed.material_table.write_words(uploads, offset, &[word]); }
+                }
             }
             installed.scene.programs.insert(edit.program_name.clone(), next.programs[&edit.program_name].clone());
         }
-        for BindingWrite { name, offset, words, surface } in updates.bindings {
+        for BindingWrite { name, offset, edit, surface } in updates.bindings {
             if let Some(write) = surface { write.publish(installed, uploads, &name); }
-            installed.material_table.write_words(uploads, offset, &words);
+            installed.material_table.write_words(uploads, offset, &edit.words);
+            if let Some(facts) = edit.program_facts {
+                let (_, signature, _, record) = installed.editable_bindings.get_mut(&name).unwrap();
+                let crate::materials::BindingSignature::Program(_, previous, _) = signature else {
+                    unreachable!("program facts require a program binding");
+                };
+                if previous.emission_guide() != facts.emission_guide() {
+                    // The next frame rebuilds emitter proposals from these records.
+                    installed.material_table.write_program_emission_guide(uploads, *record, facts.emission_guide());
+                }
+                *previous = facts;
+            }
             installed.scene.materials.get_mut(&name).expect("installed material").inputs = next.materials[&name].inputs.clone();
-            installed.warnings.replace_warnings(&WarningSource::OpenPbr(name.clone()),
-                || crate::materials::openpbr_warnings(&installed.scene, &name, &Default::default()));
+        }
+        if let Some(motion) = updates.motion {
+            installed.transients.submit.lock().unwrap().invalidate_captures();
+            for asset in &mut installed.assets { asset.attach_plan(motion.animation.clone()); }
+            installed.animation = motion.animation;
+            installed.nodes = motion.nodes;
+            for (layer, index, track) in motion.tracks {
+                installed.scene.animation[layer].tracks.as_mut().unwrap()[index] = track;
+            }
+            MotionEdit::set_translations(&mut installed.scene.nodes, &motion.translations);
         }
         if updates.nodes.is_empty() { return; }
         for (index,transform,world) in updates.poses {
@@ -1404,8 +1838,6 @@ impl Installed {
             }
         }
         copy(&mut installed.scene.nodes, &next.nodes);
-        installed.warnings.replace_warnings(&WarningSource::LightVisibility,
-            || crate::lights::visibility_warnings(&installed.scene.nodes));
     }
 }
 
@@ -1419,7 +1851,7 @@ fn environment_subtree_changed(before: &[Node], next: &[Node]) -> bool {
 
 /// Delivery can substitute one draw's material while other draws still use the
 /// authored record. A write to that record alone cannot refresh the substitute.
-fn retain_authored_bindings(installed: &mut InstalledScene, authored: &Scene) -> Result<()> {
+pub(crate) fn retain_authored_bindings(installed: &mut InstalledScene, authored: &Scene) -> Result<()> {
     fn visit(old: &[Node], new: &[Node], remove: &mut impl FnMut(&str)) -> bool {
         if old.len() != new.len() { return false; }
         for (old, new) in old.iter().zip(new) {
@@ -1458,7 +1890,15 @@ fn retain_authored_bindings(installed: &mut InstalledScene, authored: &Scene) ->
 // Cameras are always evaluated for program uniforms, even with a static pose.
 // Test transform/aim dependencies instead of the general evaluation flag.
 fn static_camera_placement(nodes: &[crate::install::EvalNode], animation: &crate::animation::Plan, camera: usize) -> bool {
+    use vork_scene::v2::{NodeProperty, TrackTarget};
+
     if !matches!(nodes[camera].node.kind, NodeKind::Camera { focus_object: None, .. }) { return false; }
+    if matches!(nodes[camera].node.target, Some(vork_scene::AimTarget::Point(_)))
+        && animation.targets().any(|target| matches!(target,
+            TrackTarget::Node { node, property: NodeProperty::Target } if node == &nodes[camera].node.name))
+    {
+        return false;
+    }
     let mut current = Some(camera);
     while let Some(index) = current {
         let node = &nodes[index];
@@ -1489,7 +1929,7 @@ fn changes_with_bindings(before_scene: &Scene, after_scene: &Scene, cameras: &[b
         after["materials"][name]["inputs"] = serde_json::Value::Null;
     }
     let mut updates = Vec::new();
-    // Only radiometric local-light values are independent of install-time
+    // Only radiometric light values are independent of install-time
     // topology, acceleration, shader proofs and projection specialization.
     // Animated values have defaults captured by the plan and must be rebound.
     let animated_lights: std::collections::BTreeSet<_> = animation.targets().filter_map(|target| {
@@ -1504,7 +1944,7 @@ fn changes_with_bindings(before_scene: &Scene, after_scene: &Scene, cameras: &[b
             let id = *index;
             *index += 1;
             let animated_light = node["name"].as_str().is_some_and(|name| animated_lights.contains(name));
-            if node["type"] == "light" && node["shape"] != "environment" && !animated_light {
+            if node["type"] == "light" && !animated_light {
                 let mut fields = serde_json::Map::new();
                 for field in ["energy", "color"] {
                     if let Some(v) = node.as_object_mut().unwrap().remove(field) { fields.insert(field.into(), v); }
@@ -1542,6 +1982,53 @@ mod tests {
         let animation = crate::animation::Plan::compile(before, Path::new("."))?;
         super::changes(before, after, cameras, &animation)
     }
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and ffmpeg"]
+    fn canvas_resize_prepares_the_movie_on_the_retained_device() -> Result<()> {
+        drop(crate::test_renderer()?);
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        std::fs::write(base.join("plate.mp4"), include_bytes!("../../tests/fixtures/small-movie.mp4"))?;
+        let source = base.join("scene.json");
+        std::fs::write(&source, json!({
+            "version":2, "composition":{"space":"2d"}, "render":{"resolution":[64,48]},
+            "images":{"plate":{"file":"plate.mp4"}},
+            "nodes":[{"type":"path","d":"M0 0H64V48H0Z","fill":{"image":"plate","fit":"fill"}}]
+        }).to_string())?;
+        let mut worker = Worker::new();
+        worker.open(Source::File(&source))?;
+        let mut shot = Shot { scene:source, out:vec![base.join("large.png").into()],
+            at:Some("0".parse()?), ..Default::default() };
+        let assert_prepared = |worker: &Worker| -> Result<()> {
+            let installed = worker.open.as_ref().unwrap().installed.as_ref().context("canvas was not retained")?;
+            let Kept::Canvas(canvas) = &installed.kept else { anyhow::bail!("expected a retained canvas") };
+            canvas.assert_movie_prepared(worker.renderer.as_ref().unwrap())
+        };
+        worker.render(shot.clone())?;
+        assert_prepared(&worker)?;
+        shot.resolution = Some([32,24]);
+        shot.out = vec![base.join("resized.png").into()];
+        let (report, _) = worker.render(shot.clone())?;
+        assert_eq!(report["install_reused"], true, "{report}");
+        assert_prepared(&worker)?;
+
+        shot.out = vec![base.join("fresh.png").into()];
+        drop(shot.render()?);
+        assert_eq!(std::fs::read(base.join("resized.png"))?, std::fs::read(base.join("fresh.png"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn drag_size_preserves_canvas_coordinates_across_overrides() -> Result<()> {
+        let mut canvas: Scene = serde_json::from_value(json!({"version":2,"composition":{"space":"2d"},
+            "render":{"resolution":[1920,1080]},"nodes":[]}))?;
+        super::super::set_output_resolution(&mut canvas, [480,270]);
+        super::super::set_output_resolution(&mut canvas, [640,360]);
+        assert_eq!(canvas.canvas_view_box(), [0.,0.,1920.,1080.]);
+        assert_eq!(canvas.render.resolution, [640,360]);
+        Ok(())
+    }
+
     #[test]
     fn cached_answers_require_the_media_publication_and_compiler_receipt() -> Result<()> {
         let prior = RevisionSources { compiler: Some(Default::default()), ..Default::default() };
@@ -1613,9 +2100,10 @@ mod tests {
         worker.open = Some(Open {
             reader: Default::default(), sources: Default::default(),
             path: PathBuf::from("does-not-exist.json"), base: PathBuf::from("."),
-            document: serde_json::to_value(&source)?,
-            decoded: Decoded { digest: crate::identity::digest(&source)?, scene: Arc::new(source), file_bytes: None, expansion: Default::default() },
-            revision: 7, rejected_inputs: None, installed: None,
+            document: Arc::new(serde_json::to_value(&source)?),
+            decoded: Decoded { digest: crate::identity::digest(&source)?, scene: Arc::new(source),
+                validated_overrides: Default::default(), file_bytes: None, expansion: Default::default() },
+            revision: 7, rejected_inputs: None, installed: None, inactive: None,
         });
         let expected = serde_json::to_value(&worker.open.as_ref().unwrap().decoded.scene.nodes[0])?["energy"].clone();
         assert_eq!(worker.ask(&questions)?, json!([expected]));
@@ -1644,7 +2132,7 @@ mod tests {
         let sources = RevisionSources::capture(&decoded.scene, base, inputs, &media, published_files::Capture::new(decoded.host_inputs(), None))?;
         assert!(sources.reusable.is_none());
         let mut worker = Worker::new();
-        worker.open = Some(Open { path, base: base.into(), document, decoded, sources, installed: None,
+        worker.open = Some(Open { path, base: base.into(), document: Arc::new(document), decoded, sources, installed: None, inactive: None,
             reader: Default::default(), revision: 1, rejected_inputs: None });
         std::fs::write(&buffer, 2f32.to_le_bytes())?;
         assert!(worker.open(Source::Document { document: json!({"version":9}), base }).is_err());
@@ -1694,13 +2182,45 @@ mod tests {
         let inputs = capture.inspect(&decoded.scene, base, &media)?;
         let sources = RevisionSources::capture(&decoded.scene, base, inputs, &media, capture)?;
         let mut worker = Worker::new();
-        worker.open = Some(Open { path, base: base.into(), document, decoded, sources, revision: 1,
-            installed: None, reader: Default::default(), rejected_inputs: None });
+        worker.open = Some(Open { path, base: base.into(), document: Arc::new(document), decoded, sources, revision: 1,
+            installed: None, inactive: None, reader: Default::default(), rejected_inputs: None });
         std::fs::remove_file(base.join("gate.bin"))?;
-        worker.render(Shot { out: vec![base.join("out.wav").into()], outputs: vec![], frame_end: Some(0), ..Default::default() })?;
+        for name in ["first.wav", "second.wav"] {
+            let (report, reuse) = worker.render(Shot {
+                out: vec![base.join(name).into()], outputs: vec![], frame_end: Some(0), ..Default::default()
+            })?;
+            assert_eq!(worker.installs(), 0, "{report}");
+            assert_eq!(report["_internal"]["install_count"], 0, "{report}");
+            assert_eq!(report["_internal"]["install_ms"], 0, "{report}");
+            assert_eq!(reuse, Reuse::Reused, "{report}");
+            assert_eq!(report["_internal"]["reuse"], "reused", "{report}");
+        }
         std::fs::write(base.join("value.bin"), 2f32.to_le_bytes())?;
         assert!(worker.open(Source::Document { document: json!({"version":9}), base }).is_err());
         assert_eq!(worker.ask(&json!([{"buffer":"value"}]))?, json!([[1.0]]));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_file_reopen_keeps_the_parsed_document() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("canvas.json");
+        let mut document = json!({"version":2,"composition":{"space":"2d"},"render":{"resolution":[32,32]},
+            "nodes":[{"name":"square","type":"path","d":"M0 0H10V10H0Z","fill":"red"}]});
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let mut worker = Worker::new();
+        worker.open(Source::File(&path))?;
+        let original = worker.open.as_ref().unwrap().document.clone();
+
+        let reopened = worker.open(Source::File(&path))?;
+        assert!(reopened.changed.is_empty());
+        assert!(Arc::ptr_eq(&original, &worker.open.as_ref().unwrap().document));
+
+        document["nodes"][0]["fill"] = json!("blue");
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let changed = worker.open(Source::File(&path))?;
+        assert_eq!(changed.changed, [json!(["nodes","square","fill"])]);
+        assert!(!Arc::ptr_eq(&original, &worker.open.as_ref().unwrap().document));
         Ok(())
     }
 
@@ -1715,8 +2235,8 @@ mod tests {
         let bytes = Arc::new(serde_json::value_to_vec(&document)?);
         let decoded = Decoded::new(&document, &path, Some(bytes))?;
         let mut worker = Worker::new();
-        worker.open = Some(Open { path: path.clone(), base: base.into(), document: document.clone(), decoded,
-            sources: Default::default(), installed: None, reader: Default::default(), revision: 1, rejected_inputs: None });
+        worker.open = Some(Open { path: path.clone(), base: base.into(), document: Arc::new(document.clone()), decoded,
+            sources: Default::default(), installed: None, inactive: None, reader: Default::default(), revision: 1, rejected_inputs: None });
 
         // A short buffer diagnoses the mesh use, including its authored line.
         std::fs::write(base.join("mesh.bin"), [])?;
@@ -1816,11 +2336,47 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn environment_and_animated_defaults_require_reinstall() -> Result<()> {
+    fn simulation_relight_checks_the_rest_of_the_document() -> Result<()> {
+        let document = json!({
+            "version":2,
+            "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}},
+            "geometry":{"g":{"attributes":{"POSITION":"p"}}},
+            "nodes":[{"type":"mesh","name":"body","geometry":"g"},{"type":"light","name":"key","shape":"point"},{"type":"camera"}],
+            "programs":{"move":{"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) {}",
+                "schedule":"simulation","dispatch":3}},
+            "materials":{"input":{"program":"move","inputs":{"p":{"buffer":"p"},"gain":1}}},
+            "animation":[{"tracks":[{"path":["materials","input","inputs","gain"],"keys":[[0,0],[1,1]]}]}],
+            "simulation":{"seed":0,"t0":0,"dt":"1/8","state":["p"],"init":["move"],"steps":["move"]}
+        });
+        let decode = |value: &serde_json::Value| Scene::from_json(&serde_json::to_vec(value)?);
+        let before = decode(&document)?;
+        let mut relit = document.clone();
+        relit["nodes"][1]["energy"] = json!(7);
+        assert!(changes(&before, &decode(&relit)?, &[])?.is_some());
+        for (pointer, value) in [
+            ("/buffers/p/data/1/0", json!(2)),
+            ("/simulation/seed", json!(2)),
+            ("/simulation/dt", json!("1/16")),
+            ("/simulation/t0", json!(1)),
+            ("/simulation/steps", json!(["move","move"])),
+            ("/programs/move/dispatch", json!(1)),
+            ("/materials/input/inputs/gain", json!(2)),
+            ("/animation/0/tracks/0/keys/1/1", json!(2)),
+            ("/nodes/0/name", json!("different_query_target")),
+        ] {
+            let mut mixed = relit.clone();
+            *mixed.pointer_mut(pointer).unwrap() = value;
+            assert!(changes(&before, &decode(&mixed)?, &[])?.is_none(), "{pointer}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn environment_energy_updates_but_animated_defaults_require_reinstall() -> Result<()> {
         let before = Scene::from_json(br#"{"version":2,"nodes":[{"name":"world","type":"light","shape":"environment","energy":1},{"name":"camera","type":"camera"}]}"#)?;
         let mut after = before.clone();
         if let NodeKind::Light { energy, .. } = &mut after.nodes[0].kind { *energy = Some(2.); }
-        assert!(changes(&before, &after, &[])?.is_none());
+        assert!(changes(&before, &after, &[])?.is_some());
         let before = Scene::from_json(br#"{"version":2,"nodes":[{"name":"key","type":"light","shape":"point","energy":10},{"name":"camera","type":"camera"}],"animation":[{"tracks":[{"path":["nodes","key","energy"],"keys":[[0,10],[1,20]]}]}]}"#)?;
         let mut after = before.clone();
         if let NodeKind::Light { energy, .. } = &mut after.nodes[0].kind { *energy = Some(20.); }
@@ -1982,6 +2538,30 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn audit158_missing_fbx_texture_keeps_source_reuse() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        std::fs::write(base.join("paint.fbx"),
+            include_bytes!("../../../vork-cli/tests/fixtures/ask-asset/paint.fbx"))?;
+        let document = json!({"version":2,"nodes":[{"type":"asset","file":"paint.fbx"},{"type":"camera"}]});
+        let mut worker = Worker::new();
+        let source = || Source::Document { document: document.clone(), base };
+        worker.open(source())?;
+        let first = worker.open.as_ref().unwrap().sources.clone();
+        let texture = base.join("paint.png");
+        assert!(first.absent.contains_key(&texture));
+        worker.open(source())?;
+        assert!(worker.open.as_ref().unwrap().sources.same_files(&first));
+
+        std::fs::write(&texture, include_bytes!("../../../vork-cli/tests/fixtures/ask-asset/paint.png"))?;
+        worker.open(source())?;
+        let restored = &worker.open.as_ref().unwrap().sources;
+        assert!(!restored.same_files(&first));
+        assert!(restored.reusable.as_ref().unwrap().iter().any(|(p, _)| p == &texture));
+        Ok(())
+    }
+
+    #[test]
     fn retention_uses_admitted_sources_without_an_extension_policy() -> Result<()> {
         let base = std::env::temp_dir().join(format!("vork-worker-sources-{}", std::process::id()));
         std::fs::create_dir_all(&base)?;
@@ -2098,7 +2678,7 @@ mod tests {
         let root = directory.path();
         let scene = root.join("scene.json");
         let png = root.join("look.png");
-        let completion = crate::output_run::sidecar(&png, "meta.json");
+        let completion = crate::output_run::sidecar(&png, "meta.json", None);
         let module = root.join("grade.slang");
         let source = |rgb: &str| format!("struct Inputs {{}}; ViewResult view(ViewContext c, Inputs i) {{ return view_from_codes(float3({rgb}), c.display); }}");
         let red = source("1.,0.,0.");
@@ -2115,7 +2695,7 @@ mod tests {
 
         let native = crate::programs::session_inputs::Capture::default();
         let mut publication = RevisionSources { compiler: Some(native.clone()), ..Default::default() };
-        let active = publication.begin_canvas_render(Some(Default::default()))?;
+        let active = publication.begin_canvas_render(Some(Default::default()), false)?;
         // Interleave the native reader and the new stage after the rollback receipt was frozen.
         native.lock().unwrap().record_source(&module, red.as_bytes())?;
         std::fs::write(&module, &green)?;
@@ -2167,11 +2747,12 @@ mod tests {
         drop(shot.clone().render()?);
         assert_ne!(std::fs::read(&fresh)?,green);
         let host_current = previous.host_current();
-        let installed = worker.prepare(&Arc::new(decoded),base,&path,Some(&files),Reuse::Reinstalled,&published, &published.media, host_current, &[])?;
+        let Prepared { installed, .. } = worker.prepare(Some(&shot), &Arc::new(decoded), base, &path, Some(&files),
+            &published, &published.media, host_current, &[])?;
         assert!(installed.is_some());
         write([0,255,0])?;
         let open = worker.open.as_mut().unwrap();
-        open.document = document;
+        open.document = Arc::new(document);
         open.decoded = Decoded::new(&open.document, &path, None)?;
         open.installed = installed;
         let (report,_) = worker.render(shot)?;
@@ -2230,7 +2811,9 @@ mod tests {
     #[ignore = "child process for kept_value_edit_pictures"]
     fn fresh_value_edit_picture() -> Result<()> {
         let Some(base) = std::env::var_os("VORK_EDIT_PICTURE_DIR") else { return Ok(()) };
-        edit_picture_shot(Path::new(&base), &std::env::var("VORK_EDIT_PICTURE_PROFILE")?, "fresh")?.render()?;
+        let mut shot = edit_picture_shot(Path::new(&base), &std::env::var("VORK_EDIT_PICTURE_PROFILE")?, "fresh")?;
+        shot.resolution = Some([48,32]);
+        shot.render()?;
         Ok(())
     }
 
@@ -2308,6 +2891,126 @@ mod tests {
         Ok(())
     }
 
+    fn proposal(worker: &mut Worker) -> Result<Vec<f32>> {
+        let renderer = worker.renderer.as_ref().unwrap();
+        let Kept::World(world, _) = &mut worker.open.as_mut().unwrap().installed.as_mut().unwrap().kept else {
+            panic!("expected a path world");
+        };
+        let mut slot = world.create_frame_slot(renderer, crate::ReadbackPrecision::Float)?;
+        slot.submit_outputs(world, renderer, 0., crate::ReadbackOutputs {
+            float: crate::FloatOutputs { color: true, ..Default::default() },
+            ..Default::default()
+        })?;
+        slot.collect(renderer)?;
+        let weights = slot.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
+        crate::emitter_weights::tests::read(renderer, &weights.buffer)
+    }
+
+    #[test]
+    #[ignore = "requires a ray-query GPU and pinned Slang"]
+    fn triangle_index_edit_preserves_other_sphere_emitter() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let mut scene = json!({"version":2,"render":{"resolution":[16,16],"background":[0,0,0]},
+            "buffers":{
+                "corners":{"type":"vec3","data":[[2,0,1],[2,1,1],[3,0,1],[3,1,1]]},
+                "faces":{"type":"u32","data":[0,1,2]},
+                "center":{"type":"vec3","data":[[0.5,0,1.5]]},"width":{"type":"f32","data":[0.3]}},
+            "geometry":{"panel":{"attributes":{"POSITION":"corners"},"indices":"faces"},
+                "point":{"topology":"points","attributes":{"POSITION":"center"},"widths":"width"}},
+            "materials":{"source":{"inputs":{"emission_luminance":10}},
+                "receiver":{"inputs":{"base_color":[1,1,1],"specular_weight":0}}},
+            "nodes":[{"type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1}}},
+                {"type":"mesh","geometry":"panel","materials":["source"]},
+                {"type":"mesh","geometry":"point","materials":["source"]},
+                {"type":"mesh","geometry":{"std":"box","size":[1,1,1]},"materials":["receiver"]},
+                {"type":"light","shape":"environment","energy":0}]});
+        let shot = Shot {
+            settings: serde_json::from_value(json!({"samples":32,"seed":17,"denoise":false}))?,
+            ..edit_picture_shot(base, "std/path", "emitters")?
+        };
+        let topology = |worker: &Worker| -> Result<Vec<u32>> {
+            let Kept::World(world, _) = &worker.open.as_ref().unwrap().installed.as_ref().unwrap().kept else {
+                panic!("expected a retained path scene");
+            };
+            let rays = world.rays.as_ref().unwrap();
+            let data = crate::emitter_weights::tests::read(worker.renderer.as_ref().unwrap(), &rays.alpha)?;
+            let table = &data[rays.emitters as usize..];
+            let sources = table[0].to_bits() as usize;
+            let instances = table[2].to_bits() as usize;
+            Ok(table[..3 + instances + 3*sources].iter().map(|v| v.to_bits()).collect())
+        };
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document: scene.clone(), base })?;
+        worker.render(shot.clone())?;
+        scene["buffers"]["faces"]["data"] = json!([0,1,2,2,1,3]);
+        let edit = worker.open(Source::Document { document: scene.clone(), base })?;
+        assert_eq!(edit.reuse, Reuse::Updated);
+        let (receipt, _) = worker.render(shot.clone())?;
+        assert_eq!(receipt["install_reused"], true);
+        let edited = linear_pixels(&base.join("emitters-000000.exr"))?;
+        let weights = proposal(&mut worker)?;
+        let mut fresh = Worker::new();
+        fresh.open(Source::Document { document: scene, base })?;
+        fresh.render(shot)?;
+        let table = topology(&worker)?;
+        assert_eq!(table, topology(&fresh)?);
+        assert_eq!(&table[..2], &[2,3], "two sources cover three primitives");
+        let mut prior = 0;
+        let mut counts = Vec::new();
+        for entry in table[3 + table[2] as usize..].chunks_exact(3) {
+            counts.push(entry[2] - prior);
+            prior = entry[2];
+        }
+        counts.sort_unstable();
+        assert_eq!(counts, [1,2], "one sphere and two replacement triangles");
+        let reference = proposal(&mut fresh)?;
+        let leaves = reference.len() / 12;
+        assert_eq!(reference[leaves..2*leaves].iter().filter(|w| **w > 0.).count(), 3);
+        assert_eq!(weights, reference);
+        assert!(edited.iter().any(|pixel| pixel[0] > 0.));
+        assert_eq!(edited, linear_pixels(&base.join("emitters-000000.exr"))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a ray-query GPU and pinned Slang"]
+    fn audit69_procedural_emitter_gain_retains_world_and_refreshes_weights() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let mut scene = json!({"version":2, "render":{"resolution":[16,16]},
+            "programs":{"source":{"source":"struct Inputs {float gain;}; Closure surface(ShadingContext ctx, Inputs i) {Closure c={}; c.emission_color=float3(1.); c.emission_luminance=i.gain*lerp(.45,1.,abs(dot(normalize(ctx.NORMAL),normalize(ctx.incoming)))); return c;}"}},
+            "materials":{"source":{"program":"source","inputs":{"gain":2}}},
+            "nodes":[{"type":"camera","translation":[0,0,4]},
+                {"type":"mesh","geometry":{"std":"rounded_box","size":[1,1,0.1],"radius":0},"materials":["source"]}]
+        });
+        let shot = Shot {
+            settings: serde_json::from_value(json!({"samples":2,"denoise":false}))?,
+            ..edit_picture_shot(base, "std/path", "gain")?
+        };
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document: scene.clone(), base })?;
+        worker.render(shot.clone())?;
+        let before = proposal(&mut worker)?;
+        scene["materials"]["source"]["inputs"]["gain"] = json!(8);
+        let opened = worker.open(Source::Document { document: scene.clone(), base })?;
+        assert_eq!(opened.reuse, Reuse::Updated);
+        let (receipt, reuse) = worker.render(shot.clone())?;
+        assert_eq!(reuse, Reuse::Updated);
+        assert_eq!(receipt["install_reused"], true);
+        let retained = proposal(&mut worker)?;
+        // The six planes end with flux. Procedural emitters keep area in the
+        // first plane for the area-weighted branch of the sampling mixture.
+        let root_flux = 5 * (before.len() / 6) + 1;
+        assert!((retained[root_flux] / before[root_flux] - 4.).abs() < 1e-6,
+            "root flux {} -> {}", before[root_flux], retained[root_flux]);
+        let mut fresh = Worker::new();
+        fresh.open(Source::Document { document: scene, base })?;
+        fresh.render(shot)?;
+        assert_eq!(retained, proposal(&mut fresh)?);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires supported GPU and pinned Slang"]
     fn kept_fractional_coverage_edit_reuses_installation() -> Result<()> {
@@ -2330,7 +3033,75 @@ mod tests {
         worker.render(shot)?;
         scene["materials"]["paint"]["inputs"]["opacity"] = json!(1.);
         let opened = worker.open(Source::Document { document: scene, base })?;
-        assert_eq!(opened.reuse, Reuse::Reinstalled);
+        assert_eq!(opened.reuse, Reuse::Reloaded);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn simulation_relight_keeps_clock_and_invalidates_solver_inputs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let module = base.join("forcing.slang");
+        std::fs::write(&module, "public float force_scale() { return 1.; }")?;
+        let mut scene = json!({
+            "version":2, "render":{"resolution":[64,48],"duration":2},
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]},
+                "rest":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]}},
+            "geometry":{"surface":{"attributes":{"POSITION":"p"}},
+                "collider":{"attributes":{"POSITION":"rest","NORMAL":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1]]}}}},
+            "programs":{"advance":{"schedule":"simulation","dispatch":3,
+                "source":"import vork; import forcing; struct Inputs { Geometry body; float gain; }; void compute(ComputeContext c,Inputs i){float3 x=geometry_to_world(i.body,geometry_POSITION_load(i.body,c.id.x)); p_store(c.id.x,x+float3(i.gain*force_scale(),0,1));}"}},
+            "materials":{"solver":{"program":"advance","inputs":{"p":{"buffer":"p"},"body":{"geometry":"body"},"gain":0.1}}},
+            "simulation":{"t0":0,"dt":"1/8","seed":7,"state":["p"],"init":["advance"],"steps":["advance"]},
+            "nodes":[{"type":"mesh","name":"water","geometry":"surface"},
+                {"type":"mesh","name":"body","geometry":"collider"},
+                {"type":"light","name":"key","shape":"point","translation":[0,1,3],"energy":30},
+                {"type":"camera","translation":[0,0,5]}],
+            "animation":[{"tracks":[{"path":["nodes","body","translation"],"keys":[[0,[0,0,0]],[1,[0.5,0,0]]]}]}]
+        });
+        let path = base.join("picture.png");
+        let shot = Shot { out: vec![path.clone().into()], at: Some("1".parse()?),
+            profile: Some(vork_scene::Profile::parse("scene-light-relight", br#"{"version":2,"base":"std/previs"}"#)?), ..Default::default() };
+        let render = |worker: &mut Worker| -> Result<_> {
+            worker.render(shot.clone())?;
+            Ok(image::open(&path)?.to_rgb8())
+        };
+        let ticks = |worker: &Worker| {
+            let kept = &worker.open.as_ref().unwrap().installed.as_ref().unwrap().kept;
+            let Kept::World(world, _) = kept else { panic!("expected installed world") };
+            world.compute.as_ref().unwrap().cursor.lock().unwrap().replay_ticks
+        };
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document: scene.clone(), base })?;
+        let original = render(&mut worker)?;
+        let solved = ticks(&worker);
+        assert!(solved > 0);
+        render(&mut worker)?;
+        assert_eq!(ticks(&worker), solved);
+        scene["nodes"][2]["energy"] = json!(100);
+        scene["nodes"][2]["color"] = json!([0.1,0.5,1]);
+        assert_eq!(worker.open(Source::Document { document: scene.clone(), base })?.reuse, Reuse::Updated);
+        let mut previous = render(&mut worker)?;
+        assert_ne!(previous, original);
+        assert_eq!(worker.installs(), 1);
+        assert_eq!(ticks(&worker), solved);
+        for edit in ["gain", "collider motion", "compiler import"] {
+            match edit {
+                "gain" => scene["materials"]["solver"]["inputs"]["gain"] = json!(0.45),
+                "collider motion" => scene["animation"][0]["tracks"][0]["keys"][1][1] = json!([-0.75,0,0]),
+                _ => std::fs::write(&module, "public float force_scale() { return 2.; }")?,
+            }
+            let installs = worker.installs();
+            worker.open(Source::Document { document: scene.clone(), base })?;
+            let edited = render(&mut worker)?;
+            assert!(worker.installs() > installs, "{edit}");
+            assert_ne!(edited, previous, "{edit}");
+            let mut fresh = Worker::new();
+            fresh.open(Source::Document { document: scene.clone(), base })?;
+            assert_eq!(edited, render(&mut fresh)?, "{edit}");
+            previous = edited;
+        }
         Ok(())
     }
 
@@ -2377,7 +3148,8 @@ mod tests {
             control["translation"] = json!([0.6,0,0]);
             control["materials"] = json!(["control"]);
             scene["nodes"].as_array_mut().unwrap().push(control);
-            let shot = edit_picture_shot(base, profile, "kept")?;
+            let mut shot = edit_picture_shot(base, profile, "kept")?;
+            shot.resolution = Some([48,32]);
             let mut worker = Worker::new();
             worker.open(Source::Document {document:scene.clone(), base})?;
             worker.render(shot.clone())?;
@@ -2385,14 +3157,13 @@ mod tests {
             let metadata = |prefix| -> Result<serde_json::Value> {
                 Ok(serde_json::from_slice(&std::fs::read(base.join(format!("{prefix}.exr.meta.json")))?)?)
             };
+
             let previous_meta = metadata("kept")?;
             if profile == "std/draft" {
                 let world = worker.open.as_ref().unwrap().installed.as_ref().unwrap();
                 assert!(matches!(&world.kept, Kept::World(s, _) if s.probes.is_some()));
             }
             if field == "energy" {
-                let world = worker.open.as_ref().unwrap().installed.as_ref().unwrap();
-                assert!(matches!(&world.kept, Kept::World(s, _) if !s.warnings.is_empty()));
                 scene["nodes"][1][field] = value;
             } else if field == "translation" {
                 scene["nodes"][0][field] = value;
@@ -2407,7 +3178,7 @@ mod tests {
             }
             std::fs::write(&shot.scene, serde_json::to_vec(&scene)?)?;
             let opened = worker.open(Source::Document {document:scene, base})?;
-            let expected = if matches!(field, "base_color" | "tint" | "energy" | "translation") { Reuse::Updated } else { Reuse::Reinstalled };
+            let expected = if matches!(field, "base_color" | "tint" | "energy" | "translation") { Reuse::Updated } else { Reuse::Reloaded };
             assert_eq!(opened.reuse, expected, "{profile} {field}");
             worker.render(shot)?;
             let kept = linear_pixels(&base.join("kept-000000.exr"))?;
@@ -2419,13 +3190,22 @@ mod tests {
             let kept_meta = metadata("kept")?;
             assert_eq!(kept_meta, metadata("fresh")?, "{profile} {field} metadata");
             if field == "energy" {
-                assert_eq!(kept_meta["warnings"].as_array().unwrap().len(), 2);
+                // Clay omits emitter lighting. The control material still reports
+                // its authored roughness approximation across the light edit.
+                let warnings = kept_meta["warnings"].as_array().unwrap();
+                assert_eq!(warnings.len(), 1, "{kept_meta}");
+                assert_eq!(warnings[0]["code"], "openpbr_approximation");
+                assert_eq!(warnings[0]["requested"], json!({"material":"control","inputs":["base_diffuse_roughness"]}));
                 assert_eq!(kept_meta["warnings"], previous_meta["warnings"]);
             }
             let fresh = linear_pixels(&base.join("fresh-000000.exr"))?;
             assert_eq!(fresh.len(), 48 * 32);
             assert_eq!(kept.len(), fresh.len());
-            assert_ne!(before, fresh, "{profile} {field} must visibly change the fixture");
+            if profile == "std/previs" && field == "base_color" {
+                assert_eq!(before, fresh, "clay ignores authored base colour");
+            } else {
+                assert_ne!(before, fresh, "{profile} {field} must visibly change the fixture");
+            }
             for (&actual, &expected) in kept.iter().flatten().zip(fresh.iter().flatten()) {
                 assert!(actual.is_finite() && expected.is_finite());
                 assert_eq!(actual.to_bits(), expected.to_bits(), "{profile} {field}: kept {actual}, fresh {expected}");
@@ -2443,27 +3223,28 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&document)?)?;
         let mut worker = Worker::new();
         assert!(format!("{:#}", worker.render(Shot::default()).unwrap_err()).contains("no scene is open"));
-        // First open: nothing to compare with.
-        assert_eq!(worker.open(Source::File(&path))?, Opened { revision: 1, reuse: Reuse::Reinstalled, changed: vec![] });
-        // Before any render nothing is kept, so identical up to explicit defaults
-        // lists no change and still needs its first install. The document form
-        // resolves against base.
+        let check = |opened: Opened, revision, changed| {
+            let reuse = if revision == 1 { Reuse::Reinstalled } else { Reuse::Reloaded };
+            assert_eq!((opened.revision, opened.reuse, opened.changed), (revision, reuse, changed));
+            assert_eq!(opened.preparation["revision"], revision);
+            assert_eq!(opened.preparation["install_count"], 0);
+        };
+        check(worker.open(Source::File(&path))?, 1, vec![]);
+        // Explicit defaults compare equal, and the first installation waits for render.
         let mut explicit = document.clone();
         explicit["nodes"][0]["radius"] = 0.into();
         explicit["nodes"][1]["scale"] = json!([1,1,1]);
-        assert_eq!(worker.open(Source::Document { document: explicit, base: &base })?, Opened { revision: 2, reuse: Reuse::Reinstalled, changed: vec![] });
-        // A value change with nothing retained reinstalls too. The list is authored
-        // text against authored text, so the explicit defaults the previous
-        // document wrote are listed as dropped.
+        check(worker.open(Source::Document { document: explicit, base: &base })?, 2, vec![]);
+        // The changed paths include the explicit defaults dropped by this revision.
         let mut brighter = document.clone();
         brighter["nodes"][0]["energy"] = 20.into();
-        assert_eq!(worker.open(Source::Document { document: brighter.clone(), base: &base })?,
-            Opened { revision: 3, reuse: Reuse::Reinstalled, changed: vec![json!(["nodes","key","energy"]), json!(["nodes","key","radius"]), json!(["nodes","cam","scale"])] });
+        check(worker.open(Source::Document { document: brighter.clone(), base: &base })?, 3,
+            vec![json!(["nodes","key","energy"]), json!(["nodes","key","radius"]), json!(["nodes","cam","scale"])]);
         // A geometry change also needs its first install.
         let mut reshaped = brighter.clone();
         reshaped["nodes"].as_array_mut().unwrap().push(json!({"name":"ball","type":"mesh","geometry":{"std":"sphere","radius":0.5}}));
         let opened = worker.open(Source::Document { document: reshaped, base: &base })?;
-        assert_eq!(opened.reuse, Reuse::Reinstalled);
+        assert_eq!(opened.reuse, Reuse::Reloaded);
         assert!(opened.changed.contains(&json!(["nodes","ball"])), "{opened:?}");
         // A value the schema refuses fails at its authored path and keeps the revision and
         // document; so does a file the install needs (programs are covered by the CLI test).
@@ -2487,36 +3268,86 @@ mod tests {
     }
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn fresh_worker_renders_keyed_opacity_on_path() -> Result<()> {
-        anyhow::ensure!(std::env::var("VORK_GPU_TESTS").as_deref() == Ok("1"),
-            "GPU test requires VORK_GPU_TESTS=1, a supported GPU and pinned Slang");
+    fn audit69_fresh_worker_renders_keyed_opacity_on_path() -> Result<()> {
+        crate::test_renderer()?;
         let document = serde_json::from_str(include_str!("../../tests/fixtures/previs-keyed-opacity.json"))?;
         let directory = tempfile::tempdir()?;
         let mut worker = Worker::new();
         worker.open(Source::Document { document, base: directory.path() })?;
         assert!(worker.renderer.is_none());
-
-        // Keyed previs coverage needs path transport; keep previs's budget.
-        let previs = vork_scene::Profile::load("std/previs")?;
-        let samples = previs.resolve(&Default::default())?.samples;
         let output = directory.path().join("path.png");
-        let (report, _) = worker.render(Shot {
+        let (receipt, _) = worker.render(Shot {
             out: vec![output.clone().into()],
             profile: Some(vork_scene::Profile::load("std/path")?),
-            settings: serde_json::from_value(json!({"samples":samples,"denoise":false}))?,
+            settings: serde_json::from_value(json!({"samples":4,"denoise":false}))?,
             at: Some("0.5".parse()?),
             ..Default::default()
         })?;
-        assert_eq!(report["device_reused"], false);
+        assert_eq!(receipt["device_reused"], false);
         assert!(output.is_file());
-        // A previs request refuses it instead of switching transport.
-        let error = worker.render(Shot {
-            out: vec![directory.path().join("previs.png").into()],
-            profile: Some(previs),
-            at: Some("0.5".parse()?),
-            ..Default::default()
-        }).err().expect("previs refuses keyed coverage");
-        assert!(crate::failure::raster_refused(&error), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn previs_edits_keep_the_device_and_render_authored_coverage() -> Result<()> {
+        crate::test_renderer()?;
+        let document: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/previs-keyed-opacity.json"))?;
+        let mut baseline = document.clone();
+        baseline.as_object_mut().unwrap().remove("animation");
+        baseline["render"]["resolution"] = json!([48,48]);
+        baseline["render"]["background"] = json!("transparent");
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let previs = vork_scene::Profile::load("std/previs")?;
+        let mut worker = Worker::new();
+        let render = |worker: &mut Worker, name: &str, at: &str| -> Result<_> {
+            let output = base.join(format!("{name}.png"));
+            let (receipt, _) = worker.render(Shot {
+                out: vec![output.clone().into()],
+                profile: Some(previs.clone()),
+                settings: serde_json::from_value(json!({"denoise":false}))?,
+                at: Some(at.parse()?),
+                ..Default::default()
+            })?;
+            let alpha: u64 = image::open(output)?.to_rgba8().pixels().map(|p| u64::from(p[3])).sum();
+            Ok((receipt, alpha))
+        };
+        let coverage = |receipt: &serde_json::Value| -> Vec<serde_json::Value> {
+            receipt["warnings"].as_array().unwrap().iter().filter(|warn|
+                warn["requested"]["feature"] == "previs coverage that is bound, animated or combined with transmission")
+                .cloned().collect()
+        };
+        worker.open(Source::Document { document: baseline.clone(), base })?;
+        let (first, _) = render(&mut worker, "baseline", "0")?;
+        assert_eq!(first["device_reused"], false);
+        assert!(!worker.renderer.as_ref().unwrap().needs.ray_queries);
+        assert!(coverage(&first).is_empty());
+
+        let mut propagation = baseline.clone();
+        propagation["programs"]["bend"] = json!({"source":
+            "struct Inputs {}; PropagationStep propagation(PropagationContext c, Inputs i) {PropagationStep s;s.direction=c.direction;s.distance=0.125;return s;}"});
+        propagation["propagation"] = json!({"program":"bend","bounds":[[-1,-1,-1],[1,1,1]]});
+        worker.open(Source::Document { document: propagation, base })?;
+        let (propagated, _) = render(&mut worker, "straight", "0")?;
+        assert_eq!(propagated["device_reused"], true);
+        assert!(propagated["warnings"].as_array().unwrap().iter().any(|w| w["requested"]["feature"] == "curved propagation"));
+
+        let mut keyed = baseline;
+        keyed["animation"] = document["animation"].clone();
+        worker.open(Source::Document { document: keyed.clone(), base })?;
+        let (early, early_alpha) = render(&mut worker, "early", "0")?;
+        let (late, late_alpha) = render(&mut worker, "late", "1")?;
+        assert_eq!(early["device_reused"], true);
+        assert_eq!(late["device_reused"], true);
+        assert!(coverage(&early).is_empty(), "{early}");
+        assert!(coverage(&late).is_empty(), "{late}");
+        assert!(early_alpha > 0 && late_alpha > early_alpha * 3 / 2, "{early_alpha} -> {late_alpha}");
+
+        keyed["nodes"][0]["materials"] = json!([]);
+        worker.open(Source::Document { document: keyed, base })?;
+        let (unbound, _) = render(&mut worker, "unbound", "1")?;
+        assert!(coverage(&unbound).is_empty(), "{unbound}");
         Ok(())
     }
 

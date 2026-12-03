@@ -31,6 +31,7 @@ pub(crate) struct Prepared {
     floating: bool,
     words: Vec<u32>,
     animation: Option<programs::InputAnimation>,
+    exposure_word: Option<usize>,
     sources: Vec<ImageSource>,
 }
 /// One image input: bundled half-float samples or full-precision authored pixels.
@@ -146,7 +147,12 @@ pub(crate) fn prepare(
     opened: &crate::footage::Opened,
     floating: bool,
 ) -> Result<Prepared> {
-    prepare_composition(r, scene, scene.composition.as_ref(), base, target, opened, floating)
+    let composition = if scene.render.settings.studio_clay.is_some() && !scene.is_canvas() {
+        None // The studio world uses its fixed standard view.
+    } else {
+        scene.composition.as_ref()
+    };
+    prepare_composition(r, scene, composition, base, target, opened, floating)
 }
 fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2::Composition>, base: &Path,
     target: crate::output_device::Target, opened: &crate::footage::Opened, floating: bool) -> Result<Prepared> {
@@ -154,8 +160,9 @@ fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2:
     let (material, display) = scene.resolve_view(view)?;
     let material = material.as_deref();
     let name = &display.program;
-    let (source, origin) = match vork_slang::module_source(name) {
-        Some(source) => (source.to_owned(), PathBuf::from(format!("{name}.slang"))),
+    let module = vork_scene::libraries::module(name);
+    let (source, origin) = match module {
+        Some(module) => (module.source.to_owned(), PathBuf::from(format!("{name}.slang"))),
         None => programs::program_source(
             base,
             name,
@@ -239,8 +246,33 @@ fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2:
         Some(name) => programs::InputAnimation::with_discrete(scene, base, name, &program.inputs, &mut words, true, opened)?,
         None => None,
     };
-    Ok(Prepared::new(composition, target, floating, Some(program), words, animation, sources))
+    let exposure_word = exposure_word(&program.inputs, module.and_then(|module| module.exposure_input))
+        .with_context(|| format!("composition.view: program {name}"))?;
+    normalize_exposure(&mut words, exposure_word);
+    let mut prepared = Prepared::new(composition, target, floating, Some(program), words, animation, sources);
+    prepared.exposure_word = exposure_word;
+    Ok(prepared)
 }
+fn exposure_word(inputs: &vork_slang::InputLayout, input: Option<&str>) -> Result<Option<usize>> {
+    input.map(|name| {
+        inputs.fields.iter().find(|field| field.name == name && field.ty == vork_slang::Type::Float)
+            .map(|field| field.offset)
+            .with_context(|| format!("declared exposure input {name:?} must be a float"))
+    }).transpose()
+}
+
+// Bound the actual display input as well as the host gain, leaving headroom
+// for the reciprocal and the transport thresholds scaled by it.
+fn normalize_exposure(words: &mut [u32], offset: Option<usize>) {
+    if let Some(offset) = offset {
+        words[offset] = f32::from_bits(words[offset]).clamp(-120., 120.).to_bits();
+    }
+}
+
+fn exposure_gain(words: &[u32], offset: Option<usize>) -> f32 {
+    offset.map_or(1., |offset| f32::from_bits(words[offset]).exp2())
+}
+
 impl Prepared {
     /// The stage's fixed facts: the composition's encoding and reference domain, and the display it encodes for.
     fn new(composition: Option<&v2::Composition>, target: crate::output_device::Target, floating: bool, program: Option<DisplayProgram>, words: Vec<u32>,
@@ -263,6 +295,7 @@ impl Prepared {
             ceiling: if target.display == v2::OutputDisplay::Rec2100Pq { pq(target.peak) } else { 1. },
             picture: false,
             floating,
+            exposure_word: None,
             animation,
             program,
             words,
@@ -350,6 +383,38 @@ mod tests {
             let vork_scene::libraries::ProgramImage::Embedded(bytes) = vork_scene::libraries::program_image("std/agx", input, display).unwrap().image else { panic!("{name} is embedded") };
             assert_eq!(bytes, file(name)?.as_slice(), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_view_and_transport_share_exposure_limits() {
+        for (authored, expected) in [(-121_f32, -120_f32), (-120., -120.), (-16., -16.),
+            (0., 0.), (120., 120.), (121., 120.)] {
+            let mut words = [1, authored.to_bits()];
+            normalize_exposure(&mut words, Some(1));
+            let display_stops = f32::from_bits(words[1]);
+            let gain = exposure_gain(&words, Some(1));
+            assert_eq!(display_stops, expected);
+            assert!(gain.is_normal() && gain.recip().is_normal());
+            assert_eq!(10. * gain.recip() * display_stops.exp2(), 10.);
+        }
+    }
+
+    #[test]
+    fn exposure_metadata_requires_a_reflected_float_input() -> Result<()> {
+        let mut layout = vork_slang::InputLayout {
+            fields: vec![vork_slang::InputField {
+                name: "gain_in_stops".into(), ty: vork_slang::Type::Float,
+                offset: 1, enumeration: None, range: None,
+            }],
+            words: 2,
+        };
+        assert_eq!(exposure_word(&layout, Some("gain_in_stops"))?, Some(1));
+        assert!(exposure_word(&layout, Some("exposure")).is_err());
+        layout.fields[0].ty = vork_slang::Type::Int;
+        assert!(exposure_word(&layout, Some("gain_in_stops")).is_err());
+        assert_eq!(exposure_word(&layout, None)?, None);
+        assert_eq!(exposure_gain(&[], None), 1.);
         Ok(())
     }
 
@@ -575,6 +640,7 @@ pub(crate) struct Stage {
     images: Vec<wgpu::TextureView>,
     input_words: Vec<u32>,
     animation: Option<programs::InputAnimation>,
+    exposure_word: Option<usize>,
 }
 impl Prepared {
     pub(crate) fn install(self, r: &Renderer) -> Result<Stage> {
@@ -692,7 +758,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
 }}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{
     let temporal=display_frame.words[{temporal}];
-    if(temporal.x+1.<temporal.y) {{return;}}
+    if(temporal.x+1.<min(temporal.y,temporal.z)) {{return;}}
     let flags=u32(display_frame.words[{projection}].w);
     if((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE))==0u) {{return;}}
     let settings=display_frame.words[{display}];let size=vec2<u32>(settings.yz);
@@ -806,7 +872,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: r.cache.as_ref(),
+            cache: r.compiler.cache(),
         });
         let words = init(
             d,
@@ -859,6 +925,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
             words,
             images,
             input_words: self.words,
+            exposure_word: self.exposure_word,
             animation: self.animation,
         })
     }
@@ -869,10 +936,18 @@ impl Stage {
         Some(init(&r.device, "animated display inputs", bytemuck::cast_slice(&self.input_words),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST))
     }
-    pub(crate) fn upload(&self, buffer: &wgpu::Buffer, time: f32, changes: &mut crate::values::ChangeTracker) {
-        let mut words = self.input_words.clone();
-        self.animation.as_ref().unwrap().words(time, &mut words);
-        changes.upload(buffer, 0, bytemuck::cast_slice(&words));
+    /// Use the same evaluated display inputs for the upload and the frame's lighting gain.
+    pub(crate) fn prepare_frame_inputs(&self, buffer: Option<&wgpu::Buffer>, time: f32,
+        changes: &mut crate::values::ChangeTracker) -> f32 {
+        if let (Some(buffer), Some(animation)) = (buffer, &self.animation) {
+            let mut words = self.input_words.clone();
+            animation.words(time, &mut words);
+            normalize_exposure(&mut words, self.exposure_word);
+            changes.upload(buffer, 0, bytemuck::cast_slice(&words));
+            exposure_gain(&words, self.exposure_word)
+        } else {
+            exposure_gain(&self.input_words, self.exposure_word)
+        }
     }
     pub(crate) fn dispatch(
         &self,
@@ -1030,6 +1105,7 @@ impl PictureStage {
         let inputs = self.stage.animation.as_ref().map(|animation| -> Result<_> {
             let mut words = self.stage.input_words.clone();
             animation.words_request(scene_request, scene_request.numeric()?, &mut words)?;
+            normalize_exposure(&mut words, self.stage.exposure_word);
             Ok(init(&r.device, "canvas animated view inputs", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE))
         }).transpose()?;
         let output = r.device.create_bind_group(&wgpu::BindGroupDescriptor {

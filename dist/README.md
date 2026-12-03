@@ -99,3 +99,42 @@ pass `--oidn-toolchain DEST`. Packages retain every OIDN runtime library (CPU/GP
 backends, built-in models) and upstream notices, not its sample tools, headers or manuals. Development runs may set `VORK_OIDN`
 to the full native library path. The library is loaded for an enabled denoiser (on by default in std/final and std/path).
 If initialization fails, rendering continues without OIDN and prints a warning.
+
+## OpenVDB converter
+
+`vork setup` and `vork setup --all` install a version-matched
+`vork-vdb-<version>-<platform>.tar.gz` from the GitHub release. Setup checks the archive against the release's
+`SHA256SUMS` and installs the helper, `dependencies.json` and all notices
+together in `vdb/<version>/` beside the executable. The matching installation
+is reused. Set `VORK_DOWNLOAD_BASE` to use a release mirror. If the download,
+verification or installation fails, setup warns and continues. OpenVDB import
+reports the failure and asks you to rerun `vork setup`.
+
+Build on VM1, with the Linux distribution's Ubuntu 22.04 baseline:
+
+```sh
+docker build -f dist/vdb/linux.Dockerfile -t vork-vdb-build .
+docker run --rm -v "$PWD:/source:ro" -v "$VDB_WORK:/work" vork-vdb-build \
+  --work /work --output /work/out
+```
+
+On vork-metal-3, with Xcode, Python 3.12 and CMake 3.31:
+
+```sh
+python3.12 scripts/build-vdb --work "$VDB_WORK" --output "$VDB_WORK/out"
+```
+
+For Windows x64, dispatch `windows-dist.yml` with `vdb_only=true` and retrieve
+the `vdb-windows-x64` artifact. Each build only produces the converter. Include the
+three tested converter archives in `cut-release manifest` and pass their directory
+to `cut-release prepare --vdb-dist`. The existing tested-payload and approval
+checks apply, and the release's SHA256SUMS lists the converter archives.
+
+The recipe verifies the source archives in `dist/vdb/sources.json`. The converter
+uses OpenVDB core and the matching NanoVDB headers, Imath half, Boost.Iostreams
+and Interprocess for delayed loading, oneTBB's scheduler, zlib, and Blosc
+with BloscLZ, LZ4 and Zstandard. The third-party C++ libraries are static.
+The link inventory rejects unexpected native libraries and records the
+toolchain runtime and operating-system imports. On Linux Clang uses the LLVM
+C++ library and unwinder with glibc supplied by the OS. On macOS libc++ and
+libSystem come from the OS. Windows links the Visual C++ CRT statically.

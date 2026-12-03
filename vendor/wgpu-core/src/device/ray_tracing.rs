@@ -25,11 +25,11 @@ use hal::AccelerationStructureTriangleIndices;
 use wgt::Features;
 
 impl Device {
-    pub fn create_blas(
+    fn blas_build_sizes(
         self: &Arc<Self>,
         blas_desc: &resource::BlasDescriptor,
-        sizes: wgt::BlasGeometrySizeDescriptors,
-    ) -> Result<Arc<resource::Blas>, CreateBlasError> {
+        sizes: &wgt::BlasGeometrySizeDescriptors,
+    ) -> Result<(hal::AccelerationStructureBuildSizes, wgt::AccelerationStructureFlags), CreateBlasError> {
         self.check_is_valid()?;
         self.require_features(Features::EXPERIMENTAL_RAY_QUERY)?;
 
@@ -45,6 +45,26 @@ impl Device {
             flags |= wgt::AccelerationStructureFlags::ALLOW_UPDATE;
         }
         let size_info = match &sizes {
+            wgt::BlasGeometrySizeDescriptors::Curves { control_count, segment_count } => {
+                // The CPU validation backend records the same build for offline scene checks.
+                if !matches!(self.backend(), wgt::Backend::Metal | wgt::Backend::Noop)
+                    || *control_count < 4 || *segment_count == 0
+                    || flags.intersects(wgt::AccelerationStructureFlags::USE_TRANSFORM |
+                        wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
+                {
+                    return Err(CreateBlasError::UnsupportedCurves);
+                }
+                if *segment_count > self.limits.max_blas_primitive_count {
+                    return Err(CreateBlasError::TooManyPrimitives(
+                        self.limits.max_blas_primitive_count, *segment_count));
+                }
+                let entries = hal::AccelerationStructureEntries::Curves {
+                    controls: self.zero_buffer.as_ref(), indices: self.zero_buffer.as_ref(),
+                    control_count: *control_count, segment_count: *segment_count,
+                };
+                unsafe { self.raw().get_acceleration_structure_build_sizes(
+                    &hal::GetAccelerationStructureBuildSizesDescriptor { entries: &entries, flags }) }
+            }
             wgt::BlasGeometrySizeDescriptors::Aabbs { descriptors } => {
                 let unsupported = flags & (wgt::AccelerationStructureFlags::USE_TRANSFORM
                     | wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN);
@@ -148,9 +168,6 @@ impl Device {
             }
         };
 
-        crate::ray_tracing::trace_build_size(format_args!("AS {:?} structure={} build_scratch={} update_scratch={} max_buffer_size={}",
-            blas_desc.label, size_info.acceleration_structure_size, size_info.build_scratch_size,
-            size_info.update_scratch_size, self.limits.max_buffer_size));
         for (bytes, purpose) in [(size_info.acceleration_structure_size, "structure"),
             (size_info.build_scratch_size, "build scratch"), (size_info.update_scratch_size, "update scratch")] {
             if bytes > self.limits.max_buffer_size {
@@ -158,6 +175,18 @@ impl Device {
             }
         }
 
+        Ok((size_info, flags))
+    }
+
+    pub fn create_blas(
+        self: &Arc<Self>,
+        blas_desc: &resource::BlasDescriptor,
+        sizes: wgt::BlasGeometrySizeDescriptors,
+    ) -> Result<Arc<resource::Blas>, CreateBlasError> {
+        let (size_info, flags) = self.blas_build_sizes(blas_desc, &sizes)?;
+        crate::ray_tracing::trace_build_size(format_args!("AS {:?} structure={} build_scratch={} update_scratch={} max_buffer_size={}",
+            blas_desc.label, size_info.acceleration_structure_size, size_info.build_scratch_size,
+            size_info.update_scratch_size, self.limits.max_buffer_size));
         let raw = unsafe {
             self.raw()
                 .create_acceleration_structure(&hal::AccelerationStructureDescriptor {
@@ -175,17 +204,23 @@ impl Device {
             .flags
             .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
         {
-            Some(ManuallyDrop::new(unsafe {
-                self.raw()
-                    .create_buffer(&hal::BufferDescriptor {
-                        label: Some("(wgpu internal) compaction read-back buffer"),
-                        size: size_of::<wgpu_types::BufferAddress>() as wgpu_types::BufferAddress,
-                        usage: wgpu_types::BufferUses::ACCELERATION_STRUCTURE_QUERY
-                            | wgpu_types::BufferUses::MAP_READ,
-                        memory_flags: hal::MemoryFlags::PREFER_COHERENT,
-                    })
-                    .map_err(DeviceError::from_hal)?
-            }))
+            let buffer = unsafe {
+                self.raw().create_buffer(&hal::BufferDescriptor {
+                    label: Some("(wgpu internal) compaction read-back buffer"),
+                    size: size_of::<wgpu_types::BufferAddress>() as wgpu_types::BufferAddress,
+                    usage: wgpu_types::BufferUses::ACCELERATION_STRUCTURE_QUERY
+                        | wgpu_types::BufferUses::MAP_READ,
+                    memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+                })
+            };
+            match buffer {
+                Ok(buffer) => Some(ManuallyDrop::new(buffer)),
+                Err(error) => {
+                    // No core BLAS owns the unsubmitted native structure yet.
+                    unsafe { self.raw().destroy_acceleration_structure(raw) };
+                    return Err(DeviceError::from_hal(error).into());
+                }
+            }
         } else {
             None
         };
@@ -313,6 +348,17 @@ impl Device {
 }
 
 impl Global {
+    pub fn blas_storage_bytes(&self, device: id::DeviceId, desc: &resource::BlasDescriptor,
+        sizes: &wgt::BlasGeometrySizeDescriptors) -> Result<u64, CreateBlasError> {
+        Ok(self.hub.devices.get(device).blas_build_sizes(desc, sizes)?.0.acceleration_structure_size)
+    }
+
+    pub fn blas_compact_bytes(&self, id: BlasId) -> Option<u64> {
+        let blas = self.hub.blas_s.get(id).get().ok()?;
+        let state = blas.compacted_state.lock();
+        match *state { BlasCompactState::Ready { size } => Some(size), _ => None }
+    }
+
     pub fn device_create_blas(
         &self,
         device_id: id::DeviceId,

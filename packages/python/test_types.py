@@ -53,7 +53,7 @@ class GeneratedTypes(unittest.TestCase):
     def test_object_unions_preserve_shared_fields_and_branch_requirements(self):
         self.assertNotIn('passes', get_type_hints(types.FileProgram))
         self.assertNotIn('passes', get_type_hints(types.SourceProgram))
-        self.assertIn('bindings', get_type_hints(types.FileProgram))
+        self.assertNotIn('bindings', get_type_hints(types.FileProgram))
         self.assertIn('type', types.InlineBuffer.__required_keys__)
         self.assertIn('file', types.FileProgram.__required_keys__)
         self.assertNotIn('source', types.FileProgram.__required_keys__)
@@ -97,7 +97,9 @@ class GeneratedTypes(unittest.TestCase):
     def test_render_options_map_to_cli_flags(self):
         self.assertEqual(render_arguments('shot.json', 'a.png', at=0, set={'resolution': [64, 32]}),
                          ['render', 'shot.json', '--out', 'a.png', '--at', '0', '--set', 'resolution=[64,32]'])
-        for key in ['render.camera', 'camera', 'render.background', 'render.resolution', 'settings.seed', 'exposure']:
+        self.assertEqual(render_arguments('shot.json', 'a.png', set={'camera': 'side view'}),
+                         ['render', 'shot.json', '--out', 'a.png', '--set', 'camera="side view"'])
+        for key in ['render.camera', 'render.background', 'render.resolution', 'settings.seed', 'exposure']:
             with self.assertRaisesRegex(TypeError, 'unknown render-call field'):
                 render_arguments('shot.json', 'a.png', set={key: 1})
         self.assertEqual(render_arguments('shot.json', 'a.png', set={'samples': 7}),

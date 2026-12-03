@@ -1,7 +1,4 @@
-//! One raster admission decision. A raster request whose scene holds a feature
-//! only path transport draws is refused at install, naming each feature and the
-//! objects that use it. Features visible in the typed document are refused before
-//! any program compiles; the rest as soon as stage and camera analysis knows them.
+//! Qualify path-only look features against the selected raster profile.
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,10 +25,16 @@ pub(crate) fn node_path(parent: &str, node: &Node) -> String {
 }
 
 /// How a refusal names a node: its path, or for an unnamed node what it is and where.
-pub(crate) fn node_label(parent: &str, node: &Node) -> String {
+pub(crate) fn node_label(parent: &str, node: &Node, origins: &BTreeMap<String, Vec<String>>) -> String {
     if !node.name.is_empty() { return format!("`{}`", node_path(parent, node)); }
     let what = match &node.kind {
-        NodeKind::Light { shape: vork_scene::LightShape::Environment, medium: Some(medium), .. } => format!("the World medium `{medium}`"),
+        NodeKind::Light { shape: vork_scene::LightShape::Environment, medium: Some(medium), .. } => {
+            let location = medium.starts_with('~').then(|| origins.get(&format!("materials.{medium}"))).flatten();
+            match location {
+                Some(paths) => format!("the World medium at {}", paths.join(", ")),
+                None => format!("the World medium `{medium}`"),
+            }
+        },
         NodeKind::Light { shape, .. } => format!("an unnamed {} light", format!("{shape:?}").to_lowercase()),
         NodeKind::Mesh { geometry, .. } => format!("an unnamed mesh of geometry `{geometry}`"),
         NodeKind::Asset { file, .. } => format!("an unnamed asset `{file}`"),
@@ -41,32 +44,174 @@ pub(crate) fn node_label(parent: &str, node: &Node) -> String {
     if parent.is_empty() { what } else { format!("{what} under `{parent}`") }
 }
 
-pub(crate) fn authored(scene: &Scene) -> Result<()> {
+pub(crate) fn warn(feature: &str, object: &str, fallback: &str) {
+    warnings::approximated("raster_approximation",
+        serde_json::json!({"feature": feature, "node": object}),
+        format!("raster: {feature} on {object}: {fallback}"));
+}
+
+pub(crate) fn approximates(scene: &Scene) -> bool {
+    scene.render.settings.approximate_path_looks && !scene.render.settings.integrator.is_path()
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Placement {
+    name: String,
+    pub address: String,
+    unnamed: bool,
+}
+
+impl Placement {
+    pub(crate) fn new(parent: &str, address: String, node: &Node, origins: &BTreeMap<String, Vec<String>>) -> Self {
+        let unnamed = node.name.is_empty();
+        let name = if unnamed { node_label(parent, node, origins) } else { node_path(parent, node) };
+        Self {name, address, unnamed}
+    }
+
+    pub(crate) fn label(&self) -> String {
+        if self.unnamed { self.name.clone() } else { format!("`{}`", self.name) }
+    }
+
+    fn warning_label(&self) -> String {
+        let label = self.label();
+        if self.unnamed { format!("{label} at {}", self.address) } else { label }
+    }
+}
+
+pub(crate) fn node_address(parent: &str, index: usize) -> String {
+    if parent.is_empty() { format!("nodes[{index}]") } else { format!("{parent}.children[{index}]") }
+}
+
+pub(crate) fn warn_node(feature: &str, object: &Placement, fallback: &str) {
+    let label = object.warning_label();
+    let node = if object.unnamed { &label } else { &object.name };
+    warnings::approximated("raster_approximation",
+        serde_json::json!({"feature": feature, "node": node, "address": object.address}),
+        format!("raster: {feature} on {label}: {fallback}"));
+}
+
+pub(crate) fn warn_camera_fallback(camera: &Placement, time: Option<f32>) {
+    let label = camera.warning_label();
+    let node = if camera.unnamed { &label } else { &camera.name };
+    let sample = time.map_or_else(String::new, |t| format!(" at sample time {t} s"));
+    warnings::first_approximation("raster_approximation",
+        serde_json::json!({"feature": "camera without a projective calibration", "node": node, "address": camera.address}),
+        format!("raster: camera without a projective calibration on {label}{sample}: drawn with a standard perspective lens"));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BoundEffect {
+    PhysicalHair,
+    ParticipatingMedia,
+}
+impl BoundEffect {
+    pub(crate) fn feature(self) -> &'static str {
+        match self {
+            Self::PhysicalHair => "physical hair",
+            Self::ParticipatingMedia => "participating media",
+        }
+    }
+
+    pub(crate) fn fallback(self) -> &'static str {
+        match self {
+            Self::PhysicalHair => "drawn as lit curves",
+            Self::ParticipatingMedia => "omitted",
+        }
+    }
+}
+
+pub(crate) fn authored(scene: &mut Scene) -> Result<()> {
     if scene.render.settings.integrator.is_path() { return Ok(()); }
     let mut unsupported = Unsupported::default();
+    let approximate_path_looks = scene.render.settings.approximate_path_looks;
     if let Some(propagation) = &scene.propagation {
-        unsupported.add("curved propagation", format!("program `{}`", propagation.program));
+        let object = format!("program `{}`", propagation.program);
+        if approximate_path_looks { warn("curved propagation", &object, "drawn with straight rays"); }
+        else { unsupported.add("curved propagation", object); }
     }
-    fn visit(scene: &Scene, nodes: &[Node], parent: &str, unsupported: &mut Unsupported) {
-        for node in nodes {
-            let name = node_label(parent, node);
-            if node.is_holdout { unsupported.add("holdouts", &name); }
-            if node.is_shadow_catcher { unsupported.add("shadow catchers", &name); }
+    let mut feature = |feature, object: Placement, fallback| {
+        if approximate_path_looks { warn_node(feature, &object, fallback); }
+        else { unsupported.add(feature, object.label()); }
+    };
+    fn visit(nodes: &mut [Node], geometry: &BTreeMap<String, vork_scene::v2::Geometry>,
+        materials: &BTreeMap<String, vork_scene::v2::Material>, parent: &str, parent_address: &str, approximate_path_looks: bool,
+        origins: &BTreeMap<String, Vec<String>>,
+        feature: &mut impl FnMut(&'static str, Placement, &'static str)) {
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let address = node_address(parent_address, index);
+            let label = Placement::new(parent, address.clone(), node, origins);
+            if node.is_holdout {
+                feature("holdouts", label.clone(), "drawn as ordinary geometry");
+                if approximate_path_looks { node.is_holdout = false; }
+            }
+            if node.is_shadow_catcher {
+                feature("shadow catchers", label.clone(), "drawn as ordinary geometry");
+                if approximate_path_looks { node.is_shadow_catcher = false; }
+            }
             match &node.kind {
-                NodeKind::Asset { file, .. } if splats::is_file(file) => unsupported.add("Gaussian splats", &name),
-                NodeKind::Light { shape: vork_scene::LightShape::Environment, medium: Some(_), .. } => unsupported.add("participating media", &name),
-                NodeKind::Light { shape, image: Some(_), .. } if !matches!(shape, vork_scene::LightShape::Environment) => unsupported.add("image or IES lights", &name),
-                NodeKind::Mesh { geometry, materials, .. } => {
-                    let g = &scene.geometry[geometry];
-                    if matches!(g.topology, vork_scene::v2::Topology::Volume) { unsupported.add("participating media", &name); }
-                    let hair = |slot: usize| materials.get(slot).is_some_and(|m| scene.materials[m].program == "std/hair");
-                    if install::native_material_slots(g).into_iter().any(hair) { unsupported.add("physical hair", &name); }
+                NodeKind::Asset {file, materials, ..} if splats::is_file(file) => {
+                    let fallback = if materials.is_empty() {
+                        "drawn as opaque low-poly ellipsoids with view-independent colour"
+                    } else {
+                        "drawn as low-poly ellipsoids without Gaussian opacity or falloff"
+                    };
+                    feature("Gaussian splats", label, fallback);
+                }
+                NodeKind::Light {shape: vork_scene::LightShape::Environment, medium: Some(_), ..} =>
+                    feature("participating media", label, "omitted"),
+                NodeKind::Light {shape, image: Some(_), ..} if !matches!(shape, vork_scene::LightShape::Environment) =>
+                    feature("image or IES lights", label, "drawn with analytic lighting"),
+                NodeKind::Mesh {geometry: name, materials: slots, ..} => {
+                    let g = &geometry[name];
+                    if matches!(g.topology, vork_scene::v2::Topology::Volume) {
+                        feature("participating media", label.clone(), "omitted");
+                    }
+                    // Previs reports both stock and custom hair from resolved bindings.
+                    if !approximate_path_looks && install::native_material_slots(g).into_iter().any(|slot|
+                        slots.get(slot).is_some_and(|m| materials[m].program == "std/hair")) {
+                        feature("physical hair", label, "drawn as lit curves");
+                    }
                 }
                 _ => {}
             }
-            visit(scene, &node.children, &node_path(parent, node), unsupported);
+            let path = node_path(parent, node);
+            visit(&mut node.children, geometry, materials, &path, &address, approximate_path_looks, origins, feature);
         }
     }
-    visit(scene, &scene.nodes, "", &mut unsupported);
+    let fields = scene.fields_mut();
+    visit(&mut fields.nodes, &fields.geometry, &fields.materials, "", "", approximate_path_looks, &fields.origins, &mut feature);
     unsupported.refuse()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_approximations_distinguish_unnamed_nested_siblings() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("siblings.json");
+        let mesh = json!({"type":"mesh","geometry":"strands","materials":["hair"]});
+        let scene = json!({
+            "version":2, "render":{"resolution":[8,8]},
+            "geometry":{"strands":{"topology":"curves","attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[0,1,0],[0,2,0],[0,3,0]]}},
+                "widths":{"type":"f32","data":[0.1,0.1,0.1,0.1]},"curve_vertex_counts":{"type":"u32","data":[4]}}},
+            "materials":{"hair":{"program":"std/hair"}},
+            "nodes":[{"type":"camera"},{"type":"node","children":[mesh.clone(), mesh]}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&scene)?)?;
+        let collector = warnings::Collector::quiet();
+        let _scope = collector.enter();
+        Renderer::check(&path, &vork_scene::Profile::load("std/previs")?, false)?;
+        let warnings = collector.snapshot();
+        let hair: Vec<_> = warnings.iter().filter(|w| w.dropped.contains("drawn as lit curves")).collect();
+        assert_eq!(hair.len(), 2, "{warnings:?}");
+        for (index, warning) in hair.iter().enumerate() {
+            let address = format!("nodes[1].children[{index}]");
+            assert_eq!(warning.requested["address"], address);
+            assert!(warning.requested["node"].as_str().unwrap().ends_with(&address));
+        }
+        Ok(())
+    }
 }

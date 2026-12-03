@@ -63,8 +63,9 @@ class BuilderTest(unittest.TestCase):
         self.assertLess(steps.index('bin_fill'),steps.index('white_normals'))
         self.assertLess(steps.index('white_normals'),steps.index('white_step'))
         self.assertEqual(set(a['simulation']['state']),set(a['buffers'])-{'white_width'})
-        for p in a['programs'].values():
-            self.assertEqual(set(p['bindings'].values()),set(a['buffers'])-{'white_width'})
+        for name in a['programs']:
+            inputs = a['materials'][name]['inputs']
+            self.assertEqual({v['buffer'] for v in inputs.values() if isinstance(v, dict) and 'buffer' in v}, set(a['buffers'])-{'white_width'})
 
     def test_source_trials_are_independent_of_secondary_capacity(self):
         a=self.make(whitewater_budget=32)

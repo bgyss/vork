@@ -16,7 +16,7 @@ function graph(schema, filename = false) {
   // Only schema-declared filename properties are paths (`file`, `source_origin`, `font`);
   // opaque input/table names are visited through their value schema, never interpreted as field names.
   if (schema.properties) node.properties = Object.fromEntries(Object.entries(schema.properties).map(([key, value]) =>
-    [key, graph(value, ['file', 'source_origin', 'font'].includes(key))]));
+    [key, graph(value, ['file', 'source_origin', 'font', 'take'].includes(key))]));
   return node;
 }
 const defs = Object.fromEntries(Object.entries(schemaRoot.$defs).map(([key, value]) => [key, graph(value)]));

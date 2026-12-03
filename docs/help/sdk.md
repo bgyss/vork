@@ -1,6 +1,5 @@
 SDK
-vork init --language typescript|python creates scene.json and scene.ts or
-scene.py. Use plain TS objects or Python dicts with JSON field names.
+Use plain TS objects or Python dicts with JSON field names. For a starter see vork help init.
 Use matching SDK and renderer versions.
 Regenerate SDK-written scenes with the matching SDK after upgrading.
 
@@ -13,6 +12,8 @@ Bundled SDKs: python/ and sdk/ under ~/.local/lib/vork on Linux/macOS or
 %LOCALAPPDATA%\Programs\vork on Windows. For a custom install use its python/
 and sdk/. See the starter README for platform-specific venv commands.
 
+Builders, scene writers, Session examples and schema: vork help sdk --all.
+<!-- all -->
 Python std(function, **options); TS named builders (e.g. roundedBox, extrude,
 text). Merge returned buffers and geometry maps. See vork help std --all.
 write_scene(scene, path, base_dir) / writeScene(scene, path, baseDir) rebase paths
@@ -34,6 +35,7 @@ For two looks at the generated starter in one Python process:
     from vork import Session
 
     scene = json.loads(Path("scene.json").read_text())
+    scene["render"]["duration"] = 1
     with Session() as session:
         session.open(scene, base=".")
         session.render("before.png", profile="std/previs")
@@ -41,9 +43,12 @@ For two looks at the generated starter in one Python process:
         session.open(scene, base=".")
         session.render("after.png", profile="std/previs")
 
+        session.render("clip.mp4", frame_start=0, frame_end=1, profile="std/previs")
+As with `vork render`, a range accepts a frame directory (no extension or trailing /), `%06d.exr`, `.mp4`, or `.mov`.
+
 Session.render results include revision, reuse, installs and provisional. Edit semantics:
-vork help render.
-VORK_BIN selects the executable; in Python an installed native wheel takes precedence.
+vork help render --all.
+In Python an installed native wheel takes precedence over VORK_BIN.
 Types: vork.types / TS Scene.
 `TextPaint` was renamed to `Paint` in 0.7.0 (text now takes material paints too); use `Paint`.
 Schema: sdk/scene.schema.json in the archive; packages/ts/scene.schema.json in source.

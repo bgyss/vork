@@ -6,7 +6,7 @@ from ._engine import run_engine
 
 
 def ask(scene: Union[str, 'os.PathLike[str]'], questions: Sequence[Mapping[str, Any]]) -> list[Any]:
-    """Read an ordered batch of scene values without rendering."""
+    """Read scene values or asset metadata such as {"asset": "model.glb", "read": "info"}."""
     result = run_engine(['ask', os.fspath(scene), '-'], input=json.dumps(list(questions), allow_nan=False),
                         text=True, encoding='utf-8', capture_output=True)
     if result.returncode:

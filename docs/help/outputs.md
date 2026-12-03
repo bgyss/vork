@@ -1,3 +1,9 @@
+OUTPUTS
+Use --out shot.png for a still, a directory for PNG frames, or --out 'frames/%06d.exr' for EXR frames.
+Use .mp4 for opaque video or .mov to keep alpha. Repeat --out for multiple destinations.
+--channels selects data such as depth, normals and motion for every destination.
+For channel decoding, output formats, display settings and sidecar paths, use vork help outputs --all.
+<!-- all -->
 OUTPUT ENCODINGS
 .png RGBA still (keeps alpha; use render.background "transparent"); t=0 unless --at; other channels beside it as NAME.<channel>.png
 <!-- generated-frame-field:start -->
@@ -14,15 +20,20 @@ exposure, warnings [{code,requested,dropped}] for omitted/substituted effects); 
 EXR sidecar names remove %06d and trailing ._- from its filename prefix, keeping
 the extension. A filename of %06d.exr uses directory sidecars in its parent.
 The same naming rule applies to camera.json and timings.json.
+A --frame-start/--frame-end range of a directory or EXR sequence (a chunk) puts FIRST-LAST
+where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr.meta.json.
 <!-- generated-frame-field:end -->
 PNG channels: depth and object_index grayscale16 (depth metres per unit in meta.json
 frames[].depth_unit_m); view_normal RGB8 = (v+1)/2; motion RGB16, RG = 0.5+0.5*offset in image
 extents, clamped to ±1; shadow_catcher RGB16 linear, clamped 0..1; aov linear 16-bit, clamped 0..1.
 EXR channels: R,G,B,A; Z (metres, background 1e10); view_normal.X/Y/Z; object_index.X;
 shadow_catcher.R/G/B (unclamped multiplicative light ratio); motion.X/Y (pixels, +Y down, current minus previous); aov <name>.X or <name>.R/G/B; float32.
-depth: view-axis metres to the nearest surface, not blended across edges.
+Depth, view_normal and object_index sample the pixel centre with calibrated cameras
+and one filtered camera ray otherwise, at nominal frame time. Depth is measured
+in metres along the view axis for calibrated cameras and along the generated ray otherwise.
 --exr-codec none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (default zip; pxr24/dwa are lossy).
 Timings: OUT/timings.json for directories; OUT.timings.json for files, beside meta.json.
+meta.json records effective profile, samples, adaptive, denoise and seed in render_settings.
 
 shadow_catcher follows Cycles: catcher material light with CG / without CG, including
 shadows, bounce and reflections. A zero baseline component is neutral 1 without
@@ -33,16 +44,21 @@ film, opaque black on opaque film. Channel selection never changes combined.
 
 meta.json is version 3: frame times are numeric evaluation seconds; fps is a
 number or rational string. camera.json remains version 2.
-Before writing, a run invalidates old completion, camera and timing sidecars.
+Before writing, a run invalidates its own completion, camera and timing sidecars and
+those of frames it replaces: a chunk clears the whole clip's and overlapping chunks';
+a still clears chunks' holding its frame; a whole clip clears every chunk's.
 Once writing starts, ranges and --at remove selected PNG/EXR frames and channels even if the run fails;
 a canvas refused before writing leaves old outputs untouched. Frames outside the selection stay.
 Whole clips remove all owned frames/channels,
 including trailing frames.
-Unrelated files survive, including beside native non-UTF-8 outputs. Independent
-renders can share a folder. Renders with overlapping filenames, including
-generated frames and sidecars, are refused ("output already in use"). Files
-appear after each is written. Require success and fresh meta.json to confirm
-the run finished. Sidecars describe only this invocation.
+Unrelated files survive, including beside native non-UTF-8 outputs.
+The rule: renders share a folder unless two would write the same frame, channel or
+sidecar, which is refused ("output already in use"); a --frame-start/--frame-end chunk
+of a frame folder or EXR sequence writes only its own frames and FIRST-LAST sidecars,
+so disjoint chunks of one clip render at once into one sequence.
+Files appear after each is written. Require success and the run's fresh meta.json
+(a chunk's FIRST-LAST.meta.json) to confirm it finished; a chunked clip is
+finished when its chunks' records cover it. Sidecars describe only this invocation.
 
 --png-depth 8|16: PNG colour bits per component; default 8. Requires PNG colour
 output for 16. Both depths use the same exposure and display transform. Standard

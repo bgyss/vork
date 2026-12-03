@@ -5,6 +5,7 @@
 // the inverse object transform. Nonzero signed forward winding means occupied;
 // reversing all faces preserves membership, disconnected shells remain additive.
 import vork_constants;
+import point_sphere;
 import vork_prelude;
 import vork_medium_point;
 import frame;
@@ -20,8 +21,8 @@ public float3 volume_vec3(uint at) {return float3(asfloat(medium_word(at)),asflo
 // Slabs handle parallel axes explicitly: 0*infinity must not discard a ray
 // lying on a node face. Traverse to infinity because winding includes all future
 // crossings, even those beyond the integration endpoint.
-bool volume_node_hit(float3 lo,float3 hi,float3 o,float3 d,float after) {
-    var near=after;var far=REG_FP32_MAX;
+bool volume_node_hit(float3 lo,float3 hi,float3 o,float3 d,float after,float far) {
+    var near=after;
     for(uint axis=0u;axis<3u;axis++) {
         if(d[axis]==0.) {if(o[axis]<lo[axis] || o[axis]>hi[axis]) {return false;}}
         else {
@@ -91,33 +92,47 @@ public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,
     let object=objects[id];
     if ((camera_ray && (object.metadata.y&REG_RAY_CAMERA)==0u) || (object.metadata.y&REG_RAY_VOLUME)==0u) {return float2(limit,0.);}
     let root=base+medium_word(at+1u);
-#ifndef VORK_MEDIUM_CONVEX
-    let end_offset=medium_word(at+2u);
-#if defined(VORK_PATH_MEDIA) && !VORK_MEDIUM_WORLD_ONLY
-    float2 boundary;
-    if(end_offset!=0u && path_carrier_crossings(id,root,o,d,after,limit,boundary)) {return boundary;}
-#endif
-#endif
     let inverse=transpose(object_normal(id));
     let origin=mul(float4(o,1.),inverse).xyz;let direction=mul(float4(d,0.),inverse).xyz;
+#ifndef VORK_MEDIUM_CONVEX
+    let end_offset=medium_word(at+2u);
+    let spheres=end_offset==REG_MEDIUM_SPHERE_CARRIER;
+#if defined(VORK_PATH_MEDIA) && !VORK_MEDIUM_WORLD_ONLY
+    float2 boundary;
+    if(!spheres && end_offset!=0u && path_carrier_crossings(id,root,o,d,after,limit,boundary)) {return boundary;}
+#endif
+#endif
 #ifdef VORK_MEDIUM_CONVEX
     return volume_convex_boundary(root,origin,direction,after,limit);
 #else
     if(end_offset==0u) {return volume_convex_boundary(root,origin,direction,after,limit);}
     var nearest=REG_FP32_MAX;var winding=0.;
-    var node=root;let end=base+end_offset;
+    var node=root;let end=base+(spheres ? medium_word(root+3u) : end_offset);
     while(node<end) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_boundary_step()) {return float2(limit,0.);}
 #endif
         let escape=base+medium_word(node+3u);
-        if(!volume_node_hit(volume_vec3(node),volume_vec3(node+4u),origin,direction,after)) {node=escape;continue;}
+        if(!volume_node_hit(volume_vec3(node),volume_vec3(node+4u),origin,direction,after,
+            spheres ? min(nearest,limit) : REG_FP32_MAX)) {node=escape;continue;}
         let count=medium_word(node+7u);
         if(count==0u) {node+=REG_MEDIUM_BVH_WORDS;continue;}
         for(var i=0u;i<count;i++) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_boundary_step()) {return float2(limit,0.);}
 #endif
+            if(spheres) {
+                let row=node+REG_MEDIUM_BVH_WORDS+i*4u;
+                float2 roots;
+                if(point_sphere_roots(volume_vec3(row),asfloat(medium_word(row+3u)),origin,direction,roots) && roots.x<roots.y) {
+                    // A sphere wholly ahead contributes zero net winding, so nodes
+                    // beyond the nearest crossing can be skipped even for overlapping shells.
+                    if(roots.x<=after && roots.y>after) winding+=1.;
+                    let t=roots.x>after ? roots.x : roots.y;
+                    if(t>after) nearest=min(nearest,t);
+                }
+                continue;
+            }
             let triangle=node+REG_MEDIUM_BVH_WORDS+i*REG_MEDIUM_TRIANGLE_WORDS;
             let a=volume_vec3(triangle);let b=volume_vec3(triangle+3u);let c=volume_vec3(triangle+6u);
             let edge1=b-a;let edge2=c-a;
@@ -147,6 +162,14 @@ public float2 volume_interval_boundary(uint at,float3 o,float3 d,float after,flo
 // A world is the final, identity-space instance in the same packed table.
 // Boundary descriptors contain geometry and a program binding, never transport.
 
+public uint volume_descriptor(uint index) {
+    let base=medium_frame().medium.x;
+    return base+medium_word(base)+index*REG_MEDIUM_BOUND_WORDS;
+}
+public bool volume_is_surface_owned(uint at) {return (medium_word(at+3u)&0x80000000u)!=0u;}
+public bool volume_matches_owner(uint at,uint solid) {
+    return solid!=~0u && volume_is_surface_owned(at) && medium_word(at+5u)==solid;
+}
 public MediumInstance volume_instance_binding(uint index,bool occupied) {
     let base=medium_frame().medium.x;let count=volume_domain_count();
     MediumInstance instance={};instance.program=0xffffffffu;instance.object=0xffffffffu;
@@ -158,9 +181,9 @@ public MediumInstance volume_instance_binding(uint index,bool occupied) {
     }
 #if !VORK_MEDIUM_WORLD_ONLY
     else {
-        let at=base+medium_word(base)+index*REG_MEDIUM_BOUND_WORDS;
+        let at=volume_descriptor(index);
         if(occupied) {
-            instance.program=medium_word(at+3u);instance.object=medium_word(at);
+            instance.program=medium_word(at+3u)&0x7fffffffu;instance.object=medium_word(at);
             instance.context.input_base=base+medium_word(at+4u);
             instance.context.inverse=transpose(object_normal(instance.object));
         }
@@ -172,8 +195,10 @@ public MediumInstance volume_instance(uint index,float3 o,float3 d,float after,f
     var occupied=true;
 #if !VORK_MEDIUM_WORLD_ONLY
     if(index<volume_domain_count()) {
-        let base=medium_frame().medium.x;let at=base+medium_word(base)+index*REG_MEDIUM_BOUND_WORDS;
-        let boundary=volume_interval_boundary(at,o,d,after,limit,inside_object,camera_ray);
+        let at=volume_descriptor(index);
+        // A surface-owned medium follows the priority-selected dielectric for this leg.
+        if(volume_is_surface_owned(at)) return volume_instance_binding(index,volume_matches_owner(at,inside_object));
+        let boundary=volume_interval_boundary(at,o,d,after,limit,~0u,camera_ray);
         interval_end=min(interval_end,boundary.x);
         occupied=boundary.y!=0.;
     }

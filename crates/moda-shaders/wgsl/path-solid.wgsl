@@ -238,3 +238,5 @@ fn orderedVertex(@location(0) address: vec4u, @builtin(vertex_index) v: u32,
   out.clip = projectRectClip(path.pageClipBounds);
   return out;
 }
+
+@fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

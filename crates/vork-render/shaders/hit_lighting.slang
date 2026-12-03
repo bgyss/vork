@@ -1,3 +1,10 @@
+import curve_candidate;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#ifdef VORK_METAL_CURVES
+import curve_query;
+#endif
+#endif
 import material;
 // Outgoing radiance at ray hits the camera cannot see (ray GI, ray reflections,
 // probe rays) uses the same analytic surface radiance as forward shading.
@@ -35,20 +42,35 @@ float3 hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(
     if((ray_flags&REG_LIGHT_RAY_OPAQUE)!=0u) {
         return fields*select(opaque_shadow_hit(scene,origin,direction,ray.TMax,REG_RAY_SHADOW),0.,1.);
     }
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+#ifdef VORK_METAL_CURVES
+    MetalCurveQuery query;
+#else
+    RayQuery<RAY_FLAG_NONE> query;
+#endif
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,ray);
     var result=ConnectionVisibility(fields,0u);
-    while (query.Proceed()) {
-        let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
+    float2 pending=float2(ray.TMax,0.);
+    RayIntersection candidate;
+    while (pending.x<ray.TMax || query.Proceed()) {
+        float candidate_distance;
+        if (!next_surface_crossing(g,scene,query,REG_RAY_SHADOW,ray,pending,candidate,candidate_distance)) continue;
         if (!all_casters && !links_intersect(objects[candidate.instance_custom_data].metadata.x,groups)) {continue;}
 #ifdef VORK_NO_CONNECTION_TRANSMISSION
         // Scalar coverage is sufficient once installed closure proofs exclude
         // transmission. Keep half-open ownership for fractional shared edges.
         let inverse=query.CandidateWorldToObject3x4();
+#ifdef VORK_NATIVE_CURVES
+        if (candidate.barycentrics.x == -2.) {
+            result.transmittance *= shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,inverse,ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index);
+        } else {
+#endif
         if(!connection_owns_hit<G>(g,candidate,inverse,ray.Direction)) {continue;}
         result.transmittance*=1.-candidate_coverage<P,G>(g,words,candidate,inverse,ray.Direction,select(retained,float2(0.),frame.lens.zw));
+#ifdef VORK_NATIVE_CURVES
+        }
+#endif
 #else
-        result.transmittance*=shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,query.CandidateTriangleRayT(),select(retained,float2(0.),frame.lens.zw),index);
+        result.transmittance*=shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index);
 #endif
         if (!any(result.transmittance>float3(0.))) {return float3(0.);}
     }
@@ -84,31 +106,46 @@ float4 hit_visible_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationSt
 #endif
     return float4(0.);
 }
-// The prefiltered glossy World likewise assumes nothing blocks the mirror
-// direction. Return zero when that direction ends on the scene.
-float hit_glossy_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface h,float2 footprint) {
-#ifndef VORK_PROBES
-    if(!h.s.is_hair && (h.s.closure.specular_weight>0. || h.s.closure.coat_weight>0.)) {
-        let mirror=reflect(-h.s.view,h.s.closure.geometry_normal);
-        RayDesc ray;
-        ray.Origin=ray_origin(h.v.world,h.face,mirror,surface_position_error(h.v.object,h.v.world));
-        ray.Direction=mirror;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-        if(dot(h.face,mirror)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_SPECULAR,footprint)) {return 0.;}
-    }
-#endif
-    return 1.;
+float hit_glossy_visibility<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,float3 world,float3 face,float3 error,float3 direction,float2 footprint) {
+    RayDesc ray;
+    ray.Origin=ray_origin(world,face,direction,error);
+    ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+    return dot(face,direction)>0. && !diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_SPECULAR,footprint) ? 1. : 0.;
 }
 interface IHitWorld {
+    float2 glossy_footprint();
     float3 color(HitSurface hit,Response response,float exposure);
 }
 struct BaselineHitWorld : IHitWorld {
+    float2 glossy_footprint() {return float2(-1.);}
     float3 color(HitSurface hit,Response response,float exposure) {return response.color;}
 };
-float3 traced_hit_world_color<P:IProgram,G:IHitGeometry,let glossy:bool>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface hit,Response response,float exposure,float2 sample,float2 footprint) {
+float3 traced_hit_world_color<P:IProgram,G:IHitGeometry>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface hit,Response response,float exposure,float2 sample,float2 footprint) {
     let visible=hit_visible_world<P,G>(geometry,scene,words,hit,sample,footprint);
     var result=response.color;
     if(visible.w>0.) result+=response.diffuse*visible.xyz*exposure-response.baseline.diffuse;
-    if(glossy) result-=response.baseline.glossy*(1.-hit_glossy_world<P,G>(geometry,scene,words,hit,footprint));
+    // A diffuse continuation can still evaluate glossy World in its pre-hook response.
+    // Locally captured glossy radiance already accounts for visibility.
+    if(!hit.s.is_hair) {
+        let base=response.baseline.glossy_world_base;
+        let coat=response.baseline.glossy_world_coat;
+        let has_base=any(base!=float3(0.));
+        let has_coat=any(coat!=float3(0.));
+        let base_mirror=reflect(-hit.s.view,hit.s.closure.geometry_normal);
+        let coat_mirror=reflect(-hit.s.view,hit.s.closure.geometry_coat_normal);
+        float base_visibility=1.;
+        if(has_base) {
+            base_visibility=hit_glossy_visibility<P,G>(geometry,scene,words,hit.v.world,hit.face,surface_position_error(hit.v.object,hit.v.world),base_mirror,footprint);
+            result-=base*(1.-base_visibility);
+        }
+        if(has_coat) {
+            var coat_visibility=base_visibility;
+            if(!has_base || any(base_mirror!=coat_mirror)) {
+                coat_visibility=hit_glossy_visibility<P,G>(geometry,scene,words,hit.v.world,hit.face,surface_position_error(hit.v.object,hit.v.world),coat_mirror,footprint);
+            }
+            result-=coat*(1.-coat_visibility);
+        }
+    }
     return result;
 }
 // Final material semantics shared by GI, reflection and probe hits. Consumers
@@ -129,6 +166,9 @@ float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram>(HitSurface h,uin
 float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurface h,uint2 pixel,uint index,uint lobes,out float3 emission,bool indirect_only,bool capture_endpoint,float2 analytic_source,W world) {
     emission=float3(0.);
     if(!indirect_only && !h.s.discarded) {emission=emitter_mesh_radiance<V,P>(h);}
+    return light_hit_radiance<V,S,P,W>(h,pixel,index,lobes,emission,indirect_only,capture_endpoint,analytic_source,world);
+}
+float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurface h,uint2 pixel,uint index,uint lobes,float3 emission,bool indirect_only,bool capture_endpoint,float2 analytic_source,W world) {
     // Lit may encode reflected response; keep physical source radiance separate.
     h.s.closure.emission_luminance=0.;
     let lit=P.lit && P.lit_material(h.v);
@@ -154,6 +194,7 @@ float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitS
         float3 scattering;float3 indirect_scattering;
         let mask=select(final,select(surface.is_hair,REG_RAY_SPECULAR,lobes),REG_RAY_DIFFUSE|REG_RAY_SPECULAR);
         var policy=AnalyticRadiance(mask,!final,indirect_only && final,capture_endpoint);
+        policy.glossy_footprint=world.glossy_footprint();policy.hit_face=h.face;
         policy.exact_sources=lit && !final;
         policy.selected_source=int(analytic_source.x);policy.source_probability=analytic_source.y;
         let response=analytic_radiance_at<V,S>(h.v,surface,site,policy,scattering,indirect_scattering);

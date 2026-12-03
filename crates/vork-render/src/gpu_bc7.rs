@@ -83,7 +83,7 @@ impl Codec {
                 module: &module,
                 entry_point: Some(compiled.entry),
                 compilation_options: Default::default(),
-                cache: r.cache.as_ref(),
+                cache: r.compiler.cache(),
             })
         });
         Self { layout, pipelines }

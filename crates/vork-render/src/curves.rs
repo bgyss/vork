@@ -1,77 +1,72 @@
-//! Install-time polyline tubes; the resulting mesh follows the ordinary retained path.
+//! Shared strand controls and backend acceleration structures.
 use super::*;
+mod span;
+mod acceleration;
+mod export_mesh;
+pub(crate) use export_mesh::{EXPORT_UV_SETS, export_mesh};
+pub(crate) use acceleration::{CurveAcceleration,PosedCurves};
+pub(crate) use span::BezierGeometry;
 
-// Persist generated positions, normals, UVs and longitudinal strand tangents.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[allow(non_snake_case)]
-struct CachedVertex {
-    POSITION: [f32; 3],
-    NORMAL: [f32; 3],
-    TEXCOORD_0: [f32; 2],
-    fiber: [f32; 2],
-    TANGENT: [f32; 4],
+/// Install a strand draw directly from its authored keys for a ray camera.
+pub(crate) fn upload(
+    import: &mut crate::import::GeometryUpload<'_>,
+    scene: &vork_scene::v2::Scene,
+    name: &str,
+    data: &crate::buffers::SceneBuffers,
+    raster: bool,
+) -> Result<()> {
+    use std::sync::Arc;
+    let source = &scene.geometry[name];
+    let geometry = crate::buffers::curve_geometry(source, data)?;
+    let (lo,hi) = geometry.span_bounds().fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),
+        |(lo,hi),(a,b)| (lo.min(Vec3::from_array(a)),hi.max(Vec3::from_array(b))));
+    let count = data.data[&source.attributes["POSITION"]].count();
+    let (rows,stride) = crate::buffers::curve_attribute_rows(scene,name,data,import.attribute_names,count)?;
+    let r = import.r;
+    let shape = CurveAcceleration::upload(&r.device,r.adapter_info.backend,&geometry,import.rays,import.stream_layout)?;
+    let attrs = init(&r.device,"curve key attributes",bytemuck::cast_slice(&rows),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
+    if shape.blas.is_some() {
+        let mut encoder = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:Some("curve acceleration")});
+        shape.build(&mut encoder);
+        r.wait(Some(crate::command_finish::Segments::submit(&r.queue,encoder)))?;
+    }
+    *import.min = import.min.min(lo);
+    *import.max = import.max.max(hi);
+    let custom = u8::try_from(import.attribute_names.len())?;
+    let vertices=if raster {u32::try_from(geometry.segments.len())?.checked_mul(432).context("curve raster vertex count overflow")?} else {0};
+    import.draws.push(install::Draw {
+        vertices:shape.controls.clone(), curves:Some(Arc::new(shape)), curve_attribute_stride:stride,
+        procedural_points: None, implicit:None, sort_order:0, attributes:attrs,
+        layout:geometry::VertexLayout {points:raster,deform:false,tangent:true,uv:[0,1],color:true,custom,stored_custom:custom},
+        uv_sets:3,exit_geometry:None,exit_bvh:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,
+        vertex_offset:0,index_offset:0,count:vertices,vertex_count:u32::try_from(count)?,ray_nonopaque:false,ray_corners:None,
+        material:import.default,material_slot:Some(0),object:import.object,instances:import.object..import.object+1,sort_stride:1,
+        local:Mat4::IDENTITY,gltf_node:(0,String::new()),gltf_path:Vec::new(),primitive_start:0,center:(lo+hi)*0.5,
+        bounds:(lo,hi),generated_bounds:(lo,hi),computed:false,deform:None,displacement:None,final_stage:None,displacement_leader:None,
+    });
+    Ok(())
 }
 
-pub(crate) fn cached_tubes(
-    positions: &[[f32; 3]],
-    widths: &[f32],
-    counts: &[u32],
-    sides: usize,
-    cache: Option<&crate::disk_cache::Store>,
-) -> Result<crate::geometry::Geometry> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(bytemuck::cast_slice(positions));
-    hash.update(bytemuck::cast_slice(widths));
-    hash.update(bytemuck::cast_slice(counts));
-    hash.update(&(positions.len() as u64).to_le_bytes());
-    hash.update(&(widths.len() as u64).to_le_bytes());
-    hash.update(&(sides as u32).to_le_bytes());
-    let path = cache.map(|c| c.path("curve-tubes", 8, hash.finalize()));
-    // Verify and decode the cache in place; expanded fur can have gigabytes of payload.
-    if let Some(payload) = path.as_ref().and_then(|p| crate::disk_cache::read_mapped(p)) {
-        if let Some(mesh) = decode(&payload) {
-            return Ok(mesh);
+/// Four neighbouring source keys and the Bézier control ordinal. The shared
+/// endpoint is written once, including when two authored positions coincide.
+pub(crate) fn positions_changed(geometry: &BezierGeometry) -> Vec<u32> {
+    let mut map=Vec::with_capacity(geometry.controls.len()*5);
+    for strand in geometry.source.chunk_by(|a,b|a[1]==b[1]) {
+        let first=strand[0][0];
+        let last=strand.last().unwrap()[0]+1;
+        for &[key,_] in strand {
+            let support = if geometry.linear { [key,key,key+1,key+1] } else { [key.saturating_sub(1).max(first),key,key+1,(key+2).min(last)] };
+            for ordinal in (if key==first {0} else {1})..4 {
+                map.extend(support);
+                map.push(ordinal);
+            }
         }
     }
-    let mesh = tubes(positions, widths, counts, sides)?;
-    if let Some(path) = path {
-        let header = [mesh.vertices.len() as u64, mesh.indices.len() as u64];
-        let vertices: Vec<_> = mesh
-            .vertices
-            .iter()
-            .map(|v| CachedVertex {
-                POSITION: v.POSITION,
-                NORMAL: v.NORMAL,
-                TEXCOORD_0: v.TEXCOORD_0,
-                fiber: v.TEXCOORD_1,
-                TANGENT: v.TANGENT,
-            })
-            .collect();
-        let _ = crate::disk_cache::write_parts(
-            &path,
-            &[
-                bytemuck::cast_slice(&header),
-                bytemuck::cast_slice(&vertices),
-                bytemuck::cast_slice(&mesh.indices),
-            ],
-        );
-    }
-    Ok(mesh)
+    map
 }
 
-fn decode(payload: &[u8]) -> Option<crate::geometry::Geometry> {
-    crate::geometry::decode_cached_mesh(payload, 3, |v: CachedVertex| Vertex {
-        POSITION: v.POSITION,
-        NORMAL: v.NORMAL,
-        TEXCOORD_0: v.TEXCOORD_0,
-        TEXCOORD_1: v.fiber,
-        pad: [0.; 2],
-        COLOR_0: [1.; 4],
-        TANGENT: v.TANGENT,
-    })
-}
-
+// Triangle fixture for the mesh-exit traversal test.
+#[cfg(test)]
 pub(crate) fn tubes(
     positions: &[[f32; 3]],
     widths: &[f32],
@@ -177,55 +172,42 @@ pub(crate) fn tubes(
 mod tests {
     use super::*;
     #[test]
-    fn tubes_keep_curves_separate_and_wind_outward() -> Result<()> {
-        let mesh = tubes(
-            &[[0., 0., 0.], [0., 1., 0.], [3., 0., 0.], [3., 1., 0.]],
-            &[0.1; 4],
-            &[2, 2],
-            8,
-        )?;
-        let sides = 8;
-        let ring = sides + 1;
-        assert_eq!(mesh.vertices.len(), 4 * ring);
-        assert_eq!(mesh.indices.len(), 12 * sides);
-        for tri in mesh.indices.chunks_exact(3) {
-            assert!(
-                tri.iter()
-                    .all(|v| (*v as usize / (2 * ring)) == tri[0] as usize / (2 * ring))
-            );
-            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| &mesh.vertices[i as usize]);
-            let cross =
-                (Vec3::from(b.POSITION) - Vec3::from(a.POSITION)).cross(Vec3::from(c.POSITION) - Vec3::from(a.POSITION));
-            assert!(cross.dot(Vec3::from(a.NORMAL)) > 0.);
-        }
-        Ok(())
-    }
-    #[test]
-    fn loader_uses_diameter_and_expands_point_attributes() -> Result<()> {
+    fn loader_preserves_key_attributes_and_converts_diameter_to_radius() -> Result<()> {
         let scene: Scene = vork_scene::v2::from_test_value(
             serde_json::json!({"version":2,"nodes":[{"type":"camera","material":{"program":"std/camera","inputs":{"projection":"persp"}}}],"buffers":{"p":{"type":"vec3","data":[[0,0,0],[0,1,0]]},"w":{"type":"f32","data":[0.4,0]},"c":{"type":"u32","data":[2]},"COLOR_0":{"type":"vec4","data":[[1,0,0,1],[0,1,0,1]]},"rough":{"type":"f32","data":[0.2,0.8]}},"geometry":{"hair":{"topology":"curves","curve_vertex_counts":"c","widths":"w","attributes":{"POSITION":"p","COLOR_0":"COLOR_0","rough":"rough"}}}}),
         )?;
         scene.validate()?;
         let data = crate::buffers::SceneBuffers::decode(&scene, Path::new("."))?;
-        let mesh = crate::buffers::geometry_v2(
-            &scene,
-            "hair",
-            &data,
-            &["rough".into()],
-            256, // Point-sphere projection must never affect curve rings.
-            None,
+        let curve = crate::buffers::curve_geometry(&scene.geometry["hair"], &data)?;
+        assert_eq!(curve.controls[0], [0., 0., 0., 0.2]);
+        assert_eq!(curve.controls[3], [0., 1., 0., 0.]);
+        let (rows, stride) = crate::buffers::curve_attribute_rows(
+            &scene, "hair", &data, &["rough".into()], 2,
         )?;
-        let sides = 8 + 1;
-        assert_eq!(mesh.vertices[0].POSITION, mesh.vertices[sides - 1].POSITION);
-        assert_eq!(mesh.vertices[sides - 1].TEXCOORD_0[0], 1.);
-        for v in &mesh.vertices[..sides] {
-            assert!((Vec3::from(v.POSITION).length() - 0.2).abs() < 1e-6);
-            assert_eq!(v.COLOR_0, [1., 0., 0., 1.]);
+        assert_eq!(stride, 8);
+        assert_eq!(rows[0], [1., 0., 0., 1.]);
+        assert_eq!(rows[2], [0., 1., 0., 1.]);
+        assert_eq!(rows[3], [0.8, 0.8, 0.8, 1.]);
+        for (widths, counts, error) in [
+            (serde_json::json!([-0.4, 0]), serde_json::json!([2]), "nonnegative"),
+            (serde_json::json!([0.4, 0]), serde_json::json!([1, 1]), "at least two"),
+            (
+                serde_json::json!([0.4, 0]),
+                serde_json::json!([3]),
+                concat!(
+                    r#"geometry "hair", curve_vertex_counts buffer "c", widths buffer "w" (POSITION buffer "p"): "#,
+                    "expected curve vertex counts and width count to match 2 positions, found 3 curve vertices and 2 widths",
+                ),
+            ),
+        ] {
+            let mut malformed = scene.clone();
+            malformed.buffers.get_mut("w").unwrap().data = serde_json::from_value(widths)?;
+            malformed.buffers.get_mut("c").unwrap().data = serde_json::from_value(counts)?;
+            let rejection = crate::buffers::SceneBuffers::decode(&malformed, Path::new("."))
+                .and_then(|buffers| crate::buffers::curve_geometry(&malformed.geometry["hair"], &buffers))
+                .err().expect("malformed strand was admitted");
+            assert!(format!("{rejection:#}").contains(error), "{rejection:#}");
         }
-        for v in &mesh.vertices[sides..] {
-            assert_eq!(v.POSITION, [0., 1., 0.]);
-        }
-        assert_eq!(mesh.attributes["rough"][sides], [0.8, 0.8, 0.8, 1.]);
         let mut bad = scene.clone();
         bad.geometry.get_mut("hair").unwrap().widths = None;
         assert!(bad.validate().is_err());
@@ -235,80 +217,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn cache_payload_reconstructs_mesh_and_rejects_malformed_data() -> Result<()> {
-        let mesh = tubes(&[[0., 0., 0.], [0., 1., 0.]], &[0.2, 0.1], &[2], 8)?;
-        let mut payload =
-            bytemuck::cast_slice(&[mesh.vertices.len() as u64, mesh.indices.len() as u64]).to_vec();
-        let packed: Vec<_> = mesh
-            .vertices
-            .iter()
-            .map(|v| CachedVertex {
-                POSITION: v.POSITION,
-                NORMAL: v.NORMAL,
-                TEXCOORD_0: v.TEXCOORD_0,
-                fiber: v.TEXCOORD_1,
-                TANGENT: v.TANGENT,
-            })
-            .collect();
-        payload.extend_from_slice(bytemuck::cast_slice(&packed));
-        payload.extend_from_slice(bytemuck::cast_slice(&mesh.indices));
-        let restored = decode(&payload).unwrap();
-        assert_eq!(restored.indices, mesh.indices);
-        assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&restored.vertices),
-            bytemuck::cast_slice::<_, u8>(&mesh.vertices)
-        );
-        assert!(decode(&payload[..payload.len() - 1]).is_none());
-        let mut oversized_count = payload.clone();
-        oversized_count[..8].copy_from_slice(&u64::MAX.to_ne_bytes());
-        assert!(decode(&oversized_count).is_none());
-
-        let mut incomplete_triangle = payload.clone();
-        incomplete_triangle[8..16].copy_from_slice(&(mesh.indices.len() as u64 - 1).to_ne_bytes());
-        incomplete_triangle.truncate(payload.len() - 4);
-        assert!(decode(&incomplete_triangle).is_none());
-
-        let last_index = payload.len() - 4;
-        payload[last_index..].copy_from_slice(&(mesh.vertices.len() as u32).to_ne_bytes());
-        assert!(decode(&payload).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn tube_cache_preserves_bytes_and_rebuilds_corruption() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!("vork-curve-cache-{}", std::process::id()));
-        let store = crate::disk_cache::Store::for_test(directory.clone());
-        let positions = [[0., 0., 0.], [0.1, 1., 0.], [0.4, 2., 0.2]];
-        let load = || cached_tubes(&positions, &[0.2, 0.1, 0.], &[3], 8, Some(&store));
-        let cold = load()?;
-        let equal = |mesh: &crate::geometry::Geometry| {
-            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices), bytemuck::cast_slice::<_, u8>(&cold.vertices));
-            assert_eq!(mesh.indices, cold.indices);
-            assert_eq!(mesh.primitive_ids, cold.primitive_ids);
-            assert_eq!(mesh.bounds, cold.bounds);
-        };
-        equal(&load()?);
-        let path = std::fs::read_dir(&directory)?.filter_map(|entry| entry.ok())
-            .map(|entry| entry.path()).find(|path| path.extension().is_some_and(|extension| extension == "entry")).unwrap();
-        let original = std::fs::read(&path)?;
-        let mut damaged = original.clone();
-        *damaged.last_mut().unwrap() ^= 1;
-        std::fs::write(&path, damaged)?;
-        equal(&load()?);
-        assert_eq!(std::fs::read(&path)?, original);
-        equal(&load()?);
-        std::fs::remove_dir_all(directory)?;
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_invalid_curves() {
-        assert!(tubes(&[[0.; 3]; 2], &[0.1; 2], &[2], 8).is_err());
-        assert!(tubes(&[[0.; 3]], &[0.1], &[1], 8).is_err());
-        assert!(tubes(&[[0.; 3]; 2], &[-1.; 2], &[2], 8).is_err());
-        assert!(tubes(&[[0.; 3]; 2], &[0.1; 2], &[3], 8).is_err());
-    }
 }
 
 // A circle's chord sagitta is r*(1-cos(pi/n)). Keep it below 1/8 pixel.
@@ -328,6 +236,7 @@ pub(crate) struct ProjectionGeometry {
 
 pub(crate) fn projection_geometry(scene: &Scene, nodes: &[crate::install::EvalNode], buffers: &crate::buffers::SceneBuffers) -> Result<std::collections::HashMap<usize,ProjectionGeometry>> {
     let mut result = std::collections::HashMap::new();
+    if scene.render.settings.integrator.is_path() {return Ok(result);}
     for (index,node) in nodes.iter().enumerate() {
         let NodeKind::Mesh {geometry, instances, ..} = &node.node.kind else {continue};
         let geometry = &scene.geometry[geometry];
@@ -371,7 +280,7 @@ pub(crate) fn project(
         .filter_map(|t| match t {
             TrackTarget::Node {
                 node,
-                property: P::Translation | P::Rotation | P::Scale,
+                property: P::Translation | P::Rotation | P::Scale | P::Target,
             } => Some(node.as_str()),
             _ => None,
         })
@@ -413,6 +322,7 @@ pub(crate) fn project(
         Err(_) if !has_object_focus=>None,
         Err(error)=>return Err(error).context("curve/point camera bounds: cannot resolve parent/aim/focus dependencies; use numeric material.inputs.focus_distance or an authored focus/aim node"),
     };
+    let aims_resolved = targets.is_some();
     if let Some(targets)=targets {
         let mut worlds:Vec<_>=nodes.iter().map(|n|n.world).collect();
         for &i in &targets.order {
@@ -481,8 +391,10 @@ pub(crate) fn project(
         let high = Vec3::new(translation[0][1], translation[1][1], translation[2][1]);
         let centre = (low + high) * 0.5;
         let extent = (high - low).length() * 0.5;
+        // A resolved stationary aim has a fixed world matrix, just like authored rotation.
+        let moving_aim = node.node.target.is_some() && (!aims_resolved || pose_dynamic[index]);
         linear_dynamic[index] = changing_linear.contains(node.node.name.as_str())
-            || node.node.target.is_some() || node.parent.is_some_and(|p| linear_dynamic[p]);
+            || moving_aim || node.parent.is_some_and(|p| linear_dynamic[p]);
         if let Some(parent) = node.parent {
             if linear_dynamic[parent] {
                 origin_centres[index] = origin_centres[parent];
@@ -499,7 +411,7 @@ pub(crate) fn project(
         }
         dynamic[index] =
             moving.contains(node.node.name.as_str())
-                || node.node.target.is_some()
+                || moving_aim
                 || node.parent.is_some_and(|p| dynamic[p]);
     }
     for (mesh_index, mesh) in nodes.iter().enumerate() {
@@ -583,8 +495,19 @@ pub(crate) fn project(
                                     (origin_centres[i],origin_radii[i],offset)
                                 }
                                 vork_scene::AimTarget::Point(point) => {
-                                    let centre=Vec3::from_array(*point);
-                                    (centre,0.,centre.distance(origin_centres[target_index])+origin_radii[target_index])
+                                    if animation.targets().any(|t| matches!(t,
+                                        TrackTarget::Node {node, property:P::Target} if node == &camera.node.name))
+                                    {
+                                        let bounds = animation.node_envelope(&camera.node.name, &P::Target, point);
+                                        let low = Vec3::new(bounds[0][0], bounds[1][0], bounds[2][0]);
+                                        let high = Vec3::new(bounds[0][1], bounds[1][1], bounds[2][1]);
+                                        let centre = (low + high) * 0.5;
+                                        let radius = (high - low).length() * 0.5;
+                                        (centre, radius, centre.distance(origin_centres[target_index]) + radius + origin_radii[target_index])
+                                    } else {
+                                        let centre = Vec3::from_array(*point);
+                                        (centre, 0., centre.distance(origin_centres[target_index]) + origin_radii[target_index])
+                                    }
                                 }
                             };
                             let alignment=camera.parent.map_or(1.,|p|
@@ -737,7 +660,7 @@ mod projected_tests {
             let nodes: Vec<_> = scene.nodes.iter().enumerate().map(|(index, node)| crate::install::EvalNode {
                 node: node.clone(), parent: None, world: node.transform.matrix(), dynamic: false, embedded: None,
                 camera: (index == 0).then(|| crate::camera_program::State {
-                    node: node.name.as_str().into(),
+                    raster: None, node: node.name.as_str().into(),
                     program: program.clone(), standard_camera: true, words: words.clone(),
                     offset: 0, focus: -1., time: None, evaluated: Default::default(),
                 }),
@@ -837,7 +760,7 @@ mod projected_tests {
             for node in &mut nodes {
                 if matches!(node.node.kind,NodeKind::Camera {..}) {
                     node.camera=Some(crate::camera_program::State {
-                        node:node.node.name.as_str().into(),
+                        raster: None, node:node.node.name.as_str().into(),
                         program:program.clone(),standard_camera:true,words:words.clone(),offset:0,focus:-1.,time:None,evaluated:Default::default(),
                     });
                 }
@@ -855,6 +778,13 @@ mod projected_tests {
             for resolution in [[640,480],[2048,1024]] {
                 assert_eq!(detail(object.clone(),10.,resolution)?,detail(numeric.clone(),3.,resolution)?);
             }
+            // A stationary aim along -Z is the same pose as the identity rotation.
+            // Lateral extent must not move an off-axis cloud onto the near plane.
+            let mut stationary = numeric.clone();
+            stationary["buffers"]["p"]["data"] = serde_json::json!([[-8,0,0],[8,0,0]]);
+            let fixed_detail = detail(stationary.clone(), 3., [1920,1080])?;
+            stationary["nodes"][0]["target"] = serde_json::json!([0,0,0]);
+            assert_eq!(detail(stationary, 3., [1920,1080])?, fixed_detail);
             let mut aimed_numeric=numeric.clone();
             let mut aimed_object=object.clone();
             aimed_numeric["nodes"][0]["target"]=serde_json::json!([0,1,0]);
@@ -953,11 +883,13 @@ mod projected_tests {
         };
         let authored=detail(&scene)?;
         for binding in ["color","live"] {
-            scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"bindings":{"value":binding},"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+            scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+            scene.materials.insert("write".into(), vork_scene::v2::from_test_value(serde_json::json!({"program":"write","inputs":{"value":{"buffer":binding}}}))?);
             scene.geometry.get_mut("cloud").unwrap().count=Some("live".into());
             assert_eq!(detail(&scene)?,authored,"{binding} must retain authored bounds");
         }
-        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"bindings":{"value":"p"},"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.materials.insert("write".into(), vork_scene::v2::from_test_value(serde_json::json!({"program":"write","inputs":{"value":{"buffer":"p"}}}))?);
         let moving=detail(&scene)?;
         assert!(moving>=authored && moving<radial_sides(2.*640f32.hypot(480.)),"moving fixed-width points use their near-plane radius");
         scene.buffers.get_mut("w").unwrap().data=Some(vec![serde_json::json!(0.);96]);
@@ -965,9 +897,11 @@ mod projected_tests {
         scene.buffers.get_mut("w").unwrap().data=Some(vec![serde_json::json!(0.001);96]);
         scene.buffers.insert("scale".into(),vork_scene::v2::from_test_value(serde_json::json!({"type":"vec3","data":vec![[1.,1.,1.];96]}))?);
         scene.nodes[1]=vork_scene::v2::from_test_value(serde_json::json!({"type":"mesh","geometry":"cloud","instances":{"attributes":{"SCALE":"scale"},"count":"live"}}))?;
-        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"bindings":{"value":"live"},"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":1,"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.materials.insert("write".into(), vork_scene::v2::from_test_value(serde_json::json!({"program":"write","inputs":{"value":{"buffer":"live"}}}))?);
         assert_eq!(detail(&scene)?,authored,"instance membership retains static transforms");
-        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":96,"bindings":{"value":"scale"},"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.programs=vork_scene::v2::from_test_value(serde_json::json!({"write":{"schedule":"frame","dispatch":96,"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {}"}}))?;
+        scene.materials.insert("write".into(), vork_scene::v2::from_test_value(serde_json::json!({"program":"write","inputs":{"value":{"buffer":"scale"}}}))?);
         assert!(detail(&scene)?>=radial_sides(2.*640f32.hypot(480.)),"computed instance scale invalidates world width");
         scene.buffers.get_mut("w").unwrap().data=Some(vec![serde_json::json!(0.);96]);
         assert_eq!(detail(&scene)?,8,"finite scale cannot open a zero-width point");
@@ -993,7 +927,7 @@ mod projected_tests {
                 .nodes
                 .iter()
                 .map(|n| crate::install::EvalNode { camera: matches!(n.kind,NodeKind::Camera {..}).then(||crate::camera_program::State {
-                    node:n.name.as_str().into(),
+                    raster: None, node:n.name.as_str().into(),
                     program:program.clone(), standard_camera:true, words:words.clone(), offset:0, focus:-1., time:None, evaluated:Default::default(),
                 }),
                     node: n.clone(),

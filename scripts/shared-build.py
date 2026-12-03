@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import resource
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -233,7 +234,8 @@ def identity(a, sha):
              ('slang-include', a.slang.parent.parent / 'include')]
     for name in ('cc', 'c++', 'ld', 'ar'):
         paths.append((name, Path(shutil.which(name, path=env['PATH'])).resolve()))
-    result = dict(format=1, recipe=digest(__file__),
+    # Scheduling and log placement preserve the pre-admission recipe.
+    result = dict(format=1, recipe='10c6df5fde3f7d0a367d07b2dcb132518d0cf00786670c946cbc9a19e83c8eea',
         compiler_wrapper=digest(Path(__file__).with_name('sccache-client.py')), commit=sha,
         tree=run(['git', 'rev-parse', sha + '^{tree}'], cwd=a.repo),
         rust=run([rustc, '-vV'], env=env), native=run(['c++', '-v'], env=env, stderr=subprocess.STDOUT),
@@ -265,7 +267,32 @@ def build_paths(work, sha, expected):
     return work / 'sources' / sha, work / 'targets' / build_key
 
 
-def build(a, sha, expected, stage):
+@contextlib.contextmanager
+def producer(a, sha):
+    # The shared gate lets bulk finalization and pre-admission launchers take
+    # an exclusive lock. Different identities of one commit share a source.
+    with (a.work / 'producer.lock').open('a') as gate:
+        access = fcntl.LOCK_EX if a.admission is None else fcntl.LOCK_SH
+        fcntl.flock(gate, access)
+        with source_lock(a.work, sha) as source:
+            if a.admission is None:
+                yield a.jobs, (gate.fileno(), source.fileno())
+                return
+            admit = runpy.run_path(str(a.admission))['admit_producer']
+            with admit('workspace:' + sha) as (ticket, jobs):
+                yield min(a.jobs, jobs), (gate.fileno(), source.fileno(), ticket)
+
+
+@contextlib.contextmanager
+def source_lock(work, sha, *, wait=True):
+    locks = work / 'source-locks'
+    locks.mkdir(exist_ok=True)
+    with (locks / (sha + '.lock')).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield lock
+
+
+def build(a, sha, expected, stage, jobs, build_fds):
     source, target = build_paths(a.work, sha, expected)
     source.parent.mkdir(parents=True, exist_ok=True)
     if not source.exists():
@@ -276,20 +303,23 @@ def build(a, sha, expected, stage):
         subprocess.run(['git', 'checkout', '--detach', sha], cwd=source, check=True, stdout=sys.stderr)
     env = environment(a, sha, target)
     cache_ready(a, env, source)
-    args = [a.cargo, 'build', '--release', '--workspace', '--locked', '--message-format=json']
+    args = [a.cargo, 'build', '--release', '--workspace', '--locked',
+            '--jobs', str(jobs), '--message-format=json']
     if a.features:
         args += ['--features', a.features]
     if a.no_default_features:
         args += ['--no-default-features']
     if a.all_features:
         args += ['--all-features']
-    print('shared-build: building ' + sha + '; log ' + str(a.work / 'build.log'), file=sys.stderr)
+    logs = a.work / 'logs' / target.name
+    logs.mkdir(parents=True, exist_ok=True)
+    print(f'shared-build: building {sha} with {jobs} jobs; log {logs / "build.log"}', file=sys.stderr)
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
-    with (a.work / 'build.jsonl').open('w') as output, (a.work / 'build.log').open('w') as log:
-        result = subprocess.run(args, cwd=source, env=env, stdout=output, stderr=log)
+    with (logs / 'build.jsonl').open('w') as output, (logs / 'build.log').open('w') as log:
+        result = subprocess.run(args, cwd=source, env=env, stdout=output, stderr=log, pass_fds=build_fds)
         if result.returncode:
-            raise RuntimeError('build failed; inspect ' + str(a.work / 'build.log'))
+            raise RuntimeError('build failed; inspect ' + str(logs / 'build.log'))
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     # Recheck toolchain bytes/config before publishing; inputs cannot drift mid-build.
     if (run(['git', 'rev-parse', 'HEAD'], cwd=source) != sha
@@ -299,7 +329,7 @@ def build(a, sha, expected, stage):
         raise RuntimeError('toolchain/config changed during build; artifact not published')
     binaries = set()
     cargo_fresh = {'fresh': 0, 'rebuilt': 0}
-    for line in (a.work / 'build.jsonl').read_text().splitlines():
+    for line in (logs / 'build.jsonl').read_text().splitlines():
         message = json.loads(line)
         if message.get('reason') == 'compiler-artifact':
             cargo_fresh['fresh' if message.get('fresh') else 'rebuilt'] += 1
@@ -334,7 +364,8 @@ def main():
     p.add_argument('--sccache', default=shutil.which('sccache') or '')
     p.add_argument('--credentials', type=Path, help='existing GCS credential file; referenced, never copied')
     p.add_argument('--cache-port', type=int, default=43319)
-    p.add_argument('--jobs', type=int, default=6)
+    p.add_argument('--jobs', type=int, default=6, help='maximum Cargo jobs per producer')
+    p.add_argument('--admission', type=Path, help='installed vork-bin that owns the host producer queue')
     p.add_argument('--features', default='')
     p.add_argument('--no-default-features', action='store_true')
     p.add_argument('--all-features', action='store_true')
@@ -342,6 +373,10 @@ def main():
     p.add_argument('--print-identity', action='store_true', help='print the exact key and provenance without building or fetching')
     p.add_argument('--lock-timeout', type=int, default=3600)
     a = p.parse_args()
+    if a.jobs < 1:
+        p.error('--jobs must be positive')
+    if a.admission is not None:
+        a.admission = a.admission.resolve(strict=True)
     if sys.platform != 'linux':
         p.error('shared workspace producer currently requires Linux')
     a.repo = a.repo.resolve(); a.work = a.work.resolve(); a.store = a.store.resolve(); a.slang = a.slang.resolve()
@@ -379,10 +414,8 @@ def main():
                 else:
                     if a.fetch_only:
                         raise RuntimeError('exact artifact not built yet')
-                    # Only builds serialize access to the mutable source/target.
-                    with (a.work / 'producer.lock').open('a') as producer_lock:
-                        fcntl.flock(producer_lock, fcntl.LOCK_EX)
-                        manifest = build(a, sha, expected, stage)
+                    with producer(a, sha) as (jobs, build_fds):
+                        manifest = build(a, sha, expected, stage, jobs, build_fds)
                     with tarfile.open(archive, 'w') as tf:
                         for path in sorted(stage.iterdir()):
                             tf.add(path, arcname=path.name)

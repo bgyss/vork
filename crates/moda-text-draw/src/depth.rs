@@ -10,7 +10,7 @@
 //! So each render-z slot needs depths of its own, and the count of slots a
 //! frame can order is what the depth attachment can tell apart.
 //!
-//! The attachment is `Depth24Plus`: 24-bit unorm or 32-bit float. Both keep
+//! The attachment is `Depth24PlusStencil8`: 24-bit unorm or 32-bit float. Both keep
 //! two depths in [0, 1) apart when they differ by two or more [`DEPTH_UNIT`]s
 //! (2^-24), and an `f32` holds every multiple of it there exactly. One slot is
 //! [`DEPTH_UNITS_PER_Z`] = 40 units. The nearest depths the engine sets apart
@@ -32,7 +32,10 @@
 //! the near plane. The order of any two depths is the
 //! same in both models; only the spacing differs.
 
-/// The depth step every `Depth24Plus` attachment resolves: 2^-24.
+/// Shared page attachment, including the stroke-coverage bit.
+pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+
+/// The depth step every `Depth24PlusStencil8` attachment resolves: 2^-24.
 pub const DEPTH_UNIT: f64 = 1.0 / 16_777_216.0;
 /// Depth units one render-z slot takes.
 pub const DEPTH_UNITS_PER_Z: f64 = 40.0;

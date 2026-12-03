@@ -75,8 +75,17 @@ public float3 medium_integrated_coefficient(float3 coefficient,float3 sigma,floa
 // positive amplitude, even when its point value underflows at the ray origin.
 // Saturate after exp: exp(log(FP32_MAX)) can itself overflow because the
 // rounded logarithm lies above the exact representable endpoint.
-public float3 medium_exponential_tau(float3 amplitude,float log_density,float slope,float distance,bool infinite) {
-    let positive=amplitude>float3(0.);
+public float3 medium_log_extinction(float3 absorption,float3 scattering,float log_density) {
+    let large=max(absorption,scattering)>float3(REG_FP32_MAX*.5);
+    let scale=select(large,float3(.5),float3(1.));
+    // Contracting the scale back out of this sum overflows before log.
+    precise float3 scaled_absorption=absorption*scale;
+    precise float3 scaled_scattering=scattering*scale;
+    precise float3 amplitude=scaled_absorption+scaled_scattering;
+    return log(amplitude)+(log_density+select(large,float3(log(2.)),float3(0.)));
+}
+public float3 medium_log_tau(float3 log_sigma,float slope,float distance,bool infinite) {
+    let positive=log_sigma>float3(asfloat(0xff800000u));
     if(infinite && slope>=0.) {return select(positive,float3(asfloat(0x7f800000u)),float3(0.));}
     if(!infinite && distance==0.) {return float3(0.);}
     float log_length;
@@ -87,8 +96,10 @@ public float3 medium_exponential_tau(float3 amplitude,float log_density,float sl
         else if(x>0.) {log_length=x+log(1.-exp(-x))-log(slope);}
         else {log_length=log(1.-exp(x))-log(-slope);}
     }
-    let log_sigma=log(select(positive,amplitude,float3(1.)))+log_density;
     return select(positive,min(exp(log_sigma+log_length),float3(REG_FP32_MAX)),float3(0.));
+}
+public float3 medium_exponential_tau(float3 amplitude,float log_density,float slope,float distance,bool infinite) {
+    return medium_log_tau(medium_log_extinction(amplitude,float3(0.),log_density),slope,distance,infinite);
 }
 public float medium_exponential_tau(float amplitude,float log_density,float slope,float distance,bool infinite) {
     return medium_exponential_tau(float3(amplitude),log_density,slope,distance,infinite).x;
@@ -99,16 +110,23 @@ public float3 medium_exponential_coefficient(float3 amplitude,float log_density)
     return select(positive,min(exp(log_sigma),float3(REG_FP32_MAX)),float3(0.));
 }
 
+// Store either HG anisotropy or Mie diameter in the existing path-state word.
+public float medium_phase_parameter(float g,float diameter) {
+    if (!(abs(g)<1.)) return asfloat(0x7fc00000u);
+    if (diameter==0.) return g;
+    return diameter>5. && diameter<50. ? diameter : asfloat(0x7fc00000u);
+}
+
 // Henyey–Greenstein response and proposal shared by all transport estimators.
 public struct MediumPhaseSample {public float cosine;public float pdf;public bool delta;};
-public float medium_phase(float g,float cosine) {
+float hg_density(float g,float cosine) {
     if (abs(g)==1.) {return 0.;} // Directional delta, no solid-angle density.
     cosine=clamp(cosine,-1.,1.);
     let denominator=g>=0. ? (1.-g)*(1.-g)+2.*g*(1.-cosine)
         : (1.+g)*(1.+g)-2.*g*(1.+cosine);
     return (1.-g)*(1.+g)/(4.*REG_PI*denominator*sqrt(denominator));
 }
-public MediumPhaseSample medium_phase_sample(float g,float u) {
+MediumPhaseSample hg_sample(float g,float u) {
     MediumPhaseSample result;result.delta=abs(g)==1.;
     if (result.delta) {result.cosine=g;result.pdf=0.;return result;}
     let q=1.-g+2.*g*u;
@@ -117,7 +135,86 @@ public MediumPhaseSample medium_phase_sample(float g,float u) {
     result.cosine=g>=0. ? 1.-2.*(1.-g)*(1.-g)*(1.-u)*(1.+g*u)/(q*q)
         : -1.+2.*(1.+g)*(1.+g)*u*(1.-g+g*u)/(q*q);
     result.cosine=clamp(result.cosine,-1.,1.);
-    result.pdf=medium_phase(g,result.cosine);return result;
+    result.pdf=hg_density(g,result.cosine);return result;
+}
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) <2023> NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// [Jendersie and d'Eon 2023]
+//   SIGGRAPH 2023 Talks
+//   https://doi.org/10.1145/3587421.3595409
+
+float sampleDraineCos(in float xi, in float g, in float a)
+{
+    const float g2 = g * g;
+	const float g3 = g * g2;
+	const float g4 = g2 * g2;
+	const float g6 = g2 * g4;
+	const float pgp1_2 = (1 + g2) * (1 + g2);
+	const float T1 = (-1 + g2) * (4 * g2 + a * pgp1_2);
+	const float T1a = -a + a * g4;
+	const float T1a3 = T1a * T1a * T1a;
+	const float T2 = -1296 * (-1 + g2) * (a - a * g2) * (T1a) * (4 * g2 + a * pgp1_2);
+	const float T3 = 3 * g2 * (1 + g * (-1 + 2 * xi)) + a * (2 + g2 + g3 * (1 + 2 * g2) * (-1 + 2 * xi));
+	const float T4a = 432 * T1a3 + T2 + 432 * (a - a * g2) * T3 * T3;
+	const float T4b = -144 * a * g2 + 288 * a * g4 - 144 * a * g6;
+	const float T4b3 = T4b * T4b * T4b;
+	const float T4 = T4a + sqrt(-4 * T4b3 + T4a * T4a);
+	const float T4p3 = pow(T4, 1.0 / 3.0);
+	const float T6 = (2 * T1a + (48 * pow(2, 1.0 / 3.0) *
+		(-(a * g2) + 2 * a * g4 - a * g6)) / T4p3 + T4p3 / (3. * pow(2, 1.0 / 3.0))) / (a - a * g2);
+	const float T5 = 6 * (1 + g2) + T6;
+	return (1 + g2 - pow(-0.5 * sqrt(T5) + sqrt(6 * (1 + g2) - (8 * T3) / (a * (-1 + g2) * sqrt(T5)) - T6) / 2., 2)) / (2. * g);
+}
+
+// Equations 4–7, Jendersie and d'Eon (2023).
+struct MieFit { float peak; float bulk; float alpha; float weight; };
+MieFit mie_fit(float d) {
+    MieFit fit;
+    fit.peak=exp(-0.0990567/(d-1.67154));
+    fit.bulk=exp(-2.20679/(d+3.91029))-0.428934;
+    fit.alpha=exp(3.62489-8.29288/(d+5.52825));
+    fit.weight=exp(-0.599085/(d-0.641583))-0.665888;
+    return fit;
+}
+float mie_density(MieFit fit,float cosine) {
+    cosine=clamp(cosine,-1.,1.);
+    let shape=(1.+fit.alpha*cosine*cosine)/(1.+fit.alpha*(1.+2.*fit.bulk*fit.bulk)/3.);
+    return lerp(hg_density(fit.peak,cosine),shape*hg_density(fit.bulk,cosine),fit.weight);
+}
+public float medium_phase(float parameter,float cosine) {
+    if (parameter<=1.) return hg_density(parameter,cosine);
+    return mie_density(mie_fit(parameter),cosine);
+}
+public MediumPhaseSample medium_phase_sample(float parameter,float u) {
+    if (parameter<=1.) return hg_sample(parameter,u);
+    let fit=mie_fit(parameter);
+    MediumPhaseSample result={};
+    if (u<fit.weight) result.cosine=clamp(sampleDraineCos(u/fit.weight,fit.bulk,fit.alpha),-1.,1.);
+    else result.cosine=hg_sample(fit.peak,(u-fit.weight)/(1.-fit.weight)).cosine;
+    result.pdf=mie_density(fit,result.cosine);
+    return result;
 }
 
 // Aggregate path coefficient accounting.

@@ -1,9 +1,18 @@
 {
   "version": 4,
-  "level": 1,
+  "base": "std/final",
+  "raster": {
+    "filtering": "whole_image_oidn",
+    "fallback_samples": 32,
+    "diffuse_gi": "auto",
+    "reflections": "auto",
+    "refraction": "auto",
+    "shadows": "auto"
+  },
   "settings": {
+    "samples": 8,
     "seed": 0,
     "denoise": true
   },
-  "description": "Final quality/cost level with scene-ray lighting and OIDN denoising (default)."
+  "description": "Final rendering with scene-ray lighting and whole-image OIDN or a 32-sample film fallback."
 }

@@ -32,15 +32,6 @@ impl Active {
     }
 }
 
-/// How sound follows this node's clock speed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Pitch {
-    #[default]
-    Follow,
-    Keep,
-}
-
 /// The node clock: where in the content to begin, how much to use, how fast,
 /// whether to repeat, and when on the parent's clock it starts.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
@@ -60,16 +51,13 @@ pub struct NodeClock {
     #[serde(default = "constants::clock_one")]
     #[schemars(extend("x-source" = "vork (node clock)", "x-help-path" = "node.time.speed", "x-help" = "number|rational string; keyable >= 0 and integrated; a constant < 0 plays the trimmed section backwards from its end"))]
     pub speed: vork_time::Clock,
-    #[serde(default)]
-    #[schemars(extend("x-source" = "vork (node clock)", "x-help-path" = "node.time.pitch", "x-help" = "follow|keep; keep holds sound pitch when speed changes; keep is not built yet"))]
-    pub pitch: Pitch,
     #[serde(default, rename = "loop")]
     #[schemars(extend("x-source" = "vork (node clock)", "x-help-path" = "node.time.loop", "x-help" = "bool; wraps inside [offset, offset+duration); needs an end"))]
     pub looping: bool,
 }
 impl Default for NodeClock {
     fn default() -> Self {
-        Self { start: None, offset: constants::clock_zero(), duration: None, speed: constants::clock_one(), pitch: Pitch::Follow, looping: false }
+        Self { start: None, offset: constants::clock_zero(), duration: None, speed: constants::clock_one(), looping: false }
     }
 }
 #[derive(Deserialize)]
@@ -83,8 +71,6 @@ struct AuthoredTime {
     duration: Option<vork_time::Clock>,
     #[serde(default = "constants::clock_one")]
     speed: vork_time::Clock,
-    #[serde(default)]
-    pitch: Pitch,
     #[serde(default, rename = "loop")]
     looping: bool,
     #[serde(default)]
@@ -98,7 +84,7 @@ impl<'de> Deserialize<'de> for NodeClock {
         if t.program.is_some() || t.inputs.is_some() {
             return Err(serde::de::Error::custom("clock programs are not built yet; write time: {start, offset, duration, speed, loop}"));
         }
-        Ok(Self { start: t.start, offset: t.offset, duration: t.duration, speed: t.speed, pitch: t.pitch, looping: t.looping })
+        Ok(Self { start: t.start, offset: t.offset, duration: t.duration, speed: t.speed, looping: t.looping })
     }
 }
 
@@ -107,6 +93,8 @@ impl<'de> Deserialize<'de> for NodeClock {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeLayer {
+    #[serde(skip)]
+    pub partition_span: PartitionSpan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.animation.layer.name", "x-help" = "string|null"))]
     pub name: Option<String>,
@@ -248,9 +236,6 @@ impl NodeClock {
     }
     /// Rule 12's constant checks, before any source length is known.
     pub fn refusal(&self) -> Option<String> {
-        if self.pitch == Pitch::Keep {
-            return Some("time.pitch: keep is not built yet; use time.pitch: follow".into());
-        }
         let zero = Rational::from_integer(0.into());
         if self.offset.exact() < zero || self.duration.as_ref().is_some_and(|d| d.exact() <= zero) {
             return Some("time: offset >= 0; duration > 0".into());
@@ -416,7 +401,7 @@ mod clip_model_tests {
         assert!(serde_json::from_value::<NodeClock>(serde_json::json!({"looping": true})).is_err());
         let t: NodeClock = serde_json::from_value(serde_json::json!({"offset": "1/3", "speed": "24/25"})).unwrap();
         assert_eq!(t.offset.exact(), q("1/3"));
-        assert_eq!(serde_json::to_value(&t).unwrap(), serde_json::json!({"offset": "1/3", "speed": "24/25", "pitch": "follow", "loop": false}));
+        assert_eq!(serde_json::to_value(&t).unwrap(), serde_json::json!({"offset": "1/3", "speed": "24/25", "loop": false}));
         let active: Active = serde_json::from_value(serde_json::json!(false)).unwrap();
         assert!(!active.exists(&p("0")));
     }

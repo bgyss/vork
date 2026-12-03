@@ -40,6 +40,7 @@ pub enum TrackTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeProperty {
     Translation,
+    Target,
     Rotation,
     Scale,
     Visibility(Ray),
@@ -147,6 +148,7 @@ pub enum RenderProperty {
 const NODE_PROPERTIES: &[&str] = &[
     "visible",
     "translation",
+    "target",
     "rotation",
     "scale",
     "visible_camera",
@@ -192,6 +194,7 @@ impl NodeProperty {
         match self {
             P::Style(p) => one(p.name()),
             P::Translation => one("translation"),
+            P::Target => one("target"),
             P::Rotation => one("rotation"),
             P::Scale => one("scale"),
             P::Visibility(ray) => one(RAYS.iter().find(|(_, r)| r == ray).unwrap().0),
@@ -496,6 +499,12 @@ impl Scene {
         use NodeProperty as P;
         let applies = match (&node.kind, property) {
             (_, P::Translation | P::Rotation | P::Scale | P::Visibility(_)) => true,
+            (NodeKind::Camera { .. }, P::Target) => {
+                ensure!(matches!(node.target, Some(AimTarget::Point(_))),
+                    "track {}: set a camera target point [x,y,z] to key it; for a named target, animate that node's translation",
+                    display_path(path));
+                true
+            }
             (_, P::Active) => {
                 ensure!(matches!(node.active, Active::On(_)), "track {}: node {:?}: active is a window, a constant; key a boolean active instead", display_path(path), node.name);
                 true
@@ -659,7 +668,7 @@ impl Scene {
             if let Some(clip) = &layer.layer.clip { owners.entry(format!("clip {:?}", clip.target)).or_default().insert(Some(layer.path.clone())); }
         }
         for (target, set) in &owners {
-            ensure!(set.len() <= 1, "track {target}: a property has one owner; it is keyed by the scene's animation and a node's, or by two nodes: key it from one");
+            if set.len() > 1 { return Err(owner_conflict(target)); }
         }
         // A6: a scene-owned time.speed curve reads the parent's traversal, which exists only
         // when every clock above the node has a constant nonzero speed.
@@ -690,6 +699,10 @@ impl Scene {
     }
 }
 
+pub(super) fn owner_conflict(target: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("track {target}: a property has one owner; it is keyed by the scene's animation and a node's, or by two nodes: key it from one")
+}
+
 /// The value a track target takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackValue {
@@ -717,7 +730,7 @@ impl TrackTarget {
         use NodeProperty as P;
         match self {
             Self::Node { property, .. } | Self::Imported { property, .. } => match property {
-                P::Translation | P::Scale | P::Color => TrackValue::Numeric(3),
+                P::Translation | P::Target | P::Scale | P::Color => TrackValue::Numeric(3),
                 P::Rotation => TrackValue::Numeric(4),
 
                 P::Visibility(_) | P::Active => TrackValue::Bool,
@@ -1057,11 +1070,7 @@ impl Scene {
             for (index, node) in list.iter().enumerate() {
                 path.push(index);
                 for layer in &node.animation {
-                    ensure!(layer.tracks.is_some() != layer.clip.is_some(), "node {:?}: animation layer requires exactly one of tracks or clip", node.name);
-                    if let Some(clip) = &layer.clip {
-                        ensure!(scene.descendant_or_self(node, &clip.target).is_some_and(|n| matches!(n.kind, NodeKind::Asset { .. })),
-                            "node {:?}: clip target {:?} must be this node or a descendant asset node", node.name, clip.target);
-                    }
+                    scene.validate_owned_layer(node, layer)?;
                     let targets = layer.tracks.iter().flatten().map(|track| scene.resolve_relative(node, &track.path, nodes)).collect::<Result<Vec<_>>>()?;
                     out.push(NodeOwnedLayer { path: path.clone(), owner: node, layer, targets });
                 }
@@ -1072,6 +1081,14 @@ impl Scene {
         }
         visit(self, &self.nodes, &mut Vec::new(), nodes, &mut out)?;
         Ok(out)
+    }
+    pub(super) fn validate_owned_layer(&self, node: &Node, layer: &NodeLayer) -> Result<()> {
+        ensure!(layer.tracks.is_some() != layer.clip.is_some(), "node {:?}: animation layer requires exactly one of tracks or clip", node.name);
+        if let Some(clip) = &layer.clip {
+            ensure!(self.descendant_or_self(node, &clip.target).is_some_and(|n| matches!(n.kind, NodeKind::Asset { .. })),
+                "node {:?}: clip target {:?} must be this node or a descendant asset node", node.name, clip.target);
+        }
+        Ok(())
     }
     fn descendant_or_self<'a>(&self, node: &'a Node, name: &str) -> Option<&'a Node> {
         if node.name == name { return Some(node); }
@@ -1112,7 +1129,7 @@ fn node_property(path: &[String], index: usize) -> Result<NodeProperty> {
     use NodeProperty as P;
     let name = segment(path, index, "a node property")?;
     let property = match name {
-        "target" => anyhow::bail!("track {}: target is structural; aim at a named node and animate that node's translation instead", display_path(path)),
+        "target" => P::Target,
         "translation" => P::Translation,
         "rotation" => P::Rotation,
         "scale" => P::Scale,
@@ -1239,13 +1256,27 @@ mod tests {
     }
 
     #[test]
-    fn target_track_explains_animated_aim() {
-        let s = scene();
-        let error = s.resolve_target(&path(&["nodes", "cam", "target"]), &s.nodes_by_name()).unwrap_err().to_string();
-        assert!(error.contains(r#"["nodes","cam","target"]"#), "{error}");
-        assert!(error.contains("aim at a named node"), "{error}");
-        assert!(error.contains("animate that node's translation"), "{error}");
-        assert!(s.resolve_target(&path(&["nodes", "cam", "translation"]), &s.nodes_by_name()).is_ok());
+    fn target_tracks_key_camera_points_with_numeric_vec3s() {
+        use serde_json::json;
+        let mut doc = json!({"version":2,
+            "nodes":[{"type":"camera","name":"cam","translation":[0,0,5],"target":[0,0,0]}],
+            "animation":[{"tracks":[{"path":["nodes","cam","target"],"keys":[[0,[0,0,0]],[1,[1,0,0]]]}]}]});
+        let validate = |doc: &serde_json::Value| {
+            Scene::from_json(&serde_json::to_vec(doc).unwrap()).and_then(|scene| scene.validate())
+        };
+        validate(&doc).unwrap();
+        for key in [json!("subject"), json!(null), json!([1,0])] {
+            let mut invalid = doc.clone();
+            invalid["animation"][0]["tracks"][0]["keys"][1][1] = key;
+            let error = format!("{:#}", validate(&invalid).unwrap_err());
+            assert!(error.contains("arrays of 3 numbers"), "{error}");
+        }
+        doc["nodes"].as_array_mut().unwrap().push(json!({"type":"node","name":"subject"}));
+        for target in [json!("subject"), json!(null)] {
+            doc["nodes"][0]["target"] = target;
+            let error = format!("{:#}", validate(&doc).unwrap_err());
+            assert!(error.contains("set a camera target point"), "{error}");
+        }
     }
     #[test]
     fn camera_optics_are_not_node_track_properties() {

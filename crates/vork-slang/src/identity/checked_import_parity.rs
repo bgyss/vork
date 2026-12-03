@@ -237,6 +237,7 @@ fn checked_import_identity_parity() -> Result<()> {
             &[],
             &["-target", "wgsl"],
             Some(true),
+            None,
             &BTreeMap::new(),
         )
     };

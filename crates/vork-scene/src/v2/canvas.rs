@@ -9,10 +9,11 @@
 use super::*;
 
 /// `2d`: a canvas. `3d`: a closed world (on a node in a canvas).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Space {
     #[serde(rename = "2d")]
     Canvas,
+    #[default]
     #[serde(rename = "3d")]
     World,
 }
@@ -20,8 +21,15 @@ pub enum Space {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Composition {
-    #[schemars(extend("x-source" = "END-STATE-API §7", "x-help-path" = "composition.space", "x-help" = "2d|3d; 2d: a canvas, top-left origin, y down, painted in node order; 3d: a standalone or nested closed world"))]
+    #[serde(default)]
+    #[schemars(extend("x-source" = "END-STATE-API §7", "x-help-path" = "composition.space", "x-help" = "2d|3d; omitted: 3d"))]
     pub space: Space,
+    /// Camera for a world placed in a canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    /// Film background for a world placed in a canvas. Omission gives transparent film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
     /// Local view material. Omission selects AgX for worlds, Standard for canvases; never inherited.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::output::optional_present")]
     #[schemars(with = "NameOr<Material>", extend("x-source" = "vork colour contract (docs/design/colour.md)", "x-help-path" = "composition.view", "x-help" = "material-name|inline material; local default: worlds std/agx, canvases std/standard; never inherited"))]
@@ -62,7 +70,7 @@ impl Composition {
 fn default_view(space: Space) -> NameOr<Material> {
     NameOr::Inline(Material {
         program: match space { Space::World => "std/agx", Space::Canvas => "std/standard" }.into(),
-        inputs: Table::new(), double_sided: true, priority: 0, opacity: None,
+        inputs: Table::new(), double_sided: true, priority: 0, extinction_majorant: None, opacity: None,
     })
 }
 
@@ -281,30 +289,36 @@ pub(super) fn no_path() -> String { "none".into() }
 pub(super) fn one() -> f32 { 1. }
 pub(super) fn is_one(value: &f32) -> bool { *value == 1. }
 
-const NOT_BUILT: &str = "2D is not built yet in a 3D world; put it in a canvas (composition {space: \"2d\"})";
+const CANVAS_HINT: &str = "Did you mean \"space\": \"2d\" in composition?";
 
 /// The 2D fields that are not built, refused before decoding, each in one line. A node's `composition` changes
 /// the space of its children: `3d` in a canvas makes a world, `2d` in a world a canvas (§7).
 pub(super) fn refuse_unbuilt(document: &serde_json::Value) -> Result<()> {
-    fn composition(value: &serde_json::Value, path: &str) -> Result<()> {
+    fn composition(value: &serde_json::Value, path: &str) -> Result<Option<Space>> {
         ensure!(value.get("display").is_none(), "{}", crate::migration::message("composition.display", &[("path", path)]));
-        ensure!(!value.is_object() || value.get("space").is_some(),
-            "{}", crate::migration::message("composition.space", &[("path", path)]));
         ensure!(!value.get("view").is_some_and(serde_json::Value::is_null),
             "{path}.view: null is not a view; omit it for the local default");
-        if value.get("space").and_then(serde_json::Value::as_str) == Some("3d") {
-            ensure!(value.get("viewBox").is_none() && value.get("preserveAspectRatio").is_none(),
-                "{path}: a world is framed by its camera; viewBox and preserveAspectRatio belong to a 2D composition");
+        let space = match value.get("space") {
+            None if value.is_object() => Some(Space::default()),
+            Some(value) if value == "3d" => Some(Space::World),
+            Some(value) if value == "2d" => Some(Space::Canvas),
+            _ => None, // Serde reports invalid values.
+        };
+        for field in ["camera", "background"] {
+            ensure!(value.get(field).is_none() || (path != "scene.composition" && space == Some(Space::World)),
+                "{path}.{field}: this field belongs on the composition of a world placed in a canvas");
         }
-        Ok(())
+        if space == Some(Space::World) {
+            ensure!(value.get("viewBox").is_none() && value.get("preserveAspectRatio").is_none(),
+                "{path}: a world is framed by its camera; viewBox and preserveAspectRatio belong to a 2D composition. {CANVAS_HINT}");
+        }
+        Ok(space)
     }
-    if let Some(value) = document.get("composition") {
-        composition(value, "scene.composition")?;
-    }
-    let canvas = document.pointer("/composition/space").and_then(serde_json::Value::as_str) == Some("2d");
+    let canvas = composition(&document["composition"], "scene.composition")? == Some(Space::Canvas);
     if canvas {
         for field in document.get("render").and_then(serde_json::Value::as_object).into_iter().flatten().map(|(k, _)| k.as_str()) {
-            ensure!(matches!(field, "resolution" | "fps" | "duration" | "background"),
+            ensure!(field != "camera", "render.camera: a canvas has no camera; set composition.camera on the world placed in the canvas");
+            ensure!(matches!(field, "resolution" | "fps" | "duration" | "background" | "motion_blur" | "aovs"),
                 "render.{field}: not built for a 2D canvas yet; a canvas takes render.resolution, fps, duration and background");
         }
         match document.pointer("/render/background") {
@@ -330,38 +344,40 @@ pub(super) fn refuse_unbuilt(document: &serde_json::Value) -> Result<()> {
             let here = At { parent, index };
             let kind = node.get("type").and_then(serde_json::Value::as_str).unwrap_or("node");
             let mut inside = canvas;
-            if let Some(composition_value) = node.get("composition") {
-                composition(composition_value, &format!("{here}.composition"))?;
-                let composition = composition_value;
-                let space = composition.get("space").and_then(serde_json::Value::as_str);
+            if let Some(value) = node.get("composition") {
+                let space = composition(value, &format!("{here}.composition"))?;
                 ensure!(kind == "node", "{here}.composition: a composition goes on a group node (type \"node\") whose children are the canvas or the world");
-                let framed = composition.get("viewBox").is_some() || composition.get("preserveAspectRatio").is_some();
+                let framed = value.get("viewBox").is_some() || value.get("preserveAspectRatio").is_some();
                 match (canvas, space) {
-                    (true, Some("2d")) => ensure!(!framed, "{here}.composition: viewBox and preserveAspectRatio on a canvas inside a canvas are not built yet"),
-                    (true, Some("3d")) => {
-                        ensure!(!framed, "{here}.composition: a world is framed by its camera; viewBox and preserveAspectRatio belong to a 2D composition");
-                        inside = false;
-                    }
-                    (false, Some("2d")) => {
+                    (true, Some(Space::Canvas)) => ensure!(!framed, "{here}.composition: viewBox and preserveAspectRatio on a canvas inside a canvas are not built yet"),
+                    (true, Some(Space::World)) => inside = false,
+                    (false, Some(Space::Canvas)) => {
                         inside = true;
                         if let Some(name) = node.get("name").and_then(serde_json::Value::as_str) { canvases.push(name.to_string()); }
                     }
-                    (false, Some("3d")) => bail!("{here}.composition: a world inside a 3D world is not built yet; its nodes are already in the world"),
+                    (false, Some(Space::World)) => bail!("{here}.composition: a world inside a 3D world is not built yet; its nodes are already in the world. {CANVAS_HINT}"),
                     _ => {}
                 }
             }
             if !canvas {
                 for field in ["opacity", "clip-path", "mask", "mask-type", "mix-blend-mode", "isolation", "filter"] {
-                    ensure!(node.get(field).is_none(), "{here}.{field}: {NOT_BUILT}");
+                    ensure!(node.get(field).is_none(), "{here}.{field}: a 2D field in a 3D world. {CANVAS_HINT}");
                 }
             }
             match kind {
-                "path" if !canvas => bail!("{here}: type \"path\": a path in a 3D world is not built yet; put it in a canvas (composition {{space: \"2d\"}}), or extrude it with std extrude"),
-                "text" if !canvas => bail!("{here}: type \"text\": text in a 3D world is not built yet; put it in a canvas (composition {{space: \"2d\"}})"),
+                "path" if !canvas => bail!("{here}: type \"path\" belongs to a 2D canvas. For 3D geometry, extrude it with std extrude. {CANVAS_HINT}"),
+                "text" if !canvas => bail!("{here}: type \"text\" belongs to a 2D canvas. {CANVAS_HINT}"),
                 "text" | "path" | "node" => {}
                 "group" if canvas => bail!("{here}: type \"group\": use type \"node\" for a canvas group, or omit type"),
                 other if canvas => bail!("{here}: type {other:?}: a 2D canvas accepts node (group), text and path types; {other} in a canvas is not built yet; put it in a world (composition {{space: \"3d\"}})"),
                 _ => {}
+            }
+            if !canvas {
+                for field in ["d", "pathLength", "fill", "fill-rule", "fill-opacity", "stroke", "stroke-width",
+                    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+                    "stroke-dashoffset", "stroke-opacity", "paint-order"] {
+                    ensure!(node.get(field).is_none(), "{here}.{field}: a 2D field in a 3D world. {CANVAS_HINT}");
+                }
             }
             if kind == "text" {
                 let runs = node.get("content").and_then(serde_json::Value::as_array).into_iter().flatten().enumerate()
@@ -593,7 +609,7 @@ impl Scene {
     /// The scene's image graph for editing; a scene without a composition becomes an explicit world.
     pub fn compositor_mut(&mut self) -> &mut Vec<CompositeEntry> {
         &mut self.composition.get_or_insert_with(|| Composition {
-            space: Space::World, view: None, color_space: None, compositor: Vec::new(), view_box: None, preserve_aspect_ratio: None,
+            space: Space::World, camera: None, background: None, view: None, color_space: None, compositor: Vec::new(), view_box: None, preserve_aspect_ratio: None,
         }).compositor
     }
     /// The scene's render with its image graph resolved, as validation and installation read it.
@@ -602,6 +618,9 @@ impl Scene {
     }
     /// The view this scene's picture passes through: its own composition's, or the world default.
     pub fn view(&self) -> NameOr<Material> {
+        if self.render.settings.studio_clay.is_some() && !self.is_canvas() {
+            return NameOr::Inline(Material { program: "std/standard".into(), inputs: Table::new(), double_sided: true, priority: 0, opacity: None, extinction_majorant: None });
+        }
         self.composition.as_ref().map_or_else(|| default_view(Space::World), Composition::local_view)
     }
     pub(super) fn validate_path_material(&self, paint: &Paint) -> Result<()> {
@@ -667,6 +686,12 @@ impl Scene {
             ensure!(self.is_canvas(), "render.background {color:?}: a CSS colour is a 2D canvas's background; a 3D world takes environment, transparent or RGB");
         }
         if !self.is_canvas() { return Ok(()); }
+        if (self.render.motion_blur.is_some() || !self.render.aovs.is_empty()) && self.composition_parts().is_empty() {
+            ensure!(self.render.motion_blur.is_none(),
+                "render.motion_blur requires a world placed in the canvas; the 2D canvas has no shutter");
+            ensure!(self.render.aovs.is_empty(),
+                "render.aovs requires a world placed in the canvas; the 2D canvas has only a color channel");
+        }
         let composition = self.composition.as_ref().expect("a canvas has a composition");
         if let Some(view_box) = composition.view_box {
             ensure!(view_box.iter().all(|v| v.is_finite()) && view_box[2] > 0. && view_box[3] > 0.,
@@ -814,12 +839,14 @@ mod tests {
         };
         let refusal = |fields: serde_json::Value| format!("{:#}", scene(fields).unwrap_err());
         // A world's graph, at the root and on a world inside a canvas, travels with its composition.
-        let root = scene(serde_json::json!({"composition":{"space":"3d","compositor":["grade"]},"nodes":[{"type":"camera"}]}))?;
+        let root = scene(serde_json::json!({"composition":{"compositor":["grade"]},"nodes":[{"type":"camera"}]}))?;
+        assert_eq!(root.composition.as_ref().unwrap().space, Space::World);
         assert_eq!(root.compositor().len(), 1);
         assert_eq!(root.main_render().compositor, root.compositor());
         assert!(root.render.compositor.is_empty());
         let nested = scene(serde_json::json!({"composition":{"space":"2d"},"render":{"resolution":[8,8]},
-            "nodes":[{"name":"world","composition":{"space":"3d","compositor":["grade"]},"children":[{"type":"camera","name":"camera"}]}]}))?;
+            "nodes":[{"name":"world","composition":{"compositor":["grade"]},"children":[{"type":"camera","name":"camera"}]}]}))?;
+        assert_eq!(nested.nodes[0].composition.as_ref().unwrap().space, Space::World);
         assert!(nested.compositor().is_empty());
         assert_eq!(nested.world_part("world", [8, 8])?.compositor().len(), 1);
         // A rendered image's graph is its own composition's.
@@ -829,12 +856,11 @@ mod tests {
             .contains("image file: composition is a rendered image's image graph; give the image a render"));
         // The old addresses name the new one.
         assert_eq!(refusal(serde_json::json!({"render":{"compositor":["grade"]}})),
-            "render.compositor was removed; use composition.compositor; composition.space is required too: write \"3d\" (a scene without a composition is a world); see vork help upgrade");
+            "render.compositor was removed; use composition.compositor; see vork help upgrade");
         // Every move is named at once.
         assert_eq!(refusal(serde_json::json!({"render":{"compositor":["grade"],"display":"look"},"images":{"capture":{"render":{"compositor":["grade"]}}}})),
             "render.display was removed; use composition.view; render.compositor was removed; use composition.compositor; \
-             images.capture.render.compositor was removed; use images.capture.composition.compositor; \
-             composition.space is required too: write \"3d\" (a scene without a composition is a world); see vork help upgrade");
+             images.capture.render.compositor was removed; use images.capture.composition.compositor; see vork help upgrade");
         // An inline image is named where the author wrote it.
         assert_eq!(refusal(serde_json::json!({"materials":{"m":{"inputs":{"tex":{"image":{"render":{"compositor":["grade"]}}}}}}})),
             "materials.m.inputs.tex.image.render.compositor was removed; use materials.m.inputs.tex.image.composition.compositor; see vork help upgrade");
@@ -843,8 +869,6 @@ mod tests {
             "nodes":[{"materials":[{"inputs":{"tex":{"image":{"render":{"compositor":["grade"]}}}}}]}]})),
             "materials[\"a.b\\nc\"].inputs.tex.image.render.compositor was removed; use materials[\"a.b\\nc\"].inputs.tex.image.composition.compositor; \
              nodes[0].materials[0].inputs.tex.image.render.compositor was removed; use nodes[0].materials[0].inputs.tex.image.composition.compositor; see vork help upgrade");
-        assert_eq!(refusal(serde_json::json!({"composition":{"compositor":["grade"]},"nodes":[{"type":"camera"}]})),
-            "scene.composition.space is required: write \"3d\" for a world (what a scene without a composition is) or \"2d\" for a canvas; see vork help upgrade");
         assert_eq!(refusal(serde_json::json!({"images":{"capture":{"render":{"compositor":["grade"]}}}})),
             "images.capture.render.compositor was removed; use images.capture.composition.compositor; see vork help upgrade");
         assert_eq!(refusal(serde_json::json!({"composition":{"space":"2d"},"render":{"compositor":["grade"]}})),

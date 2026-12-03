@@ -32,6 +32,10 @@ def toolchain(compiler):
     for tree in ('bin', 'lib', 'include'):
         for path in sorted((root / tree).rglob('*')):
             if path.is_file() and '__pycache__' not in path.parts:
+                # The VM invokes this native executable behind an admission
+                # wrapper. Hash its shaders and libraries, not host queue code.
+                if tree == 'bin' and compiler.name == 'slangc.real' and path != compiler and path.suffix != '.slang':
+                    continue
                 name = path.relative_to(root).as_posix().encode()
                 data = path.read_bytes()
                 h.update(len(name).to_bytes(8, 'little') + name)

@@ -1,3 +1,5 @@
+# CI trigger policy (docs/CI.md)
+# Publish approved assets by dispatch; serialize releases without cancellation.
 # Publishes the tested registry files of a published GitHub release to npm and
 # PyPI through OIDC trusted publishing. No tokens, passwords or logins.
 #

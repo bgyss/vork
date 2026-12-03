@@ -164,10 +164,12 @@ impl DegradedEngine {
             .get_or_init(|| Mutex::new(fonts.build(self)))
             .lock()
             .unwrap();
-        let candidates: Vec<_> = inner
-            .authored
-            .get(&family.to_lowercase())
-            .into_iter()
+        let single = [family.to_lowercase()];
+        let families = self.authored_fonts.as_ref()
+            .and_then(|fonts| fonts.families(family))
+            .unwrap_or(&single);
+        let candidates: Vec<_> = families.iter()
+            .filter_map(|family| inner.authored.get(family))
             .flatten()
             .chain(&inner.fallback)
             .copied()

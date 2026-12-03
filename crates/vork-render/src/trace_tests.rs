@@ -9,6 +9,7 @@ fn surface_queries_match_analytic_fields_in_path_and_raster() -> Result<()> {
         .replace("void compute(ComputeContext ctx,Inputs i)","Closure surface(ShadingContext ctx,Inputs i)")
         .replace("color_store(ctx.id.x,good ? float3(0.,1.,0.) : float3(1.,0.,0.));","return unlit(good ? float3(0.,1.,0.) : float3(1.,0.,0.));");
     original["programs"].as_object_mut().unwrap().remove("bake");
+    original["materials"].as_object_mut().unwrap().remove("bake");
     original["programs"]["show"]["source"]=serde_json::json!(source);
     original["geometry"]["screen"]["attributes"].as_object_mut().unwrap().remove("COLOR_0");
     original["render"]["resolution"]=serde_json::json!([32,32]);
@@ -67,5 +68,40 @@ fn hair_surface_queries_match_their_analytic_reference()->Result<()> {
     scene["programs"]["query_hair"]["source"]=serde_json::json!(hair);
     assert_eq!(actual,render(scene)?,"query-dependent hair scattering must match its analytic reference");
     assert!(actual.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>20)),"the hair witness must be visible");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn camera_mask_queries_hit_cutout_in_surface_and_compute() -> Result<()> {
+    use serde_json::json;
+    let r = crate::test_renderer()?;
+    let mut scene: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/compute-trace.json"))?;
+    scene["materials"]["invisible"] = json!({"program":"std/openpbr","inputs":{"geometry_opacity":0.25,"alpha_cutoff":0.5}});
+    let mut behind = scene["nodes"][0].clone();
+    behind["name"] = json!("behind");
+    // Both static boxes share the selected query ID. The hit distance distinguishes them.
+    behind["translation"][1] = json!(-0.65);
+    behind["materials"] = json!(["opaque"]);
+    scene["materials"]["opaque"] = json!({"program":"std/openpbr"});
+    scene["nodes"].as_array_mut().unwrap().push(behind);
+    let query = "let h=trace(float3(2.,2.,0.),float3(0.,-1.,0.),0.,3.,1u,1u);let good=h.hit && h.object_id==1u && abs(h.distance-2.05)<.0001;";
+    // Metal supports authored surface queries. Vulkan also checks the compute snapshot.
+    let green = if r.adapter_info.backend == wgpu::Backend::Metal {
+        scene["programs"].as_object_mut().unwrap().remove("bake");
+        scene["materials"].as_object_mut().unwrap().remove("bake");
+        "float(good)"
+    } else {
+        scene["programs"]["bake"]["source"] = json!(format!("struct Inputs {{}};void compute(ComputeContext ctx,Inputs i){{{query}color_store(ctx.id.x,float3(0.,float(good),0.));}}"));
+        "ctx.COLOR_0.g"
+    };
+    scene["programs"]["show"]["source"] = json!(format!("struct Inputs {{}};Closure surface(ShadingContext ctx,Inputs i){{{query}return unlit(float3(float(!good),{green},0.));}}"));
+    vork_scene::v2::replace_integrator(&mut scene,json!({"integrator":"path","samples":1,"denoiser":null}));
+    let installed = r.install(vork_scene::v2::from_test_value(scene)?, std::path::Path::new("."))?;
+    let mut frame = installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
+    frame.submit(&installed,&r,0.)?;
+    let image = frame.collect(&r)?;
+    let center = &image.rgba[(32 * 64 + 32) * 4..][..4];
+    assert!(center[1] > 100 && u16::from(center[1])*2 > u16::from(center[0])*3, "camera-mask query must hit the nearer cutout: {center:?}");
     Ok(())
 }

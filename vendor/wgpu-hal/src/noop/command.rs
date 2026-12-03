@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::mem;
 use core::ops::Range;
 
-use super::{Api, Buffer, DeviceResult, Resource};
+use super::{Api, Buffer, DeviceResult, PipelineLayout, Resource};
 
 /// Command buffer type, which performs double duty as the command encoder type too.
 #[derive(Debug)]
@@ -12,6 +12,7 @@ pub struct CommandBuffer {
 
 #[derive(Debug)]
 enum Command {
+    WriteCompactSize(Buffer),
     BuildAccelerationStructure { mode: crate::AccelerationStructureBuildMode },
     ClearBuffer {
         buffer: Buffer,
@@ -140,6 +141,7 @@ impl crate::CommandEncoder for CommandBuffer {
         acceleration_structure: &Resource,
         buf: &Buffer,
     ) {
+        self.commands.push(Command::WriteCompactSize(buf.clone()));
     }
     unsafe fn reset_queries(&mut self, set: &Resource, range: Range<u32>) {}
     unsafe fn copy_query_results(
@@ -164,13 +166,13 @@ impl crate::CommandEncoder for CommandBuffer {
 
     unsafe fn set_bind_group(
         &mut self,
-        layout: &Resource,
+        layout: &PipelineLayout,
         index: u32,
         group: &Resource,
         dynamic_offsets: &[wgt::DynamicOffset],
     ) {
     }
-    unsafe fn set_immediates(&mut self, layout: &Resource, offset_bytes: u32, data: &[u32]) {}
+    unsafe fn set_immediates(&mut self, layout: &PipelineLayout, offset_bytes: u32, data: &[u32]) {}
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {}
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {}
@@ -319,6 +321,11 @@ impl Command {
     unsafe fn execute(&self) {
         match self {
             Command::BuildAccelerationStructure { .. } => {},
+            Command::WriteCompactSize(ref buffer) => {
+                // The validation backend reports its fixed build size as the compact size.
+                let bytes = unsafe { &mut *buffer.get_slice_ptr(0..8) };
+                bytes.copy_from_slice(&super::BLAS_BYTES.to_ne_bytes());
+            }
             Command::ClearBuffer { ref buffer, range } => {
                 // SAFETY:
                 // Caller is responsible for ensuring this does not alias.

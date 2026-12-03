@@ -10,7 +10,10 @@ pub const MEDIUM_FP_FLAGS: [&str;2] = ["-fp-mode","precise"];
 /// multiplication, so signed bases have the same meaning on both backends.
 pub(super) fn program_text(source: &str, origin: &Path) -> String {
     let mut prelude = String::new();
-    if source.contains("pow") {
+    // A textual include shares the root's macro scope. Intrinsics used only
+    // in a header need the same ordered math as intrinsics in the root.
+    let may_include = source.contains('#');
+    if may_include || source.contains("pow") {
         prelude.push_str(r#"
 float vork_medium_pow(float x, float y) {
     if (y == 2.0) return x * x;
@@ -38,16 +41,37 @@ float vork_medium_pow(float x, float y) {
         }
         prelude.push_str("#define pow(x,y) vork_medium_pow(x,y)\n");
     }
-    if source.contains("sin") {
+    if may_include || source.contains("sin") {
         prelude.push_str("#define sin(x) clamp(sin(x), -1.0, 1.0)\n");
     }
-    if source.contains("cos") {
+    if may_include || source.contains("cos") {
         prelude.push_str("#define cos(x) clamp(cos(x), -1.0, 1.0)\n");
     }
     let program = super::program_text(source, origin);
     // Keep authored source locations in Slang diagnostics.
     let (import, rest) = program.split_once('\n').unwrap();
     format!("{import}\n{prelude}{rest}")
+}
+
+/// Literal includes let Slang resolve shared code without selecting a
+/// different callback body for each target. Keep rejecting macro expansion,
+/// conditional directives and alternate spellings of preprocessor tokens.
+pub(super) fn work_source_stable(source: &str) -> bool {
+    if ["%:", "??=", "__target_switch", "VORK_", "SLANG", "\\\n", "\\\r"]
+        .iter().any(|needle| source.contains(needle))
+    {
+        return false;
+    }
+    source.lines().filter(|line| line.contains('#')).all(|line| {
+        let Some(path) = line.trim_start().strip_prefix('#')
+            .and_then(|line| line.trim_start().strip_prefix("include"))
+            .and_then(|line| line.trim_start().strip_prefix('"'))
+            .and_then(|line| line.split_once('"'))
+        else { return false };
+        let (name, tail) = path;
+        !name.is_empty() && !name.contains(['#', '\\'])
+            && (tail.trim().is_empty() || tail.trim_start().starts_with("//") && !tail.contains('#'))
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,15 +88,11 @@ pub struct MediumProgram {
     /// Proven independent of position by compiler dependency analysis.
     pub homogeneous: bool,
     #[serde(skip)]
-    pub tail_slab: Option<(usize,f32)>,
-    #[serde(skip)]
     pub emission_free: bool,
     #[serde(skip)]
     pub scattering_free: bool,
     #[serde(skip)]
     pub time_dependent: bool,
-    #[serde(skip)]
-    pub exponential: Option<([f32;3],[f32;3],[f32;3])>,
     pub inputs: InputLayout,
     pub dependencies: Vec<PathBuf>,
     pub warnings: String,
@@ -92,13 +112,12 @@ impl Compiler {
             let entry="[shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {}\n";
             // Preserve authored physical coefficients; transport validates them and
             // refuses the frame instead of silently clamping invalid outputs.
-            let point=format!("public MediumCoefficients vork_medium_{tag}_point(float3 p,float time,uint base,float3 world_position,float wavelength=0.) {{\n{decode}\nMediumCoefficients m=medium(MediumContext(p,time,world_position,wavelength),inputs);\nreturn m;}}\npublic MediumCoefficients vork_medium_{tag}_coefficients(float3 p,float time,uint base,float3 world_position,float wavelength=0.) {{return vork_medium_{tag}_point(p,time,base,world_position,wavelength);}}\nexport void vork_medium_{tag}(float3 p,float time,uint base,float3 world_position,out float4 r[{MEDIUM_VEC4S}]) {{\nMediumCoefficients m=vork_medium_{tag}_coefficients(p,time,base,world_position);\nr[0]=float4(m.absorption,m.anisotropy);r[1]=float4(m.scattering,0);r[2]=float4(m.emission,0);\n}}\n");
+            let point=format!("public MediumCoefficients vork_medium_{tag}_point(float3 p,float time,uint base,float3 world_position,float wavelength=0.) {{\n{decode}\nMediumCoefficients m=medium(MediumContext(p,time,world_position,wavelength),inputs);\nreturn m;}}\npublic MediumCoefficients vork_medium_{tag}_coefficients(float3 p,float time,uint base,float3 world_position,float wavelength=0.) {{return vork_medium_{tag}_point(p,time,base,world_position,wavelength);}}\nexport void vork_medium_{tag}(float3 p,float time,uint base,float3 world_position,out float4 r[{MEDIUM_VEC4S}]) {{\nMediumCoefficients m=vork_medium_{tag}_coefficients(p,time,base,world_position);\nr[0]=float4(m.absorption,m.anisotropy);r[1]=float4(m.scattering,m.diameter);r[2]=float4(m.emission,0);\n}}\n");
             Ok(format!("{entry}{point}"))
         })?;
         let point = format!("vork_medium_{tag}_0_{tag}");
         let output = compiled.output;
-        let stable=|text:&str| !["#","%:","??=","__target_switch","VORK_","SLANG"].iter().any(|needle|text.contains(needle));
-        let work_source_stable=stable(source) && output.dependencies.iter().all(|path| std::fs::read_to_string(path).is_ok_and(|text|stable(&text)));
+        let work_source_stable = work_source_stable(source) && output.medium_dependencies_stable;
         ensure!(output.wgsl.contains(&format!("fn {point}(")), "Slang did not emit {point}");
         let module = validated_module(&output.wgsl, abi)?;
         let homogeneous = effects::medium_homogeneous(&module, &format!("vork_medium_{tag}_point_0_{tag}"),None)?;
@@ -117,11 +136,9 @@ impl Compiler {
             wgsl: output.wgsl,
             point,
             homogeneous,
-            tail_slab: None,
             emission_free: false,
             scattering_free: false,
             time_dependent: true,
-            exponential: None,
             inputs: compiled.inputs,
             dependencies: output.dependencies,
             warnings: output.diagnostics,
@@ -154,24 +171,7 @@ impl MediumProgram {
         let entry=&self.coefficient_entry;
         effects::medium_emission_free(&module,entry,&words[..self.inputs.words])
     }
-    /// Identity-space exponential profile for a world binding. Finite carriers
-    /// must certify their actual coordinate domain separately.
-    pub fn exponential_for_inputs(&self,abi:&Abi,words:&[Option<u32>])->Result<Option<([f32;3],[f32;3],[f32;3])>> {
-        let module=validated_module(&self.wgsl,abi)?;
-        let entry=&self.coefficient_entry;
-        effects::medium_exponential(&module,entry,&words[..self.inputs.words])
-    }
-    /// Resource-free extinction profile for shipped surface connections.
-    pub fn connection_profile_for_inputs(&self,abi:&Abi,words:&[Option<u32>])->Result<Option<([f32;3],[f32;3],[f32;3])>> {
-        let module=validated_module(&self.wgsl,abi)?;
-        effects::medium_connection_profile(&module,&self.coefficient_entry,words,true)
-    }
-    /// Compiler-proven eventually constant slab over the known input words.
-    pub fn tail_slab_for_inputs(&self,abi:&Abi,words:&[Option<u32>])->Result<Option<(usize,f32)>> {
-        let module=validated_module(&self.wgsl,abi)?;
-        let entry=&self.coefficient_entry;
-        effects::medium_tail_slab(&module,entry,&words[..self.inputs.words])
-    }
+
 }
 
 #[cfg(test)]
@@ -224,7 +224,7 @@ mod tail_tests {
     }
     #[test]
     #[ignore = "requires pinned Slang"]
-    fn height_program_proves_exponential_profile() -> Result<()> {
+    fn height_program_has_a_finite_domain_majorant() -> Result<()> {
         let abi=Abi { aov_count: 0,context:Abi::spec_context(),closure:openpbr_fields()};
         let source=include_str!("../tests/fixtures/fog-height.slang");
         let compiler=Compiler::discover();
@@ -239,7 +239,6 @@ mod tail_tests {
         assert_eq!(world_bound,bound);
         let expected=6.*0.5f32.exp();
         assert!(bound>=expected && bound<expected*1.0001,"{bound} vs {expected}");
-        assert_eq!(program.exponential_for_inputs(&abi,&words.iter().copied().map(Some).collect::<Vec<_>>())?,Some(([0.,2.,4.],[1.,0.,2.],[0.,-0.5,0.])));
         Ok(())
     }
     #[test]
@@ -247,16 +246,6 @@ mod tail_tests {
         let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
         let source=include_str!("../../vork-scene/tests/fixtures/medium.slang");
         let program=Compiler::discover().compile_medium(&abi,source,Path::new("authored-height.slang"),"authoredheight")?;
-        for mask in 1..8 {
-            let absorption: [f32;3]=std::array::from_fn(|c|if mask&(1<<c)!=0 {1.} else {0.});
-            let inputs=serde_json::from_value(serde_json::json!({
-                "density":0.2,"height_falloff":0.4,"absorption":absorption,"scattering":[0,0,0]
-            }))?;
-            let words=program.inputs.pack(&inputs,|_,_|unreachable!())?;
-            let known=words.iter().copied().map(Some).collect::<Vec<_>>();
-            let expected=Some((absorption.map(|x|x*0.2),[0.;3],[0.,-0.4,0.]));
-            assert_eq!(program.exponential_for_inputs(&abi,&known)?,expected,"vacuum channel mask {mask}");
-        }
         for (density,coefficients) in [(0.2,[0.;3]),(0.,[1.;3])] {
             let inputs=serde_json::from_value(serde_json::json!({
                 "density":density,"height_falloff":0.4,"absorption":coefficients,"scattering":coefficients
@@ -288,21 +277,7 @@ mod tail_tests {
         }
         Ok(())
     }
-    #[test]
-    #[ignore = "requires pinned Slang"]
-    fn clamped_height_tail_is_proven_not_probed() -> Result<()> {
-        let abi=Abi { aov_count: 0,context:Abi::spec_context(),closure:openpbr_fields()};
-        for (profile,expected) in [("exp(clamp(-i.h*c.position.y,-80.,80.))",true),
-            ("max(exp(clamp(-i.h*c.position.y,-80.,80.))-exp(-80.),0.)",true),
-            ("exp(-i.h*c.position.y)",false),
-            ("exp(clamp(-i.h*c.position.y,-80.,80.))+sin(c.position.x)",false)] {
-            let source=format!("struct Inputs {{float h=.04;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m={{}};m.absorption=float3({profile});m.emission=float3(1.);return m;}}");
-            let program=Compiler::discover().compile_medium(&abi,&source,Path::new("tail-proof.slang"),"tailproof")?;
-            let words=program.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
-            assert_eq!(program.tail_slab_for_inputs(&abi,&words.iter().copied().map(Some).collect::<Vec<_>>())?.is_some(),expected,"{profile}");
-        }
-        Ok(())
-    }
+
 }
 
 /// Range of one animated numeric input word, after the renderer's conversion
@@ -338,6 +313,24 @@ impl MediumProgram {
 #[cfg(test)]
 mod certificate_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn bounded_procedurals_certify_through_slang() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        for (name, imports, density) in [
+            ("puff", "", "exp(-20.*dot(c.position,c.position))"),
+            ("factors", "", "exp(-dot(c.position,c.position))*smoothstep(-1.,1.,c.position.y)"),
+            ("white", "import std.procedurals;", "white_noise(c.position).value"),
+        ] {
+            let source = format!("{imports} struct Inputs {{}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m; m.absorption={density}; return m;}}");
+            let program = Compiler::discover().compile_medium(&abi,&source,Path::new("bounded.slang"),name)?;
+            program.bounded_work_for_inputs(&abi,&[]).with_context(|| format!("{name}: {}", program.wgsl))?;
+            let bound = program.extinction_majorant(&abi,&[],[[-2.,2.];3],[0.,1.])
+                .with_context(|| format!("{name}: {}", program.wgsl))?;
+            assert!(bound >= 1. && bound < 3.01, "{name}: {bound}");
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires pinned Slang"]
     fn sunbeam_math_certifies_through_the_slang_bridge() -> Result<()> {
@@ -410,7 +403,6 @@ mod certificate_tests {
         let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
         let p=Compiler::discover().compile_medium(&abi,"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.emission=c.world_position;return m;}",Path::new("world-coordinates.slang"),"worldcoordinates")?;
         assert!(!p.homogeneous_for_inputs(&abi,&[])?);
-        assert!(p.exponential_for_inputs(&abi,&[])?.is_none());
         Ok(())
     }
 }
@@ -485,11 +477,9 @@ mod identity_and_grid_tests {
     fn coefficient_analysis_survives_native_specialization() -> Result<()> {
         let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
         let mut p=Compiler::discover().compile_medium(&abi,"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;m.absorption=float3(exp(-c.position.y));return m;}",Path::new("renamed-medium.slang"),"renamed")?;
-        p.native_point.push_str("_exponential_000000000000000000000000000000000000000000000000000000000000000000000000");
+        p.native_point.push_str("_homogeneous");
         assert!(!p.homogeneous_for_inputs(&abi,&[])?);
         assert!(p.emission_free_for_inputs(&abi,&[])?);
-        assert!(p.exponential_for_inputs(&abi,&[])?.is_some());
-        assert!(p.tail_slab_for_inputs(&abi,&[])?.is_none());
         let bound=p.extinction_majorant(&abi,&[],[[-1.,1.];3],[0.,1.])?;
         assert!(bound>=1f32.exp() && bound<1f32.exp()*1.00001);
         Ok(())
@@ -503,8 +493,6 @@ mod identity_and_grid_tests {
         // Grid payloads live beyond the reflected numeric input words.
         let words=vec![Some(128);p.inputs.words];
         assert!(!p.homogeneous_for_inputs(&abi,&words)?);
-        assert!(p.exponential_for_inputs(&abi,&words)?.is_none());
-        assert!(p.tail_slab_for_inputs(&abi,&words)?.is_none());
         assert!(!p.emission_free_for_inputs(&abi,&words)?);
         Ok(())
     }
@@ -557,35 +545,6 @@ mod renamed_native_tests {
     }
 }
 
-#[cfg(test)]
-mod connection_profile_tests {
-    use super::*;
-    #[test]
-    #[ignore="requires pinned Slang"]
-    fn immutable_connection_profiles_distinguish_constants_exponentials_and_unknowns() -> Result<()> {
-        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
-        for (factor,gradient,accepted) in [("1.",[0.,0.,0.],true),("exp(-.5*c.position.y)",[0.,-0.5,0.],true),("1.+.1*sin(c.position.y)",[0.;3],false)] {
-            let body=if factor=="1." {"m.absorption=float3(.2);m.scattering=float3(.3);".to_owned()} else {format!("let density=({factor})*i.amount;m.absorption=.2*float3(density);m.scattering=.3*float3(density);")};
-            let source=format!("struct Inputs {{float amount=1.;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m={{}};{body}return m;}}");
-            let p=Compiler::discover().compile_medium(&abi,&source,Path::new("connection-profile.slang"),"connectionprofile")?;
-            let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
-            let known=words.iter().copied().map(Some).collect::<Vec<_>>();
-            let profile=p.connection_profile_for_inputs(&abi,&known)?;
-            assert_eq!(profile.is_some(),accepted,"{factor}");
-            if let Some((a,b,g))=profile {assert_eq!(a,[0.2;3]);assert_eq!(b,[0.3;3]);assert_eq!(g,gradient);}
-            if factor!="1." {assert!(p.connection_profile_for_inputs(&abi,&vec![None;words.len()])?.is_none(),"animated amplitude must remain linked");}
-        }
-        let fog=Compiler::discover().compile_medium(&abi,include_str!("../../vork-scene/tests/fixtures/medium.slang"),Path::new("fog-connection.slang"),"fogconnection")?;
-        for height in [0.,0.5] {
-            let inputs=serde_json::from_value(serde_json::json!({"density":0.7,"absorption":[0.2,0.2,0.2],"scattering":[0.3,0.3,0.3],"height_falloff":height}))?;
-            let words=fog.inputs.pack(&inputs,|_,_|unreachable!())?;
-            let (a,b,g)=fog.connection_profile_for_inputs(&abi,&words.iter().copied().map(Some).collect::<Vec<_>>())?.context("standard fog must retain its shared connection")?;
-            assert_eq!(a,[0.2_f32*0.7;3]);assert_eq!(b,[0.3_f32*0.7;3]);assert_eq!(g,[0.,-height,0.]);
-        }
-        Ok(())
-    }
-}
-
 impl MediumProgram {
     /// Conservative callback instruction count, separate from coefficient bounds.
     pub fn bounded_work_for_inputs(&self,abi:&Abi,words:&[Option<u32>])->Result<u32> {
@@ -593,5 +552,50 @@ impl MediumProgram {
         ensure!(self.inputs.fields.iter().all(|field|!matches!(field.ty,Type::Geometry|Type::Image)),"medium work proof does not yet admit geometry or image inputs");
         let module=validated_module(&self.wgsl,abi)?;
         effects::medium_work(&module,&self.coefficient_entry,words)
+    }
+}
+
+#[cfg(test)]
+mod include_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires pinned Slang toolchain"]
+    fn medium_work_proof_checks_transitive_local_includes() -> Result<()> {
+        let root = Workspace::new()?;
+        let origin = root.0.join("medium.slang");
+        let header = root.0.join("density.slang");
+        fs::write(root.0.join("shared.slang"), "#include \"density.slang\"\n")?;
+        let source = r#"
+    #include "shared.slang"
+    struct Inputs {};
+    MediumCoefficients medium(MediumContext c, Inputs i) {
+        MediumCoefficients m = {};
+        m.absorption = float3(density(c.position.x));
+        return m;
+    }
+    "#;
+        let compiler = Compiler::discover();
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        fs::write(&header, "float density(float x) { return abs(sin(x)); }")?;
+        let first = compiler.prepare_program(&abi, source, &origin)?.receipt();
+        let program = compiler.with_identity(&first).compile_medium(&abi, source, &origin, "included")?;
+        assert!(program.bounded_work_for_inputs(&abi, &[])? > 0);
+        assert!(!program.native.contains("#include"));
+        assert!(program.dependencies.iter().any(|p| p.ends_with("density.slang")));
+
+        fs::write(&header, "float density(float x) { float v=0.; while(v<x){v+=1.;} return clamp(v,0.,1.); }")?;
+        assert!(!first.valid());
+        let second = compiler.prepare_program(&abi, source, &origin)?.receipt();
+        assert_ne!(first.identity, second.identity);
+        let program = compiler.with_identity(&second).compile_medium(&abi, source, &origin, "included")?;
+        let error = program.bounded_work_for_inputs(&abi, &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("loop count is not provably finite"), "{error:#}");
+
+        fs::write(&header, "#define SCALE 1.0\nfloat density(float x) { return SCALE; }")?;
+        let program = compiler.compile_medium(&abi, source, &origin, "included")?;
+        let error = program.bounded_work_for_inputs(&abi, &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("target-dependent preprocessing"), "{error:#}");
+        Ok(())
     }
 }

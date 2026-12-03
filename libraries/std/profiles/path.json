@@ -1,9 +1,40 @@
 {
   "version": 2,
-  "level": 2,
+  "base": "std/path",
   "settings": {
     "seed": 0,
-    "denoise": true
+    "denoise": true,
+    "samples": 64
   },
-  "description": "Path quality/cost level."
+  "description": "Path rendering strategy.",
+  "path": {
+    "bounces": {
+      "total": 12,
+      "diffuse": 4,
+      "glossy": 4,
+      "transmission": 12,
+      "volume": 12,
+      "transparent": 8
+    },
+    "sample_clamp": {
+      "direct": 0,
+      "indirect": 10
+    },
+    "caustics": {
+      "reflective": true,
+      "refractive": true
+    },
+    "adaptive": {
+      "enabled": true,
+      "noise_threshold": 0.01
+    },
+    "light_sampling_threshold": 0.01,
+    "specular_antialiasing": true,
+    "animated_seed": false,
+    "subsurface": "random_walk",
+    "film_filter": {
+      "method": "blackman_harris",
+      "width": 1.5
+    }
+  }
 }

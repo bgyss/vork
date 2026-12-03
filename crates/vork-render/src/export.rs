@@ -38,7 +38,41 @@ struct Writer {
     issues: Vec<Value>,
     dispositions: Vec<Value>,
 }
+// Every mesh attribute is encoded as tightly packed f32 values.
+fn mesh_attributes(
+    source: &v2::Geometry,
+    uv_sets: u8,
+    skinned: bool,
+) -> impl Iterator<Item = (&'static str, usize, &'static str)> {
+    [
+        ("POSITION", 3, "VEC3"),
+        ("NORMAL", 3, "VEC3"),
+        ("TANGENT", 4, "VEC4"),
+        ("COLOR_0", 4, "VEC4"),
+        ("TEXCOORD_0", 2, "VEC2"),
+        ("TEXCOORD_1", 2, "VEC2"),
+    ]
+    .into_iter()
+    .filter(move |&(name, _, _)| match name {
+        // A rest NORMAL requests interpolation after skin deformation.
+        "NORMAL" => !skinned || source.attributes.contains_key("NORMAL"),
+        "TANGENT" => source.attributes.contains_key("TANGENT"),
+        "TEXCOORD_0" => uv_sets & 1 != 0,
+        "TEXCOORD_1" => uv_sets & 2 != 0,
+        _ => true,
+    })
+}
+
 impl Writer {
+    fn curve_mesh_end(&self, source: &v2::Geometry, vertices: u64, indices: u64) -> u64 {
+        let components: usize = mesh_attributes(source, crate::curves::EXPORT_UV_SETS, false)
+            .map(|(_, width, _)| width)
+            .sum();
+        self.bin.len().next_multiple_of(4) as u64
+            + vertices * (components * size_of::<f32>()) as u64
+            + indices * size_of::<u32>() as u64
+    }
+
     fn issue(
         &mut self,
         code: &str,
@@ -123,30 +157,9 @@ impl Writer {
             "export index outside vertex range"
         );
         let mut attributes = json!({});
-        for (name, width, kind) in [
-            ("POSITION", 3, "VEC3"),
-            ("NORMAL", 3, "VEC3"),
-            ("TANGENT", 4, "VEC4"),
-            ("COLOR_0", 4, "VEC4"),
-            ("TEXCOORD_0", 2, "VEC2"),
-            ("TEXCOORD_1", 2, "VEC2"),
-        ] {
-            if name == "NORMAL" && skinned && !source.attributes.contains_key("NORMAL") {
-                // Preserve flat shading after deformation. A rest-pose NORMAL
-                // would instead request interpolated skinned vertex normals.
-                continue;
-            }
-            if name == "COLOR_0" && vertices.iter().any(|v| v.COLOR_0 != [1.; 4]) {
-                // Native OpenPBR does not implicitly multiply COLOR_0. Retain it
-                // as a custom channel so glTF does not introduce that multiply.
-                continue;
-            }
-            if name == "TANGENT" && !source.attributes.contains_key("TANGENT") {
-                continue;
-            }
-            if name.starts_with("TEXCOORD")
-                && geometry.uv_sets & (1 << usize::from(name.ends_with('1'))) == 0
-            {
+        let custom_color = vertices.iter().any(|v| v.COLOR_0 != [1.; 4]);
+        for (name, width, kind) in mesh_attributes(source, geometry.uv_sets, skinned) {
+            if name == "COLOR_0" && custom_color {
                 continue;
             }
             let data: Vec<_> = vertices
@@ -166,7 +179,7 @@ impl Writer {
             );
             attributes[name] = self.floats(&data, kind, name == "POSITION")?.into();
         }
-        if vertices.iter().any(|v| v.COLOR_0 != [1.; 4]) {
+        if custom_color {
             attributes["_VORK_COLOR_0"] = self
                 .floats(
                     &vertices
@@ -306,9 +319,16 @@ impl Writer {
                 "image {}: prepare an 8-bit Non-Color PNG before packing",
                 binding.image
             );
-            inputs.push((image.to_rgb8(), channel, definition.sampler()));
+            let source_channel = match binding.channel {
+                None | Some(v2::Channel::R) => 0,
+                Some(v2::Channel::G) => 1,
+                Some(v2::Channel::B) => 2,
+                Some(v2::Channel::A) => 3,
+                Some(v2::Channel::Rgb) => bail!("material {key}: a scalar channel is required"),
+            };
+            inputs.push((image.to_rgba8(), source_channel, channel, definition.sampler()));
         }
-        let Some((first, _, sampler)) = inputs.first() else {
+        let Some((first, _, _, sampler)) = inputs.first() else {
             return Ok(None);
         };
         let sampler = *sampler;
@@ -316,14 +336,14 @@ impl Writer {
         ensure!(
             inputs
                 .iter()
-                .all(|(image, _, s)| image.dimensions() == dimensions && *s == sampler),
+                .all(|(image, _, _, s)| image.dimensions() == dimensions && *s == sampler),
             "metallic/roughness textures require matching dimensions and samplers; repack them consistently before exporting"
         );
         let mut packed =
             image::RgbImage::from_pixel(dimensions.0, dimensions.1, image::Rgb([255, 255, 255]));
-        for (source, channel, _) in inputs {
+        for (source, source_channel, channel, _) in inputs {
             for (target, pixel) in packed.pixels_mut().zip(source.pixels()) {
-                target[channel] = pixel[0];
+                target[channel] = pixel[source_channel];
             }
         }
         let mut encoded = std::io::Cursor::new(Vec::new());
@@ -368,6 +388,13 @@ impl Writer {
             "coat_ior",
         ];
         for (key, value) in &material.inputs {
+            if let Input::Texture(binding) = value {
+                ensure!(binding.attribute.is_none(), "material {address}.{key}: bake the image and attribute product before GLB export");
+                if matches!(key.as_str(), "base_color" | "emission_color") {
+                    ensure!(matches!(binding.channel, None | Some(v2::Channel::Rgb)),
+                        "material {address}.{key}: bake the selected image channel into RGB before GLB export");
+                }
+            }
             if supported.contains(&key.as_str()) {
                 continue;
             }
@@ -407,10 +434,14 @@ impl Writer {
                     );
                     Ok(*v)
                 }
-                Some(Input::Texture(_))
+                Some(Input::Texture(binding))
                     if matches!(key, "base_metalness" | "specular_roughness") =>
                 {
-                    Ok(1.)
+                    match binding.factor {
+                        Some(v2::Factor::Number(x)) => Ok(x),
+                        None => Ok(1.),
+                        _ => bail!("material {address}.{key}: expected a scalar factor"),
+                    }
                 }
                 None => Ok(v2::OpenPbrParam::find(key)
                     .context("unknown OpenPBR input")?
@@ -432,7 +463,11 @@ impl Writer {
             let mut color = match input {
                 Some(Input::Vector(v)) => v.clone(),
                 None => v2::OpenPbrParam::find(key).unwrap().default.to_vec(),
-                Some(Input::Texture(_)) => vec![1.; 3],
+                Some(Input::Texture(binding)) => match &binding.factor {
+                    Some(v2::Factor::Vector(rgb)) => rgb.clone(),
+                    None => vec![1.; 3],
+                    _ => bail!("material {address}.{key}: expected an RGB factor"),
+                },
                 _ => bail!("material {address}.{key}: requires RGB or a still image"),
             };
             ensure!(
@@ -636,7 +671,7 @@ impl Export {
         let buffers = buffers::SceneBuffers::decode(&scene, base)?;
         for (name, data) in &buffers.data {
             w.input_hash.update(name.as_bytes());
-            for word in &data.words {
+            for word in data.words.iter() {
                 w.input_hash.update(&word.to_le_bytes());
             }
         }
@@ -913,8 +948,9 @@ impl Export {
                     morph_weights,
                 } => {
                     let source = &scene.geometry[geometry];
-                    let unsupported = !matches!(source.topology, v2::Topology::Triangles)
-                        || (skin.is_some() && !animated)
+                    let curves = matches!(source.topology, v2::Topology::Curves);
+                    let unsupported = !matches!(source.topology, v2::Topology::Triangles | v2::Topology::Curves)
+                        || (skin.is_some() && (!animated || curves))
                         || !morph_weights.is_empty()
                         || !source.morphs.is_empty()
                         || source
@@ -927,8 +963,18 @@ impl Export {
                         w.issue("material_parameter", &address, "movie texture", "refused; glTF needs a still texture",
                             "freeze the movie to a still PNG before exporting", true);
                     } else if unsupported {
-                        w.issue("geometry_stage",&address,"final evaluated surface","refused; this stage needs a qualified final snapshot","supply static triangle buffers; skin, morph, subdivision, compute-written streams, polygons and nontriangles are not admitted yet",true);
+                        w.issue("geometry_stage",&address,"final evaluated surface","refused; this stage needs a qualified final snapshot","supply static triangle or curve buffers; snapshot skin, morph, subdivision, compute-written streams and other topologies are not admitted yet",true);
                     } else {
+                        if curves {
+                            w.issue(
+                                "curve_tessellation",
+                                &address,
+                                "native curve surface",
+                                "approximated by a triangle mesh using the authored basis and widths",
+                                "acknowledge curve_tessellation to export the approximation",
+                                false,
+                            );
+                        }
                         let mut slots = Vec::new();
                         for name in if materials.is_empty() {
                             vec![None]
@@ -946,7 +992,7 @@ impl Export {
                             slots.push(id);
                         }
                         ensure!(
-                            source.attributes.contains_key("TEXCOORD_0")
+                            curves || source.attributes.contains_key("TEXCOORD_0")
                                 || !materials.iter().any(|n| scene.materials[n]
                                     .inputs
                                     .values()
@@ -983,7 +1029,18 @@ impl Export {
                         let mesh = if let Some(&mesh) = mesh_ids.get(&key) {
                             mesh
                         } else {
-                            let g = buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)?;
+                            let g = if curves {
+                                crate::curves::export_mesh(&scene, geometry, &buffers, |vertices, indices| {
+                                    // Header and chunk headers add 28 bytes before the JSON payload.
+                                    ensure!(
+                                        w.curve_mesh_end(source, vertices, indices) + 28 <= MAX_GLB_BYTES as u64,
+                                        "curve mesh exceeds the glTF binary size limit; select a smaller subtree"
+                                    );
+                                    Ok(())
+                                })?
+                            } else {
+                                buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)?
+                            };
                             let mesh = w.mesh(source, &g, &slots, skin.is_some())?;
                             if let Some(skin) = skin {
                                 ensure!(
@@ -1137,7 +1194,7 @@ impl Export {
                         let aspect =
                             scene.render.resolution[0] as f32 / scene.render.resolution[1] as f32;
                         let state = camera_program::State {
-                            node: n.name.as_str().into(),
+                            raster: None, node: n.name.as_str().into(),
                             program: std::sync::Arc::new(program),
                             standard_camera: true,
                             words,
@@ -1875,6 +1932,144 @@ mod tests {
     fn triangle() -> Value {
         json!({"version":2,"nodes":[{"name":"parent","translation":[2,0,0],"children":[{"name":"mesh","type":"mesh","geometry":"g","translation":[0,3,0]}]}],"geometry":{"g":{"attributes":{"POSITION":"p"}}},"buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}})
     }
+    #[test]
+    fn curve_export_preserves_straight_and_smooth_spans() {
+        let c = Case::new();
+        let scene = json!({
+            "version": 2,
+            "nodes": [{"name":"strand","type":"mesh","geometry":"g"}],
+            "geometry": {"g":{"topology":"curves","attributes":{"POSITION":"p"},
+                "curve_vertex_counts":"c","widths":"w"}},
+            "buffers": {
+                "p":{"type":"vec3","data":[[0,0,0],[1,0,0],[1,1,0]]},
+                "c":{"type":"u32","data":[3]},
+                "w":{"type":"f32","data":[0.02,0.02,0.02]}
+            }
+        });
+        let refused = c.export(scene.clone(), Some("strand"), "refused.glb");
+        let error = refused.run().unwrap_err();
+        assert!(format!("{error:#}").contains("curve_tessellation"), "{error:#}");
+        assert!(!refused.out.exists());
+
+        let export_curve = |basis| {
+            let mut scene = scene.clone();
+            if let Some(basis) = basis {
+                scene["geometry"]["g"]["basis"] = json!(basis);
+            }
+            let mut e = c.export(scene, Some("strand"), "curve.glb");
+            e.allow_losses.push("curve_tessellation".into());
+            e.run().unwrap();
+            let doc = import::open(&e.out).unwrap();
+            let data = import::buffers(&doc.document, None, doc.blob.clone()).unwrap();
+            let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+            let reader = primitive.reader(|b| Some(&data[b.index()]));
+            (
+                reader.read_positions().unwrap().collect::<Vec<_>>(),
+                reader.read_indices().unwrap().into_u32().collect::<Vec<_>>(),
+            )
+        };
+        let smooth = export_curve(Some("centripetal")).0;
+        assert_eq!(export_curve(None).0, smooth);
+        assert!(smooth.iter().any(|p| p[1] < -0.05));
+        assert!(smooth.iter().any(|p| p[0] > 1.05));
+
+        let (straight, indices) = export_curve(Some("linear"));
+        assert!(straight.iter().any(|p| (p[0] - 0.5).abs() < 0.02));
+        assert!(straight.iter().any(|p| (p[1] - 0.5).abs() < 0.02));
+        assert!(straight.iter().all(|p| p[1] >= -0.011 && p[0] <= 1.011));
+
+        // Weld coincident seam and cap vertices before counting incident faces.
+        let points: Vec<_> = straight
+            .iter()
+            .map(|p| p.map(|x| (x * 1e6).round() as i32))
+            .collect();
+        let mut edges = BTreeMap::new();
+        for triangle in indices.chunks_exact(3) {
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let mut edge = [points[triangle[a] as usize], points[triangle[b] as usize]];
+                edge.sort();
+                *edges.entry(edge).or_insert(0) += 1;
+            }
+        }
+        let open_edges = edges.values().filter(|&&faces| faces == 1).count();
+        assert_eq!(open_edges, 0, "linear elbow has boundary edges");
+        assert_eq!(straight.len(), 173, "both spans must share the elbow ring");
+    }
+
+    #[test]
+    fn linear_curve_export_shares_the_bend_ring() {
+        let c = Case::new();
+        let scene = json!({
+            "version":2, "nodes":[{"name":"strand","type":"mesh","geometry":"g"}],
+            "geometry":{"g":{"topology":"curves","basis":"linear","attributes":{"POSITION":"p"},
+                             "curve_vertex_counts":"c","widths":"w"}},
+            "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[1,1,0]]},
+                       "c":{"type":"u32","data":[3]}, "w":{"type":"f32","data":[0.2,0.2,0.2]}}
+        });
+        let mesh = |scene, name| {
+            let mut export = c.export(scene, Some("strand"), name);
+            export.allow_losses.push("curve_tessellation".into());
+            export.run().unwrap();
+            let doc = import::open(&export.out).unwrap();
+            let data = import::buffers(&doc.document, None, doc.blob.clone()).unwrap();
+            let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+            let reader = primitive.reader(|b| Some(&data[b.index()]));
+            (
+                reader.read_positions().unwrap().collect::<Vec<_>>(),
+                reader.read_normals().unwrap().collect::<Vec<_>>(),
+                reader.read_tex_coords(0).unwrap().into_f32().collect::<Vec<_>>(),
+                reader.read_indices().unwrap().into_u32().collect::<Vec<_>>(),
+            )
+        };
+        let (positions, normals, uvs, indices) = mesh(scene.clone(), "bend.glb");
+        let mut edges = std::collections::BTreeMap::new();
+        for face in indices.chunks_exact(3) {
+            for (a, b) in [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])] {
+                if uvs[a as usize][1] == 0.5 && uvs[b as usize][1] == 0.5 {
+                    *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                }
+            }
+        }
+        assert_eq!(edges.len(), 8, "the bend must have one ring: {edges:?}");
+        assert!(edges.values().all(|&faces| faces == 2), "{edges:?}");
+        for ((position, normal), uv) in positions.into_iter().zip(normals).zip(uvs) {
+            if uv[1] == 0.5 {
+                assert!((position[0] - 1. + position[1]).abs() < 1e-6, "{position:?}");
+                assert!((normal[0] + normal[1]).abs() < 1e-6, "{normal:?}");
+            }
+        }
+
+        let mut straight = scene;
+        straight["buffers"]["p"]["data"][2] = json!([2, 0, 0]);
+        let (positions, normals, uvs, indices) = mesh(straight.clone(), "straight.glb");
+        // Analytic straight cylinder, with 16 longitudinal steps, eight sides
+        // and two end disks. UVs determine where each triangle corner belongs.
+        assert_eq!(indices.len() / 3, 16 * 8 * 2 + 2 * 8);
+        for i in indices {
+            let i = i as usize;
+            let [angle, along] = uvs[i];
+            let (sine, cosine) = ((angle % 1.) * std::f32::consts::TAU).sin_cos();
+            let radial = Vec3::new(0., cosine, sine);
+            let center = Vec3::new(2. * along, 0., 0.);
+            let p = Vec3::from_array(positions[i]);
+            let n = Vec3::from_array(normals[i]);
+            if n.x.abs() > 0.5 {
+                assert_eq!(n, if along == 0. { Vec3::NEG_X } else { Vec3::X });
+                assert!(p.distance(center) < 1e-6 || p.distance(center + 0.1 * radial) < 1e-6);
+            } else {
+                assert!(p.distance(center + 0.1 * radial) < 1e-6 && n.distance(radial) < 1e-6);
+            }
+        }
+
+        straight["buffers"]["p"]["data"] = json!([[8388608, 0, 0], [8388609, 0, 0], [8388610, 0, 0]]);
+        let (_, normals, uvs, _) = mesh(straight, "rounded-handles.glb");
+        let joint: Vec<_> = normals.iter().zip(uvs).filter(|(_, uv)| uv[1] == 0.5).collect();
+        assert_eq!(joint.len(), 9);
+        for (normal, _) in joint {
+            assert!(normal[0].abs() < 1e-6, "{normal:?}");
+        }
+    }
+
     fn moving_skin() -> Value {
         let mut scene = triangle();
         scene["render"] = json!({"fps":"24000/1001","duration":2});
@@ -1892,6 +2087,32 @@ mod tests {
         scene["animation"] = json!([{"tracks":[{"path":["nodes","joint","translation"],"keys":[[0,[0,0,0]],[2,[2,0,0]]]}]}]);
         scene
     }
+    #[test]
+    fn curve_size_preflight_counts_encoded_attributes_and_prior_bytes() {
+        let scene: Scene = v2::from_test_value(triangle()).unwrap();
+        let source = &scene.geometry["g"];
+        let mut writer = Writer::default();
+        writer.view(&[0; 5], None);
+        let geometry = geometry::Geometry::new(
+            vec![
+                Vertex {
+                    NORMAL: [0., 0., 1.],
+                    COLOR_0: [1.; 4],
+                    ..Vertex::zeroed()
+                };
+                3
+            ],
+            vec![0, 1, 2],
+            crate::curves::EXPORT_UV_SETS,
+        );
+        let expected = writer.curve_mesh_end(source, 3, 3);
+        writer.mesh(source, &geometry, &[0], false).unwrap();
+        assert_eq!(expected, writer.bin.len() as u64);
+        let vertices = MAX_GLB_BYTES as u64 / 48;
+        assert!(vertices * 40 + 12 < MAX_GLB_BYTES as u64);
+        assert!(writer.curve_mesh_end(source, vertices, 3) > MAX_GLB_BYTES as u64);
+    }
+
     #[test]
     fn skin_clip_keeps_rest_vertices_bindings_and_external_joint() {
         let c = Case::new();

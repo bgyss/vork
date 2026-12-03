@@ -663,6 +663,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     }
                     (geometries, ranges)
                 }
+                crate::AccelerationStructureEntries::Curves { .. } => unreachable!("native curve BLAS requires Metal"),
                 crate::AccelerationStructureEntries::AABBs(ref in_geometries) => {
                     let mut ranges = smallvec::SmallVec::<
                         [vk::AccelerationStructureBuildRangeInfoKHR; CAPACITY_INNER],

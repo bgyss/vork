@@ -263,7 +263,6 @@ fn light_point_is_independent_of_light_pick() {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn shader_matches_cpu_reference() -> Result<()> {
-    let r = crate::test_renderer()?;
     let source = r#"
 import path_sampler;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
@@ -275,33 +274,9 @@ import path_sampler;
     output[id.x*4u+2u]=float4(path_light(s).xyz,path_environment(s).x);
     output[id.x*4u+3u]=float4(path_triangle(s).x,path_opacity(s),path_subsurface_entry(s),path_roulette(s));
 }"#;
-    let entries = [pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false })];
-    let pipeline = medium::test_pipeline(&r, source, &medium::Native::default(), &entries, (64, 1, 1))?;
-    let d = &r.device;
-    let invocations = 64 * 47u64;
-    let bytes = invocations * 64;
-    let output = d.create_buffer(&wgpu::BufferDescriptor { label: Some("path sampler"), size: bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let readback = d.create_buffer(&wgpu::BufferDescriptor { label: Some("path sampler readback"), size: bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
-        entries: &[entry(0, output.as_entire_binding())] });
-    let mut encoder = d.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(47, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
-    r.queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
-    d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
-    rx.recv()??;
-    let mapped = readback.get_mapped_range(..);
-    let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-    for id in 0..invocations as u32 {
+    let groups = 47;
+    let values = sample_shader(source, groups, 4)?;
+    for id in 0..64 * groups {
         let (index, p) = (id % 300, id / 300);
         let s = sampler([p * 7, p * 13 + 1], index, 300, 0x5eed);
         // Groups: 0 camera, then per vertex scatter, light, mesh, environment, decisions.
@@ -313,6 +288,187 @@ import path_sampler;
         assert_eq!(values[at + 2], [light[0], light[1], light[2], environment[0]], "light, invocation {id}");
         assert_eq!(values[at + 3], [mesh[2], decisions[0], decisions[1], decisions[2]], "mesh and decisions, invocation {id}");
     }
-    r.errors.check()?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn analytic_roulette_preserves_support_and_weights_sampler_bins() -> Result<()> {
+    let source = r#"
+import path_sampler;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    // Requested probabilities around the first draw and bin boundaries,
+    // plus a positive strength whose requested probability underflows.
+    float ratios[8] = {0., .25, .5, .75, 1., 1.25, 1.5, 1.75};
+    let test = id.x / 4u;
+    let bin = id.x % 4u;
+    let threshold = test == 8u ? 1e35 : 1.;
+    let strength = test == 8u ? 1e-35 : ratios[min(test, 7u)] / 8388608.;
+    let value = float3(strength, strength * .5, 0.);
+    output[id.x] = float4(analytic_light_roulette(value, strength, threshold, sample_unit(bin << 9u)), strength);
+}"#;
+    let values = sample_shader(source, 1, 1)?;
+    let bin_probability = 1. / 8388608.;
+    for (test, accepted_bins) in [0, 1, 1, 1, 1, 2, 2, 2, 1].into_iter().enumerate() {
+        for bin in 0..4 {
+            let [red, green, blue, strength] = values[test * 4 + bin];
+            assert_eq!(strength > 0., test != 0);
+            let expected = if bin < accepted_bins { strength / (accepted_bins as f32 * bin_probability) } else { 0. };
+            assert_eq!([red, green, blue], [expected, expected * 0.5, 0.], "test {test}, bin {bin}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn opaque_pilot_sample_counts_follow_rgb_tolerance() -> Result<()> {
+    let source = r#"
+import path_moment;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let cap = 64u;
+    let thresholds = float3(0., .01, 1.);
+    float4 counts = 0.;
+    for (uint j = 0; j < 3; j++) {
+        let budget = path_required_samples(1., 1., 0., cap, thresholds[j]);
+        for (uint i = 0; i < cap; ++i) {
+            if (path_admitted(uint2(2,2), uint(counts[j]), budget, cap)) counts[j]++;
+        }
+    }
+    // Quiet at the first checkpoint. The opposite monitor sees light
+    // before the next doubling, so the last 32 planes should be traced.
+    for (uint i = 0; i < cap; ++i) {
+        let required = path_required_samples(i < 32u ? 0. : 1., 0., 0., cap, .01);
+        if (path_admitted(uint2(2,2), uint(counts.w), required, cap)) counts.w++;
+    }
+    output[id.x] = counts;
+}"#;
+    // Equal deviation and allowance allocate one quarter of the 48 follow-up samples.
+    assert_eq!(sample_shader(source, 1, 1)?[0], [64., 28., 17., 48.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn calibration_observes_translated_periodic_bands() -> Result<()> {
+    let source = r#"
+import path_moment;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    float4 observed = 0.;
+    for (uint i = 0; i < 1024; ++i) {
+        for (uint f = 0; f < 4; ++f) {
+            let p = calibration_pair(uint2(i % 32, i / 32), uint2(2048, 64), 7, f);
+            if (((p + id.x) % 64u) < 32u) observed[f]++;
+        }
+    }
+    output[id.x] = observed;
+}"#;
+    let samples = sample_shader(source, 1, 1)?;
+    // Exactly half of the full image is bright for every translation.
+    for observations in &samples {
+        for &hits in observations {
+            assert!((hits - 512.).abs() < 80., "{observations:?}");
+        }
+    }
+    assert!(samples.iter().any(|v| v[0] != v[1]));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn rare_slit_preserves_nonmonitor_radiance() -> Result<()> {
+    use serde_json::json;
+    let renderer = test_renderer()?;
+    let document = json!({
+        "version": 2, "render": {"resolution":[96,64], "camera":"cam", "background":[0,0,0]},
+        "materials": {
+            "emitter":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":100,"emission_color":[1,1,1]}},
+            "black":{"inputs":{"base_color":[0,0,0],"specular_weight":0}}
+        },
+        "programs":{"world":{"source":"import vork; struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { return float3(0.); }"}},
+        "nodes":[
+            {"type":"camera","name":"cam","translation":[0,0,1],"material":{"program":"std/camera","inputs":{"lens":50}}},
+            {"type":"mesh","geometry":{"std":"box","size":[1,1,0.0001]},"materials":["emitter"]},
+            {"type":"mesh","geometry":{"std":"box","size":[1,2,0.00001]},"translation":[-0.498005,0,0.001],"materials":["black"]},
+            {"type":"mesh","geometry":{"std":"box","size":[1,2,0.00001]},"translation":[0.502005,0,0.001],"materials":["black"]},
+            {"type":"light","shape":"environment","material":{"program":"world"}}
+        ]
+    });
+    let slit = |seed: u32, fixed: bool| -> Result<Vec<f64>> {
+        let mut doc = document.clone();
+        // An AOV requires the fixed path. Both arms use the same cap and lens.
+        if fixed { doc["render"]["aovs"] = json!([{"name":"full","type":"value"}]); }
+        let mut scene = test_scene(doc, Path::new("."))?;
+        scene.render.settings = vork_scene::Profile::load("std/path")?
+            .resolve(&serde_json::from_value(json!({"samples":1024,"seed":seed,"denoise":false}))?)?;
+        let mut installed = renderer.install(scene, Path::new("."))?;
+        let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        let image = installed.render_frame(&renderer, &mut slot, 0.)?.linear_rgba.context("missing film")?;
+        let mut region = Vec::new();
+        // Three columns contain the slit and its reconstruction footprint. Exclude every monitor.
+        for y in 0..64 {
+            for x in 47..=49 {
+                if x % 4 == (y / 4) % 2 && y % 4 == 1 { continue; }
+                region.push(f64::from(image[y * 96 + x][0]));
+            }
+        }
+        Ok(region)
+    };
+    let fixed = (17..25).map(|seed| slit(seed, true)).collect::<Result<Vec<_>>>()?;
+    let adaptive = (25..49).map(|seed| slit(seed, false)).collect::<Result<Vec<_>>>()?;
+    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let fixed_means: Vec<_> = fixed.iter().map(|image| mean(image)).collect();
+    let reference = mean(&fixed_means);
+    let variance = fixed_means.iter().map(|v| (v - reference).powi(2)).sum::<f64>() / (fixed.len() - 1) as f64;
+    let observed = adaptive.iter().map(|image| mean(image)).sum::<f64>() / adaptive.len() as f64;
+    ensure!(reference > 0. && (observed - reference).abs() <= 2. * variance.sqrt(),
+        "slit non-monitor mean {observed}, fixed {reference}, fixed seed SD {}", variance.sqrt());
+
+    // Check spatial recovery too. A few overweight bright pixels can produce
+    // the right regional mean while most of the slit is missing. Compare the
+    // averaged adaptive picture to the noise of a single fixed-cap exposure.
+    let mut squared_error = 0.;
+    let mut fixed_noise = 0.;
+    for pixel in 0..fixed[0].len() {
+        let expected = fixed.iter().map(|image| image[pixel]).sum::<f64>() / fixed.len() as f64;
+        let recovered = adaptive.iter().map(|image| image[pixel]).sum::<f64>() / adaptive.len() as f64;
+        squared_error += (recovered - expected).powi(2);
+        fixed_noise += fixed.iter().map(|image| (image[pixel] - expected).powi(2)).sum::<f64>() / (fixed.len() - 1) as f64;
+    }
+    ensure!(squared_error <= fixed_noise, "slit spatial squared error {squared_error}, fixed variance {fixed_noise}");
+    Ok(())
+}
+
+fn sample_shader(source: &str, groups: u32, vectors_per_thread: u64) -> Result<Vec<[f32; 4]>> {
+    let r = crate::test_renderer()?;
+    let entries = [pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false })];
+    let pipeline = medium::test_pipeline(&r, source, &medium::Native::default(), &entries, (64, 1, 1))?;
+    let d = &r.device;
+    let bytes = u64::from(groups) * 64 * vectors_per_thread * 16;
+    let output = d.create_buffer(&wgpu::BufferDescriptor { label: Some("path sampler"), size: bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let readback = d.create_buffer(&wgpu::BufferDescriptor { label: Some("path sampler readback"), size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
+        entries: &[entry(0, output.as_entire_binding())] });
+    let mut encoder = d.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
+    r.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+    d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+    rx.recv()??;
+    let mapped = readback.get_mapped_range(..);
+    let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+    r.errors.check()?;
+    Ok(values.to_vec())
 }

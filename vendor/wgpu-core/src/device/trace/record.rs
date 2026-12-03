@@ -364,6 +364,11 @@ impl IntoTrace for crate::ray_tracing::OwnedBlasGeometries<ArcReferences> {
                     geos.into_iter().map(|g| g.into_trace()).collect(),
                 )
             }
+            crate::ray_tracing::OwnedBlasGeometries::Curves { controls, indices } => {
+                crate::ray_tracing::OwnedBlasGeometries::Curves {
+                    controls: controls.into_trace(), indices: indices.into_trace(),
+                }
+            }
             crate::ray_tracing::OwnedBlasGeometries::AabbGeometries(geos) => {
                 crate::ray_tracing::OwnedBlasGeometries::AabbGeometries(geos.into_iter().map(|g| {
                     crate::ray_tracing::OwnedBlasAabbGeometry {

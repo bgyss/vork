@@ -1,7 +1,16 @@
-"""Platform selection for GitHub release archives."""
+"""Release targets and their registry packaging metadata."""
 
-PLATFORMS = ('linux-x64', 'windows-x64', 'darwin-arm64')
+# Registry builds and npm publication use declaration order.
+TARGETS = {
+    'linux-x64': ('linux', 'x64', 'manylinux_2_35_x86_64'),
+    'darwin-arm64': ('darwin', 'arm64', None),  # tag comes from the Mach-O minimum
+    'windows-x64': ('win32', 'x64', 'win_amd64'),
+}
 WINDOWS = 'windows-x64'
+# Archive manifests historically list Darwin last.
+PLATFORMS = tuple(sorted(TARGETS, key=lambda platform: TARGETS[platform][0] == 'darwin'))
+NPM_MAIN = '@voyager-so/vork'
+NPM_NATIVE = {platform: f'{NPM_MAIN}-{platform}' for platform in TARGETS}
 
 
 def manifest_platforms(manifest):

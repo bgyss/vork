@@ -14,7 +14,7 @@ fn bounds(v: &Value) -> Option<(f64, f64)> {
     };
     // Shader inputs and literal operands can flush too, before an operation.
     if a>0. && a<f64::from(f32::MIN_POSITIVE) {a=0.;}
-    if b<0. && b> -f64::from(f32::MIN_POSITIVE) {b=0.;}
+    if b<0. && b> -f64::from(f32::MIN_POSITIVE) {b=-0.;}
     Some((a,b))
 }
 
@@ -55,10 +55,27 @@ pub(super) fn binary(op:naga::BinaryOperator,a:Value,b:Value) -> Value {
         (a, Value::PossiblyNaN(b)) => possibly_nan(binary(op, a, *b)),
         (a,b)=> {
             let (Some((a,b)),Some((c,d)))=(bounds(&a),bounds(&b)) else {return Value::Unknown;};
-            if a==b && c==d {
+            if a.to_bits()==b.to_bits() && c.to_bits()==d.to_bits() {
                 if let value @ Value::Number(_)=exact_f32(op,a,c) {return value;}
             }
-            if op==B::Multiply && ((a==0. && b==0.) || (c==0. && d==0.)) {return Value::Number(0.);}
+            if a==b && c==d && matches!(op, B::Add | B::Subtract) {
+                // A numerically constant operand can still include both
+                // zeros. Exact sums and differences need no outward padding,
+                // but the extrema must account for both signed endpoints.
+                let (lo, hi) = if op == B::Add {(c, d)} else {(d, c)};
+                if let (Value::Number(lower), Value::Number(upper)) =
+                    (exact_f32(op, a, lo), exact_f32(op, b, hi)) {
+                    return if lower.to_bits()==upper.to_bits() {Value::Number(lower)}
+                        else {Value::NumberRange(lower,upper)};
+                }
+            }
+            if op==B::Multiply && ((a==0. && b==0.) || (c==0. && d==0.)) {
+                let negative = a.is_sign_negative() ^ c.is_sign_negative();
+                if a.is_sign_negative() == b.is_sign_negative() && c.is_sign_negative() == d.is_sign_negative() {
+                    return Value::Number(if negative {-0.} else {0.});
+                }
+                return Value::NumberRange(-0.,0.);
+            }
             match op {
                 B::Add => {
                     let sum = enclosure(a+c,b+d);
@@ -134,7 +151,19 @@ fn extrema(a:Value,b:Value,maximum:bool)->Value {
             if b_nan { lo = lo.min(a); hi = hi.max(b); }
             if lo==f64::NEG_INFINITY && hi==f64::INFINITY {Value::Unknown}
             else {
-                let value = if lo==hi {Value::Number(lo)}else{Value::NumberRange(lo,hi)};
+                // A tie between zeros can select either operand. Even
+                // without a tie, the selected interval can contain both signs.
+                let can_select_zero = |other_lo, other_hi, other_nan|
+                    other_nan || if maximum {other_lo <= 0.} else {other_hi >= 0.};
+                let select_a = can_select_zero(c,d,b_nan);
+                let select_b = can_select_zero(a,b,a_nan);
+                let negative_zero = select_a && a.is_sign_negative() && b>=0.
+                    || select_b && c.is_sign_negative() && d>=0.;
+                let positive_zero = select_a && a<=0. && b.is_sign_positive()
+                    || select_b && c<=0. && d.is_sign_positive();
+                if lo==0. {lo=if negative_zero {-0.} else {0.};}
+                if hi==0. {hi=if positive_zero {0.} else {-0.};}
+                let value = if lo.to_bits()==hi.to_bits() {Value::Number(lo)}else{Value::NumberRange(lo,hi)};
                 if a_nan || b_nan { possibly_nan(value) } else { value }
             }
         }
@@ -199,6 +228,40 @@ fn same_operand(
     }
 }
 
+// A self-dot sums nonnegative products. Repeatedly adding the largest
+// squared lane encloses every accumulation order, including fused products.
+fn squared_length(vector: Value) -> Value {
+    let Value::Parts(parts) = vector else { return Value::Unknown; };
+    let nan = parts.iter().any(may_be_nan);
+    let mut largest = 0f64;
+    for part in &parts {
+        let Some((_, upper)) = bounds(&square(part.clone())) else { return Value::Unknown; };
+        largest = largest.max(upper);
+    }
+    let mut sum = Value::Number(0.);
+    for _ in parts {
+        sum = binary(naga::BinaryOperator::Add, sum, Value::NumberRange(0., largest));
+    }
+    if nan { possibly_nan(sum) } else { sum }
+}
+
+fn smooth_step(low: Value, high: Value, input: Value) -> Value {
+    use naga::BinaryOperator as B;
+    if let (Value::Parts(a), Value::Parts(b), Value::Parts(x)) = (&low, &high, &input) {
+        return Value::Parts(a.iter().zip(b).zip(x).map(|((a,b),x)|
+            smooth_step(a.clone(), b.clone(), x.clone())).collect());
+    }
+    if may_be_nan(&low) || may_be_nan(&high)
+        || !matches!((bounds(&low), bounds(&high)), (Some((_, a)), Some((b, _))) if a < b) {
+        return Value::Unknown;
+    }
+    let t = clamp(binary(B::Divide, binary(B::Subtract, input, low.clone()),
+        binary(B::Subtract, high, low)), Value::Number(0.), Value::Number(1.));
+    // Evaluate the defining polynomial with outward rounding at each step.
+    binary(B::Multiply, square(t.clone()), binary(B::Subtract, Value::Number(3.),
+        binary(B::Multiply, Value::Number(2.), t)))
+}
+
 fn trigonometric(v: Value, cosine: bool) -> Value {
     use std::f64::consts::{FRAC_PI_2, PI};
     match v {
@@ -227,7 +290,7 @@ fn floor(v:Value)->Value {
         Value::Parts(v)=>Value::Parts(v.into_iter().map(floor).collect()),
         v=>bounds(&v).map_or(Value::Unknown,|(a,b)| {
             let (a,b)=(a.floor(),b.floor());
-            if a==b {Value::Number(a)}else{Value::NumberRange(a,b)}
+            if a.to_bits()==b.to_bits() {Value::Number(a)}else{Value::NumberRange(a,b)}
         }),
     }
 }
@@ -235,7 +298,9 @@ fn negate(v:Value)->Value {
     match v {
         Value::PossiblyNaN(v) => possibly_nan(negate(*v)),
         Value::Parts(v)=>Value::Parts(v.into_iter().map(negate).collect()),
-        v=>bounds(&v).map_or(Value::Unknown,|(a,b)|Value::NumberRange(-b,-a)),
+        v=>bounds(&v).map_or(Value::Unknown,|(a,b)| {
+            if a.to_bits() == b.to_bits() {Value::Number(-a)} else {Value::NumberRange(-b,-a)}
+        }),
     }
 }
 // Vulkan GLSL.std.450 sqrt inherits 1/inversesqrt: inverse sqrt has
@@ -279,7 +344,19 @@ fn exponential_base(v:Value,base_two:bool)->Value {
             let Some((a,b))=bounds(&v) else {return Value::Unknown;};
             let minimum=if base_two {-126.}else{f64::from(f32::MIN_POSITIVE).ln()};
             let maximum=if base_two {f64::from(f32::MAX).log2()}else{f64::from(f32::MAX).ln()};
-            if a<minimum || b>maximum {return Value::Unknown;}
+            if !a.is_finite() || b>maximum {return Value::Unknown;}
+            if a<minimum {
+                // Below the normal threshold every exact result is at most
+                // MIN_POSITIVE and its ULP is one subnormal. Include flushing
+                // and the largest permitted absolute error anywhere in the tail.
+                let ulp = f64::from(f32::from_bits(1));
+                let error = ((3. + 2.*a.abs()).ceil().max(4.) + 1.) * ulp;
+                let tail = enclosure(-error, f64::from(f32::MIN_POSITIVE) + error);
+                if b <= minimum { return tail; }
+                let normal = exponential_base(Value::NumberRange(minimum,b),base_two);
+                let (Some((l,h)),Some((m,n)))=(bounds(&tail),bounds(&normal)) else {return Value::Unknown;};
+                return Value::NumberRange(l.min(m),h.max(n));
+            }
             let lo=if base_two {a.exp2()}else{a.exp()};
             let hi=if base_two {b.exp2()}else{b.exp()};
             let rounded=hi as f32;
@@ -314,21 +391,74 @@ fn integer_float(lo:i64,hi:i64)->Value {
     }else{enclosure(lo as f64,hi as f64)}
 }
 fn floating(v:Value)->bool {match v {Value::Number(_)|Value::NumberRange(..)|Value::PossiblyNaN(_)=>true,Value::Parts(v)=>v.into_iter().any(floating),_=>false}}
-pub(super) fn operator(expressions:&naga::Arena<E>,handle:naga::Handle<E>,emit:&std::ops::Range<u32>,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
+// Proposal estimates have no bearing on the proofs below. In particular an
+// unknown normal need only give a useful scale for a facing-dependent light.
+pub(super) fn guide_upper(v: &Value) -> Option<f32> {
+    let hi = bounds(v)?.1 as f32;
+    hi.is_finite().then_some(hi.max(0.))
+}
+pub(super) fn guide_operator(e: &E, get: &impl Fn(naga::Handle<E>) -> Value) -> Option<Value> {
     use naga::MathFunction as M;
+    use naga::BinaryOperator as B;
+    let E::Math { fun, arg, arg1, arg2, .. } = *e else { return None };
+    Some(match fun {
+        M::Normalize => Value::UnitDirection,
+        M::Dot if matches!((get(arg),get(arg1?)), (Value::UnitDirection,Value::UnitDirection)) =>
+            Value::NumberRange(-1., 1.),
+        M::Length => Value::NumberRange(0., f64::INFINITY),
+        M::Exp | M::Exp2 => {
+            let (lo, hi) = bounds(&get(arg))?;
+            if hi > 0. { return None; }
+            let exp = |v: f64| if fun == M::Exp { v.exp() } else { v.exp2() };
+            Value::NumberRange(exp(lo), exp(hi))
+        }
+        M::Mix => {
+            let a = get(arg);
+            let delta = binary(B::Subtract, get(arg1?), a.clone());
+            binary(B::Add, a, binary(B::Multiply, delta, get(arg2?)))
+        }
+        _ => return None,
+    })
+}
+pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga::Handle<E>,emit:&std::ops::Range<u32>,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
+    use naga::MathFunction as M;
+    let expressions = &function.expressions;
     Some(match expressions[handle] {
         E::As {expr,kind:naga::ScalarKind::Float,convert:Some(4)}=>match get(expr) {
             Value::Integer(n)=>integer_float(n,n),
             Value::IntegerRange(a,b)=>integer_float(a,b),
-            _=>return None,
+            _ => {
+                // Even an opaque hash is a word of its resolved integer type.
+                let ctx = naga::proc::ResolveContext::with_locals(module, &function.local_variables, &function.arguments);
+                let mut types = naga::front::Typifier::new();
+                types.grow(expr, expressions, &ctx).ok()?;
+                match types[expr].inner_with(&module.types) {
+                    naga::TypeInner::Scalar(naga::Scalar { kind: naga::ScalarKind::Uint, width: 4 }) => integer_float(0, u32::MAX.into()),
+                    naga::TypeInner::Scalar(naga::Scalar { kind: naga::ScalarKind::Sint, width: 4 }) => integer_float(i32::MIN.into(), i32::MAX.into()),
+                    _ => return None,
+                }
+            }
         },
         E::Binary {op:naga::BinaryOperator::Multiply,left,right} if same_operand(expressions,emit,left,right) && floating(get(left)) => square(get(left)),
         E::Binary {op,left,right} if floating(get(left)) || floating(get(right))=>binary(op,get(left),get(right)),
         E::Unary {op:naga::UnaryOperator::Negate,expr} if floating(get(expr))=>negate(get(expr)),
         E::Swizzle {size,vector,pattern}=>Value::Parts(pattern[..size as usize].iter().map(|c|get(vector).part(*c as usize)).collect()),
+        E::Math {fun:M::Dot,arg,arg1:Some(b),..} if same_operand(expressions,emit,arg,b) => squared_length(get(arg)),
+        E::Math {fun:M::SmoothStep,arg,arg1:Some(b),arg2:Some(x),..} => smooth_step(get(arg),get(b),get(x)),
         E::Math {fun:M::Sin,arg,..}=>trigonometric(get(arg),false),
         E::Math {fun:M::Cos,arg,..}=>trigonometric(get(arg),true),
         E::Math {fun:M::Saturate,arg,..}=>clamp(get(arg),Value::Number(0.),Value::Number(1.)),
+        E::Math {fun:M::Fract,arg,..} => {
+            fn fract(v: Value) -> Value {
+                match v {
+                    Value::Parts(v) => Value::Parts(v.into_iter().map(fract).collect()),
+                    Value::Number(n) if n.is_finite() => Value::NumberRange(0., 1.),
+                    Value::NumberRange(lo, hi) if lo.is_finite() && hi.is_finite() => Value::NumberRange(0., 1.),
+                    _ => Value::Unknown,
+                }
+            }
+            fract(get(arg))
+        }
         E::Math {fun:M::Floor,arg,..}=>floor(get(arg)),
         E::Math {fun:M::Abs,arg,..}=>absolute(get(arg)),
         E::Math {fun:M::Sqrt,arg,..}=>square_root(get(arg)),
@@ -379,6 +509,16 @@ pub(super) fn majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],rang
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn negate_keeps_flush_and_signed_zero_uncertainty() {
+        let tiny = f64::from(f32::from_bits(1));
+        assert_eq!(negate(Value::Number(tiny)), Value::NumberRange(-tiny, -0.));
+        let Value::NumberRange(lo, hi) = negate(Value::NumberRange(-0., 0.)) else {
+            panic!("opposite zero signs cannot be packed as one word");
+        };
+        assert!(lo.is_sign_negative() && hi.is_sign_positive());
+    }
+
     #[test]
     fn discrete_bounds_and_float_branches() {
         use naga::BinaryOperator as B;
@@ -449,6 +589,12 @@ mod tests {
         assert!(lo==0. && hi>=1e-20);
     }
     #[test]
+    fn bounded_factors_compose_with_gaussian() -> Result<()> {
+        let bound = prove("m.absorption=vec3(exp(-dot(p,p))*smoothstep(-1.,1.,p.x));")?;
+        assert!(bound >= 1. && bound < 3.01, "{bound}");
+        Ok(())
+    }
+    #[test]
     fn exponential_extinction_encloses_the_complete_expression() -> Result<()> {
         let bound=prove("m.absorption=vec3(.75*exp(-5.*p.x));m.scattering=vec3(.25*exp(-5.*p.x));")?;
         let maximum=5f32.exp();
@@ -462,7 +608,9 @@ mod tests {
             for _ in 0..radius {low=low.next_down();high=high.next_up();}
             assert!(lo<=f64::from(low) && hi>=f64::from(high));
         }
-        assert!(matches!(exponential(Value::Number(-100.)),Value::Unknown));
+        assert!(bounds(&exponential(Value::Number(-100.))).is_some_and(|(a,b)| a <= 0. && b >= (-100f64).exp()));
+        assert!(bounds(&exponential_base(Value::Number(-127.), true))
+            .is_some_and(|(lo, hi)| lo <= 0. && hi >= (-127f64).exp2()));
         assert!(matches!(exponential(Value::Number(100.)),Value::Unknown));
         Ok(())
     }
@@ -480,7 +628,7 @@ mod tests {
         let ulp=f64::from(2f32.next_up()-2.);
         let permitted=x.exp()-(3.+2.*x.abs()).max(4.)*ulp;
         assert!(lo<=permitted,"{lo} excludes permitted result {permitted}");
-        for x in [-127.,128.] {
+        for x in [128.,256.] {
             assert!(matches!(exponential_base(Value::Number(x),true),Value::Unknown));
         }
         Ok(())

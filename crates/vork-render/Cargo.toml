@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+ufbx = { path = "../../vendor/ufbx" }
 vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
 vork-media = { path = "../vork-media" }
 vork-audio = { path = "../vork-audio" }
 urlencoding = "2"
 vork-time = { path = "../vork-time" }
+vork-take = { path = "../vork-take" }
+getrandom = "0.4"
 vork-std = { path = "../vork-std" }
 vork-mesh = { path = "../vork-mesh" }
 vork-splat = { path = "../vork-splat" }
@@ -80,6 +83,7 @@ path = "../vork-scene"
 features = ["test-support"]
 
 [features]
+macci-capture = ["wgpu/macci-capture"]
 # Enables the packed/individual equivalence test on the normal CLI entry points.
 packing-oracle = []
 # Internal CPU-stage measurements; absent from ordinary builds.

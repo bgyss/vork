@@ -1,12 +1,12 @@
+use vork_scene::ProfileStrategy as Strategy;
 use super::*;
 
 fn sphere_document() -> serde_json::Value {
     serde_json::json!({"version":2,
         "buffers":{"field":{"type":"f32","dims":[24,24,24]}},
         "geometry":{"sphere":{"topology":"implicit","attributes":{"phi":"field"}}},
-        "programs":{"seed":{"schedule":"install","dispatch":13824,"bindings":{"field":"field"},
-            "source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { uint n=ctx.id.x; uint3 c=uint3(n%24,(n/24)%24,n/576); float3 p=(float3(c)+.5)/12.-1.; field_store(n,length(p)-.65); }"}},
-        "materials":{"m":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1,"emission_color":[1,0,0]}}},
+        "programs":{"seed":{"schedule":"install","dispatch":13824,"source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { uint n=ctx.id.x; uint3 c=uint3(n%24,(n/24)%24,n/576); float3 p=(float3(c)+.5)/12.-1.; field_store(n,length(p)-.65); }"}},
+        "materials":{"seed":{"program":"seed","inputs":{"field":{"buffer":"field"}}},"m":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1,"emission_color":[1,0,0]}}},
         "nodes":[{"type":"mesh","geometry":"sphere","materials":["m"]},{"type":"camera","name":"camera","translation":[0,0,3],"material":{"program":"std/camera","inputs":{"lens":50}}}],
         "render":{"camera":"camera","resolution":[32,32],"background":[0,0,0]}})
 }
@@ -21,6 +21,28 @@ fn implicit_scene_contract() -> Result<()> {
     }
     let mut s=source.clone();s["geometry"]["sphere"]["attributes"]["other"]="field".into();assert!(check(&s).is_err());
     let mut s=source.clone();s["buffers"]["field"]["type"]="vec3".into();assert!(check(&s).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn take_stages_installed_field_at_exact_sample() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let mut document = sphere_document();
+    document["nodes"][0]["name"] = "water".into();
+    document["nodes"][0]["translation"] = serde_json::json!([2, 0, 0]);
+    let scene = crate::test_scene(document, Path::new("."))?;
+    let mut installed = renderer.install(scene, Path::new("."))?;
+    let pending = installed.stage_take_field(&renderer, "water", vork_time::Time::ZERO)?;
+    assert_eq!(pending.dimensions, [24; 3]);
+    assert!((pending.grid_to_world[12] - (1. + 1. / 24.)).abs() < 1e-8);
+    let field = pending.collect(&renderer)?;
+    assert_eq!(field.len(), 24usize.pow(3) * 4);
+    for (i, word) in field.chunks_exact(4).enumerate() {
+        let pos = glam::Vec3::new((i % 24) as f32, ((i / 24) % 24) as f32, (i / 576) as f32);
+        let expected = ((pos + 0.5) / 12. - 1.).length() - 0.65;
+        assert!((f32::from_le_bytes(word.try_into()?) - expected).abs() < 1e-5);
+    }
     Ok(())
 }
 
@@ -51,12 +73,12 @@ fn implicit_solver_status_reports_node_and_remedy() -> Result<()> {
 fn implicit_sphere_profiles_and_invalid_publication() -> Result<()> {
     let renderer=Renderer::new()?;
     let mut reference:Option<Vec<[f32;4]>>=None;
-    for level in 0..=2 {
+    for strategy in [Strategy::Final, Strategy::Path] {
         let mut scene:Scene=vork_scene::v2::from_test_value(sphere_document())?;
-        scene.render.settings=vork_scene::Settings::for_level(level,Default::default());
+        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
         scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
-        assert_eq!(installed.render.settings.integrator.is_path(),level==2,"implicit geometry must preserve the selected renderer");
+        assert_eq!(installed.render.settings.integrator.is_path(),strategy == Strategy::Path,"implicit geometry must preserve the selected renderer");
         assert_eq!(installed.render.settings.samples,1,"implicit geometry must preserve the call budget");
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
         frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,normals:true,..Default::default()},..Default::default()})?;
@@ -86,7 +108,7 @@ fn implicit_sphere_profiles_and_invalid_publication() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_dielectric_preserves_touching_triangle_receiver() -> Result<()> {
     let renderer=Renderer::new()?;
-    for level in [1,2] {
+    for strategy in [Strategy::Final, Strategy::Path] {
     for (scale,translation,receiver) in [(1.,0.,-0.6),(1.,0.,-0.601),(1.,0.,-0.599),(2.,0.2,-1.)] {
         let mut document=sphere_document();
         document["programs"]["seed"]["source"]="struct Inputs {}; void compute(ComputeContext c,Inputs i) { uint k=c.id.x; float3 p=(float3(k%24,(k/24)%24,k/576)+.5)/12.-1.; field_store(k,max(abs(p.x)-.6,max(abs(p.y)-.6,abs(p.z)-.6))); }".into();
@@ -99,7 +121,7 @@ fn implicit_dielectric_preserves_touching_triangle_receiver() -> Result<()> {
         document["nodes"][0]["translation"]=serde_json::json!([0,0,translation]);
         document["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","geometry":"receiver","materials":["m"],"translation":[0,0,receiver]}));
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_level(level,Default::default());
+        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
         scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -332,7 +354,7 @@ fn implicit_emitter_does_not_light_its_own_surface() -> Result<()> {
                 {"type":"light","shape":"environment","color":[0,0,0]}],
             "render":{"camera":"camera","resolution":[24,24],"background":[0,0,0]}});
         let mut scene=crate::test_scene(document,Path::new("."))?;
-        scene.render.settings=vork_scene::Settings::for_level(2,Default::default());
+        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Path,Default::default());
         scene.render.settings.samples=16;
         scene.render.settings.disable_denoiser();
         let installed=renderer.install(scene,Path::new("."))?;
@@ -356,7 +378,7 @@ fn implicit_emitter_does_not_light_its_own_surface() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_emitter_connections_light_receivers() -> Result<()> {
     let r=Renderer::new()?;
-    for level in [1,2] {
+    for strategy in [Strategy::Final, Strategy::Path] {
     for (emission,program,glow) in [(0.,false,false),(10.,false,false),(10.,true,false),(10.,true,true)] {
         let mut document=sphere_document();
         document["render"]["resolution"]=serde_json::json!([32,24]);
@@ -383,7 +405,7 @@ fn implicit_emitter_connections_light_receivers() -> Result<()> {
             for event in ["visible_diffuse","visible_glossy","visible_transmission"] {document["nodes"][0][event]=false.into();}
         }
         let mut scene=crate::test_scene(document,Path::new("."))?;
-        scene.render.settings=vork_scene::Settings::for_level(level,Default::default());
+        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
         scene.render.settings.samples=64;
         let installed=r.install(scene,Path::new("."))?;
         assert_eq!(installed.rays.as_ref().unwrap().implicit[3],u32::from(emission>0. && !glow));
@@ -449,7 +471,7 @@ fn raster_implicit_transparency_respects_opaque_depth() -> Result<()> {
         document["materials"]["green"]=serde_json::json!({"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1,"emission_color":[0,1,0]}});
         document["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","geometry":"occluder","materials":["green"]}));
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_level(1,Default::default());scene.render.settings.samples=1;
+        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         assert!(!installed.render.settings.integrator.is_path());
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -471,7 +493,7 @@ fn raster_implicit_alpha_composes_both_crossings() -> Result<()> {
         document["materials"]["m"]["inputs"]["geometry_opacity"]=0.5.into();
         document["nodes"][0]["scale"]=serde_json::json!([mirrored,1,1]);
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_level(1,Default::default());scene.render.settings.samples=1;
+        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
         frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
@@ -498,7 +520,7 @@ fn raster_implicit_alpha_orders_interleaved_fields() -> Result<()> {
             "translation":[0,0,-0.2],"scale":[-1,1,1]}));
         if reverse {document["nodes"].as_array_mut().unwrap().swap(0,2);}
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_level(1,Default::default());
+        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());
         scene.render.settings.samples=samples;
         let mut installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -519,7 +541,7 @@ fn raster_implicit_alpha_orders_interleaved_fields() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()> {
     let renderer=Renderer::new()?;
-    for level in [1,2] {for invalid in [
+    for strategy in [Strategy::Final, Strategy::Path] {for invalid in [
         "if(n==7200u) v=asfloat(0x7fc00000u);",
         "if(all(c>=uint3(10)) && all(c<=uint3(11))) v=0.;",
     ] {
@@ -530,7 +552,7 @@ fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()
         // (media.md). Each exposure therefore needs a fresh invalid install.
         for time in [0.,1.] {
             let mut scene:Scene=vork_scene::v2::from_test_value(document.clone())?;
-            scene.render.settings=vork_scene::Settings::for_level(level,Default::default());
+            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
             scene.render.settings.samples=2;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -556,7 +578,7 @@ fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()
             }
             // Poison belongs to the failed install, not the shared Renderer.
             let mut valid:Scene=vork_scene::v2::from_test_value(sphere_document())?;
-            valid.render.settings=vork_scene::Settings::for_level(level,Default::default());
+            valid.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
             valid.render.settings.samples=2;
             let recovered=renderer.install(valid,Path::new("."))?;
             let mut recovery=recovered.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -575,12 +597,12 @@ fn implicit_carrier_survives_camera_clip_planes() -> Result<()> {
     let renderer=Renderer::new()?;
     for projection in ["persp","ortho"] {for (eye,far) in [(3.,2.5),(0.8,0.3)] {
         let mut reference:Option<(f32,u16)>=None;
-        for (level,clip_end) in [(2,10.),(1,10.),(2,far),(1,far)] {
+        for (strategy,clip_end) in [(Strategy::Path,10.),(Strategy::Final,10.),(Strategy::Path,far),(Strategy::Final,far)] {
             let mut document=sphere_document();
             document["nodes"][1]["translation"]=serde_json::json!([0,0,eye]);
             document["nodes"][1]["material"]["inputs"]=serde_json::json!({"lens":50,"projection":projection,"ortho_scale":2,"clip_start":0.01,"clip_end":clip_end});
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_level(level,Default::default());scene.render.settings.samples=1;
+            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=1;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {depth_ids:true,float:FloatOutputs {color:true,depth:true,normals:true,..Default::default()},..Default::default()})?;
@@ -589,7 +611,7 @@ fn implicit_carrier_survives_camera_clip_planes() -> Result<()> {
             let depth=result.depth_f32.as_ref().unwrap()[at];
             let normal=result.normals_f32.as_ref().unwrap()[at];
             let id=result.ids[at];
-            assert!(red>0.9 && normal[2]>0.9,"{projection} eye={eye} far={clip_end} level={level}: red={red}, normal={normal:?}");
+            assert!(red>0.9 && normal[2]>0.9,"{projection} eye={eye} far={clip_end} strategy={strategy:?}: red={red}, normal={normal:?}");
             if let Some((d,i))=reference {assert!((depth-d).abs()<0.03 && id==i,"clipped carrier changed depth/ID: {depth} {id}, expected {d} {i}");}
             else {reference=Some((depth,id));}
         }
@@ -633,13 +655,13 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
     let renderer=Renderer::new()?;
     for opacity in ["coverage","transmittance"] {for mirrored in [1.,-1.] {
         let mut reference:Option<(f32,u16,[f32;3])>=None;
-        for level in [2,1] {
+        for strategy in [Strategy::Path, Strategy::Final] {
             let mut document=sphere_document();
             document["programs"]["cut"]=serde_json::json!({"source":"struct Inputs {}; Closure surface(ShadingContext c,Inputs i) {var s=unlit(float3(1.,0.,0.));s.geometry_opacity=c.POSITION.z<0. ? 1. : 0.;return s;}"});
             document["materials"]["m"]=serde_json::json!({"program":"cut","opacity":opacity});
             document["nodes"][0]["scale"]=serde_json::json!([mirrored,1,1]);
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_level(level,Default::default());scene.render.settings.samples=1;
+            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=1;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {depth_ids:true,float:FloatOutputs {color:true,depth:true,normals:true,..Default::default()},..Default::default()})?;
@@ -648,9 +670,9 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
             let depth=result.depth_f32.as_ref().unwrap()[at];let mut normal=result.normals_f32.as_ref().unwrap()[at];let id=result.ids[at];
             // Path exports the outward vertex normal; raster controls export the
             // incident-facing shading normal. This accepted root is the exit.
-            assert!(if level==2 {normal[2]< -0.9} else {normal[2]>0.9},"accepted exit normal: level={level}, {normal:?}");
-            if level==2 {normal=normal.map(|v|-v);}
-            assert!(red>0.9 && depth>3.5 && depth<3.8,"{opacity}, mirrored={mirrored}, level={level}: red={red} depth={depth}");
+            assert!(if strategy == Strategy::Path {normal[2]< -0.9} else {normal[2]>0.9},"accepted exit normal: strategy={strategy:?}, {normal:?}");
+            if strategy == Strategy::Path {normal=normal.map(|v|-v);}
+            assert!(red>0.9 && depth>3.5 && depth<3.8,"{opacity}, mirrored={mirrored}, strategy={strategy:?}: red={red} depth={depth}");
             if let Some((d,i,n))=reference {
                 assert!((depth-d).abs()<0.03 && id==i,"accepted depth/ID mismatch");
                 for channel in 0..3 {assert!((normal[channel]-n[channel]).abs()<0.1,"accepted normal mismatch: {normal:?} {n:?}");}
@@ -664,8 +686,8 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_caster_shadows_medium_illumination() -> Result<()> {
     let renderer=Renderer::new()?;
-    // Fog needs path transport (level 2); raster levels refuse it.
-    for level in [2] {
+    // Fog needs path transport.
+    for strategy in [Strategy::Path] {
         let mut energies=Vec::new();
         for caster in [false,true] {
             let mut document=sphere_document();
@@ -681,20 +703,20 @@ fn implicit_caster_shadows_medium_illumination() -> Result<()> {
                 serde_json::json!({"type":"light","shape":"point","translation":[-3,0,0],"energy":100,"radius":0}),
             ]);
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_level(level,Default::default());scene.render.settings.samples=4096;
+            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=4096;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
-            let pixels=frame.collect(&renderer).with_context(||format!("fog shadow level={level}, caster={caster}"))?.linear_rgba.unwrap();
+            let pixels=frame.collect(&renderer).with_context(||format!("fog shadow strategy={strategy:?}, caster={caster}"))?.linear_rgba.unwrap();
             assert!(pixels.iter().flatten().all(|v|v.is_finite()));
             let mut energy=0.;
             // Fog to the right of the caster, away from its camera silhouette.
             for y in 13..19 {for x in 23..29 {energy+=pixels[y*32+x][0];}}
             let total_energy=pixels.iter().map(|p|p[0]).sum::<f32>();
-            eprintln!("fog energy level={level}, caster={caster}: region={energy}, total={total_energy}");
+            eprintln!("fog energy strategy={strategy:?}, caster={caster}: region={energy}, total={total_energy}");
             energies.push((energy,total_energy));
         }
-        assert!(energies[0].0>0.01 && energies[1].0<energies[0].0*0.97,"level={level}: fog behind the caster must darken: {energies:?}");
+        assert!(energies[0].0>0.01 && energies[1].0<energies[0].0*0.97,"strategy={strategy:?}: fog behind the caster must darken: {energies:?}");
     }
     Ok(())
 }
@@ -864,8 +886,8 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
 fn water_040_fixture() -> Result<(Scene,PathBuf)> {
     let mut document:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/water-0.4.0/scene.json"))?;
     assert!(!document["buffers"].as_object().unwrap().contains_key("fluid_status"));
+    assert!(document["materials"].as_object().unwrap().values().all(|m| m["inputs"].get("fluid_status").is_none()));
     for program in document["programs"].as_object_mut().unwrap().values_mut() {
-        assert!(program["bindings"].get("fluid_status").is_none());
         if program["file"] == "table.slang" {
             program.as_object_mut().unwrap().remove("file");
             program["source"]=include_str!("../tests/fixtures/water-0.4.0/table.slang").into();
@@ -892,7 +914,7 @@ fn water_040_without_status_loads_and_renders() -> Result<()> {
     let renderer=Renderer::new()?;
     let (mut scene,base)=water_040_fixture()?;
     scene.render.resolution=[160,90];
-    scene.render.settings=vork_scene::Settings::for_level(0,Default::default());
+    scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());
     scene.render.settings.samples=1;
     let installed=renderer.install(scene,&base)?;
     let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -906,7 +928,7 @@ fn water_040_without_status_loads_and_renders() -> Result<()> {
 
 // Greenlight's authored-size water frame, with only the internal admission
 // policy changed. Keep the exact strategy available to each profile as its oracle.
-fn water_boundary_admission_preserves_picture(level:u8) -> Result<()> {
+fn water_boundary_admission_preserves_picture(strategy:Strategy) -> Result<()> {
     let base=std::env::var_os("VORK_TEST_WATER_ROOT").map(PathBuf::from)
         .unwrap_or_else(||Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/water"));
     let document=serde_json::from_str(include_str!("../../../examples/water/scene.json"))?;
@@ -917,7 +939,7 @@ fn water_boundary_admission_preserves_picture(level:u8) -> Result<()> {
     for approximate in [false,true] {
         let mut scene=scene.clone();
         let intent=serde_json::from_value(serde_json::json!({"samples":8,"seed":11,"denoise":false}))?;
-        scene.render.settings=vork_scene::Settings::for_level(level,intent);
+        scene.render.settings=vork_scene::Settings::for_strategy(strategy,intent);
         scene.render.settings.approximate_field_boundaries=approximate;
         let installed=renderer.install(scene,&base)?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -942,10 +964,10 @@ fn water_boundary_admission_preserves_picture(level:u8) -> Result<()> {
         }
         let bits:Vec<_>=linear.iter().flatten().map(|v|v.to_bits()).collect();
         if let Some((display,reference))=&expected {
-            ensure!(output.rgba==*display,"profile level {level}: water display pixels changed");
+            ensure!(output.rgba==*display,"profile strategy {strategy:?}: water display pixels changed");
             let changed=bits.iter().zip(reference.iter()).filter(|(a,b)|a!=b).count();
             let max_error=bits.iter().zip(reference.iter()).map(|(&a,&b)|(f32::from_bits(a)-f32::from_bits(b)).abs()).fold(0.,f32::max);
-            ensure!(changed==0,"profile level {level}: water changed {changed} scene-linear components; max-abs={max_error}");
+            ensure!(changed==0,"profile strategy {strategy:?}: water changed {changed} scene-linear components; max-abs={max_error}");
         } else {expected=Some((output.rgba,bits));}
     }
     Ok(())
@@ -953,18 +975,89 @@ fn water_boundary_admission_preserves_picture(level:u8) -> Result<()> {
 
 #[test]
 #[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
-fn draft_water_boundary_admission_preserves_picture() -> Result<()> {
-    water_boundary_admission_preserves_picture(0)
-}
-
-#[test]
-#[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
 fn previs_water_boundary_admission_preserves_picture() -> Result<()> {
-    water_boundary_admission_preserves_picture(3)
+    water_boundary_admission_preserves_picture(Strategy::Previs)
 }
 
 #[test]
 #[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
 fn final_water_boundary_admission_preserves_picture() -> Result<()> {
-    water_boundary_admission_preserves_picture(1)
+    water_boundary_admission_preserves_picture(Strategy::Final)
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn discarded_take_visit_retries_every_unsubmitted_field() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let dir = tempfile::tempdir()?;
+    let mut source = sphere_document();
+    source["render"]["fps"] = 2.into();
+    source["render"]["duration"] = 1.into();
+    source["nodes"][0]["name"] = "first".into();
+    source["programs"]["seed"]["schedule"] = "frame".into();
+    let program = source["programs"]["seed"]["source"].as_str().unwrap()
+        .replace("length(p)-.65", "length(p)-.65+ctx.time");
+    source["programs"]["seed"]["source"] = program.into();
+    let file = dir.path().join("live.json");
+    std::fs::write(&file, serde_json::to_vec(&source)?)?;
+    let take = dir.path().join("first.vtake");
+    let generation = renderer.publish_take(&file, &take)?;
+    let mut live = renderer.install(crate::test_scene(source.clone(), dir.path())?, dir.path())?;
+    let at = vork_time::Time::new(1, 2)?;
+    let expected = live.stage_take_field(&renderer, "first", at)?.collect(&renderer)?;
+    let zero = live.stage_take_field(&renderer, "first", vork_time::Time::ZERO)?.collect(&renderer)?;
+    assert_ne!(expected, zero);
+
+    source.as_object_mut().unwrap().remove("programs");
+    source["materials"].as_object_mut().unwrap().remove("seed");
+    source["geometry"]["sphere"]["generation"] = generation.into();
+    source["geometry"]["sphere"]["output"] = "first".into();
+    source["geometry"]["sphere"]["take"] = "first.vtake".into();
+    let other = dir.path().join("second.vtake");
+    std::fs::copy(&take, &other)?;
+    source["geometry"]["other"] = source["geometry"]["sphere"].clone();
+    source["geometry"]["other"]["take"] = "second.vtake".into();
+    source["geometry"]["other"]["attributes"]["phi"] = "second_field".into();
+    source["buffers"]["second_field"] = source["buffers"]["field"].clone();
+    let mut second = source["nodes"][0].clone();
+    second["name"] = "second".into();
+    second["geometry"] = "other".into();
+    source["nodes"].as_array_mut().unwrap().push(second);
+    let mut played = renderer.install(crate::test_scene(source, dir.path())?, dir.path())?;
+    assert_eq!(played.stage_take_field(&renderer, "first", vork_time::Time::ZERO)?.collect(&renderer)?, zero);
+    // Playback already holds the index and file handle. Restore the same inode.
+    std::fs::OpenOptions::new().write(true).open(&other)?.set_len(0)?;
+    let failed = played.stage_take_field(&renderer, "first", at);
+    assert!(failed.is_err());
+    std::fs::write(other, std::fs::read(take)?)?;
+    let actual = played.stage_take_field(&renderer, "first", at)?.collect(&renderer)?;
+    assert!(actual == expected, "retried field bytes differ from the live field");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn published_grid_uses_the_destination_scalar_field() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let dir = tempfile::tempdir()?;
+    let mut source = sphere_document();
+    source["geometry"]["sphere"]["attributes"] = serde_json::json!({"distance":"field"});
+    source["nodes"][0]["name"] = "sphere".into();
+    source["render"]["fps"] = 1.into();
+    source["render"]["duration"] = 1.into();
+    let path = dir.path().join("source.json");
+    std::fs::write(&path, serde_json::to_vec(&source)?)?;
+    let generation = renderer.publish_take(&path, &dir.path().join("sphere.vtake"))?;
+    let read = |document| -> Result<Vec<u8>> {
+        let mut scene = renderer.install(crate::test_scene(document, dir.path())?, dir.path())?;
+        scene.stage_take_field(&renderer, "sphere", vork_time::Time::ZERO)?.collect(&renderer)
+    };
+    let expected = read(source.clone())?;
+    source.as_object_mut().unwrap().remove("programs");
+    source["materials"].as_object_mut().unwrap().remove("seed");
+    source["geometry"]["sphere"]["take"] = "sphere.vtake".into();
+    source["geometry"]["sphere"]["generation"] = generation.into();
+    source["geometry"]["sphere"]["output"] = "sphere".into();
+    assert!(read(source)? == expected, "played distance field differs from the live field");
+    Ok(())
 }

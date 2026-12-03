@@ -7,8 +7,11 @@ fn check(scene: &Value) -> Output {
     check_with(scene, "std/path")
 }
 fn check_with(scene: &Value, profile: &str) -> Output {
+    check_with_settings(scene, profile, &[])
+}
+fn check_with_settings(scene: &Value, profile: &str, settings: &[&str]) -> Output {
     let mut child = Command::new(support::binary())
-        .args(["check", "-", "--profile", profile])
+        .args(["check", "-", "--profile", profile]).args(settings)
         // A check must not consult device selection or try this invalid ICD.
         .env("VORK_GPU", "not-a-device")
         .env("VK_ICD_FILENAMES", "/missing/check-must-not-open-vulkan.json")
@@ -20,11 +23,86 @@ fn check_with(scene: &Value, profile: &str) -> Output {
 fn starter() -> Value {
     serde_json::from_str(vork_scene::STARTER_SCENE).unwrap()
 }
+
+#[test]
+fn program_bindings_refusal_names_the_replacement() {
+    let mut scene = starter();
+    scene["programs"] = json!({"wind": {"file": "wind.slang", "bindings": {"base": "positions"}}});
+    let output = check(&scene);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(error.contains("program wind: program.bindings was removed"), "{error}");
+    assert!(error.contains(r#"use material.inputs.NAME = {"buffer": "..."}"#), "{error}");
+    assert!(error.contains("vork help upgrade --all"), "{error}");
+}
+
 fn failure(scene: &Value, code: i32, text: &str) {
     let output = check(scene);
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(code), "{error}");
     assert!(error.contains(text), "expected {text:?}: {error}");
+}
+
+#[test]
+fn incomplete_installed_final_recipe_is_refused_before_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = support::binary();
+    let bin = dir.path().join(std::path::Path::new(&source).file_name().unwrap());
+    if std::fs::hard_link(&source, &bin).is_err() {
+        std::fs::copy(&source, &bin).unwrap();
+    }
+    let installed = dir.path().join("libraries/std/profiles/final.json");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let scene = dir.path().join("scene.json");
+    std::fs::write(&scene, vork_scene::STARTER_SCENE).unwrap();
+    let custom = dir.path().join("custom.json");
+    std::fs::write(&custom, r#"{"version":1,"base":"std/final","settings":{"samples":128}}"#).unwrap();
+    let recipe: Value = serde_json::from_str(vork_scene::libraries::profile("std/final").unwrap()).unwrap();
+    for (section, key, diagnostic) in [
+        (Some("settings"), "samples", "settings.samples"),
+        (None, "raster", "raster recipe"),
+    ] {
+        let mut broken = recipe.clone();
+        let field_map = match section {
+            Some(section) => broken[section].as_object_mut().unwrap(),
+            None => broken.as_object_mut().unwrap(),
+        };
+        field_map.remove(key).unwrap();
+        std::fs::write(&installed, broken.to_string()).unwrap();
+        for profile in ["std/final", custom.to_str().unwrap()] {
+            for command in ["check", "render"] {
+                let mut child = Command::new(&bin);
+                child.arg(command).arg(&scene).args(["--profile", profile, "--set", "samples=8"]);
+                if command == "render" {
+                    child.arg("--out").arg(dir.path().join("frame.png"));
+                }
+                let output = child.output().unwrap();
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(2), "{command} {profile}: {error}");
+                assert!(error.contains("final.json") && error.contains(diagnostic), "{error}");
+                assert!(!error.contains("panicked"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn removed_node_clock_pitch_names_the_edit() {
+    let scene = json!({"version":2, "nodes":[{"type":"camera","name":"cam","time":{"pitch":"follow"}}]});
+    failure(&scene, 3, "remove time.pitch; audio pitch follows clock speed; see vork help upgrade");
+}
+
+#[test]
+fn check_uses_scene_delivery_rate_unless_overridden() {
+    let scene = json!({"version":2, "nodes":[{"type":"camera"}],
+        "render":{"resolution":[64,48], "fps":30, "duration":150_000_000}});
+    // This shot exceeds the output frame index at 30 fps and fits at 24.
+    let output = check_with(&scene, "std/previs");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output frame count exceeds u32"));
+    let output = check_with_settings(&scene, "std/previs", &["--set", "fps=24"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]
@@ -85,6 +163,36 @@ fn check_expands_and_installs_without_a_gpu() {
 }
 
 #[test]
+fn check_accepts_the_curve_basis_upgrade() {
+    let mut scene = json!({
+        "version": 2,
+        "buffers": {
+            "keys": {"type": "vec3", "data": [[0, 0, 0], [1, 1, 0], [2, 0, 0]]},
+            "diameters": {"type": "f32", "data": [0.1, 0.1, 0.1]},
+            "counts": {"type": "u32", "data": [3]}
+        },
+        "geometry": {"strand": {
+            "topology": "curves", "attributes": {"POSITION": "keys"},
+            "widths": "diameters", "curve_vertex_counts": "counts"
+        }},
+        "nodes": [{"type": "camera"}, {"type": "mesh", "geometry": "strand"}]
+    });
+    for basis in [None, Some("linear"), Some("centripetal")] {
+        if let Some(basis) = basis {
+            scene["geometry"]["strand"]["basis"] = json!(basis);
+        }
+        let output = check(&scene);
+        assert!(output.status.success(), "{basis:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    scene["geometry"]["strand"]["basis"] = json!("catmull_rom");
+    failure(&scene, 3, "curve basis catmull_rom was renamed to centripetal; see vork help upgrade");
+    scene["geometry"]["strand"]["basis"] = json!("bezier");
+    failure(&scene, 3, "unknown value \"bezier\"");
+    scene["geometry"]["strand"] = json!({"attributes": {"POSITION": "keys"}, "basis": "linear"});
+    failure(&scene, 3, "basis requires curves topology");
+}
+
+#[test]
 fn check_rejects_schema_program_assets_and_timeline() {
     let mut scene = starter();
     scene["render"]["typo"] = json!(true);
@@ -98,6 +206,21 @@ fn check_rejects_schema_program_assets_and_timeline() {
     let mut scene = starter();
     scene["nodes"].as_array_mut().unwrap().push(json!({"type":"asset","file":"missing-check-asset.glb"}));
     failure(&scene, 5, "missing-check-asset.glb");
+}
+
+#[test]
+fn height_fog_retired_inputs_name_the_replacement() {
+    let mut scene = starter();
+    scene["materials"]["mist"] = json!({"program":"std/height_fog"});
+    scene["nodes"].as_array_mut().unwrap().push(json!({"type":"light","shape":"environment","medium":"mist"}));
+    for (old, new) in [("absorption","absorption_color"), ("scattering","color"),
+                       ("absorption2","absorption_color2"), ("scattering2","color2")] {
+        scene["materials"]["mist"]["inputs"] = json!({(old): [0.1,0.2,0.3]});
+        failure(&scene, 3, &format!("height fog input {old} was renamed to {new}; see vork help upgrade"));
+        scene["materials"]["mist"]["inputs"] = json!({(new): [0.1,0.2,0.3]});
+        let output = check(&scene);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 }
 
 #[test]
@@ -258,12 +381,15 @@ fn gaussian_default_material_names_do_not_depend_on_asset_paths() {
         .env("VORK_GPU","not-a-device").env("VK_ICD_FILENAMES","/missing/check-must-not-open-vulkan.json")
         .output().unwrap();
     assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
-    // Splats need path transport: the default raster profile refuses, naming both assets.
+    // Splats need path transport: the default raster profile uses proxies, naming both assets.
     let output=Command::new(env!("CARGO_BIN_EXE_vork")).arg("check").arg(dir.join("scene.json"))
         .env("VORK_GPU","not-a-device").env("VK_ICD_FILENAMES","/missing/check-must-not-open-vulkan.json")
         .output().unwrap();
     let error=String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.code()==Some(3) && error.contains("raster transport cannot draw Gaussian splats (`absolute`, `relative`)"),"{error}");
+    assert!(output.status.success(), "{error}");
+    for name in ["absolute", "relative"] {
+        assert_eq!(error.matches(&format!("Gaussian splats on `{name}`")).count(), 1, "{error}");
+    }
     // Geometry-dependent closures must refuse before a shader can read a
     // triangle boundary that point geometry does not have.
     for (inputs,message) in [
@@ -320,11 +446,9 @@ fn image_stroke_agrees_with_its_schema() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// Raster profiles never switch a scene to path transport: a feature only path draws
-/// refuses at install, before compiling, naming the feature and the object, and the
-/// same scene checks on path.
+/// Each profile reports the affected feature and object when it simplifies or refuses it.
 #[test]
-fn raster_refuses_path_only_features_with_the_object() {
+fn raster_reports_each_simplification_with_its_object() {
     let hair = |mut scene: Value| {
         scene["buffers"]["strand"] = json!({"type":"vec3","data":[[0,0,0],[0,0.5,0],[0,1,0],[0,1.5,0]]});
         scene["buffers"]["widths"] = json!({"type":"f32","data":[0.02,0.02,0.01,0.01]});
@@ -362,25 +486,23 @@ fn raster_refuses_path_only_features_with_the_object() {
         scene["render"]["camera"] = "Fisheye".into();
         scene
     };
-    let cases: [(&str, &dyn Fn(Value) -> Value, &str); 6] = [
-        ("hair", &hair, "physical hair (`Hero/Scalp`)"),
-        ("fog", &fog, "participating media (`Mist`)"),
-        ("unnamed world fog", &world_fog, "participating media (the World medium `mist`)"),
-        ("catcher", &catcher, "shadow catchers (`Floor`)"),
-        ("curved propagation", &curved, "curved propagation (program `bend`)"),
-        ("uncalibrated camera", &fisheye, "cameras without a projective calibration (`Fisheye`)"),
+    let cases: [(&str, &dyn Fn(Value) -> Value, &str, &str, &str); 6] = [
+        ("hair", &hair, "`Hero/Scalp`", "physical hair", "drawn as lit curves"),
+        ("fog", &fog, "`Mist`", "participating media", "omitted"),
+        ("unnamed world fog", &world_fog, "the World medium `mist`", "participating media", "omitted"),
+        ("catcher", &catcher, "`Floor`", "shadow catchers", "drawn as ordinary geometry"),
+        ("curved propagation", &curved, "program `bend`", "curved propagation", "drawn with straight rays"),
+        ("uncalibrated camera", &fisheye, "`Fisheye`", "camera without a projective calibration", "drawn with a standard perspective lens"),
     ];
-    for (name, build, feature) in cases {
+    for (name, build, object, feature, fallback) in cases {
         let scene = build(starter());
         for profile in ["std/previs", "std/draft", "std/final"] {
-            let start = std::time::Instant::now();
             let output = check_with(&scene, profile);
-            let seconds = start.elapsed().as_secs_f64();
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(3), "{name} {profile}: {error}");
-            assert!(error.contains(&format!("raster transport cannot draw {feature}; render with path transport, e.g. --profile std/path")),
-                "{name} {profile}: {error}");
-            eprintln!("{name} {profile}: refused in {seconds:.3} s");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{name} {profile}: {diagnostic}");
+            let warnings: Vec<_> = diagnostic.lines().filter(|line| line.contains("raster:") && line.contains(object)).collect();
+            assert_eq!(warnings.len(), 1, "{diagnostic}");
+            assert!(warnings[0].contains(&format!("raster: {feature} on {object}")) && warnings[0].ends_with(fallback), "{diagnostic}");
         }
         let output = check(&scene);
         assert!(output.status.success(), "{name} std/path: {}", String::from_utf8_lossy(&output.stderr));
@@ -388,11 +510,12 @@ fn raster_refuses_path_only_features_with_the_object() {
     // Every feature is named at once, so one edit or one profile change settles the scene.
     let output = check_with(&catcher(hair(starter())), "std/final");
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("physical hair (`Hero/Scalp`), shadow catchers (`Floor`)"), "{error}");
+    assert!(output.status.success(), "{error}");
+    assert!(error.contains("physical hair on `Hero/Scalp`") && error.contains("shadow catchers on `Floor`"), "{error}");
 }
 
 #[test]
-fn unnamed_inline_world_medium_keeps_the_path_profile_hint() {
+fn unnamed_inline_world_medium_reports_omission() {
     let mut scene = starter();
     scene["nodes"].as_array_mut().unwrap().push(json!({
         "type":"light","shape":"environment","medium":{"program":{
@@ -401,9 +524,80 @@ fn unnamed_inline_world_medium_keeps_the_path_profile_hint() {
     }));
     let output = check_with(&scene, "std/final");
     let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(3), "{error}");
-    for expected in ["participating media", ".medium", "--profile std/path"] {
+    assert!(output.status.success(), "{error}");
+    for expected in ["participating media", ".medium", "omitted"] {
         assert!(error.contains(expected), "{error}");
     }
     assert!(!error.contains('~'), "{error}");
+}
+
+fn obstruction_scene() -> Value {
+    json!({"version":2,"render":{"resolution":[16,16],"duration":1,"background":[0,0,0]},
+        "nodes":[{"name":"view","children":[{"type":"camera","name":"cam"}]},
+            {"type":"mesh","name":"shell","geometry":{"std":"box","size":[4,4,4]}}]})
+}
+
+fn assert_obstruction(output: Output, expected: bool) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.contains("inside solid mesh \"shell\""),
+        expected,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn camera_obstruction_only_reports_shells_present_in_the_main_view() {
+    let scene = obstruction_scene();
+    assert_obstruction(check_with(&scene, "std/final"), true);
+    let mut excluded = scene.clone();
+    excluded["render"]["root"] = json!("view");
+    let excluded_result = check_with(&excluded, "std/final");
+    let mut absent = scene;
+    absent["nodes"][1]["active"] = json!([0.5, 1]);
+    let absent_result = check_with(&absent, "std/final");
+    for output in [&excluded_result, &absent_result] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        [excluded_result, absent_result].map(|output| {
+            String::from_utf8_lossy(&output.stderr).contains("inside solid mesh")
+        }),
+        [false, false],
+        "excluded and time-inactive shells"
+    );
+}
+
+#[test]
+fn camera_obstruction_reports_authored_and_imported_stock_cameras() {
+    let mut scene = obstruction_scene();
+    assert_obstruction(check_with(&scene, "std/final"), true);
+    let dir = tempfile::tempdir().unwrap();
+    let camera = json!({"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],
+        "nodes":[{"camera":0,"name":"cam"}],
+        "cameras":[{"type":"perspective","perspective":{"yfov":0.6,"znear":0.01,"zfar":100}}]});
+    std::fs::write(dir.path().join("camera.gltf"), camera.to_string()).unwrap();
+    scene["nodes"][0] = json!({"type":"asset","name":"rig","file":"camera.gltf"});
+    scene["render"]["camera"] = json!("rig/cam");
+    let path = dir.path().join("scene.json");
+    std::fs::write(&path, scene.to_string()).unwrap();
+    assert_obstruction(
+        Command::new(support::binary())
+            .arg("check")
+            .arg(path)
+            .args(["--profile", "std/final"])
+            .env("VORK_GPU", "not-a-device")
+            .env(
+                "VK_ICD_FILENAMES",
+                "/missing/check-must-not-open-vulkan.json",
+            )
+            .output()
+            .unwrap(),
+        true,
+    );
 }

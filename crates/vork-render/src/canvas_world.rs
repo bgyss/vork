@@ -153,9 +153,18 @@ impl Drop for WorldRecording {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InterruptedWorld;
+impl std::fmt::Display for InterruptedWorld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("world still interrupted") }
+}
+impl std::error::Error for InterruptedWorld {}
+
 pub(crate) struct World {
     scene: crate::InstalledScene,
     slot: crate::residency::Cache<std::sync::Mutex<WorldRecording>>,
+    // A delivered prefix owns its camera working set until the next draw or edit.
+    prefix: Option<Arc<std::sync::Mutex<WorldRecording>>>,
     ray_history: Arc<std::sync::Mutex<Option<crate::frame::RayHistory>>>,
     preserve_rays: bool,
     history_bytes: u64,
@@ -165,13 +174,15 @@ pub(crate) struct World {
     copy: wgpu::ComputePipeline,
 }
 impl World {
-    pub(crate) fn install(renderer: &crate::Renderer, scene: vork_scene::Scene, base: &Path, opened: &crate::footage::Opened) -> Result<Self> {
+    pub(crate) fn install(renderer: &crate::Renderer, scene: &vork_scene::Scene, base: &Path, opened: &crate::footage::Opened) -> Result<Self> {
         let size = scene.render.resolution;
         // The world's view keeps its result floating point for the canvas (`display_program`).
-        let variants = if matches!(scene.render.settings.integrator, vork_scene::Integrator::Path(_)) {
-            crate::pipelines::VariantCompile::Page
-        } else { Default::default() };
-        let scene = renderer.install_with_options(scene, base, crate::InstallOptions { opened: opened.clone(), readback: Default::default(), view_picture: true, variants, ..Default::default() })?;
+        let variants = crate::pipelines::VariantCompile::Pinned;
+        // Session installs reserve privately writable material records, as for a standalone world.
+        let previous_resources = crate::programs::session_inputs::current().map(|_| Default::default());
+        let mut installed = *crate::shot::install_world(renderer, scene.clone(), base, crate::InstallOptions { previous_resources, opened: opened.clone(), readback: Default::default(), view_picture: true, request_denoise: true, variants, ..Default::default() })?;
+        crate::shot::worker::retain_authored_bindings(&mut installed, scene)?;
+        let scene = installed;
         let module = crate::timing::shader_module(&renderer.device, wgpu::ShaderModuleDescriptor {
             label:Some("floating world view"), source:wgpu::ShaderSource::Wgsl(r#"
 @group(0) @binding(0) var<storage,read> pixels:array<u32>;
@@ -188,15 +199,52 @@ impl World {
             label:Some("floating world view"), layout:None,module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:None,
         });
         let preserve_rays = crate::frame::RayHistory::supports(&scene);
-        Ok(Self { scene, slot: crate::residency::Cache::new(&renderer.residency),
+        Ok(Self { scene, prefix: None, slot: crate::residency::Cache::new(&renderer.residency),
             ray_history: Arc::new(std::sync::Mutex::new(None)), preserve_rays, history_bytes: 0, recording_bytes: None, size, copy })
+    }
+    pub(crate) fn plan_edit(&self, old: &vork_scene::Scene, new: &vork_scene::Scene) -> Result<crate::shot::worker::ValueEdit> {
+        if old.simulation.is_some() {
+            return Ok(crate::shot::worker::ValueEdit::Reinstall("canvas child simulation requires reinstall"));
+        }
+        self.scene.plan_values(old, new, serde_json::to_value(&old.animation)? != serde_json::to_value(&new.animation)?)
+    }
+
+    pub(crate) fn publish_edit(&mut self, renderer: &crate::Renderer, plan: crate::shot::worker::Updates, next: &vork_scene::Scene) {
+        self.hide();
+        self.recording_bytes = None;
+        self.history_bytes = 0;
+        self.ray_history = Default::default();
+        self.scene.write_values(plan, next, &renderer.uploads);
+    }
+
+    pub(crate) fn include_inputs(&self) -> Result<()> {
+        crate::programs::session_inputs::include_installed(self.scene.compiler_inputs.as_ref())
+    }
+    pub(crate) fn set_request_denoise(&mut self, renderer: &crate::Renderer, settings: &vork_scene::Settings) -> Result<bool> {
+        if self.scene.render.settings.integrator.denoiser() == settings.integrator.denoiser()
+            && self.scene.render.settings.reconstruct == settings.reconstruct
+            && self.scene.render.settings.explicit_denoise == settings.explicit_denoise { return Ok(true); }
+        self.prefix = None;
+        self.slot.take();
+        self.recording_bytes = None;
+        self.scene.set_request_denoise(renderer, settings)
+    }
+    pub(crate) fn resize_view(&mut self, renderer: &crate::Renderer, next: &vork_scene::Scene) -> Result<bool> {
+        if self.size == next.render.resolution { return Ok(true); }
+        self.prefix = None;
+        self.slot.take();
+        self.recording_bytes = None;
+        if !self.scene.resize_view(renderer, next)? { return Ok(false); }
+        self.size = next.render.resolution;
+        Ok(true)
     }
     pub(crate) fn set_sample_budget(&mut self, renderer: &crate::Renderer, samples: u32) -> Result<()> {
         if self.scene.render().settings.samples != samples {
+            self.prefix = None;
             self.slot.take();
             // Reprice the new camera recording when the planner next needs this world.
             self.recording_bytes = None;
-            self.scene.set_sample_budget(renderer, samples)?;
+            self.scene.set_sampling(renderer, samples, self.scene.render().settings.seed)?;
         }
         Ok(())
     }
@@ -204,7 +252,7 @@ impl World {
     /// Hidden worlds retain their installation and cached backing, but do not
     /// pin a camera working set. The device ledger can reclaim unleased backing
     /// under pressure; a roomy device reuses it when the world becomes visible.
-    pub(crate) fn hide(&mut self) { self.slot.take(); }
+    pub(crate) fn hide(&mut self) { self.prefix = None; self.slot.take(); }
 
     /// Price the installed 3D renderer's real camera resources before the 2D
     /// placement. A cold world acquires its normal recording once. The device
@@ -253,32 +301,69 @@ impl World {
         }), bytes.saturating_sub(shared)))
     }
 
+    pub(crate) fn render_settings(&self, profile: &serde_json::Value, frames: usize) -> serde_json::Value {
+        let render = self.scene.render();
+        let adaptive = self.scene.path.as_ref().is_some_and(|path| path.adaptive());
+        crate::shot::world_render_settings(&render.settings, adaptive, render.resolution, profile, frames)
+    }
+
     /// The world's viewed picture at `request`, its node's local time: straight alpha, the view's code values
     /// for sRGB with the world's output dither, unquantized and unclamped (RGBA16F), left on the GPU.
-    pub(crate) fn draw(&mut self, renderer: &crate::Renderer, request: &vork_time::Request) -> Result<wgpu::Texture> {
+    pub(crate) fn warn_enclosing_lights(&self, request: &vork_time::Request) {
+        self.scene.warn_enclosing_lights(request);
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        renderer: &crate::Renderer,
+        request: &vork_time::Request,
+        stop: Option<&std::sync::Arc<dyn crate::shot::StopSignal>>,
+        window: Option<crate::shot::SampleWindow>,
+    ) -> Result<(wgpu::Texture, crate::frame::FrameTiming)> {
+        self.warn_enclosing_lights(request);
         let retained = self.recording(renderer)?;
+        self.prefix = None;
         let mut guard = retained.lock().unwrap();
         let slot = guard.slot.as_mut().expect("resident world recording");
+        if let Some(window) = window {
+            if window.first != 0 {
+                anyhow::ensure!(slot.sample_window.is_some_and(|prior| prior.budget == window.budget && prior.end == window.first),
+                    "embedded world accumulation expired");
+            }
+            slot.advance_ring();
+        }
+        slot.sample_window = window;
+        slot.stop_still = stop.cloned();
         slot.profile = moda_engine::prof::capturing();
         let paused = moda_engine::prof::capturing().then(moda_engine::gpu_profile::pause);
-        loop {
+        let timing = loop {
             let drawn = slot.submit_outputs(&self.scene, renderer, request.clone(), crate::ReadbackOutputs::default())
                 .and_then(|()| {
                     let _wait = moda_engine::prof::span("canvas.output.wait_readback");
                     slot.collect(renderer).map(|output| {
-                        if moda_engine::prof::capturing() { moda_engine::prof::capture_add("canvas.world_gpu", output.timing.gpu_ms); }
+                        if moda_engine::prof::capturing() {
+                            crate::canvas_timing::record_world_gpu(
+                                output.timing.gpu_work_ms(),
+                                output.timing.gpu_elapsed_ms,
+                            );
+                        }
+                        output.timing
                     })
                 }).map_err(crate::failure::device);
             match drawn {
-                Ok(()) => break,
+                Ok(timing) => break timing,
                 Err(error) => {
                     let Some(redo) = error.downcast_ref::<crate::FrameRedo>() else { return Err(error) };
                     let demand = redo.0;
                     self.scene.redo_frame(renderer, std::slice::from_mut(slot), demand, 0).map_err(crate::failure::device)?;
                 }
             }
-        }
+        };
         drop(paused);
+        if stop.is_some_and(|signal| signal.requested()) {
+            slot.advance_ring();
+            return Err(InterruptedWorld.into());
+        }
         let params = crate::init(&renderer.device,"world picture planes",bytemuck::cast_slice(&[
             slot.view.post.display_base.expect("world view staging"),self.size[0],self.size[1],0u32]),wgpu::BufferUsages::UNIFORM);
         let picture = crate::gpu_memory::texture(&renderer.device, &wgpu::TextureDescriptor {
@@ -308,7 +393,10 @@ impl World {
         let command = encoder.finish();
         renderer.errors.check()?;
         renderer.queue.submit([command]);
-        Ok(picture)
+        drop(guard);
+        if window.is_some_and(|w| w.end < w.budget) { self.prefix = Some(retained); }
+        self.include_inputs()?;
+        Ok((picture, timing))
     }
 }
 
@@ -400,5 +488,45 @@ impl Picture {
             state.convert.encode(renderer, encoder, &drawn, target, wgpu::TextureFormat::Rgba16Float, crossing);
             Ok(paints)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GPU and pinned Slang"]
+    fn partial_world_releases_its_only_recording_on_edit() -> Result<()> {
+        let mut renderer = crate::test_renderer()?;
+        let mut document: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/computed-cutout/scene.json"))?;
+        document.as_object_mut().unwrap().remove("programs");
+        document["materials"].as_object_mut().unwrap().remove("move");
+        document.as_object_mut().unwrap().remove("images");
+        document["materials"]["cutout"]["inputs"]["geometry_opacity"] = 1.into();
+        let scene = |doc| -> Result<vork_scene::Scene> {
+            let mut scene: vork_scene::Scene = vork_scene::v2::from_test_value(doc)?;
+            scene.render.settings = vork_scene::Settings::for_strategy(vork_scene::ProfileStrategy::Path, Default::default());
+            scene.render.settings.samples = 4;
+            Ok(scene)
+        };
+        let old = scene(document.clone())?;
+        let mut world = World::install(&renderer, &old, Path::new("."), &Default::default())?;
+        let request = vork_time::Request::Frame(0, vork_time::Time::integer(24));
+        let window = crate::shot::SampleWindow { first: 0, end: 1, budget: 4 };
+        world.draw(&renderer, &request, None, Some(window))?;
+        let (one_recording, pending) = world.storage(true);
+        assert_eq!(pending, 0);
+        renderer.camera_memory = one_recording;
+        let recording = Arc::downgrade(world.prefix.as_ref().unwrap());
+        document["nodes"][0]["translation"] = serde_json::json!([0,0,7]);
+        let next = scene(document)?;
+        let crate::shot::worker::ValueEdit::Write(plan) = world.plan_edit(&old, &next)? else {
+            panic!("camera move requires a value edit");
+        };
+        world.publish_edit(&renderer, plan, &next);
+        assert!(recording.upgrade().is_none(), "one camera recording must fit before the next draw");
+        world.draw(&renderer, &request, None, Some(window))?;
+        Ok(())
     }
 }

@@ -1,3 +1,6 @@
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#endif
 // Preparation is retained with the incident accumulator for this exposure.
 struct GiQuery {
     float4 accumulation;
@@ -18,6 +21,7 @@ import vork_constants;
 import openpbr_core;
 import frame;
 import vork_ray_sampling;
+import loop_bound;
 import vork_sampling;
 import vork_ray_alpha;
 import openpbr_inputs;
@@ -164,7 +168,9 @@ bool gi_needs_samples<V:IVariant>(uint2 pixel,float3 position,float3 normal) {
     return peak>REG_GI_CONCENTRATION*max(signal,1.e-12);
 }
 // Raster geometry buffers ray hits read in place (rt::hit_record, rt::hits_layout).
-#ifdef VORK_METAL
+#if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+#define ray_hit_buffers staged_hit_buffers
+#elif defined(VORK_METAL)
 [[vk::binding(0,3)]] ParameterBlock<RayHitBuffersTable> ray_hit_buffers : register(VORK_HIT_REGISTER);
 #else
 [[vk::binding(0,3)]] StructuredBuffer<uint> ray_hit_buffers[REG_RAY_HIT_BUFFERS];
@@ -194,65 +200,77 @@ float gi_emitter_pdf<P:IProgram>(RayIntersection hit,float3x4 inverse,float3 fro
     let geometry=hit_emitter<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics);
     return probability*emitter_mesh_pdf<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,geometry.area,from,geometry.point,geometry.face);
 }
+uint4 gi_fields() {return uint4(frame.field_geometry.xy,gi_sources.yz);}
 // A physical source connection complements the cosine continuation. Only source
 // emission receives MIS; reflected radiance retains the hemisphere estimator.
-float3 gi_source<V:IVariant,P:IProgram>(float3 from,float3 normal,float3 geometric,float3 error,uint2 pixel,uint index,uint count,GiProposal guide) {
-    let base=gi_sources.x;if(ray_alpha[base]==0u) {return float3(0.);}
+struct GiEmitterHit {
+    DielectricHit hit;
+    float3 direction;
+    float3 point;
+    float cosine;
+    float pdf;
+};
+
+bool gi_mesh_emitter_hit<P:IProgram>(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,out GiEmitterHit pending) {
+    pending={};
+    let base=gi_sources.x;if(ray_alpha[base]==0u) {return false;}
     let uv=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_EMITTER);
     let extra=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
     let selected=emitter_mesh_sample<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),base,float3(extra.x,uv),gi_emitter_weights);
-    if((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u) {return float3(0.);}
+    if((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u) {return false;}
     let inverse=(float3x4)object_normal(selected.object);
     let geometry=hit_emitter<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics);
-    let delta=geometry.point-from;let distance=length(delta);if(distance<=0.) {return float3(0.);}
+    let delta=geometry.point-from;let distance=length(delta);if(distance<=0.) {return false;}
     let direction=delta/distance;let cosine=max(dot(normal,direction),0.);
-    if(cosine<=0. || dot(geometric,direction)<0.) {return float3(0.);}
+    if(cosine<=0. || dot(geometric,direction)<0.) {return false;}
     let hit=RayIntersection(selected.instance,selected.object,selected.primitive,selected.barycentrics);
-    let pdf=gi_emitter_pdf<P>(hit,inverse,from);if(pdf<=0.) {return float3(0.);}
-    if(!diffuse_candidate_accepts<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,dot(geometry.face,-direction)>0.,inverse,direction,float2(0.))) {return float3(0.);}
-    let source=hit_surface<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics,direction,float2(0.));
-    if(source.s.discarded) {return float3(0.);}
-    let emitted=emitter_mesh_radiance<V,P>(source);if(!any(emitted!=float3(0.))) {return float3(0.);}
-    let start=ray_origin(from,geometric,direction,error);
-    let end=surface_ray_origin(geometry.point,surface_position_error(selected.object,geometry.point),source.face,-direction);
-    let connection=end-start;let extent=length(connection);if(extent<=0.) {return float3(0.);}
-    RayDesc ray;ray.Origin=start;ray.Direction=connection/extent;ray.TMin=0.;ray.TMax=extent;
-    if(diffuse_ray_occluded<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_GI_OCCLUDER,float2(0.))) {return float3(0.);}
-    let continuation=cosine/REG_PI;var continuation_pdf=gi_proposal_pdf(guide,normal,direction);
-    var radiance=emitted;
-    return radiance*(continuation/pdf)*gi_mis(pdf,continuation_pdf)*frame.radiance.w;
+    let pdf=gi_emitter_pdf<P>(hit,inverse,from);if(pdf<=0.) {return false;}
+    if(!diffuse_candidate_accepts<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,dot(geometry.face,-direction)>0.,inverse,direction,float2(0.))) {return false;}
+    pending.hit.instance=selected.instance;
+    pending.hit.primitive=selected.primitive;
+    pending.hit.object=selected.object;
+    pending.hit.barycentrics=selected.barycentrics;
+    pending.hit.world_to_object=inverse;
+    pending.direction=direction;
+    pending.point=geometry.point;
+    pending.cosine=cosine;
+    pending.pdf=pdf;
+    return true;
 }
 
 // The domain cone proposes a direction; only the exact field root emits.
-uint4 gi_fields() {return uint4(frame.field_geometry.xy,gi_sources.yz);}
-float3 gi_field_source<V:IVariant,P:IProgram>(float3 from,float3 normal,float3 geometric,float3 error,uint2 pixel,uint index,uint count,GiProposal guide) {
-    let table=gi_fields();if(table.w==0u) return float3(0.);
+bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,float minimum,out GiEmitterHit pending) {
+    pending={};
+    let table=gi_fields();if(table.w==0u) return false;
     let uv=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_EMITTER);
     let extra=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
     let selected=field_emitter<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),table,min(uint(extra.x*float(table.w)),table.w-1u));
-    if((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u || collapsed_endpoint(objects[selected.object].model)) return float3(0.);
+    if((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u || collapsed_endpoint(objects[selected.object].model)) return false;
     float density;let direction=field_emitter_direction<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected,from,uv,density);
     let cosine=max(dot(normal,direction),0.);let pdf=density/float(table.w);
-    if(pdf<=0. || cosine<=0. || dot(geometric,direction)<0.) return float3(0.);
-    var minimum=0.;
-    for(;;) {
-        let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,selected.object,from,direction,minimum,REG_FP32_MAX);
-        if(!root.found) return float3(0.);
-        let source=field_surface<V,P>(selected.object,root,direction,float2(0.),Lobe(0u,0.));
-        if(source.s.discarded || source.s.closure.geometry_opacity<=0.) {
-            minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));continue;
-        }
-        if(!material_covers_side<V>(source.v,source.entering)) return float3(0.);
-        let emitted=emitter_mesh_radiance<V,P>(source)*source.s.closure.geometry_opacity;
-        if(!any(emitted>float3(0.))) return float3(0.);
-        let start=ray_origin(from,geometric,direction,error);
-        let end=surface_ray_origin(source.v.world,surface_position_error(selected.object,source.v.world),source.face,-direction);
-        let delta=end-start;let extent=length(delta);if(extent<=0.) return float3(0.);
-        RayDesc ray;ray.Origin=start;ray.Direction=delta/extent;ray.TMin=0.;ray.TMax=extent;
-        if(diffuse_ray_occluded<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_GI_OCCLUDER,float2(0.))) return float3(0.);
-        var continuation=gi_proposal_pdf(guide,normal,direction);var radiance=emitted;
-        return radiance*(cosine/(REG_PI*pdf))*gi_mis(pdf,continuation)*frame.radiance.w;
-    }
+    if(pdf<=0. || cosine<=0. || dot(geometric,direction)<0.) return false;
+    let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,selected.object,from,direction,minimum,REG_FP32_MAX);
+    if(!root.found) return false;
+    pending.hit.field=true;
+    pending.hit.field_hit=root;
+    pending.hit.object=selected.object;
+    pending.direction=direction;
+    pending.cosine=cosine;
+    pending.pdf=pdf;
+    return true;
+}
+
+float3 gi_connect_emitter<P:IProgram>(GiEmitterHit pending,HitSurface source,float3 from,float3 normal,float3 geometric,float3 error,GiProposal guide,float3 emitted) {
+    let start=ray_origin(from,geometric,pending.direction,error);
+    let point=pending.hit.field ? source.v.world : pending.point;
+    let end=surface_ray_origin(point,surface_position_error(pending.hit.object,point),source.face,-pending.direction);
+    let delta=end-start;let extent=length(delta);
+    if(extent<=0.) return float3(0.);
+    RayDesc ray;ray.Origin=start;ray.Direction=delta/extent;ray.TMin=0.;ray.TMax=extent;
+    if(diffuse_ray_occluded<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_GI_OCCLUDER,float2(0.))) return float3(0.);
+    let cosine_pdf=pending.cosine/REG_PI;
+    let balance=gi_mis(pending.pdf,gi_proposal_pdf(guide,normal,pending.direction));
+    return emitted*(cosine_pdf/pending.pdf)*balance*frame.radiance.w;
 }
 
 // Shared surface shadows at GI hits: one ray toward each light (hit_lighting).
@@ -263,11 +281,18 @@ struct GiHitWorld<P:IProgram> : IHitWorld {
         this.sample=sample;
         this.footprint=footprint;
     }
+    float2 glossy_footprint() {return footprint;}
     float3 color(HitSurface hit,Response response,float exposure) {
-        return traced_hit_world_color<P,GiGeometry,false>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,hit,response,exposure,sample,footprint);
+        return traced_hit_world_color<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,hit,response,exposure,sample,footprint);
     }
 };
 struct GiShadows<V:IVariant,P:IProgram> : IShadows {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
+        return curve_strand_origin(ray_scene,GiGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
+    }
+#endif
+    override static float glossy_visibility(float3 world,float3 face,float3 error,float3 direction,float2 footprint) {return hit_glossy_visibility<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,face,error,direction,footprint);}
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
     static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
@@ -280,20 +305,6 @@ struct GiShadows<V:IVariant,P:IProgram> : IShadows {
 // Secondary diffuse hits see the World only along directions that escape.
 GiHitWorld<P> gi_visible_world<P:IProgram>(uint2 pixel,uint index,uint count) {
     return GiHitWorld<P>(sample_2d(pixel,index,count,REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),float2(2.)/float2(image_size(receivers)));
-}
-// Outgoing diffuse radiance at a hit the camera cannot see (hit_lighting).
-float3 hit_shading<V:IVariant,P:IProgram>(RayIntersection hit,float3x4 world_to_object,float3 world,float3 direction,float3 from,float continuation_pdf,uint2 pixel,uint index,uint count,bool pilot) {
-    if (ray_alpha[hit.instance_index*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {return float3(0.);}
-    // Hits filter textures with the camera pixel's footprint at the hit.
-    // A mixed surface (Blend programs) contributes one lobe picked per ray.
-    let u=select(P.lobes,float(screen_ray_hash(pixel,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
-    var h=hit_surface<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,float2(2.)/float2(image_size(receivers)),Lobe(select(P.lobes,LOBE_PICK,0u),u));
-    float3 emitted;
-    let radiance=finalized_hit_radiance<V,GiShadows<V,P>,P,GiHitWorld<P>>(h,pixel,index,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,pixel,index,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(pixel,index,count));
-    // Source MIS weights emission only. Nonemitting hits need no source-tree
-    // probability, triangle reconstruction or solid-angle PDF in either pass.
-    let source_pdf=any(emitted!=float3(0.)) ? gi_emitter_pdf<P>(hit,world_to_object,from) : 0.;
-    return (radiance-emitted*(1.-gi_mis(continuation_pdf,source_pdf)))*frame.radiance.w;
 }
 // Absolute cell addressing: the mask contains the exact full-support OR.
 [[vk::binding(22,0)]] Texture2D<uint> demand_mask : register(t10);
@@ -375,100 +386,165 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     incident=prepared.accumulation.xyz;hits=prepared.accumulation.w;
     for(var k=begin;k<end;k++) {
         let before=incident;let before_hits=hits;
-        if(!pilot) {
-            incident+=gi_source<V,P>(position,n,ng,position_error,sample_pixel,first+k,count,guide);
-            incident+=gi_field_source<V,P>(position,n,ng,position_error,sample_pixel,first+k,count,guide);
-        }
-        let u=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_RAY_GI);
-        let strategy=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
-        uint sampled_cap;
-        var direction=gi_proposal_direction(guide,n,u,strategy,sampled_cap);
-        let density=gi_proposal_pdf(guide,n,direction,sampled_cap);
-        var direction_weight=density>0. ? max(dot(n,direction),0.)/(REG_PI*density) : 0.;
-        var light_pilot=false;var light_origin=float3(0.);
-        if(pilot && k>=REG_GI_PILOT_RAYS/2u) {
-            let light_count=gi_light_nodes[0].links.w;
-            if(light_count>0u) {
-                let pick=light_tree_pick(gi_light_nodes,2u*light_count-1u,position,strategy);
-                let source=lights[pick.identity];
-                if(source.position.w>0.) {
-                    light_pilot=true;light_origin=source.position.xyz;
-                    if(source.position.w==3.) light_origin+=(u.x-.5)*source.emitter_u.xyz+(u.y-.5)*source.emitter_v.xyz;
-                    let uv=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_SECONDARY_EMITTER);
-                    let z=source.position.w==3. ? sqrt(uv.x) : 1.-2.*uv.x;
-                    let radius=sqrt(max(0.,1.-z*z));let phi=2.*REG_PI*uv.y;
-                    direction=float3(radius*cos(phi),radius*sin(phi),z);
-                    if(source.position.w==3.) direction=mul(direction,ray_basis(normalize(source.direction.xyz)));
-                    light_origin+=direction*(REG_FP32_GAMMA7*max(1.,length(light_origin)));
-                    direction_weight=1.;
+        bool light_pilot=false;
+        bool has_hit=false;
+        float3 hit_world=float3(0.);
+        float minimum=0.;
+        // Mesh connection, field connection (possibly several roots), then
+        // continuation. Keep one material site irrespective of the hit source.
+        uint phase=pilot ? 2u : 0u;
+        [loop] while(phase<3u) {
+            GiEmitterHit emitter={};
+            DielectricHit closest={};
+            float3 shading_direction=float3(0.);
+            float2 footprint=float2(0.);
+            float weight=0.;
+            float continuation_pdf=0.;
+            Lobe lobe=Lobe(0u,0.);
+            bool curve=false;
+            let connection=phase<2u;
+            if(connection) {
+                if(phase==0u) {
+                    phase=1u;
+                    if(!gi_mesh_emitter_hit<P>(position,n,ng,sample_pixel,first+k,count,emitter)) continue;
+                } else {
+                    if(!gi_field_emitter_hit(position,n,ng,sample_pixel,first+k,count,minimum,emitter)) {
+                        phase=2u;continue;
+                    }
+                }
+                closest=emitter.hit;
+                shading_direction=emitter.direction;
+            } else {
+                phase=3u;
+                footprint=float2(2.)/float2(image_size(receivers));
+                let u=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_RAY_GI);
+                let strategy=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
+                uint sampled_cap;
+                var direction=gi_proposal_direction(guide,n,u,strategy,sampled_cap);
+                let density=gi_proposal_pdf(guide,n,direction,sampled_cap);
+                var direction_weight=density>0. ? max(dot(n,direction),0.)/(REG_PI*density) : 0.;
+                var light_origin=float3(0.);
+                if(pilot && k>=REG_GI_PILOT_RAYS/2u) {
+                    let light_count=gi_light_nodes[0].links.w;
+                    if(light_count>0u) {
+                        let pick=light_tree_pick(gi_light_nodes,2u*light_count-1u,position,strategy);
+                        let source=lights[pick.identity];
+                        if(source.position.w>0.) {
+                            light_pilot=true;light_origin=source.position.xyz;
+                            if(source.position.w==3.) light_origin+=(u.x-.5)*source.emitter_u.xyz+(u.y-.5)*source.emitter_v.xyz;
+                            let uv=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_SECONDARY_EMITTER);
+                            let z=source.position.w==3. ? sqrt(uv.x) : 1.-2.*uv.x;
+                            let radius=sqrt(max(0.,1.-z*z));let phi=2.*REG_PI*uv.y;
+                            direction=float3(radius*cos(phi),radius*sin(phi),z);
+                            if(source.position.w==3.) direction=mul(direction,ray_basis(normalize(source.direction.xyz)));
+                            light_origin+=direction*(REG_FP32_GAMMA7*max(1.,length(light_origin)));
+                            direction_weight=1.;
+                        }
+                    }
+                }
+                // Directions below the geometric plane would hit the receiver itself: misses.
+                // Tangent ones (the sample square's edge maps to the horizon) are traced.
+                if (!light_pilot && (dot(direction,ng)<0. || direction_weight<=0.)) {
+                    break;
+                }
+                let origin=light_pilot ? light_origin : ray_origin(position,ng,direction,position_error);
+                RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+                // Explicit candidates avoid Metal's repeat drift in automatic opaque
+                // closest-hit traversal. Keep one admission/commit path on every GPU;
+                // hardware still culls single-sided back faces and selects the closest hit.
+                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+                query.TraceRayInline(ray_scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER,ray);
+                // Bounded walk (loop_bound.slang); an exhausted walk refuses the frame.
+                for(uint candidates=0u;query.Proceed();candidates++) {
+                    if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_GI_CANDIDATES)) break;
+                    if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+                    let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
+                    if (diffuse_candidate_accepts<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),direction,float2(2.)/float2(image_size(receivers)))) {query.CommitNonOpaqueTriangleHit();}
+                }
+                closest.t=-1.;
+                if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
+                    closest.t=query.CommittedRayT();closest.instance=query.CommittedInstanceIndex();closest.object=query.CommittedInstanceID();
+                    closest.primitive=query.CommittedPrimitiveIndex();closest.barycentrics=query.CommittedTriangleBarycentrics();closest.world_to_object=query.CommittedWorldToObject3x4();
+                }
+#ifdef VORK_NATIVE_CURVES
+                closest=merge_curve_hits<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,closest,ray,
+                    light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER,~0u,footprint);
+#endif
+                closest=merge_field_hits<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),origin,direction,ray.TMax,light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER);
+                if (closest.t<0.) {
+#if defined(VORK_PROBES)
+                    // Integrate the complete escaping segment, including medium sources.
+                    hits+=direction_weight;var radiance=world_radiance(direction);
+                    incident+=radiance*frame.radiance.w*direction_weight;
+#endif
+                    break;
+                }
+                hits+=direction_weight;
+                hit_world=origin+direction*closest.t;
+                has_hit=true;
+#ifdef VORK_NATIVE_CURVES
+                curve=closest.barycentrics.x==-2.;
+#endif
+                if(!closest.field && !curve && ray_alpha[closest.instance*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) break;
+                shading_direction=light_pilot ? normalize(hit_world-position) : direction;
+                weight=direction_weight;
+                continuation_pdf=weight>0. ? max(dot(n,direction),0.)/(REG_PI*weight) : 0.;
+                if(!closest.field && !curve && P.lobes) {
+                    let random=float(screen_ray_hash(sample_pixel,first+k,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE;
+                    lobe=Lobe(LOBE_PICK,random);
                 }
             }
-        }
-        // Directions below the geometric plane would hit the receiver itself: misses.
-        // Tangent ones (the sample square's edge maps to the horizon) are traced.
-        if (!light_pilot && (dot(direction,ng)<0. || direction_weight<=0.)) {
-            let value=dot(incident-before,float3(.2126,.7152,.0722));
-            if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
-            if(pilot && !light_pilot) pilot_stats+=float2(value,1.);continue;
-        }
-        let origin=light_pilot ? light_origin : ray_origin(position,ng,direction,position_error);
-        RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-        // Explicit candidates avoid Metal's repeat drift in automatic opaque
-        // closest-hit traversal. Keep one admission/commit path on every GPU;
-        // hardware still culls single-sided back faces and selects the closest hit.
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-        query.TraceRayInline(ray_scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER,ray);
-        while (query.Proceed()) {
-            let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
-            if (diffuse_candidate_accepts<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),direction,float2(2.)/float2(image_size(receivers)))) {query.CommitNonOpaqueTriangleHit();}
-        }
-        DielectricHit closest={};closest.t=-1.;
-        if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
-            closest.t=query.CommittedRayT();closest.instance=query.CommittedInstanceIndex();closest.object=query.CommittedInstanceID();
-            closest.primitive=query.CommittedPrimitiveIndex();closest.barycentrics=query.CommittedTriangleBarycentrics();closest.world_to_object=query.CommittedWorldToObject3x4();
-        }
-        closest=merge_field_hits<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),origin,direction,ray.TMax,light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER);
-        if (closest.t<0.) {
-#if defined(VORK_PROBES)
-            // Integrate the complete escaping segment, including medium sources.
-            hits+=direction_weight;var radiance=world_radiance(direction);
-            incident+=radiance*frame.radiance.w*direction_weight;
+
+            HitSurface h;
+            let gradient=P.gradient_material(closest.object);
+            if(closest.field) {
+                h=field_point(closest.object,closest.field_hit,shading_direction,footprint,gradient);
+#ifdef VORK_NATIVE_CURVES
+            } else if(curve) {
+                float2 barycentrics;
+                let triangle=dielectric_curve<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest,shading_direction,barycentrics);
+                h=triangle_point(triangle,closest.primitive,barycentrics,shading_direction,footprint,gradient);
 #endif
-            let value=dot(incident-before,float3(.2126,.7152,.0722));
-            if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
-            if(pilot && !light_pilot) pilot_stats+=float2(value,1.);
-            continue;
+            } else {
+                let triangle=hit_triangle<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest.instance,closest.primitive,closest.object,closest.world_to_object);
+                h=triangle_point(triangle,closest.primitive,closest.barycentrics,shading_direction,footprint,gradient);
+            }
+            h.s=surface_at<V,P>(h.v,h.entering,-shading_direction,h.k,lobe);
+            if(!h.entering) h.face=-h.face;
+            if(connection && closest.field) {
+                if(h.s.discarded || h.s.closure.geometry_opacity<=0.) {
+                    let t=closest.field_hit.t;
+                    minimum=t+REG_FP32_GAMMA7*max(1.,abs(t));
+                    continue;
+                }
+                phase=2u;
+                if(!material_covers_side<V>(h.v,h.entering)) continue;
+            }
+            if(connection && h.s.discarded) continue;
+            let emitted=h.s.discarded ? float3(0.) : emitter_mesh_radiance<V,P>(h);
+            if(connection) {
+                let radiance=closest.field ? emitted*h.s.closure.geometry_opacity : emitted;
+                if(closest.field ? any(radiance>float3(0.)) : any(radiance!=float3(0.)))
+                    incident+=gi_connect_emitter<P>(emitter,h,position,n,ng,position_error,guide,radiance);
+                continue;
+            }
+
+            let radiance=light_hit_radiance<V,GiShadows<V,P>,P,GiHitWorld<P>>(h,sample_pixel,first+k,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,sample_pixel,first+k,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(sample_pixel,first+k,count));
+            float source_pdf=0.;
+            if(any(emitted!=float3(0.))) {
+                if(closest.field) {
+                    source_pdf=field_emitter_pdf<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),gi_fields(),closest.instance,position);
+                } else if(!curve) {
+                    let triangle=RayIntersection(closest.instance,closest.object,closest.primitive,closest.barycentrics);
+                    source_pdf=gi_emitter_pdf<P>(triangle,closest.world_to_object,position);
+                }
+            }
+            incident+=(radiance-emitted*(1.-gi_mis(continuation_pdf,source_pdf)))*frame.radiance.w*weight;
         }
-        if(closest.field) {
-            let shading_direction=light_pilot ? normalize(origin+direction*closest.t-position) : direction;
-            let h=dielectric_surface<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest,shading_direction,float2(2.)/float2(image_size(receivers)),Lobe(0u,0.));
-            hits+=direction_weight;
-            float3 emitted;
-            var radiance=finalized_hit_radiance<V,GiShadows<V,P>,P,GiHitWorld<P>>(h,sample_pixel,first+k,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,sample_pixel,first+k,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(sample_pixel,first+k,count));
-            let continuation=direction_weight>0. ? max(dot(n,direction),0.)/(REG_PI*direction_weight) : 0.;
-            if(any(emitted!=float3(0.)))
-                radiance-=emitted*(1.-gi_mis(continuation,field_emitter_pdf<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),gi_fields(),closest.instance,position)));
-            incident+=radiance*frame.radiance.w*direction_weight;
-            let value=dot(incident-before,float3(.2126,.7152,.0722));
-            if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
-            if(pilot && !light_pilot) pilot_stats+=float2(value,1.);
-            if(pilot && value>best.w) best=float4(origin+direction*closest.t,value);
-            continue;
-        }
-        let hit=RayIntersection(query.CommittedInstanceIndex(),query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics());
-        hits+=direction_weight;
-        let world=origin+direction*query.CommittedRayT();
-        // Evaluate outgoing diffuse radiance at the actual hit. Camera colour
-        // contains a different view's glossy and transmission response.
-        let cosine_pdf=max(dot(n,direction),0.)/REG_PI;
-        let continuation_pdf=direction_weight>0. ? cosine_pdf/direction_weight : 0.;
-        let shading_direction=light_pilot ? normalize(world-position) : direction;
-        var radiance=hit_shading<V,P>(hit,query.CommittedWorldToObject3x4(),world,shading_direction,position,continuation_pdf,sample_pixel,first+k,count,pilot);
-        incident+=radiance*direction_weight;
         let value=dot(incident-before,float3(.2126,.7152,.0722));
-            if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
-            if(pilot && !light_pilot) pilot_stats+=float2(value,1.);
-        if(pilot && value>best.w) best=float4(world,value);
+        if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
+        if(pilot && !light_pilot) pilot_stats+=float2(value,1.);
+        if(pilot && has_hit && value>best.w) best=float4(hit_world,value);
     }
     if(pilot) {
         GiGuide learned;learned.point=best;

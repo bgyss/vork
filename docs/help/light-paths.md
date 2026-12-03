@@ -8,7 +8,7 @@ A camera material exports `CameraRay camera(CameraContext, Inputs)` and optional
 `std/camera` supplies Blender optics and projective acceleration; uncalibrated
 programs trace beauty, depth, normals and IDs from their rays and export no K or distortion model; motion export requires projective calibration.
 Export camera_calibration for projective acceleration. Uncalibrated, sensor and
-weighted cameras, and spectral transport, need --profile std/path; raster refuses them.
+weighted cameras, and spectral transport, need --profile std/path for their full effect. Raster uses RGB pinhole rays.
 
 `CameraContext`: film_size (pixels), filtered uv, lens_sample ([0,1)²), time,
 world origin/right/up/forward, focus_distance (object depth or -1).

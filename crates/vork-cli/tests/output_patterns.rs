@@ -43,11 +43,51 @@ fn png_still_paths_preserve_literal_characters() {
             assert!(path.is_file());
             let metadata = path.with_file_name(format!("{}.meta.json", path.file_name().unwrap().to_string_lossy()));
             let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
-            assert_eq!(metadata["profile"]["level"], 0, "{metadata}");
+            assert_eq!(metadata["profile"]["base"], "std/final", "{metadata}");
             std::fs::remove_file(path).unwrap();
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "renders images; requires a supported GPU and pinned Slang"]
+fn copied_frame_directory_can_be_rendered_again() -> anyhow::Result<()> {
+    use std::{fs, path::Path};
+
+    let dir = tempfile::tempdir()?;
+    let scene = dir.path().join("scene.json");
+    fs::write(&scene, r#"{"version":2,"render":{"resolution":[8,8],"duration":1,"fps":2},"nodes":[{"type":"camera"}]}"#)?;
+    let original = dir.path().join("original");
+    let copy = dir.path().join("copy");
+    let render = |path: &Path| -> anyhow::Result<()> {
+        let result = Command::new(support::binary())
+            .arg("render").arg(&scene).arg("--out").arg(path)
+            .args(["--profile", "std/final"]).output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    };
+    render(&original)?;
+    fs::create_dir(&copy)?;
+    for entry in fs::read_dir(&original)? {
+        let entry = entry?;
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            fs::copy(entry.path(), copy.join(entry.file_name()))?;
+        }
+    }
+    render(&copy)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(copy.join("meta.json"))?)?;
+    let frames = metadata["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(frame["index"], index);
+        assert!(copy.join(format!("{index:06}.png")).is_file());
+    }
+    let timings: serde_json::Value = serde_json::from_slice(&fs::read(copy.join("timings.json"))?)?;
+    assert_eq!(timings["output"], serde_json::json!([copy]));
+    assert_eq!(fs::read_dir(&copy)?.collect::<Result<Vec<_>, _>>()?.iter()
+        .filter(|entry| entry.file_name().as_encoded_bytes().ends_with(b"meta.json")).count(), 1);
+    Ok(())
 }
 
 #[test]
@@ -115,21 +155,23 @@ fn shorter_overwrite_and_benchmarks_do_not_claim_old_frames() {
     for (name, bytes) in &preserved {
         assert_eq!(std::fs::read(out.join(name)).unwrap(), *bytes, "preserve {name}");
     }
-    for name in ["000001.depth.png", "camera.json"] {
+    // A chunk clears the whole clip's records: they describe frames it replaced.
+    for name in ["000001.depth.png", "camera.json", "meta.json", "timings.json"] {
         assert!(!out.join(name).exists(), "stale {name}");
     }
-    // Every written render replaces the timing report with its own.
-    let timing: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("timings.json")).unwrap()).unwrap();
+    // Every written render writes its own timing report; a chunk's sidecars name its frames.
+    let timing: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("000001-000001.timings.json")).unwrap()).unwrap();
     assert_eq!(timing["frames"], 1);
     assert!(timing["stages"]["wall_ms"].as_f64().unwrap() > 0.);
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("meta.json")).unwrap()).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("000001-000001.meta.json")).unwrap()).unwrap();
     assert_eq!(meta["frames"].as_array().unwrap().len(), 1);
     assert_eq!(meta["frames"][0]["index"], 1);
     // A shorter whole clip still replaces the entire generated namespace.
     std::fs::write(&scene, r#"{"version":2,"render":{"resolution":[8,8],"duration":0.25,"fps":4},"nodes":[{"type":"camera"}]}"#).unwrap();
     render(&[]);
     assert!(out.join("000000.png").exists());
-    for name in ["000001.png", "000002.png", "000003.png", "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png", "camera.json"] {
+    for name in ["000001.png", "000002.png", "000003.png", "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png", "camera.json",
+        "000001-000001.meta.json", "000001-000001.timings.json"] {
         assert!(!out.join(name).exists(), "stale {name}");
     }
     assert!(out.join("notes.txt").exists());
@@ -160,7 +202,7 @@ fn interrupted_overwrite_has_no_completion_record() {
     };
     let first = command().args(["--frame-end", "99"]).output().unwrap();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
-    assert!(out.join("meta.json").exists());
+    assert!(out.join("000000-000099.meta.json").exists());
     let previous = std::fs::read(out.join("000001.png")).unwrap();
     let mut changed: serde_json::Value = serde_json::from_slice(&std::fs::read(&scene).unwrap()).unwrap();
     changed["render"]["background"] = serde_json::json!([0.8, 0.1, 0.1]);
@@ -181,6 +223,7 @@ fn interrupted_overwrite_has_no_completion_record() {
     assert!(wrote, "{}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     assert_eq!(status.signal(), Some(2), "expected SIGINT: {}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     assert!(!out.join("meta.json").exists());
+    assert!(!out.join("000000-000099.meta.json").exists(), "a whole clip clears chunk records");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

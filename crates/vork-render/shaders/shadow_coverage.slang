@@ -1,6 +1,12 @@
+import curve_candidate;
+#ifdef VORK_NATIVE_CURVES
+import dielectric_scene;
+import curve_geometry;
+#endif
 import ray_coverage;
 import frame;
 import surface;
+import closure;
 import material;
 import vork_ray_alpha;
 import vork_sampling;
@@ -23,6 +29,21 @@ float2 shadow_sheet_sample(RayDesc ray,float distance,uint object,uint primitive
         screen_ray_hash(site,sample_index,REG_SAMPLING_STREAM_SHADOW_SHEET_V)>>8u)*(256.*REG_RADICAL_INVERSE_SCALE);
 }
 
+bool shadow_absorbing_solid(Closure c) {
+    return !c.geometry_thin_walled && c.transmission_weight>0.
+        && c.transmission_depth>0. && any(c.transmission_color<float3(1.));
+}
+
+float3 shadow_initial_attenuation(Closure c,RayDesc ray,float exit) {
+    return transmission_attenuation(c.transmission_color,c.transmission_depth,max(min(exit,ray.TMax)-ray.TMin,0.));
+}
+
+bool shadow_local_bounds_hold(float3x4 inverse,float3 lo,float3 hi,float3 origin) {
+    let local=mul(inverse,float4(origin,1.));
+    let error=REG_FP32_GAMMA7*mul(abs(inverse),float4(abs(origin),1.));
+    return !any(local+error<lo) && !any(local-error>hi);
+}
+
 // Final's transparent-shadow approximation: preserve the source connection,
 // reserve interface reflection, and absorb over the actual straight chord.
 // Committed closest-boundary walks already own their hit; only unordered
@@ -30,16 +51,28 @@ float2 shadow_sheet_sample(RayDesc ray,float distance,uint object,uint primitive
 // Path NEE deliberately continues to use connection_candidate_transmittance.
 public float3 shadow_candidate_transmittance<P:IProgram,G:IHitGeometry,let Initial:bool=false,let CandidateWalk:bool=true,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,float2 pixel,uint sample_index) {
     let beyond=distance>ray.TMax;
-    if (CandidateWalk && !Initial && !beyond && !connection_owns_hit<G>(g,hit,inverse,ray.Direction)) {return float3(1.);}
-    let opacity=candidate_coverage<P,G>(g,words,hit,inverse,ray.Direction,pixel);
+    let curve = hit.barycentrics.x == -2.;
+    if (!curve && CandidateWalk && !Initial && !beyond && !connection_owns_hit<G>(g,hit,inverse,ray.Direction)) {return float3(1.);}
+    var opacity=curve ? 1. : candidate_coverage<P,G>(g,words,hit,inverse,ray.Direction,pixel);
     if (opacity<=0.) {return float3(1.);}
     let world=ray.Origin+ray.Direction*distance;
     let spatial=pixel_hash(asuint(world.x)^asuint(world.y)^asuint(world.z)^hit.instance_custom_data^hit.primitive_index);
     let u=float(screen_ray_hash(uint2(spatial,hit.instance_custom_data),sample_index,REG_SAMPLING_STREAM_SHADOW_ALPHA)>>8u)*(256.*REG_RADICAL_INVERSE_SCALE);
-    let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,ray.Direction,pixel,Lobe(select(P.lobes,LOBE_PICK,0u),u));
+    HitSurface h;
+#ifdef VORK_NATIVE_CURVES
+    if (curve) {
+        DielectricHit boundary={};
+        boundary.t=distance;boundary.object=hit.instance_custom_data;boundary.instance=hit.instance_index;
+        boundary.primitive=hit.primitive_index;boundary.world_to_object=inverse;boundary.gaussian_point=world;
+        boundary.barycentrics=hit.barycentrics;
+        h=dielectric_surface<V,P,G>(g,boundary,ray.Direction,pixel,Lobe(select(P.lobes,LOBE_PICK,0u),u));
+        if(h.s.discarded) return float3(1.);
+        opacity=saturate(h.s.closure.geometry_opacity);
+    } else
+#endif
+    h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,ray.Direction,pixel,Lobe(select(P.lobes,LOBE_PICK,0u),u));
     let c=h.s.closure;
-    if(Initial && (h.entering || h.s.is_hair || c.geometry_thin_walled || c.transmission_weight<=0.
-        || c.transmission_depth<=0. || !any(c.transmission_color<float3(1.)))) {return float3(1.);}
+    if(Initial && (h.entering || h.s.is_hair || !shadow_absorbing_solid(c))) {return float3(1.);}
     if (h.s.is_hair) {return beyond ? float3(1.) : float3(1.-opacity);}
     if (c.geometry_thin_walled) {
         if (beyond) {return float3(1.);}
@@ -53,8 +86,7 @@ public float3 shadow_candidate_transmittance<P:IProgram,G:IHitGeometry,let Initi
         // A receiver initially inside this solid has one owner independent of
         // endpoint rounding: the nearest outward boundary found by occupancy.
         if(Initial) {
-            if(h.entering) {return float3(1.);}
-            transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,min(distance,ray.TMax));
+            transmission*=shadow_initial_attenuation(c,ray,distance);
             return (1.-opacity)+opacity*transmission;
         }
         RayDesc chord=ray;
@@ -67,17 +99,35 @@ public float3 shadow_candidate_transmittance<P:IProgram,G:IHitGeometry,let Initi
         let table=g.word(REG_RAY_SHADOW_TABLE_WORD);
         let identities=table==0xffffffffu ? 0u : g.word(table+2u);
         let solid=table==0xffffffffu ? 0xffffffffu : g.word(identities+hit.instance_index);
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-        query.TraceRayInline(scene,RAY_FLAG_NONE,REG_RAY_SHADOW,chord);
-        while (query.Proceed()) {
-            if ((solid==0xffffffffu ? query.CandidateInstanceIndex()==hit.instance_index : g.word(identities+query.CandidateInstanceIndex())==solid)
-                && query.CandidateTriangleRayT()>(h.entering ? distance : 0.) && !query.CandidateTriangleFrontFace()) {query.CommitNonOpaqueTriangleHit();}
+        SurfaceQuery query;
+        if(curve && h.entering) chord.TMin=asfloat(asuint(distance)+1u);
+        query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,chord);
+        var exit_distance=REG_FP32_MAX;
+        float2 pending=float2(chord.TMax,0.);
+        RayIntersection other;
+        while (pending.x<chord.TMax || query.Proceed()) {
+            let instance=query.CandidateInstanceIndex();
+            if(solid==0xffffffffu ? instance!=hit.instance_index : g.word(identities+instance)!=solid) continue;
+            float t;
+            if(!next_surface_crossing(g,scene,query,REG_RAY_SHADOW,chord,pending,other,t) || t<=(h.entering ? distance : 0.)) continue;
+            bool front;
+#ifdef VORK_NATIVE_CURVES
+            if(other.barycentrics.x==-2.) {
+                let transform=query.CandidateWorldToObject3x4();
+                float2 weights;
+                let plane=curve_surface_plane<G>(g,instance,other.instance_custom_data,other.primitive_index,other.barycentrics.y,
+                    mul(transform,float4(chord.Origin+t*chord.Direction,1.)),chord.Direction,transform,weights);
+                front=dot(hit_face(plane),chord.Direction)<0.;
+            } else
+#endif
+            front=query.CandidateTriangleFrontFace();
+            if(!front) exit_distance=min(exit_distance,t);
         }
-        let found=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+        let found=exit_distance<REG_FP32_MAX;
         // Initial intervals (including their exit interface coverage) belong
         // wholly to occupancy, even when that exit lies on the finite endpoint.
         if(!h.entering && !found) {return float3(1.);}
-        let thickness=h.entering ? (found ? 0. : max(ray.TMax-distance,0.)) : query.CommittedRayT();
+        let thickness=h.entering ? (found ? 0. : max(ray.TMax-distance,0.)) : exit_distance;
         transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,thickness);
     }
     return (1.-opacity)+opacity*transmission;
@@ -89,37 +139,52 @@ import implicit_scene;
 [noinline]
 #endif
 public float3 field_shadow_transmittance<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words,RayDesc ray,uint groups,bool all_casters,uint sample_index) {
+#ifdef VORK_NO_IMPLICIT
+    return float3(1.);
+#else
     let fields=ray_fields(words);var result=float3(1.);
+    let origin=ray.Origin+ray.Direction*ray.TMin;
     for(uint i=0u;i<fields.y;i++) {
         let at=fields.x+i*3u;let object=g.word(at+1u);let descriptor=g.word(at+2u);
         if((objects[object].metadata.y&REG_RAY_SHADOW)==0u || collapsed_endpoint(objects[object].model)
             || (!all_casters && !links_intersect(objects[object].metadata.x,groups))) continue;
-        var minimum=ray.TMin;
-        for(;;) {
-            let root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
-            if(!root.found) break;
+        let inverse=(float3x4)object_normal(object);
+        let maximum=shadow_local_bounds_hold(inverse,float3(-1.),float3(1.),origin) ? REG_FP32_MAX : ray.TMax;
+        var root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,ray.TMin,maximum);
+        var previous=ray.TMin;
+        while(root.found) {
+            let distance=root.t;
+            let beyond=distance>ray.TMax;
+            if(beyond && dot(ray.Direction,root.normal)<=0.) break;
             let h=field_surface<Unspecialized,P>(object,root,ray.Direction,float2(0.),Lobe(0u,0.));
             let c=h.s.closure;let opacity=h.s.discarded ? 0. : c.geometry_opacity*objects[object].opacity.x;
+            let absorbing=shadow_absorbing_solid(c);
+            if(beyond && !absorbing) break;
             var transmission=float3(0.);
-            if(c.geometry_thin_walled) transmission=transport_shadow_transmittance<V>(c,-ray.Direction,h.s.geometric,h.face,shadow_sheet_sample(ray,root.t,object,descriptor,sample_index))*h.s.weight;
-            else if(c.transmission_weight>0.) {
-                transmission=transport_shadow_transmittance<V>(c,-ray.Direction,h.s.geometric,h.face,shadow_sheet_sample(ray,root.t,object,descriptor,sample_index))*h.s.weight;
-                if(c.transmission_depth>0. && any(c.transmission_color<float3(1.))) {
-                    let direction=h.entering ? ray.Direction : -ray.Direction;
-                    let start=ray.Origin+ray.Direction*root.t;
-                    let maximum=h.entering ? max(ray.TMax-root.t,0.) : root.t;
-                    let chord=field_intersection<G>(g,descriptor,object,start,direction,REG_FP32_GAMMA7*max(1.,abs(root.t)),maximum);
-                    let thickness=h.entering && chord.found ? 0. : (chord.found ? chord.t : maximum);
-                    transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,thickness);
-                }
+            if(c.geometry_thin_walled || c.transmission_weight>0.) {
+                transmission=beyond ? float3(1.) : transport_shadow_transmittance<V>(c,-ray.Direction,h.s.geometric,h.face,shadow_sheet_sample(ray,distance,object,descriptor,sample_index))*h.s.weight;
             }
-            result*=(1.-opacity)+opacity*transmission;
+            if(absorbing && !h.entering) {
+                transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,max(min(distance,ray.TMax)-previous,0.));
+            }
+            let incoming=result;
+            result*=1.-opacity+opacity*transmission;
             if(!any(result>float3(0.))) return float3(0.);
-            minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));
-            if(minimum>=ray.TMax) break;
+            if(beyond) break;
+            let minimum=distance+REG_FP32_GAMMA7*max(1.,abs(distance));
+            root.found=false;
+            if(minimum<ray.TMax) root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
+            // A closed chord is charged at its exit. An open final chord
+            // extends from this entry to the finite or distant light.
+            if(absorbing && h.entering && !root.found) {
+                transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,max(ray.TMax-distance,0.));
+                result=incoming*((1.-opacity)+opacity*transmission);
+            }
+            previous=distance;
         }
     }
     return result;
+#endif
 }
 
 // The same conservative overlap proof as camera occupancy sizes per-ray
@@ -132,9 +197,7 @@ bool shadow_bounds_hold<G:IHitGeometry>(G g,uint solid,uint bounds,float3 origin
     let inverse=(float3x4)object_normal(g.word(at+6u));
     let lo=asfloat(uint3(g.word(at),g.word(at+1u),g.word(at+2u)));
     let hi=asfloat(uint3(g.word(at+3u),g.word(at+4u),g.word(at+5u)));
-    let local=mul(inverse,float4(origin,1.));
-    let error=REG_FP32_GAMMA7*mul(abs(inverse),float4(abs(origin),1.));
-    return !any(local+error<lo) && !any(local-error>hi);
+    return shadow_local_bounds_hold(inverse,lo,hi,origin);
 }
 
 // Discover domains through placement-refitted bounds, then resolve all their
@@ -196,15 +259,17 @@ public float3 shadow_contained_transmittance<P:IProgram,G:IHitGeometry,V:IVarian
     }
     if(count==0u) {return result;}
     RayDesc occupancy=ray;occupancy.TMin=0.;occupancy.TMax=maximum;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-    query.TraceRayInline(scene,RAY_FLAG_NONE,REG_RAY_SHADOW_SOLID,occupancy);
+    SurfaceQuery query;
+    query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW_SOLID,occupancy);
     while(query.Proceed()) {
         let identity=g.word(identities+query.CandidateInstanceIndex());
         var slot=0u;while(slot<count && selected[slot]!=identity) {slot++;}
-        if(slot==count || query.CandidateTriangleRayT()>=nearest[slot]) {continue;}
-        if(!all_casters && !links_intersect(objects[query.CandidateInstanceID()].metadata.x,groups)) {continue;}
-        nearest[slot]=query.CandidateTriangleRayT();
-        hits[slot]=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
+        if(slot==count || (!all_casters && !links_intersect(objects[query.CandidateInstanceID()].metadata.x,groups))) continue;
+        RayIntersection candidate;
+        float t;
+        if(!decode_surface_candidate(g,scene,query,REG_RAY_SHADOW_SOLID,occupancy,candidate,t) || t>=nearest[slot]) continue;
+        nearest[slot]=t;
+        hits[slot]=candidate;
         inverses[slot]=query.CandidateWorldToObject3x4();
     }
     for(uint slot=0u;slot<count;slot++) {

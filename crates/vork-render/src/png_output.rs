@@ -150,7 +150,7 @@ impl CanvasPixels {
         })))
     }
 
-    fn rgba(&self) -> &[u8] { &self.0 }
+    pub(crate) fn rgba(&self) -> &[u8] { &self.0 }
 }
 
 
@@ -492,7 +492,7 @@ impl FrameOutputWriter {
         // workers on one frame. Keep the batch bounded while frames overlap.
         let zip_blocks = if exr
             && exr_codec == crate::ExrCodec::Zip
-            && u64::from(w) * u64::from(h) >= 256 * 1024
+            && u64::from(w) * u64::from(h) >= 128 * 1024
         {
             (h as usize).div_ceil(exr::prelude::Compression::ZIP16.scan_lines_per_block())
         } else {

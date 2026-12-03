@@ -43,3 +43,59 @@ test('render preserves rational output rates in the child arguments', async () =
    ['render','shot.json','--out',output,'--at','0.5','--set','fps="30000/1001"']);
  } finally {await rm(directory,{recursive:true,force:true});}
 });
+
+test('render reads a frame range chunk record of a sequence', async () => {
+ const directory=await mkdtemp(join(tmpdir(),'vork-sdk-chunk-'));
+ try {
+  await mkdir(join(directory,'frames'));
+  const records={'frames/000003-000005.meta.json':'three','frames/000006-000099.meta.json':'six','shot_000003-000005.exr.meta.json':'exr'};
+  for(const [path,code] of Object.entries(records)) await writeFile(join(directory,path),JSON.stringify({warnings:[{code}]}));
+  const executable=join(directory,'vork');
+  writeExecutable(executable,'#!/usr/bin/env node\n',{mode:0o700});
+  const module=new URL('../dist/index.js',import.meta.url).href;
+  for(const [out,options,code] of [[join(directory,'frames'),{frameStart:3,frameEnd:5},'three'],
+    [join(directory,'shot_%06d.exr'),{frameStart:3,frameEnd:5},'exr'],[join(directory,'frames')+'/',{frameStart:6},'six']]) {
+   const source=`import {render} from ${JSON.stringify(module)}; console.log(JSON.stringify(render('shot.json',{out:${JSON.stringify(out)},...${JSON.stringify(options)}})));`;
+   const output=execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable},encoding:'utf8'});
+   assert.deepEqual(JSON.parse(output.trim().split('\n').at(-1)).warnings,[{code}]);
+  }
+ } finally {await rm(directory,{recursive:true,force:true});}
+});
+
+for (const [first, last, options] of [[0, 3, {}], [1, 2, {frameStart: 1, frameEnd: 2}], [2, 3, {frameStart: 2}]]) {
+  test(`real WAV completion for frames ${first} through ${last}`, {skip: !process.env.VORK_BIN}, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-wav-'));
+    try {
+      const scene = join(directory, 'scene.json');
+      const out = join(directory, 'clip.wav');
+      await writeFile(scene, JSON.stringify({version: 2, render: {fps: 4, duration: 1}, nodes: []}));
+      const {render} = await import('../dist/index.js');
+      const result = render(scene, {out, ...options});
+      const record = JSON.parse(await readFile(out + '.meta.json', 'utf8'));
+      assert.deepEqual([record.kind, record.frame_start, record.frame_end], ['audio', first, last]);
+      assert.deepEqual(result, {warnings: record.warnings, exposure: []});
+    } finally {
+      await rm(directory, {recursive: true, force: true});
+    }
+  });
+}
+
+test('start-only render preserves the range-shaped whole EXR record',
+  {skip: !process.env.VORK_BIN || !process.env.VORK_GPU_TESTS}, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-exr-'));
+    try {
+      const scene = join(directory, 'scene.json');
+      await writeFile(scene, JSON.stringify({version: 2, render: {resolution: [32, 32], fps: 4, duration: 1},
+        nodes: [{type: 'camera'}]}));
+      const {render} = await import('../dist/index.js');
+      render(scene, {out: join(directory, 'shot_000000-000009_%06d.exr')});
+      const whole = join(directory, 'shot_000000-000009.exr.meta.json');
+      const before = await readFile(whole);
+      const result = render(scene, {out: join(directory, 'shot_%06d.exr'), frameStart: 0});
+      const chunk = JSON.parse(await readFile(join(directory, 'shot_000000-000003.exr.meta.json'), 'utf8'));
+      assert.deepEqual(result.warnings, chunk.warnings);
+      assert.deepEqual(await readFile(whole), before);
+    } finally {
+      await rm(directory, {recursive: true, force: true});
+    }
+  });

@@ -279,6 +279,55 @@ fn worker_group_slots_fall_back_with_no_replica_memory() {
 }
 
 #[test]
+#[ignore = "requires a supported GPU, pinned Slang and VORK_GPU_TESTS=1"]
+fn one_mib_painter_keeps_sibling_order_with_linear_work() {
+    use serde_json::json;
+
+    assert_eq!(std::env::var("VORK_GPU_TESTS").as_deref(), Ok("1"));
+    const SIBLINGS: u64 = 14;
+    let nodes: Vec<_> = (0..SIBLINGS).map(|i| {
+        let (x, y) = (4 + 11 * i, 4 + 4 * i);
+        let fill = ["orange", "cyan", "red"][(i % 3) as usize];
+        json!({
+            "name": format!("group{i}"),
+            "composition": {"space": "2d", "compositor": ["copy"]},
+            "children": [{"type": "path", "d": format!("M{x} {y}h18v14h-18Z"), "fill": fill}]
+        })
+    }).collect();
+    let scene = json!({
+        "version": 2, "composition": {"space": "2d"}, "render": {"resolution": [320, 192]},
+        "nodes": nodes,
+        "programs": {"copy": {"source": "struct Inputs {}; float4 composite(CompositeContext c, Inputs i) { return compositor_sample(c.uv); }"}},
+        "materials": {"copy": {"program": "copy"}}
+    });
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("scene.json"), scene.to_string()).unwrap();
+
+    let render = |output: &str, budget: &str| {
+        let run = Command::new(env!("CARGO_BIN_EXE_vork"))
+            .current_dir(root.path())
+            .env("MODA_PIXEL_BUDGET_MB", budget)
+            .env("MODA_RENDER_PROFILE", "1")
+            .args(["render", "scene.json", "--at", "0", "--out", output])
+            .output().unwrap();
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{output}: {log}");
+        (fs::read(root.path().join(output)).unwrap(), log)
+    };
+    let (normal, _) = render("normal.png", "1024");
+    let (limited, log) = render("limited.png", "1");
+    assert!(normal == limited, "one MiB changed the overlapping siblings' picture");
+    assert!(log.contains("1048576 budget bytes"), "{log}");
+    let profile = log.lines()
+        .find_map(|line| line.strip_prefix("canvas profile frame 0 cumulative: "))
+        .expect("missing frame work counters");
+    let counters: serde_json::Value = serde_json::from_str(profile).unwrap();
+    let submissions = counters["fx.submit"]["calls"].as_u64().expect("missing submission count");
+    // Allow a source submission and a painter submission per sibling.
+    assert!(submissions <= 2 * SIBLINGS, "{submissions} submissions for {SIBLINGS} siblings");
+}
+
+#[test]
 #[ignore = "requires a GPU and the pinned Slang compiler"]
 fn file_image_paint_matches_solid_path_and_both_text_shapers() {
     use serde_json::json;
@@ -623,4 +672,185 @@ fn bitmap_filters_associated_channels_and_preserves_an_affine_derivative() {
     let derived = render(&mut scene, "float g=ddx_fine(c.position.x); return float4(g,1.-g,0,1);");
     assert!(reference == derived, "an affine brush's derivative varied across the source grid");
     fs::remove_dir_all(root).unwrap();
+}
+
+fn check_world_gpu_timing(reference: &serde_json::Value, world: &serde_json::Value) {
+    for sample in [reference, world] {
+        let gpu_ms = sample.get("gpu_ms").unwrap();
+        match sample["timing_source"].as_str() {
+            Some("gpu_timestamp") => assert!(gpu_ms.is_number(), "{sample}"),
+            Some("gpu_elapsed") => assert!(gpu_ms.is_null(), "{sample}"),
+            _ => panic!("unknown GPU timing source: {sample}"),
+        }
+        assert!(sample["gpu_elapsed_ms"].is_number(), "{sample}");
+    }
+    let reference_spans = reference["gpu_spans_ms"].as_array().unwrap();
+    let spans = world.get("gpu_spans_ms").unwrap();
+    if spans.is_null() {
+        assert!(world["gpu_ms"].is_null(), "world GPU timestamp requires spans: {world}");
+        return;
+    }
+    let world_spans = spans.as_array().unwrap();
+    assert!(!world_spans.is_empty(), "{world}");
+    if !reference_spans.is_empty() {
+        let pass_names = |spans: &[serde_json::Value]| spans.iter()
+            .map(|pass| pass[0].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(pass_names(world_spans), pass_names(reference_spans));
+    }
+}
+
+#[test]
+#[should_panic(expected = "world GPU timestamp requires spans")]
+fn world_timestamp_requires_spans() {
+    let reference = serde_json::json!({"timing_source":"gpu_timestamp", "gpu_ms":1, "gpu_elapsed_ms":1, "gpu_spans_ms":[["path",1]]});
+    let mut world = reference.clone();
+    world["gpu_spans_ms"] = serde_json::Value::Null;
+    check_world_gpu_timing(&reference, &world);
+}
+
+#[test]
+fn world_report_allows_unavailable_gpu_spans() {
+    use serde_json::json;
+    let reference = json!({"timing_source":"gpu_elapsed", "gpu_ms":null, "gpu_elapsed_ms":0, "gpu_spans_ms":[]});
+    let mut world = reference.clone();
+    world["gpu_spans_ms"] = json!(null);
+    let measured = json!({"timing_source":"gpu_timestamp", "gpu_ms":1, "gpu_elapsed_ms":1, "gpu_spans_ms":[["path",1]]});
+    check_world_gpu_timing(&reference, &world);
+    check_world_gpu_timing(&reference, &measured);
+    check_world_gpu_timing(&measured, &world);
+}
+
+#[test]
+#[ignore = "requires a supported GPU, pinned Slang and FFmpeg"]
+fn previs_placed_world_uses_the_standalone_capture_instant() {
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
+    let render = |document: &Value, at: &str| {
+        fs::write(root.path().join("scene.json"), document.to_string()).unwrap();
+        let frame = Command::new(&binary).current_dir(root.path())
+            .args(["render", "scene.json", "--profile", "std/previs", "--at", at, "--out", "frame.png",
+                   "--set", "resolution=64x48", "--set", "fps=2"])
+            .output().unwrap();
+        assert!(frame.status.success(), "{}", String::from_utf8_lossy(&frame.stderr));
+        let pixels = Command::new("ffmpeg").current_dir(root.path())
+            .args(["-v", "error", "-i", "frame.png", "-threads", "1", "-f", "rawvideo",
+                   "-pix_fmt", "rgba", "pipe:1"]).output().unwrap();
+        assert!(pixels.status.success(), "{}", String::from_utf8_lossy(&pixels.stderr));
+        assert_eq!(pixels.stdout.len(), 64 * 48 * 4);
+        let mut rgb = [0.; 3];
+        let background = &pixels.stdout[..3];
+        let mut foreground = 0;
+        let mut moment = 0.;
+        for (i, pixel) in pixels.stdout.chunks_exact(4).enumerate() {
+            for channel in 0..3 { rgb[channel] += f64::from(pixel[channel]); }
+            // Previs has a flat studio background. Allow for output dithering.
+            if pixel[..3].iter().zip(background).any(|(a, b)| a.abs_diff(*b) > 8) {
+                foreground += 1;
+                moment += (i % 64) as f64;
+            }
+        }
+        assert!((50..500).contains(&foreground), "sphere covers {foreground} pixels");
+        (rgb.map(|sum| sum / (64. * 48.)), moment / f64::from(foreground))
+    };
+    let mut world = json!({"version":2,
+        "render":{"resolution":[64,48],"fps":2,"duration":1,"background":"transparent",
+            "motion_blur":{"shutter":1,"position":"end"}},
+        "nodes":[{"type":"camera","name":"cam","translation":[0,0,4]},
+            {"type":"mesh","name":"sphere","geometry":{"std":"sphere","radius":0.55,"segments":24,"rings":12}}],
+        "animation":[{"tracks":[{"path":["nodes","sphere","translation"],"keys":[[0,[-1.5,0,0]],[1,[1.5,0,0]]]}]}]
+    });
+    let (_, earlier_x) = render(&world, "0");
+    for keys in [None, Some(json!([[0, 1], [1, 0.5]]))] {
+        if let Some(keys) = keys {
+            world["render"]["motion_blur"]["shutter"] = json!(0);
+            world["animation"][0]["tracks"].as_array_mut().unwrap().push(
+                json!({"path":["render","motion_blur","shutter"],"keys":keys}));
+        }
+        let canvas = json!({"version":2,"composition":{"space":"2d"},
+            "render":world["render"],"animation":world["animation"],
+            "nodes":[{"name":"shot","composition":{"space":"3d"},"children":world["nodes"]}]});
+        let (reference, reference_x) = render(&world, "0.5");
+        let (placed, placed_x) = render(&canvas, "0.5");
+        eprintln!("standalone RGB {reference:?}, x={reference_x}; placed RGB {placed:?}, x={placed_x}");
+        assert!(reference_x - earlier_x > 8., "sphere did not move: {earlier_x} -> {reference_x}");
+        assert!((reference_x - placed_x).abs() < 0.5, "sphere x: {reference_x} vs {placed_x}");
+        for (a, b) in reference.into_iter().zip(placed) {
+            assert!((a - b).abs() < 1., "RGB means: {reference:?} vs {placed:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a supported GPU, pinned Slang and VORK_GPU_TESTS=1"]
+fn world_reports_agree_with_standalone_and_follow_movie_frames() {
+    use serde_json::{Value, json};
+    assert_eq!(std::env::var("VORK_GPU_TESTS").as_deref(), Ok("1"));
+    let root = tempfile::tempdir().unwrap();
+    let nodes = |suffix: &str, x: f64| json!([
+        {"type":"camera","name":format!("cam-{suffix}"),"translation":[0,0,4]},
+        {"type":"mesh","name":format!("sphere-{suffix}"),"translation":[x,0,0],
+         "geometry":{"std":"sphere","radius":0.55,"segments":16,"rings":8}},
+        {"type":"light","name":format!("key-{suffix}"),"shape":"point","translation":[1,2,3],"energy":140}
+    ]);
+    let render = json!({"resolution":[64,48],"fps":2,"duration":1});
+    let standalone = json!({"version":2,"render":render,"nodes":nodes("a", -0.7)});
+    let mut canvas = json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[64,48],"fps":2,"duration":1,"background":"black"},
+        "nodes":[{"name":"left","composition":{"space":"3d"},"children":nodes("a", -0.7)}]});
+    let run = |document: &Value, out: &str, diagnostics: bool, samples: u32| -> Value {
+        fs::write(root.path().join("scene.json"), document.to_string()).unwrap();
+        let mut command = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into()));
+        command.current_dir(root.path()).args(["render","scene.json","--out",out,"--profile","std/path",
+            "--set",&format!("samples={samples}"),"--set","denoise=false"]);
+        if out.ends_with(".png") { command.args(["--at","0"]); }
+        if diagnostics { command.arg("--diagnostics"); }
+        let result = command.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{log}");
+        if document["composition"]["space"] == "2d" {
+            assert!(log.contains("canvas world 0 \"left\"") && log.contains(&format!("{samples} samples")) && log.contains("denoise off"), "{log}");
+        }
+        serde_json::from_slice(&fs::read(root.path().join(format!("{out}.timings.json"))).unwrap()).unwrap()
+    };
+    let reference = run(&standalone, "world.png", true, 512);
+    let still = run(&canvas, "canvas.png", true, 512);
+    let check = |standalone: &Value, settings: &Value, sample: &Value, index| {
+        assert_eq!(settings["composition_index"], index);
+        assert_eq!(sample["composition_index"], index);
+        for key in ["profile", "samples", "adaptive", "denoise", "resolution"] {
+            assert_eq!(settings[key], standalone["render_settings"][key], "{key}");
+        }
+        assert_eq!(sample["sample_count"], standalone["samples"][0]["sample_count"]);
+        check_world_gpu_timing(&standalone["samples"][0], sample);
+    };
+    assert_eq!(still["render_settings"]["worlds"][0]["composition"], "left");
+    assert_eq!(still["render_settings"]["worlds"][0]["samples"], 512);
+    check(&reference, &still["render_settings"]["worlds"][0], &still["samples"][0]["worlds"][0], 0);
+
+    canvas["nodes"].as_array_mut().unwrap().push(json!({
+        "name":"right","composition":{"space":"3d"},"children":nodes("b", 0.7)
+    }));
+    for diagnostics in [true, false] {
+        let reference = run(&standalone, &format!("world-three-{diagnostics}.png"), diagnostics, 3);
+        let out = if diagnostics { "diagnostics.mp4" } else { "movie.mp4" };
+        let movie = run(&canvas, out, diagnostics, 3);
+        let settings = movie["render_settings"]["worlds"].as_array().unwrap();
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[1]["composition"], "right");
+        let samples = movie["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        for (index, frame) in samples.iter().enumerate() {
+            assert_eq!(frame["frame"], index);
+            assert_eq!(frame.get("breakdown").is_some(), diagnostics);
+            let worlds = frame["worlds"].as_array().unwrap();
+            assert_eq!(worlds.len(), 2);
+            for world in worlds {
+                let id = world["composition_index"].as_u64().unwrap() as usize;
+                assert_eq!(world["time"], frame["time"]);
+                check(&reference, &settings[id], world, id);
+            }
+            assert_ne!(worlds[0]["composition_index"], worlds[1]["composition_index"]);
+        }
+    }
 }

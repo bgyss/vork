@@ -1,6 +1,10 @@
+#ifdef VORK_NATIVE_CURVES
+import dielectric_scene;
+import curve_candidate;
+#endif
 import dielectric_interface;
 // Candidate coverage shares the hit-to-surface evaluator with committed hits.
-// Builtin UV-only opacity retains its compact corner reader; named opacity
+// Built-in UV and vertex alpha use retained or evaluated corners. Named opacity
 // and authored coverage use the consumer's existing full hit reconstruction.
 import vork_constants;
 import frame;
@@ -14,6 +18,7 @@ import variant;
 import bsdf;
 import light_connection;
 import vork_ray_sampling;
+import loop_bound;
 public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 world_to_object, float3 direction, float2 pixel) {
     // Installation unions the same coverage-mode fact this reader tests below.
     // Full scalar coverage still permits glass, solid exits and null interfaces.
@@ -48,7 +53,7 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
         material_texture_scale=texture_scale;
         return candidate_scalar_opacity(r,h.s.closure.geometry_opacity);
     }
-    return ray_candidate_opacity(words,hit,r);
+    return ray_candidate_opacity<G>(g,words,hit,r);
 }
 // Nearest-surface queries must reject an uncovered side before committing it:
 // discarding the shaded closest hit would hide the next visible surface.
@@ -62,11 +67,14 @@ public bool candidate_accepts<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized
 }
 // Reflection rays integrate blended surface coverage. Keep the sequence fixed as camera samples
 // move their hit point, so coverage remains stratified over the exposure.
+public bool reflection_coverage_accepts(float opacity,RayIntersection hit,uint2 cell,uint index,uint count) {
+    let seed=cell^uint2(pixel_hash(hit.primitive_index),pixel_hash(hit.instance_custom_data));
+    return coverage_accepts(opacity,seed,index,count);
+}
 public bool reflection_candidate_accepts<P:IProgram,G:IHitGeometry>(G g,StructuredBuffer<uint> words, RayIntersection hit, bool front, float3x4 world_to_object, float3 direction, float2 pixel, uint2 cell, uint index, uint count) {
     if (!candidate_covers_side(hit.instance_custom_data,front)) {return false;}
     let opacity=candidate_coverage<P,G>(g,words,hit,world_to_object,direction,pixel);
-    let seed=cell^uint2(pixel_hash(hit.primitive_index),pixel_hash(hit.instance_custom_data));
-    return coverage_accepts(opacity,seed,index,count);
+    return reflection_coverage_accepts(opacity,hit,cell,index,count);
 }
 
 
@@ -111,12 +119,12 @@ public bool prepare_connection_candidate<P:IProgram,G:IHitGeometry,V:IVariant=Un
     lobe=Lobe(select(P.lobes,LOBE_PICK,0u),u);
     return true;
 }
-public ConnectionVisibility connection_candidate_transmittance<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 inverse, float3 direction, float2 pixel, float3 world, uint sample_index, DielectricSegment incident=DielectricSegment(float3(1.),0.,1.,1.)) {
+public ConnectionVisibility connection_candidate_transmittance<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 inverse, float3 direction, float2 pixel, float3 world, uint sample_index, DielectricSegment incident=DielectricSegment(float3(1.),0.,1.,1.,~0u)) {
     float opacity; Lobe lobe;
     if(!prepare_connection_candidate<P,G,V>(g,words,hit,inverse,direction,pixel,world,sample_index,opacity,lobe))
         return ConnectionVisibility(float3(1.-opacity),0u);
     let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,pixel,lobe);
-    let sheet=h.s.is_hair ? float3(0.) : transport_null_transmittance<V>(h.s.closure,-direction,incident,h.s.geometric,h.face)*h.s.weight;
+    let sheet=h.s.is_hair ? float3(0.) : transport_null_transmittance<V>(h.s.closure,-direction,incident,h.s.geometric,h.face,objects[h.v.object].material_index)*h.s.weight;
     return ConnectionVisibility((1.-opacity)+opacity*sheet,any(sheet>float3(0.)) ? 1u : 0u);
 }
 
@@ -151,12 +159,34 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
             minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));if(minimum>=ray.TMax) break;
         }
     }
+#ifdef VORK_NATIVE_CURVES
+    SurfaceQuery query;
+#else
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+#endif
     // Fields above retain the logical mask. Only the triangle TLAS has the
     // pruned GI bit and the per-install proof of equivalent memberships.
     let equivalent=P.coverage && mask!=0u && (mask & ~frame.field_geometry.w)==0u;
     query.TraceRayInline(scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,select(equivalent,REG_RAY_GI_OCCLUDER,mask),ray);
-    while (query.Proceed()) {
+    float2 pending=float2(ray.TMax,0.);
+    RayIntersection c={};
+    // Bounded walk (loop_bound.slang); an exhausted walk refuses the frame.
+    // A retried curve crossing counts as one more candidate.
+    for(uint candidates=0u;pending.x<ray.TMax || query.Proceed();candidates++) {
+        if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_DIFFUSE_CANDIDATES)) break;
+#ifdef VORK_NATIVE_CURVES
+        if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE) {
+            float t;
+            if(!next_surface_crossing(g,scene,query,select(equivalent,REG_RAY_GI_OCCLUDER,mask),ray,pending,c,t)) continue;
+            DielectricHit h={};
+            h.object=c.instance_custom_data;h.instance=c.instance_index;h.primitive=c.primitive_index;
+            h.world_to_object=query.CandidateWorldToObject3x4();h.barycentrics=c.barycentrics;
+            h.gaussian_point=ray.Origin+t*ray.Direction;
+            let point=dielectric_surface<Unspecialized,P,G>(g,h,ray.Direction,pixel,Lobe(0u,0.));
+            if(!point.s.discarded && point.s.closure.geometry_opacity>=1. && material_covers_side<Unspecialized>(point.v,point.entering)) return true;
+            continue;
+        }
+#endif
         let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
         if (diffuse_candidate_accepts<P,G>(g,words,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),ray.Direction,pixel)) {query.CommitNonOpaqueTriangleHit();}
     }

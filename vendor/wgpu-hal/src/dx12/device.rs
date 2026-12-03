@@ -2492,6 +2492,7 @@ impl crate::Device for super::Device {
                 };
                 num_desc = geometry_desc.len() as u32;
             }
+            AccelerationStructureEntries::Curves { .. } => unreachable!("native curve BLAS requires Metal"),
             AccelerationStructureEntries::AABBs(aabbs) => {
                 geometry_desc = Vec::with_capacity(aabbs.len());
                 for aabb in aabbs {

@@ -25,12 +25,18 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
     // Thin sheets can carry a discrete null component even in opaque BLASes.
     // Visit their material before deciding whether the connection is blocked.
     var transmittance=float3(1.);
+#ifdef VORK_METAL_CURVES
+    MetalCurveQuery query;
+#else
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+#endif
     query.TraceRayInline(path_scene,select(all_casters && !V.has_transmission && !catcher_enabled,RAY_FLAG_NONE,RAY_FLAG_FORCE_NON_OPAQUE),REG_RAY_SHADOW,ray);
     let g=PathGeometry(path_words,path_hit_buffers);
     let fields=path_fields<V>();
     uint field=0u;
     float minimum=0.;
+    float pending=-1.;
+    uint span=0u;float far_parameter=0.;
     bool querying=true;
     for(;;) {
         DielectricHit hit={};
@@ -39,7 +45,7 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
         float opacity=1.;
         bool triangle=false,gaussian=false;
         if(querying) {
-            if(!query.Proceed()) {
+            if(pending<0. && !query.Proceed()) {
                 if(query.CommittedStatus()!=COMMITTED_NOTHING) return float3(0.);
                 querying=false;
                 continue;
@@ -52,13 +58,33 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
             hit.instance=query.CandidateInstanceIndex();
             hit.primitive=query.CandidatePrimitiveIndex();
             hit.world_to_object=query.CandidateWorldToObject3x4();
-#ifndef VORK_NO_GAUSSIANS
+#ifndef VORK_NO_PROCEDURAL_HITS
             gaussian=query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE;
             if(gaussian) {
-                let h=gaussian_intersection<PathGeometry>(g,hit.instance,hit.primitive,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),ray.TMin,ray.TMax);
-                if(!gaussian_accept<PathGeometry>(g,hit.instance,hit.primitive,hit.object,h,origin,direction,gaussian_sample_identity,launch_point)) continue;
-                hit.gaussian_point=origin+direction*h.t;
+#ifdef VORK_NATIVE_CURVES
+                uint curve_record;
+                if(curve_geometry_record<PathGeometry>(g,hit.instance,curve_record)) {
+#ifdef VORK_METAL_CURVES
+                    let parameter=query.candidate_parameter();
+                    hit.t=ribbon_distance(g,curve_record,query,parameter,ray);
+#else
+                    let shape=next_curve_hit<PathGeometry>(g,curve_record,hit.primitive,query.CandidateObjectRayOrigin(),
+                        query.CandidateObjectRayDirection(),ray.TMin,ray.TMax,pending,far_parameter,span);
+                    let parameter=shape.parameter;
+                    hit.primitive=span;
+                    hit.t=shape.distance;
+#endif
+                    if(hit.t>=ray.TMax) continue;
+                    hit.barycentrics=float2(-2.,parameter);
+                    hit.gaussian_point=origin+direction*hit.t;
+                } else
+#endif
+                {
+                if(!next_point_hit(g,hit.instance,hit.primitive,hit.object,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
+                    ray.TMin,ray.TMax,origin,direction,gaussian_sample_identity,launch_point,pending,hit.t)) continue;
+                hit.gaussian_point=origin+direction*hit.t;
                 hit.barycentrics=float2(-1.,0.);
+                }
             } else
 #endif
             {
@@ -85,7 +111,7 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
             if(field>=fields.y) break;
             let at=fields.x+field*3u;
             hit.object=path_words[at+1u];
-            if(!catcher_keeps(hit.object) || collapsed_endpoint(objects[hit.object].model) || (objects[hit.object].metadata.y&REG_RAY_SHADOW)==0u || (!all_casters && (objects[hit.object].metadata.x&groups)==0u)) {
+            if(!catcher_keeps(hit.object) || collapsed_endpoint(objects[hit.object].model) || (objects[hit.object].metadata.y&REG_RAY_SHADOW)==0u || (!all_casters && !links_intersect(objects[hit.object].metadata.x,groups))) {
                 field++; minimum=0.; continue;
             }
             hit.field_hit=field_intersection<PathGeometry>(g,path_words[at+2u],hit.object,origin,direction,minimum,distance);
@@ -99,7 +125,7 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
         let h=dielectric_surface<V,P,PathGeometry>(g,hit,direction,pixel,lobe);
         if(!triangle && h.s.discarded) continue;
         if(!triangle) opacity=saturate(h.s.closure.geometry_opacity);
-        let sheet=triangle && h.s.is_hair ? float3(0.) : transport_null_transmittance<V>(h.s.closure,-direction,incident,h.s.geometric,h.face)*h.s.weight;
+        let sheet=triangle && h.s.is_hair ? float3(0.) : transport_null_transmittance<V>(h.s.closure,-direction,incident,h.s.geometric,h.face,objects[h.v.object].material_index)*h.s.weight;
         let transmission=(1.-opacity)+opacity*sheet;
         if(triangle && !any(transmission>float3(0.))) return float3(0.);
         transmittance*=path_spectrum(transmission);
@@ -199,13 +225,27 @@ Closure final_path_closure<V:IVariant>(Closure c) {
 // Material evaluation produces RGB. Only prepared closures cross into transport.
 struct RgbClosure { Closure value; };
 struct SampledClosure { Closure value; };
+float reflectance_at(float3 color,float3 basis) { return dot(max(color,float3(0.)),basis); }
+Closure sampled_reflectance(Closure c,float3 basis) {
+    c.base_color=reflectance_at(c.base_color,basis);
+    c.specular_color=reflectance_at(c.specular_color,basis);
+    c.transmission_color=reflectance_at(c.transmission_color,basis);
+    c.subsurface_color=reflectance_at(c.subsurface_color,basis);
+    c.coat_color=reflectance_at(c.coat_color,basis);
+    c.fuzz_color=reflectance_at(c.fuzz_color,basis);
+    return c;
+}
 SampledClosure prepare_for_wavelength(RgbClosure rgb) {
     var c=rgb.value;
 #ifdef VORK_LIGHT_PATHS
-    c.base_color=path_spectrum(c.base_color);c.specular_color=path_spectrum(c.specular_color);
-    c.transmission_color=path_spectrum(c.transmission_color);c.subsurface_color=path_spectrum(c.subsurface_color);
-    c.coat_color=path_spectrum(c.coat_color);c.fuzz_color=path_spectrum(c.fuzz_color);
-    c.emission_color=path_spectrum(c.emission_color,true);
+    if(vork_path_wavelength>0.) {
+#ifdef VORK_STAGED_CAMERA
+        c=sampled_reflectance(c,spectral_factors(0u));
+#else
+        c=sampled_reflectance(c,spectral_basis(vork_path_wavelength));
+#endif
+        c.emission_color=path_spectrum(c.emission_color,true);
+    }
 #endif
     SampledClosure sampled={c};
     return sampled;
@@ -244,13 +284,12 @@ float3 path_origin(HitSurface h,float3 world,float3 error,float3 direction) {
     if (!h.s.is_hair) {
         return path_surface_origin(world,error,h.face,h.s.geometric,h.k.shadow_offset,direction);
     }
-    let model=object_model(h.v.object);let inverse=transpose(object_normal(h.v.object));
-    let local_p=mul(float4(world,1.),inverse).xyz;
     let outward=h.face*select(h.entering,1.,-1.);
-    let local_n=mul(float4(outward,0.),transpose(model)).xyz;
-    let local_d=mul(float4(direction,0.),inverse).xyz;
-    let offset=strand_shadow(local_p,local_n,local_d,objects[h.v.object].padding.x,uint(h.v.tangent_metadata.y));
-    return world+mul(float4(offset,0.),model).xyz;
+#ifdef VORK_NATIVE_CURVES
+    if(objects[h.v.object].padding.x==~0u)
+        return curve_strand_origin(path_scene,PathGeometry(path_words,path_hit_buffers),h.v.object,uint(h.v.tangent_metadata.y),world,error,outward,direction);
+#endif
+    return surface_ray_origin(world,error,outward,direction);
 }
 
 #endif

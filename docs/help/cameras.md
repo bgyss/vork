@@ -13,8 +13,9 @@ ortho_scale; Vertical (vertical) sets full height. The other axis follows image
 aspect. Auto (auto) uses Horizontal at width/height > 1, otherwise Vertical.
 Fit uses image aspect, independent of scene bounds.
 <!-- all -->
-Previs renders physical apertures (DOF) in raster. For DOF in a reachable view
-in draft or final, use --profile std/path.
+Raster renders through a pinhole and reports open apertures. For DOF, use --profile std/path.
 Optional camera_calibration declares projective acceleration; omission declares none.
 See vork help light-paths --all for CameraRay clipping and
 vork help camera-json for sidecar fields.
+
+For a world picture in a canvas, set `composition.background` to `environment`, `transparent` (default), or RGB. Set `composition.camera` to a camera in that world or key `["composition","camera"]` in the world node’s animation for cuts on its clock.

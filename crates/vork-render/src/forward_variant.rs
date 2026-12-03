@@ -76,15 +76,10 @@ pub const FEATURE_SCATTERING: FeatureMask = 1 << 81;
 /// proof only in a scene-union key.
 /// Transmission alone does not imply partial coverage.
 pub const FEATURE_SURFACE_COVERAGE: FeatureMask = 1 << 82;
-/// Hashed (dithered) camera coverage: the entry declares SV_PrimitiveID.
-/// Declaring that input costs every draw of the pipeline, measured +8% of a
-/// motion-blurred car's controls pass on L4, so table entries declare it only
-/// for dithered materials (shipped generics come with and without it).
-/// Pipeline roles add it (never Material::features); it selects only the entry
-/// signature, not the `Key : IVariant` capabilities.
-pub const FEATURE_DITHERED: FeatureMask = 1 << 69;
 /// Four emitter kinds, matching Light.position.w (sun, point, spot, area).
 pub const FEATURE_LIGHT_SHIFT: u32 = 51;
+pub const FEATURE_LIGHT_SUN: FeatureMask = 1 << FEATURE_LIGHT_SHIFT;
+pub const FEATURE_LIGHT_AREA: FeatureMask = 1 << (FEATURE_LIGHT_SHIFT + 3);
 pub const FEATURE_LIGHT_TYPES: FeatureMask = 15 << FEATURE_LIGHT_SHIFT;
 /// Texture-presence bits from bit 2: every OpenPBR input plus glTF occlusion.
 pub const TEXTURE_FEATURES: usize = 40;
@@ -122,14 +117,11 @@ pub struct ForwardKey {
 
 impl ForwardKey {
     pub const fn new(stage: Stage, features: FeatureMask) -> Self {Self {stage, features}}
-    /// The precompiled generic (the superset fallback) for a stage, with or
-    /// without hashed coverage.
-    pub const fn generic(stage: Stage, hashed: bool) -> Self {
-        Self::new(stage, (SHADING_LAYERS | SHADING_METAL) as FeatureMask | if hashed {FEATURE_DITHERED} else {0})
+    /// The precompiled generic (the superset fallback) for a stage.
+    pub const fn generic(stage: Stage) -> Self {
+        Self::new(stage, (SHADING_LAYERS | SHADING_METAL) as FeatureMask)
     }
-    pub fn is_generic(self) -> bool {self == Self::generic(self.stage, self.hashed())}
-    /// The entry declares SV_PrimitiveID for hashed coverage (raster_accepts).
-    pub const fn hashed(self) -> bool {self.features & FEATURE_DITHERED != 0}
+    pub fn is_generic(self) -> bool {self == Self::generic(self.stage)}
     /// The entry point, (entry, stage). Its vertex stage is the precompiled
     /// `depth.main_vs`, shared with the depth prepass.
     pub fn entry(self) -> (&'static str, &'static str) {
@@ -146,7 +138,7 @@ impl ForwardKey {
             Stage::OpaqueControls => "opaque_controls",
         };
         if self.is_generic() {
-            return format!("{stage}_generic{}", if self.hashed() {"_hashed"} else {""});
+            return format!("{stage}_generic");
         }
         format!("{stage}_{:016x}", self.features)
     }
@@ -456,13 +448,8 @@ mod capability_tests {
             entry.contains("SV_PrimitiveID")
         };
         for stage in Stage::ALL {
-            for hashed in [false,true] {
-                let key=ForwardKey::generic(stage,hashed);
-                assert!(declares(key,None),"{stage:?}");
-            }
+            assert!(declares(ForwardKey::generic(stage),None),"{stage:?}");
             assert!(declares(ForwardKey::new(stage,FEATURE_SPECIALIZED|FEATURE_MASK),Some("")),"programs may read ctx.primitive_id");
-            assert!(ForwardKey::generic(stage,false).is_generic() && ForwardKey::generic(stage,true).is_generic());
-            assert_ne!(ForwardKey::generic(stage,false).name(),ForwardKey::generic(stage,true).name());
         }
     }
 

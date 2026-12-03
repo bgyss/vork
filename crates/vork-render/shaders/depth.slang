@@ -35,7 +35,7 @@ void opaque_single_depth_fs(OpaqueDepth v, bool front : SV_IsFrontFace) {
 [shader("vertex")]
 Varying shadow_vs([[vk::location(0)]] VertexIn v, uint object : SV_VulkanInstanceID) {return shadow_vertex(point_vertex(v,object),object);}
 // Alpha-tested depth: cutout materials, then dithered ones, whose hashed
-// coverage needs the primitive (forward_variant::FEATURE_DITHERED).
+// coverage needs the primitive.
 [shader("fragment")]
 #ifdef VORK_SOFTWARE_RASTER
 float

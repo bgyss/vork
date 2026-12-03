@@ -359,7 +359,12 @@ fn gradientWord(word: u32) -> f32 {
             } else {
               scolor = path.strokeColor;
             }
-            if (scolor.a <= 0.0) { discard; }
+            if (scolor.a <= 0.0) {
+              // A parameterized stroke consumes the winning sample even
+              // when its paint is clear. This preserves UV precedence.
+              if (strokeMode < 0.5) { discard; }
+              return vec4<f32>(0.0);
+            }
             scolor.a *= maskAlpha;
             return premultiplyAlpha(scolor);
           }
@@ -394,3 +399,5 @@ fn gradientWord(word: u32) -> f32 {
           color.a *= maskAlpha;
           return premultiplyAlpha(color);
         }
+
+@fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

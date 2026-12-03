@@ -2046,18 +2046,39 @@ PNANOVDB_FORCE_INLINE pnanovdb_uint64_t pnanovdb_coord_to_key(PNANOVDB_IN(pnanov
 
 PNANOVDB_FORCE_INLINE pnanovdb_root_tile_handle_t pnanovdb_root_find_tile(pnanovdb_grid_type_t grid_type, pnanovdb_buf_t buf, pnanovdb_root_handle_t root, PNANOVDB_IN(pnanovdb_coord_t) ijk)
 {
-    pnanovdb_uint32_t tile_count = pnanovdb_uint32_as_int32(pnanovdb_root_get_tile_count(buf, root));
+    pnanovdb_root_tile_handle_t null_handle = { pnanovdb_address_null() };
+    pnanovdb_uint32_t tile_count = pnanovdb_root_get_tile_count(buf, root);
+    pnanovdb_uint32_t tile_size = PNANOVDB_GRID_TYPE_GET(grid_type, root_tile_size);
     pnanovdb_root_tile_handle_t tile = pnanovdb_root_get_tile_zero(grid_type, root);
-    pnanovdb_uint64_t key = pnanovdb_coord_to_key(ijk);
-    for (pnanovdb_uint32_t i = 0u; i < tile_count; i++)
+#if defined(PNANOVDB_BUF_CUSTOM)
+    // The std/grid buffer is measured in words; addresses are 32-bit bytes.
+    pnanovdb_uint32_t first_word = tile.address.byte_offset / 4u;
+    pnanovdb_uint32_t end_word = min(buf.count, 1u << 30u);
+    if (tile.address.byte_offset < root.address.byte_offset || first_word > end_word)
     {
+        return null_handle;
+    }
+    pnanovdb_uint32_t capacity = (end_word - first_word) / (tile_size / 4u);
+    if (tile_count > capacity)
+    {
+        return null_handle;
+    }
+#else
+    pnanovdb_uint32_t capacity = tile_count;
+#endif
+    pnanovdb_uint64_t key = pnanovdb_coord_to_key(ijk);
+    for (pnanovdb_uint32_t i = 0u; i < capacity; i++)
+    {
+        if (i >= tile_count)
+        {
+            break;
+        }
         if (pnanovdb_uint64_is_equal(key, pnanovdb_root_tile_get_key(buf, tile)))
         {
             return tile;
         }
-        tile.address = pnanovdb_address_offset(tile.address, PNANOVDB_GRID_TYPE_GET(grid_type, root_tile_size));
+        tile.address = pnanovdb_address_offset(tile.address, tile_size);
     }
-    pnanovdb_root_tile_handle_t null_handle = { pnanovdb_address_null() };
     return null_handle;
 }
 
@@ -3579,6 +3600,50 @@ PNANOVDB_FORCE_INLINE pnanovdb_bool_t pnanovdb_hdda_ray_clip(
     return hit;
 }
 
+// Two endpoint planes per moving axis, plus a terminal poll for the walk.
+// Bias the float span upward before rounding to allow for arithmetic roundoff.
+PNANOVDB_FORCE_INLINE pnanovdb_uint64_t pnanovdb_hdda_budget_axis(
+    pnanovdb_uint64_t budget, float direction, float duration,
+    pnanovdb_int32_t lo, pnanovdb_int32_t hi)
+{
+    if (direction == 0.f)
+    {
+        return budget;
+    }
+    pnanovdb_uint32_t extent = pnanovdb_int32_as_uint32(hi) - pnanovdb_int32_as_uint32(lo);
+    float span = pnanovdb_max(direction, -direction) * duration;
+    float padded_span = span + span * 0.000001f;
+    pnanovdb_uint32_t crossings = extent;
+    if (padded_span < 4294967296.f)
+    {
+        pnanovdb_uint32_t clipped = (pnanovdb_uint32_t)padded_span;
+        crossings = extent < clipped ? extent : clipped;
+    }
+    return pnanovdb_uint64_offset(pnanovdb_uint64_offset(budget, crossings), 2u);
+}
+
+// A hierarchy update can realign the cursor. Compare the actual planes
+// crossed on each axis, independently of the current node size.
+PNANOVDB_FORCE_INLINE pnanovdb_bool_t pnanovdb_hdda_record_plane(
+    PNANOVDB_INOUT(pnanovdb_int32_t) plane, PNANOVDB_INOUT(pnanovdb_bool_t) seen,
+    pnanovdb_int32_t before, pnanovdb_int32_t after, pnanovdb_int32_t step)
+{
+    if (step == 0 || (step > 0 ? after <= before : after >= before))
+    {
+        return PNANOVDB_FALSE;
+    }
+    // The positive step enters at the new voxel's lower plane; a negative
+    // step leaves at the previous voxel's lower plane.
+    pnanovdb_int32_t crossed = step > 0 ? after : before;
+    if (PNANOVDB_DEREF(seen) && (step > 0 ? crossed <= PNANOVDB_DEREF(plane) : crossed >= PNANOVDB_DEREF(plane)))
+    {
+        return PNANOVDB_FALSE;
+    }
+    PNANOVDB_DEREF(plane) = crossed;
+    PNANOVDB_DEREF(seen) = PNANOVDB_TRUE;
+    return PNANOVDB_TRUE;
+}
+
 PNANOVDB_FORCE_INLINE pnanovdb_bool_t pnanovdb_hdda_zero_crossing(
     pnanovdb_grid_type_t grid_type,
     pnanovdb_buf_t buf,
@@ -3595,7 +3660,7 @@ PNANOVDB_FORCE_INLINE pnanovdb_bool_t pnanovdb_hdda_zero_crossing(
     pnanovdb_vec3_t bbox_maxf = pnanovdb_coord_to_vec3(pnanovdb_coord_add(bbox_max, pnanovdb_coord_uniform(1)));
 
     pnanovdb_bool_t hit = pnanovdb_hdda_ray_clip(PNANOVDB_REF(bbox_minf), PNANOVDB_REF(bbox_maxf), origin, PNANOVDB_REF(tmin), direction, PNANOVDB_REF(tmax));
-    if (!hit || tmax > 1.0e20f)
+    if (!hit || !(tmin <= tmax && tmax <= 1.0e20f))
     {
         return PNANOVDB_FALSE;
     }
@@ -3609,27 +3674,52 @@ PNANOVDB_FORCE_INLINE pnanovdb_bool_t pnanovdb_hdda_zero_crossing(
     pnanovdb_int32_t dim = pnanovdb_uint32_as_int32(pnanovdb_readaccessor_get_dim(PNANOVDB_GRID_TYPE_FLOAT, buf, acc, PNANOVDB_REF(ijk)));
     pnanovdb_hdda_t hdda;
     pnanovdb_hdda_init(PNANOVDB_REF(hdda), origin, tmin, direction, tmax, dim);
-    while (pnanovdb_hdda_step(PNANOVDB_REF(hdda)))
+    float duration = tmax - tmin;
+    pnanovdb_uint64_t budget = pnanovdb_uint32_as_uint64_low(1u);
+    budget = pnanovdb_hdda_budget_axis(budget, PNANOVDB_DEREF(direction).x, duration, bbox_min.x, bbox_max.x);
+    budget = pnanovdb_hdda_budget_axis(budget, PNANOVDB_DEREF(direction).y, duration, bbox_min.y, bbox_max.y);
+    budget = pnanovdb_hdda_budget_axis(budget, PNANOVDB_DEREF(direction).z, duration, bbox_min.z, bbox_max.z);
+    pnanovdb_coord_t plane = pnanovdb_coord_uniform(0);
+    pnanovdb_bool_t seen_x = PNANOVDB_FALSE, seen_y = PNANOVDB_FALSE, seen_z = PNANOVDB_FALSE;
+    pnanovdb_bool_t active_walk = PNANOVDB_FALSE;
+    for (; pnanovdb_uint64_any_bit(budget); budget = pnanovdb_uint64_dec(budget))
     {
+        pnanovdb_coord_t before = hdda.voxel;
+        if (!pnanovdb_hdda_step(PNANOVDB_REF(hdda)))
+        {
+            break;
+        }
+        // Exactly one component changes per successful step, including ties.
+        pnanovdb_bool_t advanced = before.x != hdda.voxel.x ?
+            pnanovdb_hdda_record_plane(PNANOVDB_REF(plane.x), PNANOVDB_REF(seen_x), before.x, hdda.voxel.x, hdda.step.x) :
+            before.y != hdda.voxel.y ?
+            pnanovdb_hdda_record_plane(PNANOVDB_REF(plane.y), PNANOVDB_REF(seen_y), before.y, hdda.voxel.y, hdda.step.y) :
+            pnanovdb_hdda_record_plane(PNANOVDB_REF(plane.z), PNANOVDB_REF(seen_z), before.z, hdda.voxel.z, hdda.step.z);
+        if (!advanced)
+        {
+            break;
+        }
+        if (active_walk)
+        {
+            active_walk = pnanovdb_readaccessor_is_active(grid_type, buf, acc, PNANOVDB_REF(hdda.voxel));
+            if (active_walk)
+            {
+                ijk = hdda.voxel;
+                pnanovdb_address_t address = pnanovdb_readaccessor_get_value_address(PNANOVDB_GRID_TYPE_FLOAT, buf, acc, PNANOVDB_REF(ijk));
+                PNANOVDB_DEREF(v) = pnanovdb_read_float(buf, address);
+                if (PNANOVDB_DEREF(v) * v0 < 0.f)
+                {
+                    PNANOVDB_DEREF(thit) = hdda.tmin;
+                    return PNANOVDB_TRUE;
+                }
+            }
+            continue;
+        }
         pnanovdb_vec3_t pos_start = pnanovdb_hdda_ray_start(origin, hdda.tmin + 1.0001f, direction);
         ijk = pnanovdb_hdda_pos_to_ijk(PNANOVDB_REF(pos_start));
         dim = pnanovdb_uint32_as_int32(pnanovdb_readaccessor_get_dim(PNANOVDB_GRID_TYPE_FLOAT, buf, acc, PNANOVDB_REF(ijk)));
         pnanovdb_hdda_update(PNANOVDB_REF(hdda), origin, direction, dim);
-        if (hdda.dim > 1 || !pnanovdb_readaccessor_is_active(grid_type, buf, acc, PNANOVDB_REF(ijk)))
-        {
-            continue;
-        }
-        while (pnanovdb_hdda_step(PNANOVDB_REF(hdda)) && pnanovdb_readaccessor_is_active(grid_type, buf, acc, PNANOVDB_REF(hdda.voxel)))
-        {
-            ijk = hdda.voxel;
-            pnanovdb_address_t address = pnanovdb_readaccessor_get_value_address(PNANOVDB_GRID_TYPE_FLOAT, buf, acc, PNANOVDB_REF(ijk));
-            PNANOVDB_DEREF(v) = pnanovdb_read_float(buf, address);
-            if (PNANOVDB_DEREF(v) * v0 < 0.f)
-            {
-                PNANOVDB_DEREF(thit) = hdda.tmin;
-                return PNANOVDB_TRUE;
-            }
-        }
+        active_walk = hdda.dim <= 1 && pnanovdb_readaccessor_is_active(grid_type, buf, acc, PNANOVDB_REF(ijk));
     }
     return PNANOVDB_FALSE;
 }

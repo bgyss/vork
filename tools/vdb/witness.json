@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "composition": {"space": "3d", "view": {"program": "std/standard"}},
+  "render": {"resolution": [384, 256], "camera": "camera"},
+  "buffers": {
+    "density": {"type": "f32", "file": "density.nvdb", "grid": "density"},
+    "temperature": {"type": "f32", "file": "temperature.nvdb", "grid": "temperature"}
+  },
+  "geometry": {
+    "volume": {"topology": "volume", "attributes": {"density": "density", "temperature": "temperature"}}
+  },
+  "programs": {"medium": {"file": "witness.slang"}},
+  "materials": {
+    "fog": {"program": "medium", "inputs": {"density": {"grid": "density"}, "temperature": {"grid": "temperature"}}}
+  },
+  "nodes": [
+    {"type": "camera", "name": "camera", "translation": [0.48, 1.1, 5.4], "target": [0.48, 0, 0],
+      "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 4.5}}},
+    {"type": "mesh", "name": "floor", "geometry": {"std": "box", "size": [12, 0.1, 10]},
+      "translation": [0, -0.98, 0],
+      "materials": [{"program": "std/openpbr", "inputs": {"base_color": [0.34, 0.34, 0.34]}}]},
+    {"type": "mesh", "name": "smoke", "geometry": "volume", "materials": ["fog"]},
+    {"type": "light", "shape": "environment", "color": [0.65, 0.77, 1], "energy": 0.25}
+  ]
+}

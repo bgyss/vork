@@ -24,9 +24,12 @@ fn instance_attribute_validation() -> Result<()> {
     assert!(format!("{:#}",parse(v).unwrap_err()).contains("both geometry and instances"));
     let mut v=scene(); v["nodes"][0]["instances"]["attributes"].as_object_mut().unwrap().remove("_paint");
     assert!(format!("{:#}",parse(v).unwrap_err()).contains("missing attribute"));
-    let mut v=scene(); v["buffers"]["paint"]=json!({"type":"u32","data":[1,2]});
+    let mut v=scene(); v["buffers"]["paint"]=json!({"type":"uvec3","data":[[1,2,3],[4,5,6]]});
+    parse(v)?;
+    let mut v=scene(); v["buffers"]["paint"]=json!({"type":"mat4","data":[vec![0;16],vec![0;16]]});
     assert!(parse(v).is_err());
-    let mut v=scene(); v["programs"]=json!({"update":{"source":"struct Inputs {}; void compute(ComputeContext ctx, Inputs i) {}","bindings":{"paint":"paint"},"dispatch":1,"schedule":"frame"}});
+    let mut v=scene(); v["programs"]=json!({"update":{"source":"struct Inputs {}; void compute(ComputeContext ctx, Inputs i) {}","dispatch":1,"schedule":"frame"}});
+    v["materials"]["update"] = serde_json::json!({"program":"update","inputs":{"paint":{"buffer":"paint"}}});
     parse(v)?;
     Ok(())
 }
@@ -49,7 +52,8 @@ fn instance_attributes_match_split_meshes_in_surface_and_displacement() -> Resul
             value["render"]["settings"]=json!({"integrator":"path","denoiser":null,"samples":1});
         }
         if stage=="computed" {
-            value["programs"]=json!({"move":{"source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { translation_store(ctx.id.x, float3(ctx.id.x==0u ? -.5 : .5,0.,0.)); }", "bindings":{"translation":"translation"}, "dispatch":2, "schedule":"frame"}});
+            value["programs"]=json!({"move":{"source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { translation_store(ctx.id.x, float3(ctx.id.x==0u ? -.5 : .5,0.,0.)); }", "dispatch":2, "schedule":"frame"}});
+            value["materials"]["move"] = serde_json::json!({"program":"move","inputs":{"translation":{"buffer":"translation"}}});
         }
         if stage=="typed" || stage=="displacement" {
             let displacement=if stage=="displacement" { "float3 displace(DisplacementContext ctx, Inputs i) { return float3(read_attribute(i.offset,ctx),0,0); }" } else { "" };
@@ -60,7 +64,10 @@ fn instance_attributes_match_split_meshes_in_surface_and_displacement() -> Resul
         // Independent reference: two separately placed meshes with constant vertex
         // attributes. Displacement receives a distinct offset for each mesh too.
         let mut reference=value;
-        if stage=="computed" { reference.as_object_mut().unwrap().remove("programs"); }
+        if stage=="computed" {
+            reference.as_object_mut().unwrap().remove("programs");
+            reference["materials"].as_object_mut().unwrap().remove("move");
+        }
         let mut nodes=vec![];
         for (index, (translation, paint, offset)) in [(-0.5,[0.8,0.2,0.1,1.],0.1),(0.5,[0.1,0.6,0.9,1.],-0.1)].into_iter().enumerate() {
             let name=format!("g{index}");let color=format!("paint{index}");let height=format!("offset{index}");
@@ -289,8 +296,10 @@ fn simulation_pixels_are_independent_of_seek_slots_and_fps() -> Result<()> {
     let mut value=scene();
     value["simulation"]=json!({"t0":0,"dt":0.015625,"seed":7,"state":["translation"],"init":["initialize"],"steps":["step"]});
     value["programs"]=json!({
-        "initialize":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){translation_store(c.id.x,float3(c.id.x==0 ? -.5 : .5,0,0));}","bindings":{"translation":"translation"},"dispatch":2,"schedule":"simulation"},
-        "step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){translation_store(c.id.x,translation_load(c.id.x)+float3(0,c.dt*.25,0));}","bindings":{"translation":"translation"},"dispatch":2,"schedule":"simulation"}});
+        "initialize":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){translation_store(c.id.x,float3(c.id.x==0 ? -.5 : .5,0,0));}","dispatch":2,"schedule":"simulation"},
+        "step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){translation_store(c.id.x,translation_load(c.id.x)+float3(0,c.dt*.25,0));}","dispatch":2,"schedule":"simulation"}});
+    value["materials"]["initialize"] = serde_json::json!({"program":"initialize","inputs":{"translation":{"buffer":"translation"}}});
+    value["materials"]["step"] = serde_json::json!({"program":"step","inputs":{"translation":{"buffer":"translation"}}});
     let render_fresh=|mut value:Value,fps:f32| -> Result<FrameOutput> {
         value["render"]["fps"]=json!(fps);
         let installed=r.install(vork_scene::v2::from_test_value(value)?,Path::new("."))?;
@@ -338,6 +347,30 @@ fn simulation_pixels_are_independent_of_seek_slots_and_fps() -> Result<()> {
     for time in [1.,0.,1.75,0.5,1.] {
         slot.submit(&blurred,&r,time)?;let output=slot.collect(&r)?;
         if time==1. {crate::test_linear::assert_linear_eq(output.linear_rgba.as_ref().expect("linear readback"), reference.linear_rgba.as_ref().expect("linear readback"));}
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn point_color_uses_one_mesh_and_the_owning_placement() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let mut value = scene();
+    value["geometry"]["g"] = json!({"topology":"points","widths":"widths",
+        "attributes":{"POSITION":"translation","COLOR_0":"paint"}});
+    value["buffers"]["widths"] = json!({"type":"f32","data":[0.5,0.5]});
+    value["nodes"][0].as_object_mut().unwrap().remove("instances");
+    value["materials"]["m"]["inputs"]["emission_color"] = json!({"attribute":"COLOR_0"});
+    let mut installed = r.install(vork_scene::v2::from_test_value(value)?, Path::new("."))?;
+    assert_eq!(installed.draws.len(), 1);
+    assert_eq!(installed.draws[0].instances, 0..2);
+    assert_eq!(installed.draws[0].layout.stored_custom, 0);
+    let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+    let frame = installed.render_frame(&r, &mut slot, 0.)?;
+    for (x, channel) in [(8, 0), (24, 2)] {
+        let start = (16 * 32 + x) * 4;
+        let pixel = &frame.rgba[start..start + 3];
+        assert!(pixel[channel] > pixel[1] && pixel[channel] > pixel[2 - channel], "{pixel:?}");
     }
     Ok(())
 }

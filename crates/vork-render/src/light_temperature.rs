@@ -43,7 +43,7 @@ pub(crate) fn table(r: &Renderer, nodes: &[EvalNode]) -> Result<Option<Table>> {
             module: &module,
             entry_point: Some(native::LIGHT_TEMPERATURE_TABULATE.entry),
             compilation_options: Default::default(),
-            cache: r.cache.as_ref(),
+            cache: r.compiler.cache(),
         })
     });
     let buffer = |label, usage| crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor { label: Some(label), size: BYTES, usage, mapped_at_creation: false });

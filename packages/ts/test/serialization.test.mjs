@@ -219,7 +219,9 @@ test('SDK render options map to vork render flags', () => {
     ['render', 'shot.json', '--out', 'a.png', '--profile', 'std/draft', '--set', 'seed=4']);
   assert.deepEqual(renderArguments('shot.json', {out: 'frames/', frameStart: 3, frameEnd: 7}),
     ['render', 'shot.json', '--out', 'frames/', '--frame-start', '3', '--frame-end', '7']);
-  for (const key of ['render.camera','camera','render.background','render.resolution','settings.seed','exposure']) {
+  assert.deepEqual(renderArguments('shot.json', {out: 'a.png', set: {camera: 'side view'}}),
+    ['render', 'shot.json', '--out', 'a.png', '--set', 'camera="side view"']);
+  for (const key of ['render.camera','render.background','render.resolution','settings.seed','exposure']) {
     assert.throws(() => renderArguments('shot.json', {out:'a.png', set:{[key]:1}}), /unknown option/);
   }
   assert.throws(() => sdk.render('shot.json', {out: 'a.png', preview: true}));
@@ -372,8 +374,8 @@ test('resource slots match inline lowering, including shared definitions', async
   const directory = await mkdtemp(join(tmpdir(), 'vork-inline-slots-'));
   const buffer = {type:'f32',file:'data.bin',count:1};
   const image = {file:'texture.png'};
-  const material = {program:{file:'shader.slang',bindings:{data:buffer}},
-    inputs:{texture:{image},density:{grid:buffer}}};
+  const material = {program:{file:'shader.slang'},
+    inputs:{data:{buffer},texture:{image},density:{grid:buffer}}};
   const scene = {version:2,nodes:[
     {type:'mesh',geometry:{indices:buffer,widths:buffer,curve_vertex_counts:buffer,
       attributes:{POSITION:buffer},morphs:[{POSITION:buffer,NORMAL:buffer}]},materials:[material],

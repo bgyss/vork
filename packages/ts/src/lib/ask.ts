@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { engine, launchError } from './engine.js';
 
 export type AskTime = number | string;
-export type AskQuestion = { at?: AskTime | AskTime[] } & (
+export type AskQuestion = { asset: string; read: 'info'; at?: never } | ({ at?: AskTime | AskTime[] } & (
   { node: string; read: 'transform' | 'bounds'; instance?: number } |
   { node: string; read: 'screen'; instance?: number; camera?: string } |
   { text: string; read: 'size' } |
@@ -12,9 +12,9 @@ export type AskQuestion = { at?: AskTime | AskTime[] } & (
   { buffer: string; read: 'count' } |
   { image: string; read: 'info' } |
   { audio: string; read?: 'loudness' | 'spectrum'; window: [number, number]; file?: string }
-);
+));
 
-/** Read an ordered batch of scene values without rendering. */
+/** Read an ordered batch of scene values or asset metadata without rendering. */
 export function ask(scene: string, questions: readonly AskQuestion[]): unknown[] {
   try {
     const answers: unknown = JSON.parse(execFileSync(engine(), ['ask', scene, '-'], {

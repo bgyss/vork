@@ -56,6 +56,7 @@ pub struct ViewState {
     pub(crate) readback_outputs: ReadbackOutputs,
     pub(crate) sample_index: usize,
     pub(crate) sample_count: usize,
+    pub(crate) sequence_budget: Option<usize>,
     pub(crate) visibility_samples: u32,
     pub(crate) nominal_sample: bool,
     pub(crate) composite_shutter: [f32; 4],
@@ -80,10 +81,10 @@ pub(crate) struct ViewLighting {
 
 impl ViewLighting {
     pub(crate) fn upload_lights(&self, changes: &mut crate::values::ChangeTracker, lights: &mut [Light]) -> Result<()> {
-        if !self.active || lights.is_empty() { return Ok(()); }
+        if !self.active { return Ok(()); }
         lights::distribution::prepare_score_runs(lights);
         let bytes = bytemuck::cast_slice(lights);
-        changes.upload(&self.lights, 0, bytes);
+        if !bytes.is_empty() { changes.upload(&self.lights, 0, bytes); }
         let tree = &self.analytic_light_tree;
         changes.derive_upload(crate::values::ChangeKey::LightTree(tree.clone()), bytes, tree, 0, || {
             Ok((0u32, bytemuck::cast_slice(&crate::lights::distribution::nodes(lights)?).to_vec()))
@@ -103,6 +104,9 @@ pub(crate) struct SharedBindings<'a> {
     pub rays: Option<&'a crate::rt::FrameRays>,
 }
 impl ViewState {
+    pub(crate) fn sample_budget(&self) -> usize {
+        self.sequence_budget.unwrap_or(self.sample_count)
+    }
     pub(crate) fn refresh_path_budget(&mut self, s: &InstalledScene, r: &Renderer,
         objects: &wgpu::Buffer, rays: Option<&crate::rt::FrameRays>, materials: &materials::FrameMaterials,
     ) -> Result<()> {
@@ -152,7 +156,7 @@ impl ViewState {
         dependencies.images &= s.graph.views.image_renders().next().is_some();
         let view_graph=crate::graph::Graph::for_view(&s.plan,!capture && s.readback.any(),dependencies,&settings.settings)?;
         use crate::graph::Pass;
-        let raster=view_graph.runs(Pass::Depth) || view_graph.runs(Pass::Visibility) || view_graph.runs(Pass::Forward);
+        let raster=view_graph.rasterizes();
         let scene_work=raster || view_graph.runs(Pass::Path) || view_graph.runs(Pass::Shade);
         let unused=(!scene_work).then(||crate::render_images::Subset {draws:vec![false;s.draws.len()],objects:vec![false;s.objects.len()],lights:vec![false;s.light_plan.nodes.len()]});
         let subset=unused.as_ref().or(subset);
@@ -232,7 +236,14 @@ impl ViewState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let has_transparent=s.plan.draws.iter().enumerate().any(|(i,f)|f.transparent && subset.is_none_or(|s|s.draws[i]));
+        let transparent_order: Vec<_> = if view_graph.runs(Pass::TransparentControls) {
+            s.plan.draws.iter().enumerate().filter_map(|(i, draw)| {
+                (draw.transparent && subset.is_none_or(|subset| subset.draws[i])).then_some(i)
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let has_transparent = !transparent_order.is_empty();
         let objects = shared.objects;
         let transparent_instancing = d
             .features()
@@ -345,15 +356,15 @@ impl ViewState {
             let lights = init(
                 d,
                 "batch lights",
-                &vec![0; if scene_work {batch.nodes.len().max(1)} else {1} * std::mem::size_of::<Light>()],
+                &vec![0; if scene_work {batch.capacity().max(1)} else {1} * std::mem::size_of::<Light>()],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             let analytic_light_tree = init(
                 d, "analytic spatial light tree",
-                &vec![0; crate::lights::distribution::node_count(if scene_work {batch.nodes.len()} else {0}) * std::mem::size_of::<crate::lights::tree::Node>()],
+                &vec![0; crate::lights::distribution::node_count(if scene_work {batch.capacity()} else {0}) * std::mem::size_of::<crate::lights::tree::Node>()],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
-            let list_stride = batch.nodes.len() as u32 + constants::CLUSTER_LIST_HEADER;
+            let list_stride = batch.capacity() as u32 + constants::CLUSTER_LIST_HEADER;
             let max_bytes = u64::from(d.limits().max_storage_buffer_binding_size)
                 .min(d.limits().max_buffer_size);
             let (grid, tile, bytes) = light_grid(iw, ih, list_stride, max_bytes)?;
@@ -423,10 +434,11 @@ impl ViewState {
             control_materials, &view_graph, &mut work, capture_owner)?;
         // Cuts may change the primary camera while this recording is retained.
         // Check every reachable primary camera, or just the capture's fixed one.
-        let mut spatial_lighting=decoupled_enabled && !settings.settings.previs && exposure_samples==1 && visibility_samples>1
+        let mut spatial_lighting=decoupled_enabled && !settings.settings.center_lighting && exposure_samples==1 && visibility_samples>1
             && visibility_samples<=constants::REFLECTION_BATCH_SAMPLES
+            && settings.settings.filtering == vork_scene::RasterFiltering::SpatialGather
             && settings.settings.integrator.denoiser().is_some()
-            && settings.motion_blur.as_ref().is_none_or(|m|m.shutter==0.)
+            && crate::plan::effective_shutter(settings).is_none_or(|m|m.shutter==0.)
             && (!view_graph.runs(Pass::Ao) || s.plan.effects.ray_indirect) && !view_graph.runs(Pass::Path)
             && !s.has_catchers && !s.plan.effects.implicit && !s.plan.effects.fibre;
         if spatial_lighting {
@@ -437,7 +449,7 @@ impl ViewState {
                 }
                 let optics=s.nodes[camera.node].camera.as_ref().context("installed camera optics")?;
                 spatial_lighting &= camera.standard_camera && camera.unit_weight && !camera.spectral
-                    && camera.program.sensor_entry.is_none() && !animated.contains_key(&camera.material)
+                    && !camera.sensor && !animated.contains_key(&camera.material)
                     && optics.calibration(iw as f32/ih as f32)?.is_some_and(|c|c[2][0]==0.);
             }
         }
@@ -635,15 +647,12 @@ impl ViewState {
             },
             sample_index: 0,
             sample_count: exposure_samples as usize,
+            sequence_budget: None,
             visibility_samples,
             nominal_sample: false,
             composite_shutter: [0.; 4],
             composite_steps: 1,
-            transparent_order: {
-                let order:Vec<_>=s.plan.draws.iter().enumerate()
-                    .filter_map(|(i,f)|(subset.is_none_or(|s|s.draws[i]) && f.transparent).then_some(i)).collect();
-                order
-            },
+            transparent_order,
             transparent_runs: Vec::new(),
         })
     }
@@ -671,6 +680,10 @@ fn transparent_bundles(
     global: &wgpu::BindGroup,
     indirect: Option<&wgpu::Buffer>,
 ) -> Result<Vec<Option<wgpu::RenderBundle>>> {
+    // Each finished bundle retains device-sized resource trackers, even when empty.
+    if recorder.transparent_instances.is_none() {
+        return Ok(Vec::new());
+    }
     let s = recorder.s;
     (0..s.draws.len())
         .map(|i| s.plan.draws[i].transparent.then(|| recorder.record("transparent controls", crate::bundles::Kind::TransparentControls, global, indirect, Some(i))).transpose())
@@ -906,7 +919,7 @@ impl Targets {
         // The subsurface correction adds to the resolved ambient as an attachment.
         let post_ambient = view("resolved ambient", pipelines::resolved_ambient_format(samples), 1,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let denoising_guides = (s.pipelines.denoise && (graph.runs(Pass::Path) || graph.runs(Pass::Controls))).then(|| buffer( "denoising guides", u64::from(w)*u64::from(h)*32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+        let denoising_guides = (s.pipelines.denoise && ((graph.runs(Pass::Path) && graph.runs(Pass::Denoise)) || graph.runs(Pass::Controls))).then(|| buffer( "denoising guides", u64::from(w)*u64::from(h)*32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
         let post_motion = control_view("resolved motion", wgpu::TextureFormat::Rgba16Float);
         if graph.runs(crate::graph::Pass::Controls) {
         let control_resolve = s.pipelines.control_resolve_pipeline.get()

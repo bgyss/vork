@@ -10,6 +10,14 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The vendored crate combines two upstream revisions. See vendor/ufbx/PROVENANCE.md.
+VENDORED_SOURCES = {
+    ('ufbx', '0.9.0'): (
+        'C implementation: https://github.com/ufbx/ufbx/tree/v0.20.0; '
+        'Rust bindings: https://github.com/ufbx/ufbx-rust/tree/db5988ea040378bd9acb26b9f86faf35c17a4955'
+    ),
+}
+
 def posix_order(path):
     """Case-sensitive POSIX path order on every host (Windows paths compare case-folded)."""
     return path.as_posix().split('/')
@@ -38,6 +46,11 @@ def generate():
                       key=lambda p: (p['name'], p['version']))
     for p in packages:
         root = Path(p['manifest_path']).parent
+        source = p.get('repository') or p['source']
+        if root.is_relative_to(ROOT / 'vendor'):
+            source = VENDORED_SOURCES.get((p['name'], p['version']), source)
+        if not source or not source.strip():
+            raise SystemExit(f"Missing source: {p['name']} {p['version']} ({p['manifest_path']})")
         files = sorted((f for f in root.rglob('*') if f.is_file() and
                         f.name.lower().startswith(('license', 'licence', 'copying', 'copyright'))), key=posix_order)
         extra = ROOT / 'dist/licenses/crates' / p['name']
@@ -50,7 +63,7 @@ def generate():
         if not files:
             raise SystemExit(f"Missing licence text: {p['name']} {p['version']}")
         sections.append(f"\n{'=' * 72}\n{p['name']} {p['version']}\n"
-                        f"SPDX: {p['license']}\nSource: {p.get('repository') or p['source']}\n")
+                        f"SPDX: {p['license']}\nSource: {source}\n")
         seen = set()
         for f in files:
             text = f.read_text(encoding='utf-8', errors='strict')

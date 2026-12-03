@@ -160,3 +160,36 @@ fn coat_normal_is_independent_of_base_normal() -> Result<()> {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned Slang and native ray queries"]
+fn point_checker_and_uv_bump_match_filtered_mean_and_surface_gradient() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let root = tempfile::tempdir()?;
+    image::GrayImage::from_fn(128,128,|x,y| image::Luma([if (x+y)%2==0 {255} else {0}]))
+        .save(root.path().join("checker.png"))?;
+    let shader = r#"import vork; import std.texture; import std.vector;
+struct Inputs { Image checker; };
+Closure surface(ShadingContext c, Inputs i) {
+    let f=texture_footprint(16.*c.TEXCOORD_0,16.*c.duv_dx[0],16.*c.duv_dy[0],c);
+    let filtered=texture_sample(i.checker,f,c).r;
+    let perturbed=bump(c.NORMAL,c.position_dx,c.position_dy,c.duv_dx[0].x,c.duv_dy[0].x,1.,1.);
+    let n=c.NORMAL;
+    let gradient=float3(-n.z,0.,n.x)/(6.28318530718*dot(n.xz,n.xz));
+    return unlit(float3(filtered,length(perturbed-normalize(n-gradient)),0.));
+}"#;
+    let input=json!({"version":2,
+        "render":{"resolution":[8,8],"settings":{"integrator":"path","samples":1,"denoiser":null}},
+        "images":{"checker":{"file":"checker.png","color_space":"Non-Color","min_filter":"linear_mipmap_linear"}},
+        "programs":{"probe":{"source":shader}},
+        "materials":{"m":{"program":"probe","inputs":{"checker":{"image":"checker"}}}},
+        "buffers":{"p":{"type":"vec3","data":[[0,0,0]]},"w":{"type":"f32","data":[2]}},
+        "geometry":{"sphere":{"topology":"points","attributes":{"POSITION":"p"},"widths":"w"}},
+        "nodes":[{"type":"mesh","geometry":"sphere","materials":["m"]},
+            {"type":"camera","translation":[0,0,3],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.4}}}]});
+    for pixel in render(&r,input,root.path())? {
+        assert!((pixel[0]-0.5).abs()<0.01 && pixel[1]<0.002,
+            "filtered checker and UV bump normal error: {pixel:?}");
+    }
+    Ok(())
+}

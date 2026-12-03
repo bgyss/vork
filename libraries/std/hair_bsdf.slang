@@ -95,22 +95,26 @@ HairDistribution hair_distribution(Hair m,float3 tangent,float3 normal,float3 wo
 public float hair_tt_density(Hair m,float3 t,float3 n,float3 wo,float3 wi) {
     let d=hair_distribution(m,t,n,wo);
     let si=clamp(dot(wi,d.t),-1.,1.);
-    let phi=atan2(dot(cross(d.t,d.vo),wi),dot(d.vo,wi));
+    let pole=abs(si)==1.;
+    let phi=pole ? 0. : atan2(dot(cross(d.t,d.vo),wi),dot(d.vo,wi));
     let theta=d.theta_o+d.shift[1];
     return hair_m(si,sqrt(max(1.-si*si,1e-8)),sin(theta),abs(cos(theta)),d.variance[1])
-        *hair_n(phi,2.*(d.gamma_t-d.gamma_o)+HAIR_PI,d.scale);
+        *(pole ? 1./(2.*HAIR_PI) : hair_n(phi,2.*(d.gamma_t-d.gamma_o)+HAIR_PI,d.scale));
 }
 float3 hair_response(HairDistribution d,float3 wi,out float pdf,out float reflection_pdf) {
     let si=clamp(dot(wi,d.t),-1.,1.);let ci=sqrt(max(1.-si*si,1e-8));
     let vi=(wi-d.t*si)/ci;
-    let phi=atan2(dot(d.t,cross(d.vo,vi)),dot(d.vo,vi));
+    // At a longitudinal pole wi has no azimuth. Each normalized azimuthal
+    // lobe has the same mean density around the strand.
+    let pole=abs(si)==1.;
+    let phi=pole ? 0. : atan2(dot(d.t,cross(d.vo,vi)),dot(d.vo,vi));
     var total=0.;float weights[4];
     for (int p=0;p<4;p++) {weights[p]=dot(d.attenuation[p],float3(.2126,.7152,.0722));total+=weights[p];}
     var result=float3(0.);pdf=0.;reflection_pdf=0.;
     for (int p=0;p<4;p++) {
         let theta=d.theta_o+d.shift[p];
         let longitudinal=hair_m(si,ci,sin(theta),abs(cos(theta)),d.variance[p]);
-        let azimuth=p==3 ? 1./(2.*HAIR_PI) : hair_n(phi,2.*float(p)*d.gamma_t-2.*d.gamma_o+float(p)*HAIR_PI,d.scale);
+        let azimuth=pole || p==3 ? 1./(2.*HAIR_PI) : hair_n(phi,2.*float(p)*d.gamma_t-2.*d.gamma_o+float(p)*HAIR_PI,d.scale);
         let density=longitudinal*azimuth;
         result+=d.attenuation[p]*density;
         let order_pdf=weights[p]*density/max(total,1e-20);

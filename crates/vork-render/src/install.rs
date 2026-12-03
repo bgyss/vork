@@ -1,6 +1,10 @@
 //! InstalledScene: the immutable GPU scene built once per shot.
 use super::*;
 use vork_slang::registry::{FLAG_LIT_HOOK, FLAG_LIT_IGNORES_RGB, FLAG_TERMINAL_LIT};
+use vork_slang::registry::{
+    OBJECT_ATTRIBUTE_ROW_WORD, OBJECT_HEADER_WORDS, PRIMITIVE_ID_AFFINE, PRIMITIVE_ID_EXPLICIT,
+    PRIMITIVE_ID_LOCAL, PRIMITIVE_ID_STRAND,
+};
 
 /// The input pointer follows every optional prefix and both dispatch slots.
 struct ProgramMaterialWords {
@@ -45,8 +49,12 @@ fn attribute_destination_width(
         }
         vork_scene::v2::MaterialImplementation::Source(_) => {
             let instance = programs::instance(scene, material)?.context("attribute program instance")?;
-            programs.and_then(|p| p.attribute_width(&instance, input))
-                .context("attribute bindings require Attribute<T> Inputs")
+            let (width, scalar) = programs.and_then(|p| p.attribute_type(&instance, input))
+                .context("attribute bindings require Attribute<T> Inputs")?;
+            // Imported mesh and splat streams deliver floating-point values.
+            ensure!(scalar == vork_slang::AttributeScalar::Float,
+                "material {material}: input {input} requires a matching integer column");
+            Ok(width)
         }
     }
 }
@@ -87,10 +95,12 @@ pub(crate) fn medium_use_sites(nodes: &[Node], media: &std::collections::BTreeSe
 #[derive(Default)]
 pub(crate) struct TransportFacts {
     pub bound_materials: std::collections::BTreeSet<String>,
-    pub computed_meshes: Vec<String>,
+    bound_surface_materials: std::collections::BTreeSet<String>,
+    pub material_nodes: std::collections::BTreeMap<String, std::collections::BTreeSet<crate::raster_admission::Placement>>,
+    pub computed_meshes: Vec<crate::raster_admission::Placement>,
     pub media: bool,
     /// Bound features raster transport cannot draw, with the node path using each.
-    pub raster_reasons: Vec<(&'static str, String)>,
+    pub raster_reasons: Vec<(crate::raster_admission::BoundEffect, crate::raster_admission::Placement)>,
     pub hair: bool,
     pub finite_media: std::collections::BTreeSet<String>,
     pub computed_carriers: bool,
@@ -99,10 +109,10 @@ pub(crate) struct TransportFacts {
 pub(crate) fn admit_delivery_effects(r:&Renderer,scene:&Scene,base:&Path,allow_media:bool)->Result<(std::collections::BTreeMap<String,programs::Stages>, TransportFacts)> {
     let stages=programs::mesh_stages(r,scene,base)?;
     let mut hair_materials=std::collections::BTreeSet::new();
-    let mut abi=programs::abi();abi.aov_count=scene.render.aovs.len();
+    let abi=programs::abi();
     let compiler=vork_slang::Compiler::discover();
     let animated=materials::animated_inputs(scene)?;
-    // Compile every authored surface program once, in parallel, before the
+    // Compile every surface source variant once, in parallel, before the
     // serial admission loop below consumes the results. Retain them directly:
     // cache persistence can be disabled or refused, so prewarming alone would
     // compile twice in that case.
@@ -110,18 +120,22 @@ pub(crate) fn admit_delivery_effects(r:&Renderer,scene:&Scene,base:&Path,allow_m
     for (name,stage) in &stages {
         let material=&scene.materials[name];
         if !stage.surface || material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {continue;}
-        if !sources.contains_key(&material.program) {sources.insert(material.program.clone(),programs::material_source(scene,base,&material.program)?);}
+        let source = programs::SurfaceSource::material(material);
+        if let std::collections::btree_map::Entry::Vacant(entry) = sources.entry(source) {
+            let text = entry.key().source(scene, base)?;
+            let compiler = entry.key().compiler(scene, &compiler)?;
+            entry.insert((text, compiler));
+        }
     }
     let unique:Vec<_>=sources.values().collect();
-    let compiled=programs::parallel_map(&unique,|(source,origin)| programs::compile(r,&compiler,&abi,source,origin))?;
+    let compiled=programs::parallel_map(&unique,|((source,origin),compiler)| programs::compile(r,compiler,&abi,source,origin))?;
     let compiled:std::collections::BTreeMap<_,_>=sources.keys().zip(compiled).collect();
     for (name,stage) in &stages {
         let material=&scene.materials[name];
         if !stage.surface || material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {continue;}
-        let program=&compiled[&material.program];
+        let program = &compiled[&programs::SurfaceSource::material(material)];
         if !program.capabilities.hair {continue;}
-        let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?)))
-            .collect::<Result<std::collections::BTreeMap<_,_>>>()?;
+        let values=programs::input_values(material)?;
         let dynamic=animated.get(name).cloned().unwrap_or_default();
         let words=program.inputs.effect_words(&values,&dynamic)?;
         // Hair is a closure type; only its bound scattering effect needs a path owner.
@@ -132,18 +146,11 @@ pub(crate) fn admit_delivery_effects(r:&Renderer,scene:&Scene,base:&Path,allow_m
 }
 
 /// Source admission and installation use the same stage and binding decision.
-/// No surface callback needs compilation to refuse this unsupported combination.
+/// Closed-mesh topology can be checked without compiling a surface kernel.
 pub(crate) fn admit_stage_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<String,programs::Stages>)->Result<()> {
+    if scene.render.settings.approximate_path_looks && !scene.render.settings.integrator.is_path() { return Ok(()); }
     if !stages.values().any(|stage| stage.medium && stage.surface) { return Ok(()); }
-    let facts = bound_effects(scene, base, stages, true, &Default::default())?;
-    admit_fog_carriers(&facts, stages)
-}
-
-fn admit_fog_carriers(facts: &TransportFacts, stages: &std::collections::BTreeMap<String, programs::Stages>) -> Result<()> {
-    if let Some(material) = facts.finite_media.iter().find(|name| stages[*name].surface) {
-        bail!("material {material}: fog with custom surface callbacks is not supported; remove its medium stage or use std/openpbr for surface materials");
-    }
-    Ok(())
+    bound_effects(scene, base, stages, true, &Default::default()).map(|_| ())
 }
 
 pub(crate) fn native_material_slots(geometry: &vork_scene::v2::Geometry) -> std::collections::BTreeSet<usize> {
@@ -158,22 +165,29 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
     let mut documents=std::collections::HashMap::new();
     let mut facts=TransportFacts::default();
     fn visit(nodes:&[Node],scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<String,programs::Stages>,
-        documents:&mut std::collections::HashMap<PathBuf,gltf::Document>,environments:&mut Vec<String>,refused:&mut std::collections::BTreeSet<String>,next:&mut usize,allow_media:bool,facts:&mut TransportFacts,hair_materials:&std::collections::BTreeSet<String>,parent:&str)->Result<()> {
-        for node in nodes {
+        documents:&mut std::collections::HashMap<PathBuf,gltf::Document>,environments:&mut Vec<String>,refused:&mut std::collections::BTreeSet<String>,next:&mut usize,allow_media:bool,facts:&mut TransportFacts,hair_materials:&std::collections::BTreeSet<String>,parent:&str,parent_address:&str)->Result<()> {
+        for (sibling, node) in nodes.iter().enumerate() {
             let index=*next;*next+=1;
             let label=format!("node {index} ({:?})",node.name);
             let path=crate::raster_admission::node_path(parent,node);
-            let object=crate::raster_admission::node_label(parent,node);
+            let address=crate::raster_admission::node_address(parent_address,sibling);
+            let object=crate::raster_admission::Placement::new(parent,address.clone(),node,&scene.origins);
             let mut medium=|slot:String,name:&str| {
                 facts.bound_materials.insert(name.to_owned());
+                if stages.get(name).is_some_and(|stage| stage.surface) {
+                    facts.bound_surface_materials.insert(name.to_owned());
+                }
+                if scene.render.settings.approximate_path_looks {
+                    facts.material_nodes.entry(name.to_owned()).or_default().insert(object.clone());
+                }
                 if hair_materials.contains(name) {
                     facts.hair = true;
-                    facts.raster_reasons.push(("physical hair", object.clone()));
+                    facts.raster_reasons.push((crate::raster_admission::BoundEffect::PhysicalHair, object.clone()));
                 }
                 let carrier = stages.get(name).is_some_and(|stage| stage.medium);
                 if carrier {
                     facts.media = true;
-                    facts.raster_reasons.push(("participating media", object.clone()));
+                    facts.raster_reasons.push((crate::raster_admission::BoundEffect::ParticipatingMedia, object.clone()));
                     facts.finite_media.insert(name.to_owned());
                     if !allow_media {
                         refused.insert(format!("{label}.{slot}: participating media are unavailable in delivery (material {name:?}); bake the medium into an image plate and composite it, or render the volume externally"));
@@ -191,6 +205,11 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
                     let mut computed_carrier = false;
                     for slot in native_material_slots(geometry) {
                         if let Some(name) = bindings.select(Some(slot)) {
+                            if stages.get(name).is_some_and(|stage| stage.medium && stage.surface)
+                                && !scene.render.settings.approximate_path_looks {
+                                ensure!(matches!(geometry.topology, vork_scene::Topology::Triangles),
+                                    "{label}: material {name} needs a closed triangle mesh for its interior medium");
+                            }
                             computed_carrier |= medium(format!("materials[{slot}]"), name)
                                 && instances.as_ref().is_some_and(|instances| instances.count.is_some());
                         }
@@ -202,11 +221,11 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
                     }
                 }
                 NodeKind::Asset {file,materials,..} if crate::splats::is_file(file) => {
-                    for name in materials.values() {medium("materials".into(),name);}
+                    if let Some(name) = splat_material(materials)? {medium("materials".into(), &name);}
                 }
                 NodeKind::Asset {file,materials,..} if !materials.is_empty() => {
                     let path=base.join(file);
-                    if !documents.contains_key(&path) {documents.insert(path.clone(),crate::import::open(&path).with_context(||format!("read installed material bindings from {}",path.display()))?.document);}
+                    if !documents.contains_key(&path) {documents.insert(path.clone(),crate::import::open_for_install(&path, None, false).with_context(||format!("read installed material bindings from {}",path.display()))?.document);}
                     let doc=&documents[&path];
                     let bindings=MaterialBindings::compile(scene,node,Some(doc),stages)?;
                     for slot in imported_material_slots(doc)? {
@@ -224,11 +243,11 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
                 }
                 _=>{}
             }
-            visit(&node.children,scene,base,stages,documents,environments,refused,next,allow_media,facts,hair_materials,&path)?;
+            visit(&node.children,scene,base,stages,documents,environments,refused,next,allow_media,facts,hair_materials,&path,&address)?;
         }
         Ok(())
     }
-    visit(&scene.nodes,scene,base,stages,&mut documents,&mut environments,&mut refused,&mut 0,allow_media,&mut facts,hair_materials,"")?;
+    visit(&scene.nodes,scene,base,stages,&mut documents,&mut environments,&mut refused,&mut 0,allow_media,&mut facts,hair_materials,"","")?;
     if let Some(first)=environments.first() {
         for extra in &environments[1..] {
             refused.insert(format!("{extra}: additional environment lights are unavailable; combine its contribution with {first} in one environment program or precomposite the environment maps"));
@@ -246,6 +265,48 @@ struct MaterialBindings {
     /// Program instances of the bound non-OpenPBR materials.
     programs: std::collections::BTreeMap<String, std::sync::Arc<programs::Instance>>,
 }
+fn asset_material_slots(
+    materials: &std::collections::BTreeMap<String, String>,
+    doc: Option<&gltf::Document>,
+    count: usize,
+    fbx: bool,
+) -> Result<(Vec<Option<String>>, Option<String>)> {
+    let mut slots = vec![None; count];
+    let default = materials.get("*").cloned();
+    slots.fill(default.clone());
+    let mut specific = vec![false; slots.len()];
+    if materials.keys().any(|key| key != "*") {
+        let identities = doc.map(|doc| crate::import::identity::materials(doc, fbx)).transpose()?;
+        for (key, material) in materials.iter().filter(|(key, _)| key.as_str() != "*") {
+            let slot = match &identities {
+                Some(entries) => entries.resolve(key)?,
+                None => {
+                    let index = key.strip_prefix('#').and_then(|s| s.parse::<usize>().ok())
+                        .context("asset material bindings require a glTF document")?;
+                    ensure!(index < count, "unknown imported material index {key}");
+                    index
+                }
+            };
+            ensure!(!specific[slot], "multiple remaps target imported material #{slot}");
+            specific[slot] = true;
+            slots[slot] = Some(material.clone());
+        }
+    }
+    if fbx && let Some(doc) = doc {
+        for material in doc.materials() {
+            if let Some(source) = crate::import::fbx::source_slot(&material) {
+                slots[material.index().unwrap()] = slots[source].clone();
+            }
+        }
+    }
+    Ok((slots, default))
+}
+
+pub(crate) fn splat_material(materials: &std::collections::BTreeMap<String, String>) -> Result<Option<String>> {
+    let (mut slots, _) = asset_material_slots(materials, None, 1, false)?;
+    Ok(slots.pop().flatten())
+}
+
 impl MaterialBindings {
     fn compile(input: &Scene, source: &Node, doc: Option<&gltf::Document>, stages: &std::collections::BTreeMap<String, programs::Stages>) -> Result<Self> {
         let splats=matches!(&source.kind,NodeKind::Asset {file,..} if crate::splats::is_file(file));
@@ -256,36 +317,8 @@ impl MaterialBindings {
                 slots = materials.iter().cloned().map(Some).collect();
                 if slots.is_empty() { slots.push(None); }
             }
-            NodeKind::Asset { materials, .. } => {
-                default = materials.get("*").cloned();
-                slots.fill(default.clone());
-                let mut specific = vec![false; slots.len()];
-                for (key, material) in materials.iter().filter(|(key, _)| key.as_str() != "*") {
-                    let targets: Vec<_> = if let Some(index) = key
-                        .strip_prefix('#')
-                        .and_then(|index| index.parse::<usize>().ok())
-                    {
-                        ensure!(index < slots.len(), "unknown imported material index {key}");
-                        vec![index]
-                    } else {
-                        let targets: Vec<_> = doc
-                            .context("asset material bindings require a glTF document")?
-                            .materials()
-                            .filter(|candidate| candidate.name() == Some(key.as_str()))
-                            .map(|material| material.index().unwrap())
-                            .collect();
-                        ensure!(!targets.is_empty(), "unknown imported material {key:?}");
-                        targets
-                    };
-                    for slot in targets {
-                        ensure!(
-                            !specific[slot],
-                            "multiple remaps target imported material #{slot}"
-                        );
-                        specific[slot] = true;
-                        slots[slot] = Some(material.clone());
-                    }
-                }
+            NodeKind::Asset { file, materials, .. } => {
+                (slots, default) = asset_material_slots(materials, doc, slots.len(), crate::import::fbx::is_file(file.as_ref()))?;
             }
             _ => {}
         }
@@ -322,7 +355,9 @@ pub(crate) struct ImplicitField {
 }
 #[derive(Clone)]
 pub(crate) struct Draw {
-    pub(crate) splats: Option<std::sync::Arc<crate::splats::Geometry>>,
+    pub(crate) curves: Option<std::sync::Arc<crate::curves::CurveAcceleration>>,
+    pub(crate) curve_attribute_stride: u32,
+    pub(crate) procedural_points: Option<std::sync::Arc<crate::procedural_points::Geometry>>,
     pub(crate) implicit: Option<ImplicitField>,
     pub(crate) sort_order: usize,
     pub(crate) vertices: wgpu::Buffer,
@@ -362,6 +397,7 @@ pub(crate) struct Draw {
     pub(crate) computed: bool,
     pub(crate) deform: Option<Deform>,
     pub(crate) displacement: Option<std::sync::Arc<displacement::Mesh>>,
+    pub(crate) final_stage: Option<crate::geometry_chain::Kind>,
     /// Matching complete evaluation inputs may share a frame-private range.
     pub(crate) displacement_leader: Option<usize>,
 }
@@ -370,6 +406,14 @@ impl Draw {
     pub(crate) fn evaluated(&self) -> bool {self.computed || self.deform.is_some() || self.displacement.is_some()}
     pub(crate) fn evaluation_leader(&self) -> Option<usize> {
         self.displacement_leader.or_else(|| self.deform.as_ref().map(|d| d.leader))
+    }
+    pub(crate) fn bound_words(&self) -> [u32; OBJECT_ATTRIBUTE_ROW_WORD] {
+        let (minimum, maximum) = self.generated_bounds;
+        let extent = maximum - minimum;
+        let (lo, hi) = if self.procedural_points.is_some() { self.generated_bounds } else { self.bounds };
+        let bounded = !self.evaluated() && lo.is_finite() && hi.is_finite();
+        [minimum.x, minimum.y, minimum.z, extent.x, extent.y, extent.z,
+            lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, if bounded { 1. } else { 0. }].map(f32::to_bits)
     }
     pub(crate) fn attribute_offset(&self) -> u64 {
         self.vertex_offset / self.layout.vertex_stride() * self.layout.attribute_stride()
@@ -411,10 +455,13 @@ pub struct InstallOptions {
     pub(crate) previous_resources: Option<StaticResources>,
     /// Host loops that need raster transport refuse a path request before allocating path views.
     pub(crate) raster_only: bool,
-    /// Internal lowering declaration; scene authoring is exposed separately.
-    pub(crate) geometry_stages: Option<Vec<crate::geometry_chain::Kind>>,
+    /// The publication consumer reads compute outputs without rendering a view.
+    pub(crate) simulation_outputs_only: bool,
+    pub(crate) request_denoise: bool,
     /// Initial requested scene time in seconds, used for pose and camera initialization.
     pub initial_time: vork_time::Request,
+    pub(crate) diagnose_camera: bool,
+    pub(crate) keep_camera_diagnostics: bool,
     /// Per-install render settings; None uses the scene's render settings.
     pub render: Option<vork_scene::Render>,
     /// CPU planes frames may read back. The graph prunes readback, and its
@@ -433,6 +480,8 @@ pub struct InstallOptions {
     /// The pictures of the scene's canvas nodes, by image name, split from the scene before it installs.
     pub(crate) canvases: std::collections::BTreeMap<String, crate::canvas_world::Picture>,
     pub(crate) variants: pipelines::VariantCompile,
+    #[cfg(test)]
+    pub(crate) test_msaa4: bool,
     /// Internal transport fixtures only; delivery drivers retain release admission.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_participating_media: bool,
@@ -449,14 +498,27 @@ pub struct InstallOptions {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_medium_batch_rows: Option<u32>,
 }
+impl InstallOptions {
+    /// Raster coverage samples, independent of the exposure sample budget.
+    pub(crate) fn raster_samples(&self, render: &vork_scene::Render) -> u32 {
+        let msaa = matches!(render.settings.integrator.aa(), vork_scene::Antialiasing::Msaa4);
+        #[cfg(test)]
+        let msaa = msaa || self.test_msaa4;
+        if msaa { constants::RASTER_MSAA_SAMPLES } else { 1 }
+    }
+}
+
 impl Default for InstallOptions {
     fn default() -> Self {
         Self {
             opened: Default::default(),
             previous_resources: None,
             raster_only: false,
-            geometry_stages: None,
+            simulation_outputs_only: false,
+            request_denoise: false,
             initial_time: vork_time::Request::Numeric(0.),
+            diagnose_camera: false,
+            keep_camera_diagnostics: false,
             render: None,
             readback: crate::ReadbackOutputs {
                 float: crate::FloatOutputs::ALL,
@@ -468,6 +530,8 @@ impl Default for InstallOptions {
             reservations: Default::default(),
             canvases: Default::default(),
             variants: Default::default(),
+            #[cfg(test)]
+            test_msaa4: false,
             #[cfg(any(test, feature = "test-support"))]
             test_participating_media: cfg!(test),
             #[cfg(any(test, feature = "test-support"))]
@@ -483,8 +547,20 @@ impl Default for InstallOptions {
         }
     }
 }
+pub(crate) struct MaterialBufferCopy {
+    pub name: String,
+    pub source: wgpu::Buffer,
+    pub source_bytes: u64,
+    pub destination_bytes: u64,
+    pub size_bytes: u64,
+}
+
 
 pub struct InstalledScene {
+    pub(crate) take_indices: std::collections::BTreeMap<String, std::sync::Arc<Vec<u32>>>,
+    pub(crate) pinned_variants: bool,
+    pub(crate) ray_history: Option<Box<crate::frame::RayHistory>>,
+    pub(crate) initial_pose_time: vork_time::Request,
     /// A nested world may submit while its parent holds the device path pool.
     pub(crate) nested_world: bool,
     pub(crate) warnings: crate::warnings::Notices,
@@ -492,6 +568,7 @@ pub struct InstalledScene {
     pub(crate) static_resources: StaticResources,
     pub(crate) editable_camera_poses: Vec<bool>,
     pub(crate) edit_animated_inputs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) first_program_material: Option<String>,
     pub(crate) editable_bindings: std::collections::BTreeMap<String, (usize, materials::BindingSignature, bool, usize)>,
     pub(crate) compiler_inputs: Option<std::sync::Arc<std::sync::Mutex<vork_slang::InstalledInputs>>>,
     pub(crate) geometry_stages: Vec<crate::geometry_chain::Kind>,
@@ -537,6 +614,7 @@ pub struct InstalledScene {
     pub(crate) vertex_defaults: wgpu::Buffer,
     pub(crate) environment: environment::Environment,
     pub(crate) spectral: bool,
+    pub(crate) dispersion_only: bool,
     pub(crate) propagation_base: u32,
     pub(crate) shared_connection_visibility: bool,
     pub(crate) full_coverage_masks: u32,
@@ -544,14 +622,18 @@ pub struct InstalledScene {
     pub(crate) curve_sides: std::collections::HashMap<String,usize>,
     pub(crate) camera_views: std::collections::BTreeMap<String,Vec<[u32;2]>>,
     pub(crate) camera_exterior: bool,
+    pub(crate) film_radius: Option<f32>,
     pub(crate) camera_solids: Vec<crate::passes::path::PathSolid>,
+    pub(crate) camera_obstructions: crate::camera_obstruction::Obstructions,
     pub(crate) camera_programs: Vec<crate::camera_program::Instance>,
     pub(crate) surface_dependencies: Vec<vork_slang::ProgramDependencies>,
     pub(crate) links: lights::links::Links,
     pub(crate) medium_base: u32,
+    pub(crate) medium_edit: Option<medium::EditLayout>,
     /// Environment program input words: the first program words after the records.
     pub(crate) environment_base: u32,
     pub(crate) has_media: bool,
+    pub(crate) has_interior_media: bool,
     pub(crate) mesh_source_lighting: bool,
     pub(crate) medium_certified_times: Option<[f32;2]>,
     pub(crate) emitter_profiles: std::collections::HashMap<usize,u32>,
@@ -561,24 +643,28 @@ pub struct InstalledScene {
     pub(crate) nodes: Vec<EvalNode>,
     pub(crate) targets: crate::targets::Plan,
     pub(crate) dynamic_objects: Vec<usize>,
+    pub(crate) instance_poses: OnceLock<Option<crate::instance_poses::Plan>>,
     pub(crate) roots: Vec<MeshRoot>,
     pub(crate) object_ids: std::sync::Arc<serde_json::Value>,
     pub(crate) camera: usize,
     pub(crate) light_plan: LightPlan,
+    pub(crate) pane_suns: Vec<usize>,
     pub(crate) draws: Vec<Draw>,
     pub(crate) implicit_fields: Vec<ImplicitField>,
     /// Static acceleration structures when the scene chooses a ray technique.
     pub(crate) rays: Option<crate::rt::Rays>,
     pub(crate) draw_groups: Vec<std::ops::Range<usize>>,
     pub(crate) materials: Vec<Material>,
+    pub(crate) surface_bucket_count: u32,
     /// The scene material table: records, texture views and samplers.
     pub(crate) material_table: materials::MaterialTable,
     pub(crate) checked_shader_capacity: bool,
-    pub(crate) objects: Vec<Object>,
+    pub(crate) objects: std::sync::Arc<Vec<Object>>,
     pub(crate) display_program: crate::display_program::Stage,
     /// Unique raster vertex and attribute buffer bytes; excludes indices and deformation workspace.
     pub geometry_vertex_bytes: u64,
     pub install_time: Duration,
+    pub(crate) install_stages_ms: Vec<(&'static str, f64)>,
     pub pipeline_ms: f64,
     pub environment_install_ms: f64,
     pub material_bind_ms: f64,
@@ -683,8 +769,9 @@ impl InstalledScene {
         transport: &TransportFacts,
         options: &InstallOptions,
         opened: &crate::footage::Opened,
+        timing: &mut crate::timing::InstallStages,
     ) -> Result<Self> {
-        std::thread::scope(|scope| Self::new_scoped(r, scene, base, outputs, effects, background_pipelines, automatic_probes, stages, spectral, transport, options, opened, scope))
+        std::thread::scope(|scope| Self::new_scoped(r, scene, base, outputs, effects, background_pipelines, automatic_probes, stages, spectral, transport, options, opened, timing, scope))
     }
 
     fn new_scoped<'scope>(
@@ -700,17 +787,22 @@ impl InstalledScene {
         transport: &TransportFacts,
         options: &InstallOptions,
         opened: &crate::footage::Opened,
+        timing: &mut crate::timing::InstallStages,
         scope: &'scope std::thread::Scope<'scope, '_>,
     ) -> Result<Self> {
-        let mut phase = crate::timing::open_phases();
+        timing.begin("discover programs and prepare geometry inputs");
         let InstallOptions { readback, ref variants, reservations, .. } = *options;
-        let geometry_stages = options.geometry_stages.clone().unwrap_or_else(||scene.geometry_stages.iter().copied().map(crate::geometry_chain::Kind::from_scene).collect());
+        let geometry_stages: Vec<_> = scene.geometry_stages.iter().copied()
+            .map(crate::geometry_chain::Kind::from_scene).collect();
         for (index,kind) in geometry_stages.iter().enumerate() {
             ensure!(!geometry_stages[..index].contains(kind),"geometry stages[{index}] repeats {kind:?}; remove the duplicate built-in stage");
         }
         let compositor::OutputPlan { programs: compositor, output_dependencies, allocation_dependencies, image_order: planned_image_order } = outputs;
         crate::render_images::require_supported_roots(&scene, &planned_image_order)?;
         effects.outputs = Some(allocation_dependencies);
+        // A kept view can enable denoising on a later frame. Install the guide
+        // capability once; the per-view graph selects the requested post pass.
+        effects.denoise |= options.request_denoise;
         effects.denoise &= allocation_dependencies.beauty;
         if !allocation_dependencies.beauty && !allocation_dependencies.catcher {
             effects.indirect=false; effects.ray_indirect=false; effects.reflections=false;
@@ -790,9 +882,19 @@ impl InstalledScene {
         let propagation=crate::propagation::prepare(r,input,base)?;
         let buffer_data = buffers::SceneBuffers::decode(input, base)?;
         let mut animation = animation::Plan::compile_in(input, base, Some(&buffer_data.data), opened)?;
-        let camera_views=crate::camera_program::views(input,&nodes,&animation,&options.initial_time,&planned_image_order);
+        let curve_projection = crate::curves::projection_geometry(input,&nodes,&buffer_data)?;
+        let mut camera_views=crate::camera_program::views(input,&nodes,&animation,&options.initial_time,&planned_image_order);
+        if options.previous_resources.is_some() && render.settings.integrator.probe_volume().is_none()
+            && planned_image_order.is_empty() && curve_projection.is_empty() && !animation.has_camera_tracks() {
+            crate::camera_program::retain_default_views(&mut camera_views, &nodes, &render);
+        }
         let mut camera_programs=crate::camera_program::install(r,input,&mut nodes,base,&camera_views)?;
-        let spectral = match spectral { Some(value) => value, None => !crate::camera_program::spectral_materials(r,input,base,stages,&transport.bound_materials)?.is_empty() };
+        let spectral_materials = if spectral == Some(false) { Vec::new() } else {
+            crate::camera_program::spectral_requirements(r,input,base,stages,&transport.bound_materials)?
+        };
+        let spectral = spectral.unwrap_or(!spectral_materials.is_empty());
+        let dispersion_only = spectral && !spectral_materials.is_empty() && spectral_materials.iter().all(|(_,requirement)|
+            *requirement == vork_slang::SpectralRequirement::DispersiveInterface);
         let camera_native=(spectral || !camera_programs.is_empty()).then(||std::sync::Arc::new(crate::camera_program::native(&mut camera_programs)));
         environment.node = environment.settings.source;
         let mut links = lights::links::Links::new(&nodes)?;
@@ -818,22 +920,17 @@ impl InstalledScene {
             .filter(|(_, node)| !node.node.name.is_empty())
             .map(|(index, node)| (node.node.name.clone(), index))
             .collect();
-        let curve_projection = crate::curves::projection_geometry(input,&nodes,&buffer_data)?;
         let curve_sides = crate::curves::project(input, &nodes, &curve_projection, &animation, &camera_views)?;
-        buffers::admit_points(input, &buffer_data, &curve_sides)?;
+        if !input.render.settings.integrator.is_path() {buffers::admit_points(input, &buffer_data, &curve_sides)?;}
+        let target_names: std::collections::HashSet<String> = nodes.iter().flat_map(|n| {
+            let aim = match &n.node.target { Some(vork_scene::AimTarget::Node(name)) => Some(name), _ => None };
+            let focus = match &n.node.kind { NodeKind::Camera {focus_object, ..} => focus_object.as_ref(), _ => None };
+            aim.into_iter().chain(focus).cloned()
+        }).collect();
+        let target_names = target_names.iter().map(String::as_str).collect();
         let mut embedded = Vec::new();
         let mut imported_camera_materials=vork_scene::v2::Table::new();
         let pipeline_start = Instant::now();
-        let mut program_material_names = std::collections::BTreeSet::new();
-        for node in nodes.iter().filter(|_|scene_inputs) {
-            match &node.node.kind {
-                NodeKind::Mesh { materials, .. } => program_material_names.extend(materials.iter()),
-                NodeKind::Asset { materials, .. } => {
-                    program_material_names.extend(materials.values())
-                }
-                _ => {}
-            }
-        }
         let mut decoded = std::collections::HashMap::new();
         let mut image_decoders = materials::ImageDecoders::default();
         // Imported glTF keeps its factors and texture taps in the shared material table.
@@ -847,19 +944,38 @@ impl InstalledScene {
         textures.canvases = options.canvases.clone();
         textures.fps = render.fps;
         let mut imported_materials=std::collections::BTreeMap::new();
+        let embedded_clip_files: std::collections::HashSet<_> = nodes.iter().filter_map(|node| {
+            let NodeKind::Asset { file, .. } = &node.node.kind else { return None; };
+            animation.clips_for_asset(&node.node.name).any(|(_, clip)| clip.file.is_none()).then(|| file.clone())
+        }).collect();
         for node in &nodes {
             let NodeKind::Asset {file,..}=&node.node.kind else {continue;};
             if crate::splats::is_file(file) {continue;}
-            let asset_key=format!("asset:{file}");
+            let asset_key=(format!("asset:{file}"), false, false);
             if !decoded.contains_key(&asset_key) {
                 let path = base.join(file);
-                let ((doc,buffers,images),keys)=materials::load_cached(&path,&r.disk_cache,&mut image_decoders,r.device.limits().max_texture_dimension_2d)
+                let ((doc,buffers,images),keys)=materials::load_cached_selected(&path,&r.disk_cache,&mut image_decoders,r.device.limits().max_texture_dimension_2d, Some(&opened.files), embedded_clip_files.contains(file.as_str()), |doc| {
+                    if !render.settings.object_grey || crate::import::fbx::is_file(path.as_ref()) { return Ok(None); }
+                    let reachable = imported_material_slots(doc)?;
+                    let mut images = std::collections::BTreeSet::new();
+                    for other in &nodes {
+                        if !matches!(&other.node.kind, NodeKind::Asset {file: other_file,..} if other_file == file) { continue; }
+                        let bindings = MaterialBindings::compile(input, &other.node, Some(doc), stages)?;
+                        for material in doc.materials().filter(|m| reachable.contains(&m.index()) && bindings.select(m.index()).is_none()) {
+                            if material.alpha_mode() != gltf::material::AlphaMode::Opaque
+                                && let Some(texture) = material.pbr_metallic_roughness().base_color_texture() {
+                                images.insert(texture.texture().source().index());
+                            }
+                        }
+                    }
+                    Ok(Some(images))
+                })
                     .map_err(|error| crate::source_error(error,
                         || vork_scene::v2::diagnostics::file_reference(&format!("asset node {:?}.file", node.node.name), file, &path),
                         |error| error))?;
                 decoded.insert(asset_key.clone(),std::rc::Rc::new(((Some(doc),buffers,images),None,keys)));
             }
-            let ((doc,_,images),_,keys)=&**decoded.get(&asset_key).unwrap();
+            let ((doc,buffers,images),_,keys)=&**decoded.get(&asset_key).unwrap();
             let doc=doc.as_deref().unwrap();
             if !scene_inputs {continue;}
             let bindings=MaterialBindings::compile(input,&node.node,Some(doc), stages)?;
@@ -868,8 +984,27 @@ impl InstalledScene {
                 let slot=source.as_ref().and_then(|m|m.index());
                 let key=(file.clone(),slot);
                 if !reachable.contains(&slot) || bindings.select(slot).is_some() || imported_materials.contains_key(&key) {continue;}
-                let material=materials::install_gltf(&mut textures,doc,source.as_ref(),images,keys)?;
+                let path = base.join(file);
+                let fbx = crate::import::fbx::is_file(&path).then_some((path.as_path(), buffers.as_slice()));
+                let material = materials::install_gltf_surface(&mut textures, doc, source.as_ref(), images, keys, render.settings.object_grey, fbx)?;
                 imported_materials.insert(key,material);
+            }
+        }
+        for node in &mut nodes {
+            let NodeKind::Asset {file,nodes: overrides,..} = &mut node.node.kind else {continue};
+            if overrides.is_empty() || crate::splats::is_file(file.as_str()) {continue;}
+            let ((doc,..),..) = &**decoded.get(&(format!("asset:{file}"),false,false)).context("missing decoded asset")?;
+            let doc=doc.as_ref().context("missing asset document")?;
+            crate::import::identity::bind_node_overrides(doc, crate::import::fbx::is_file(file.as_ref()), overrides)?;
+        }
+        let mut program_material_names = std::collections::BTreeSet::new();
+        for node in nodes.iter().filter(|_|scene_inputs) {
+            match &node.node.kind {
+                NodeKind::Mesh { materials, .. } => program_material_names.extend(materials.iter()),
+                NodeKind::Asset { materials, .. } => {
+                    program_material_names.extend(materials.values())
+                }
+                _ => {}
             }
         }
         let native_program_materials = program_material_names
@@ -896,62 +1031,61 @@ impl InstalledScene {
             ensure!(varying_locations<=limits.max_inter_stage_shader_variables,
                 crate::gpu_memory::device_limit("material attribute pipeline", format_args!("{varying_locations} inter-stage locations ({attributes} named attributes)"), format_args!("max_inter_stage_shader_variables={}; this device fits {fit} named attributes on meshes",limits.max_inter_stage_shader_variables), "reduce named material attributes"));
         }
-        phase("discover programs and prepare geometry inputs");
-        let programs = programs::install(r, input, native_program_materials.iter().map(|(name, p)| (*name, p)), base)?;
-        phase("compile programs and prove bound effects");
-        let mut physical_hair_materials = std::collections::HashSet::new();
-        for name in &program_material_names {
-            if let Some(instance) = programs::instance(input, name)? {
-                if programs.as_ref().is_some_and(|p| p.is_physical_hair(&instance)) {
-                    physical_hair_materials.insert(name.as_str());
-                }
-            }
-        }
-        let computed_attribute_sources: std::collections::HashSet<_> = input.programs.values()
-            .filter(|program| program.is_compute()).flat_map(|program| program.bindings.values()).collect();
+        timing.begin("compile programs and prove bound effects");
+        let programs = programs::install(
+            r, input, native_program_materials.iter().map(|(name, p)| (*name, p)), base,
+            allocation_dependencies.aovs,
+        )?;
+        timing.begin("plan shader and materials");
+        let computed_attribute_sources: std::collections::HashSet<_> = input.compute_materials()
+            .flat_map(|(_, m, _)| m.buffer_inputs().map(|(_, b)| b)).collect();
         let animated_inputs = materials::animated_inputs(input)?;
         // One installed capability summary drives both graph reservation and
         // material validity. Program outputs need no sentinel input names.
         let mut transmission_materials=std::collections::BTreeSet::new();
+        let mut only_lit = imported_materials.is_empty() && nodes.iter().all(|node| match &node.node.kind {
+            NodeKind::Mesh {geometry, materials, ..} => native_material_slots(&input.geometry[geometry]).into_iter().all(|slot| slot < materials.len()),
+            NodeKind::Asset {file, ..} => !crate::splats::is_file(file),
+            _ => true,
+        });
         let mut spatial_subsurface = false;
+        let mut reflecting_lit_materials = Vec::new();
         let splat_materials:std::collections::HashSet<_>=nodes.iter().filter_map(|node|match &node.node.kind {
             NodeKind::Asset {file,materials,..} if crate::splats::is_file(file)=>Some(materials.values().map(String::as_str)),
             _=>None,
         }).flatten().collect();
         for name in &program_material_names {
             if !stages[*name].surface { continue; }
+            let bound = transport.bound_surface_materials.contains(*name);
             if let Some(instance) = programs::instance(input, name)? {
                 let capabilities=programs.as_ref().context("material program was not compiled")?.capabilities(&instance);
                 if splat_materials.contains(name.as_str()) {crate::splats::material_capabilities(&capabilities)?;}
-                spatial_subsurface|=capabilities.spatial_subsurface;
-                if capabilities.transmission {transmission_materials.insert(*name);}
+                spatial_subsurface |= bound && capabilities.spatial_subsurface;
+                only_lit &= !bound || capabilities.lit;
+                if bound && programs::Programs::lit_reflects(&capabilities) {
+                    reflecting_lit_materials.push(name.as_str().to_owned());
+                }
+                if capabilities.transmission && bound {transmission_materials.insert(*name);}
             } else {
                 let record=materials::openpbr_values(input, Some(name), animated_inputs.get(*name).unwrap_or(&Default::default()), |_| Ok(0))?;
                 if splat_materials.contains(name.as_str()) {crate::splats::material_capabilities(&record.capabilities)?;}
-                spatial_subsurface|=record.spatial_subsurface();
-                if record.transmissive {transmission_materials.insert(*name);}
+                spatial_subsurface |= bound && record.spatial_subsurface();
+                only_lit &= !bound;
+                if record.transmissive && bound {transmission_materials.insert(*name);}
             }
         }
 
-        // Shader-to-RGB results are final (surface_lighting::unreplaced):
-        // their diffuse and reflection payloads are zero. Keep the original
-        // surface's probe and deferred connection lighting for the lit input,
-        // but install no screen replacement consumers when every surface is lit.
-        let only_lit=nodes.iter().all(|node|match &node.node.kind {
-            NodeKind::Mesh {materials,..}=>!materials.is_empty() && materials.iter().all(|name| {
-                !stages[name].surface || programs::instance(input,name).ok().flatten().is_some_and(|instance|
-                    programs.as_ref().is_some_and(|p|p.capabilities(&instance).lit))
-            }),
-            NodeKind::Asset {..}=>false,
-            _=>true,
-        });
+        // The lit hook consumes the original diffuse lighting. A returned
+        // physical closure can still receive reflections from scene geometry.
         // Refraction's first reflected event also consumes projection.z; keep
         // that transport mode intact whenever a material may transmit.
         if only_lit && transmission_materials.is_empty() && !effects.path {
             effects.indirect=false;
             effects.ray_indirect=false;
-            effects.reflections=false;
-            render.settings.integrator.raster_mut().unwrap().reflections=vork_scene::Reflections::Environment;
+            if reflecting_lit_materials.is_empty() {
+                effects.reflections=false;
+                render.settings.integrator.raster_mut().unwrap().reflections=vork_scene::Reflections::Environment;
+            }
         }
 
         // Solid scattering needs mesh chords. Any transmitting caster needs RGB
@@ -985,6 +1119,7 @@ impl InstalledScene {
             _=>None,
         }).collect();
         let prepared_compute=if scene_inputs {compute::prepare_with_packed(r,input,base,program_buffers.as_ref(),&nodes.iter().map(|node|Some(&node.node)).collect::<Vec<_>>(),&packed_predecessors)?} else {Default::default()};
+        let (reference_names, rest_positions)=compute::reference_geometries(input, &prepared_compute)?;
         let compute_trace=prepared_compute.values().any(|p|!p.artifact.queries.is_empty());
         let mut query_identity=compute_trace.then(blake3::Hasher::new);
         if let Some(hash)=&mut query_identity {
@@ -1004,14 +1139,14 @@ impl InstalledScene {
             if transmitting_casters {raster.shadow_method=vork_scene::ShadowMethod::Ray;}
         }
         effects.subsurface = effects.raster_diffusion(spatial_subsurface);
+        let approximate_path_looks = !effects.path && render.settings.approximate_path_looks;
         effects.fibre = !effects.path && programs.as_ref().is_some_and(|p|p.has_physical_hair());
 
         #[cfg(any(test, feature = "test-support"))]
         let qualified_media = input.delivery || options.test_convex_media;
         #[cfg(not(any(test, feature = "test-support")))]
         let qualified_media = true;
-        if scene_inputs && qualified_media { admit_fog_carriers(transport, stages)?; }
-        let mut medium = if scene_inputs {
+        let mut medium = if scene_inputs && !approximate_path_looks {
             medium::install(r, input, environment.settings.medium.as_deref(), base, transport)?
         } else { None };
 
@@ -1029,7 +1164,7 @@ impl InstalledScene {
 
         ensure!(medium.is_none() || effects.path,"internal error: participating media require complete-camera path transport");
         if effects.path && let Some(error)=medium.as_ref().and_then(|m|m.native.sampled_error.as_ref()) {return Err(crate::failure::scene(anyhow::Error::new(crate::medium::SampledRefusal(error.clone()))));}
-        let raster_samples = raster_samples(&scene.render);
+        let raster_samples = options.raster_samples(&scene.render);
         let requested_refraction = crate::rt::ray_refraction(&scene);
         let other_ray_options = crate::rt::installed_rays(&scene, false);
         let geometry_transport = requested_refraction || other_ray_options || crate::rt::installed_shadow_rays(&scene,&nodes) || promoted_transport || program_trace || compute_trace;
@@ -1038,7 +1173,7 @@ impl InstalledScene {
         // and while medium scattering is possible. Proven non-emissive previs
         // scenes keep their original geometry usage and allocation path. The
         // decoded source decision still owns actual ray/topology installation.
-        let previs_geometry_rays=render.settings.previs && crate::rt::possible_transport_queries(&scene);
+        let previs_geometry_rays=render.settings.emissive_ray_lighting && crate::rt::possible_transport_queries(&scene);
         let geometry_rays=geometry_transport || ((previs_geometry_rays || medium.as_ref().is_some_and(|m|!m.native.scattering_free))
             && r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
         // Device preflight treats every unknown program/asset as transmissive.
@@ -1049,8 +1184,11 @@ impl InstalledScene {
             || nodes.iter().any(|node|matches!(node.node.kind,NodeKind::Asset{..})));
         let field_controls = !effects.path && input.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit));
         let mut slang = crate::slang_forward::SlangScene {
+            object_grey: render.settings.object_grey,
+            base_color_emission: render.settings.base_color_emission,
             mesh_surface_calls: false, hit_attribute_table:false,
             queued: false, batch_shadow_domains:false,
+                setup_surface_tier: None,
                 revision_files,
                 installed_inputs: compiler_inputs.clone(),
                 program_trace,
@@ -1065,14 +1203,17 @@ impl InstalledScene {
                 textures: 1, samplers: 1,
                 camera_consumers: Default::default(),
                 ray_refraction: requested_refraction,
-                connection_transmission, surface_coverage:false, attribute_coverage:false, shadow_capacity:0,
-                no_shadow_containment: false, no_boundary_transactions: false, no_points: false, gaussians: false, unit_ior: false, unit_boundary_ior: false, no_gltf_tint: false, no_film: false,
+                connection_transmission, pane_connection:false, surface_coverage:false, attribute_coverage:false, evaluated_coverage:false, shadow_capacity:0,
+                no_shadow_containment: false, no_boundary_transactions: false, no_points: false, procedural_hits: false, native_curves:false, unit_ior: false, unit_boundary_ior: false, no_gltf_tint: false, no_film: false,
                 probes: effects.probes,
                 fibre: effects.fibre,
                 denoise: effects.denoise,
                 no_spatial_lighting: false,
                 centroid_composition: false,
                 field_controls,
+                triangle_flight: !effects.implicit,
+                native_triangle_closest: false,
+                closest_filter_programs: Default::default(),
                 software_raster: r.adapter_info.device_type == wgpu::DeviceType::Cpu,
                 medium: medium.as_ref().map(|m|std::sync::Arc::new(m.native.clone())),
             };
@@ -1082,7 +1223,6 @@ impl InstalledScene {
         if let Some(p)=&propagation {material_words.extend_from_slice(&p.words);}
         for camera in &mut camera_programs {camera.offset=material_words.len();material_words.extend_from_slice(&camera.words);}
         let mut animated_program_records = std::collections::HashMap::new();
-        let mut hair_geometry_words = std::collections::HashMap::<String, u32>::new();
         let mut boundary_answers = std::collections::HashMap::new();
         let callable_slots = programs.as_ref().map(|p| p.callable_slots()).unwrap_or_default();
         let mut word_offsets = std::collections::HashMap::<(u32, Vec<u32>), u32>::new();
@@ -1112,18 +1252,20 @@ impl InstalledScene {
         // Install static geometry in shared, bounded vertex/index pages. Draw order and
         // local indices remain unchanged; each draw keeps its byte offsets.
         let mut geometry_pages = Vec::new();
-        phase("plan shader and materials");
+        timing.begin("assemble geometry and material records");
         let placeholder = init(
             &r.device,
             "geometry placeholder",
             &[0; 96],
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
         );
-        let mut splat_clouds=std::collections::HashMap::<String,std::sync::Arc<vork_splat::Cloud>>::new();
+        let mut splat_clouds=std::collections::HashMap::<_,std::sync::Arc<vork_splat::Cloud>>::new();
         let mut geometry_ranges = std::collections::HashMap::<
-            (String, bool, Option<usize>),
+            (_, bool, Option<usize>, Option<Vec<[u32; 2]>>),
             std::ops::Range<usize>,
         >::new();
+        let mut point_columns = std::collections::HashMap::new();
+        let mut point_placements = std::collections::HashMap::new();
         for (node_id, node) in nodes.iter().enumerate() {
             if !scene_inputs && matches!(node.node.kind,NodeKind::Mesh {..}) {continue;}
             let (native_mesh, asset_source) = match &node.node.kind {
@@ -1131,7 +1273,13 @@ impl InstalledScene {
                     geometry,
                     materials,
                     ..
-                } => (Some((geometry, materials)), None),
+                } => {
+                    if approximate_path_looks && matches!(input.geometry[geometry].topology, vork_scene::Topology::Volume) {
+                        // A grid has no surface. Its installation bounds are invisible.
+                        continue;
+                    }
+                    (Some((geometry, materials)), None)
+                }
                 NodeKind::Asset {
                     file,
                     materials,
@@ -1154,6 +1302,8 @@ impl InstalledScene {
                 _ => unreachable!(),
             };
             let is_splat=asset_source.is_some_and(|(path,..)|crate::splats::is_file(path));
+            let path_curves = native_mesh.is_some_and(|(name,_)|
+                matches!(input.geometry[name.as_str()].topology,vork_scene::v2::Topology::Curves));
             let stream_layout = native_mesh.is_some_and(|(name,_)| crate::computed_geometry::dynamic(input, &input.geometry[name.as_str()]));
             let evaluated_layout=stream_layout || match (native_mesh,asset_source) {
                 (Some((_,materials)),_)=>materials.iter().any(|name|stages.get(name).is_some_and(|s|s.displacement)),
@@ -1161,11 +1311,39 @@ impl InstalledScene {
                 _=>false,
             };
             ensure!(!is_splat || !evaluated_layout,"Gaussian splats do not support displacement programs; transform their asset node or replace the surface material");
-            let key=if evaluated_layout {format!("{key}:evaluated")} else {key};
+            let sphere_cloud = input.render.settings.integrator.is_path() && native_mesh.is_some_and(|(name,_)| matches!(input.geometry[name].topology,vork_scene::Topology::Points));
+            // Immutable spheres share a mesh. Each placement supplies its point
+            // attributes through the same object row used for instance attributes.
+            let shared_points = !sphere_cloud && native_mesh.is_some_and(|(name, materials)| {
+                let source = &input.geometry[name.as_str()];
+                matches!(source.topology, vork_scene::Topology::Points)
+                    && !evaluated_layout && !program_trace && !compute_trace
+                    && !reference_names.contains(&node.node.name)
+                    && matches!(node.node.kind, NodeKind::Mesh { instances: None, skin: None, .. })
+                    && source.morphs.is_empty()
+                    && source.material_ranges.is_empty() && source.count.is_none()
+                    && source.ids.is_none() && source.status.is_none() && source.subdivision.is_none()
+                    && materials.iter().all(|name| {
+                        let material = &input.materials[name];
+                        material.program == "std/openpbr" && material.inputs.values().all(|value|
+                            matches!(value, vork_scene::v2::Input::Number(_) | vork_scene::v2::Input::Vector(_)
+                                | vork_scene::v2::Input::Bool(_) | vork_scene::v2::Input::Token(_)
+                                | vork_scene::v2::Input::Attribute(_)))
+                    })
+            });
+            if shared_points {
+                let (name, _) = native_mesh.unwrap();
+                let source = &input.geometry[name];
+                point_columns.insert(node_id, &source.attributes);
+                point_placements.insert(node_id, buffers::point_placements(input, name, source, &buffer_data)?);
+            }
+            let key = (key, shared_points, evaluated_layout);
             let loaded = if let Some(loaded) = decoded.get(&key) {
                 std::rc::Rc::clone(loaded)
             } else {
-                let (loaded, geometry, image_keys) = if is_splat {
+                let (loaded, geometry, image_keys) = if sphere_cloud {
+                    ((None,std::sync::Arc::new(vec![]),vec![]),None,Vec::new())
+                } else if is_splat {
                     let (file,..)=asset_source.unwrap();
                     let path = base.join(file);
                     let cloud=crate::splats::read(&path,crate::residency::available(&r.device).unwrap_or(u64::MAX))
@@ -1174,13 +1352,19 @@ impl InstalledScene {
                             |error| error))?;
                     splat_clouds.insert(key.clone(),std::sync::Arc::new(cloud));
                     ((None,std::sync::Arc::new(vec![]),vec![]),None,Vec::new())
+                } else if path_curves {
+                    ((None,std::sync::Arc::new(vec![]),vec![]),None,Vec::new())
                 } else if let Some((path, ..)) = asset_source {
+                    let needs_animation = embedded_clip_files.contains(path.as_str());
                     let path = base.join(path);
-                    let (loaded, keys) = materials::load_cached(
+                    let (loaded, keys) = materials::load_cached_selected(
                         &path,
                         &r.disk_cache,
                         &mut image_decoders,
                         r.device.limits().max_texture_dimension_2d,
+                        Some(&opened.files),
+                        needs_animation,
+                        |_| Ok(render.settings.object_grey.then(Default::default)),
                     )
                         .with_context(|| format!("load {}", path.display()))?;
                     (
@@ -1193,15 +1377,18 @@ impl InstalledScene {
                     )
                 } else {
                     let (name, _) = native_mesh.unwrap();
-                    let geometry = buffers::geometry_v2(
+                    let geometry = if shared_points {
+                        crate::points::shape(curve_sides[name])?
+                    } else { buffers::geometry_v2(
                         input,
                         name,
                         &buffer_data,
                         &attribute_names,
                         curve_sides.get(name.as_str()).copied().unwrap_or(8),
                         Some(&r.disk_cache),
-                    )?;
-                    let geometry = crate::subdivision::prepare(r, &buffer_data, &input.geometry[name.as_str()], geometry)?;
+                    )? };
+                    let geometry = crate::subdivision::prepare(r, &buffer_data, &input.geometry[name.as_str()], geometry)
+                        .map_err(|error| anyhow::anyhow!("geometry {name:?}: {error:#}"))?;
                     ((None, std::sync::Arc::new(vec![]), vec![]), Some(std::sync::Arc::new(geometry)), Vec::new())
                 };
                 if let Some(hash)=&mut query_identity {
@@ -1213,55 +1400,19 @@ impl InstalledScene {
                 loaded
             };
             let ((doc, buffers, _), geometry, _) = &*loaded;
-            if native_mesh.is_some_and(|(_, names)| names.iter().any(|name| physical_hair_materials.contains(name.as_str()))) {
-                if let Some(geometry) = geometry.as_ref().filter(|g| g.vertices.first().is_some_and(|v| v.TANGENT[3].abs() >= 2.)) {
-                    let offset = if let Some(&offset) = hair_geometry_words.get(&key) { offset } else {
-                        let offset = u32::try_from(material_words.len())?;
-                        material_words.extend(crate::hair::geometry_words(geometry)?);
-                        hair_geometry_words.insert(key.clone(), offset);
-                        offset
-                    };
-                    objects[object as usize].material_index[1] = offset;
-                    objects[object as usize].material_index[2] = 1;
-                }
-            }
-            if let Some((_, _, overrides)) = asset_source.filter(|_|!is_splat) {
-                let doc = doc.as_ref().context("asset requires a glTF document")?;
-                let mut targets = std::collections::HashSet::new();
-                for key in overrides.keys() {
-                    let indices: Vec<_> = if let Some(index) =
-                        key.strip_prefix('#').and_then(|s| s.parse::<usize>().ok())
-                    {
-                        doc.nodes()
-                            .filter(|node| node.index() == index)
-                            .map(|node| node.index())
-                            .collect()
-                    } else {
-                        doc.nodes()
-                            .filter(|node| node.name() == Some(key.as_str()))
-                            .map(|node| node.index())
-                            .collect()
-                    };
-                    ensure!(
-                        indices.len() == 1,
-                        "asset override {key:?} must name exactly one imported node or #index"
-                    );
-                    ensure!(
-                        targets.insert(indices[0]),
-                        "multiple overrides target imported node #{}",
-                        indices[0]
-                    );
-                }
-            }
+            if path_curves { objects[object as usize].material_index[1] = PRIMITIVE_ID_STRAND; }
             asset_decode_ms += decode_start.elapsed().as_secs_f64() * 1000.;
             let asset_id = (asset_source.is_some() && !is_splat).then_some(assets.len());
-            if let (Some(asset), Some((_, _, overrides))) = (asset_id, asset_source) {
+            if let (Some(asset), Some((file, _, overrides))) = (asset_id, asset_source) {
+                let doc = doc.as_ref().context("asset requires a glTF document")?;
+                let prefix = if node.node.name.is_empty() { format!("#{node_id}") } else { node.node.name.clone() };
+                let names = crate::import::identity::scene_names(doc, crate::import::fbx::is_file(file.as_ref()), &prefix)?;
                 lights::import(
-                    doc.as_ref().context("asset requires a glTF document")?,
+                    doc,
                     node_id,
                     asset,
                     node.world,
-                    &node.node.name,
+                    &names, &target_names,
                     overrides,
                     &mut embedded, &mut imported_camera_materials,
                 )?;
@@ -1324,11 +1475,11 @@ impl InstalledScene {
                             && let Some(material) = input.materials.get(name)
                         {
                             for (input_name,value) in &material.inputs {
-                                if let vork_scene::v2::Input::Attribute(binding) = value {
+                                if let Some(binding) = value.attribute_binding() {
                                     let accessor=primitive.attributes().find(|(semantic,_)|semantic.to_string()==binding.attribute).map(|(_,a)|a)
                                         .with_context(||format!("asset material input {input_name}: missing attribute {:?}",binding.attribute))?;
                                     let width = attribute_destination_width(input, name, input_name, programs.as_ref())?;
-                                    attributes::validate(binding,width,accessor.dimensions().multiplicity() as u32)?;
+                                    attributes::validate(&binding,width,accessor.dimensions().multiplicity() as u32)?;
                                 }
                             }
                         }
@@ -1338,10 +1489,10 @@ impl InstalledScene {
                     if let Some(name)=bindings.select(Some(0)) {
                         let material=&input.materials[name];
                         for (input_name,value) in &material.inputs {
-                            let vork_scene::v2::Input::Attribute(binding)=value else {continue;};
+                            let Some(binding)=value.attribute_binding() else {continue;};
                             let source=crate::splats::attribute(&splat_clouds[&key].metadata,&binding.attribute)?>>24;
                             let width = attribute_destination_width(input, name, input_name, programs.as_ref())?;
-                            attributes::validate(binding,width,source)?;
+                            attributes::validate(&binding,width,source)?;
                         }
                     }
                 }
@@ -1372,6 +1523,13 @@ impl InstalledScene {
                     if let Some(&index) = native_ids.get(name) {
                         return Ok(index);
                     }
+                    // Interior records are unique to the binding, including authored programs.
+                    let mut retain_surface = |mut material: materials::PendingMaterial, shared| {
+                        if effects.path && stages[name].medium {
+                            material.record.tag[2] |= vork_slang::registry::FLAG_INTERIOR_MEDIUM;
+                        }
+                        retain(material, shared && !stages[name].medium)
+                    };
                     let index = if !stages[name].surface {
                         retain(materials::PendingMaterial::medium_boundary(), false)
                     } else if let Some(program) = bindings.programs.get(name) {
@@ -1380,7 +1538,12 @@ impl InstalledScene {
                             .context("material program was not compiled")?;
                         // Program images pack their table words into the input words.
                         let mut image_words = std::collections::BTreeMap::new();
+                        let clay_images = programs.clay_images(program);
                         for image in &program.images {
+                            if clay_images.is_some_and(|used| !used.contains(&image.input)) {
+                                image_words.insert(image.input.clone(), 0);
+                                continue;
+                            }
                             let (view, sampler) = textures.program_image(image, base)?;
                             image_words.insert(image.input.clone(), textures.slot(view, sampler));
                         }
@@ -1403,13 +1566,13 @@ impl InstalledScene {
                         // Whole-unit effects survive edits to any material input word.
                         let unit = programs.compiled_surface(id).capabilities;
                         if unit.lit { material.record.tag[2] |= FLAG_LIT_HOOK; }
-                        if unit.lit_ignores_rgb {
+                        if unit.lit_ignores_rgb && !crate::proofs::Group::Response.disabled() {
                             material.record.tag[2] |= FLAG_LIT_IGNORES_RGB;
                         }
-                        if unit.lit && !unit.lit_reflects {
+                        if unit.lit && !unit.lit_reflects && !crate::proofs::Group::Response.disabled() {
                             material.record.tag[2] |= FLAG_TERMINAL_LIT;
                         }
-                        if !unit.opacity && !unit.scattering && !unit.transmission && !unit.lit && !unit.hair && !unit.lobes {
+                        if !crate::proofs::Group::Response.disabled() && !unit.opacity && !unit.scattering && !unit.transmission && !unit.lit && !unit.hair && !unit.lobes {
                             material.record.tag[2] |= vork_slang::registry::FLAG_NO_SURFACE_SCATTER;
                         }
                         if unit.dependencies.surface_differentials {
@@ -1422,8 +1585,12 @@ impl InstalledScene {
                             material.record.tag[2] |= vork_slang::registry::FLAG_OPAQUE_BLOCKER;
                         }
                         let capabilities = programs.capabilities(program);
+                        // A lit hook can replace the closure after surface evaluation.
+                        material.zero_surface_metal = capabilities.zero_surface_metal && !unit.lit;
                         if let Some(rgb) = capabilities.constant_emission.filter(|_| !unit.dependencies.trace) {
                             material.install_program_emission(rgb);
+                        } else if capabilities.emission {
+                            material.set_emission_guide(programs.emission_guide(program));
                         }
                         material.hair=programs.is_hair(program);
                         material.physical_hair=programs.is_physical_hair(program);
@@ -1438,9 +1605,16 @@ impl InstalledScene {
                             // closure has no such proof, so it keeps the lobe possible.
                             | if capabilities.subsurface || capabilities.lit_reflects {crate::forward_variant::FEATURE_SUBSURFACE} else {0}
                             | if capabilities.weighted_ior {materials::FEATURE_WEIGHTED_IOR} else {0};
-                        if !programs.is_hair(program) && (capabilities.opacity || capabilities.transmission) {
+                        if !programs.is_hair(program) && (crate::proofs::Group::Coverage.disabled() || capabilities.opacity || capabilities.transmission) {
                             material.integrate_opacity(authored.opacity, capabilities.transmission, programs.coverage_varies(program));
                         }
+                        material.program_coverage = Some(if !capabilities.opacity {
+                            materials::ClosestCoverage::Full
+                        } else if programs.zero_coverage(program) {
+                            materials::ClosestCoverage::Empty
+                        } else {
+                            materials::ClosestCoverage::Filtered
+                        });
                         if material.surface_coverage() && programs.fractional_coverage(program) {
                             material.record.tag[2] |= vork_slang::registry::FLAG_FRACTIONAL_COVERAGE;
                         }
@@ -1448,17 +1622,17 @@ impl InstalledScene {
                         material.lit = capabilities.lit;
                         material.source_emission = capabilities.emission;
                         // Replaying a Blend for hit emission cannot contribute if every leaf is dark.
-                        if !capabilities.emission && !unit.dependencies.trace {
+                        if !crate::proofs::Group::Constant.disabled() && !capabilities.emission && !unit.dependencies.trace {
                             material.record.tag[2] |= vork_slang::registry::FLAG_NO_PROGRAM_EMISSION;
                         }
-                        let cached = if effects.path && !animated_inputs.contains_key(name) {
+                        let cached = if !crate::proofs::Group::Constant.disabled() && effects.path && program.buffers.is_empty() && !animated_inputs.contains_key(name) {
                             programs.compiled_surface(id).constant_surface(&crate::programs::abi(), &words)
                         } else { None };
                         if cached.is_some() {
                             material.record.tag[2] |= vork_slang::registry::FLAG_CONSTANT_SURFACE;
                         }
                         let mut optical = None;
-                        if capabilities.transmission {
+                        if capabilities.transmission && !crate::proofs::Group::Constant.disabled() {
                             let proof = boundary_answers.entry(id).or_insert_with(||
                                 programs.compiled_surface(id).constant_boundary(&crate::programs::abi()));
                             match proof {
@@ -1487,7 +1661,7 @@ impl InstalledScene {
                         if animated_inputs.contains_key(name) {
                             animated_program_records.insert(material.record.tag[3], record);
                         }
-                        retain(material, !unique_inputs && !stages[name].medium)
+                        retain_surface(material, !unique_inputs)
                     } else {
                         let animated = animated_inputs.get(name);
                         let editable = options.previous_resources.is_some() && !stages[name].medium && animated.is_none();
@@ -1499,7 +1673,7 @@ impl InstalledScene {
                             animated.unwrap_or(&Default::default()), editable,
                         )?;
                         if let Some(signature) = signature { signatures.insert(name.to_owned(), signature); }
-                        retain(material, !editable && animated.is_none() && !stages[name].medium)
+                        retain_surface(material, !editable && animated.is_none())
                     };
                     native_ids.insert(name.to_owned(), index);
                     Ok(index)
@@ -1535,12 +1709,18 @@ impl InstalledScene {
                 key.clone(),
                 animated,
                 native_binding.as_ref().map(|binding| binding.joints.len()),
+                // Imported UVs are packed according to the effective material.
+                // Reuse geometry only when its source-to-packed mapping agrees.
+                doc.as_ref().map(|_| material_map.iter().copied().chain([default_material])
+                    .map(|id| materials.get(id).map_or([0, 1], |m| m.uv_sources)).collect()),
             );
             if let Some(range) = geometry_ranges.get(&geometry_key) {
                 for i in range.clone() {
                     let source = &draws[i];
                     draws.push(Draw {
-                        splats: source.splats.clone(),
+                        curves: source.curves.clone(),
+                        curve_attribute_stride: source.curve_attribute_stride,
+                        procedural_points: source.procedural_points.clone(),
                         implicit: source.implicit.clone(),
                         sort_order: 0,
                         vertices: source.vertices.clone(),
@@ -1574,6 +1754,7 @@ impl InstalledScene {
                         generated_bounds: source.generated_bounds,
                         computed: source.computed,
                         displacement: None,
+                        final_stage: None,
                         displacement_leader: None,
                         deform: source.deform.as_ref().map(|d| {
                             let mut d = d.clone();
@@ -1608,6 +1789,7 @@ impl InstalledScene {
                 })
                 .transpose()?;
             let mut import = import::GeometryUpload {
+                node_name: &node.node.name,
                 attribute_names: &attribute_names,
                 evaluated_layout,
                 stream_layout,
@@ -1628,8 +1810,15 @@ impl InstalledScene {
                 meshes: std::collections::HashMap::new(),
                 path: Vec::new(),
             };
-            if is_splat {
+            if sphere_cloud {
+                let (name,materials) = native_mesh.unwrap();
+                let displaces=materials.iter().any(|name|stages.get(name).is_some_and(|stage|stage.displacement));
+                crate::procedural_points::upload_spheres(&mut import,&input.geometry[name],&buffer_data,displaces)
+                    .with_context(|| format!("node {:?}, analytic point upload", node.node.name))?;
+            } else if is_splat {
                 crate::splats::upload(&mut import,&splat_clouds[&key])?;
+            } else if path_curves {
+                crate::curves::upload(&mut import,input,native_mesh.unwrap().0,&buffer_data,!effects.path)?;
             } else if let Some(geometry) = geometry {
                 let (name, slots) = native_mesh.expect("native geometry has a mesh node");
                 let source = &input.geometry[name.as_str()];
@@ -1695,20 +1884,62 @@ impl InstalledScene {
                 closed_solid: false,
             });
         }
+        // Check the effective draw material, including asset overrides and reused geometry.
+        for draw in &draws {
+            let material = &materials[draw.material];
+            let missing = material.uv_sets() & !draw.uv_sets;
+            if missing == 0 { continue; }
+            let uv = material.uv_sources[missing.trailing_zeros() as usize];
+            let node = &nodes[roots[draw.object as usize].node].node;
+            if let NodeKind::Asset { file, materials: overrides, .. } = &node.kind
+                && !crate::splats::is_file(file)
+            {
+                let ((doc, ..), ..) = &**decoded.get(&(format!("asset:{file}"), false, false))
+                    .context("missing decoded glTF asset")?;
+                let doc = doc.as_ref().context("missing glTF document")?;
+                let mesh = doc.nodes().nth(draw.gltf_node.0).and_then(|node| node.mesh())
+                    .context("missing imported glTF mesh")?;
+                let (slots, default) = asset_material_slots(overrides, Some(doc), doc.materials().len(),crate::import::fbx::is_file(file.as_ref()))?;
+                let name = match draw.material_slot {
+                    Some(slot) => slots[slot].clone().unwrap_or_else(|| {
+                        doc.materials().nth(slot).and_then(|m| m.name()).map_or_else(
+                            || format!("#{slot}"), |name| format!("{name:?} (#{slot})"),
+                        )
+                    }),
+                    None => default.unwrap_or_else(|| "default".into()),
+                };
+                let mesh_name = mesh.name().map_or_else(
+                    || format!("#{}", mesh.index()), |name| format!("{name:?} (#{})", mesh.index()),
+                );
+                bail!("glTF asset {file:?}, mesh {mesh_name}, material {name} reads TEXCOORD_{uv}, which the primitive lacks; add that UV set or change the texture binding");
+            }
+            bail!("a material texture reads TEXCOORD_{uv} (uv{uv}), which its geometry lacks; add that UV set to the geometry or change the texture binding");
+        }
         drop(decoded);
         drop(splat_clouds);
         if geometry_rays {
             let budget = crate::rt::blas_triangle_budget(&r.device.limits());
+            #[cfg(feature = "test-support")]
+            let test_limit = std::env::var_os("VORK_TEST_BLAS_TRIANGLE_LIMIT")
+                .map(|value| {
+                    value.to_str().context("expected a BLAS triangle limit")?
+                        .parse::<std::num::NonZeroU32>().context("expected a positive BLAS triangle limit")
+                })
+                .transpose()?;
+            #[cfg(feature = "test-support")]
+            let budget = test_limit.map_or(budget, |limit| budget.min(limit.get()));
             let index_budget = budget * 3;
             if draws.iter().any(|draw| draw.count > index_budget) {
                 let mut parts = Vec::with_capacity(draws.len());
                 for draw in draws {
-                    if draw.count <= index_budget || draw.splats.is_some()
+                    if draw.count <= index_budget || draw.procedural_points.is_some() || draw.curves.is_some()
                         || draw.exit_geometry.as_ref().is_some_and(|g| !g.point_centers.is_empty()) {
                         parts.push(draw);
                         continue;
                     }
                     ensure!(index_budget > 0, "device cannot build one ray triangle");
+                    #[cfg(feature = "test-support")]
+                    let first_part = parts.len();
                     for start in (0..draw.count).step_by(index_budget as usize) {
                         let mut part = draw.clone();
                         part.count = (draw.count - start).min(index_budget);
@@ -1716,19 +1947,22 @@ impl InstalledScene {
                         part.primitive_start += start / 3;
                         parts.push(part);
                     }
+                    #[cfg(feature = "test-support")]
+                    if test_limit.is_some() {
+                        for part in &parts[first_part..] {
+                            eprintln!("test BLAS part {} {}", part.primitive_start, part.count / 3);
+                        }
+                    }
                 }
                 draws = parts;
             }
         }
-        buffers::instances(&nodes, &mut roots, &mut objects, &mut draws, &buffer_data)?;
+        buffers::instances(&nodes, &mut roots, &mut objects, &mut draws, &buffer_data, point_placements)?;
         let mut refused_geometry_effects = std::collections::BTreeSet::new();
         for draw in &mut draws {
             let node = &nodes[roots[draw.object as usize].node].node;
             if let NodeKind::Mesh { geometry, .. } = &node.kind {
                 draw.computed = crate::computed_geometry::dynamic(input, &input.geometry[geometry]);
-                if draw.computed && (materials[draw.material].surface_coverage() || materials[draw.material].transmissive) {
-                    refused_geometry_effects.insert(format!("node {:?}: computed geometry with opacity or transmission would be omitted; use opaque geometry or bake the geometry updates", node.name));
-                }
             }
         }
         // Segmentation IDs are authored metadata, independent of transform slots.
@@ -1781,7 +2015,7 @@ impl InstalledScene {
                     && !crate::compute::places_instances(input,&nodes[root.node].node)
                     && (mask == 0 || mask == event_mask)
             });
-        phase("assemble geometry and material records");
+        timing.begin("plan transport and draw layouts");
         let object_ids = segmentation.metadata();
         let mut static_resources = StaticResources::default();
         let mut upload = |label, bytes: &[u8], usage: wgpu::BufferUsages| {
@@ -1839,7 +2073,7 @@ impl InstalledScene {
                 node_names
                     .insert(node.node.name.clone(), nodes.len() + index)
                     .is_none(),
-                "imported camera/light name {:?} is ambiguous",
+                "imported node name {:?} is ambiguous",
                 node.node.name
             );
         }
@@ -2021,9 +2255,9 @@ impl InstalledScene {
         // including off-camera geometry and animation. Only these previs views
         // need the existing low-budget raster ray-lighting providers.
         let mut previs_emission = vec![false; views.len()];
-        if views.iter().any(|view| view.settings.previs) {
+        if views.iter().any(|view| view.settings.emissive_ray_lighting) {
             let emission_receivers: Vec<_> = materials.iter().map(materials::PendingMaterial::emission_receiver_mask).collect();
-            for (index, view) in views.iter().enumerate().filter(|(_,view)|view.settings.previs && view.settings.integrator.raster()
+            for (index, view) in views.iter().enumerate().filter(|(_,view)|view.settings.emissive_ray_lighting && view.settings.integrator.raster()
                 .is_some_and(|raster|raster.fast_gi.is_none() && raster.probes.is_none())) {
                 let included=crate::render_images::included_nodes(&nodes,view.root.as_deref())?;
                 let visibility_possible=|object:u32,mask:u32| {
@@ -2091,12 +2325,19 @@ impl InstalledScene {
             crate::warnings::approximated("previs_material_emission", serde_json::json!({"profile":"std/previs","effect":"material-emitter lighting"}),
                 "previs approximates material-emitter lighting with low-sample raster ray lighting; indirect light, reflections and transmission may be noisy or incomplete. Render at a delivery quality, or with path transport for more complete light transport.".into());
         }
+        if !reflecting_lit_materials.is_empty() && views.iter().any(|view|
+            view.settings.approximate_path_looks && view.settings.integrator.reflections()==Some(vork_scene::Reflections::Environment))
+        {
+            crate::warnings::approximated("lit_environment_reflections",
+                serde_json::json!({"materials":reflecting_lit_materials,"stage":"lit","reflections":"environment"}),
+                "Environment reflections shade reflecting lit outputs with world light. Use std/final or std/path for reflections of scene geometry.".into());
+        }
         let limits = r.device.limits();
         // Captures share this installed light_plan. Media also consumes map transport.
         // The profile resolution is a quality floor. Large authored views and
         // captures need correspondingly sized maps, bounded by the actual GPU.
         let fibre_view_side=std::iter::once(render.resolution).flatten().max().unwrap_or(1);
-        let mut light_plan = LightPlan::logical(&nodes, &limits, medium.is_some())?;
+        let mut light_plan = LightPlan::logical(&nodes, &limits, medium.is_some(), &animation.animated_radii(), render.settings.max_direct_lights)?;
         // Mesh rasterization cannot supply nominal controls for an analytic light body.
         effects.implicit |= effects.path && allocation_dependencies.controls() && light_plan.camera_spheres;
         if let Some(medium) = &mut medium {
@@ -2117,7 +2358,7 @@ impl InstalledScene {
         // used by the graph. Keep the preflight conservative only until here.
         // Mesh emission is a medium light source even when no other effect
         // requested scene rays. Reuse the installed source and hit tables.
-        let medium_sources=medium.as_ref().is_some_and(|m|!m.native.scattering_free) && draws.iter().any(|draw| draw.implicit.is_none() && draw.count>0
+        let medium_sources=medium.as_ref().is_some_and(|m|!m.native.scattering_free) && draws.iter().any(|draw| crate::emitters::has_sampleable_surface(draw)
             && materials[draw.material].physical_emitter() && draw.instances.clone().any(|object| {
                 let root=&roots[object as usize];let node=root.node;
                 let visible_track=std::iter::successors(Some(node),|&id|nodes[id].parent).any(|id|animation.targets().any(|target|matches!(target,
@@ -2140,21 +2381,44 @@ impl InstalledScene {
         }
         // This is the lowered/compiled proof, including imported and program alpha.
         // Resolve it before choosing the shared opaque pipeline registry.
-        slang.unit_ior = materials.iter().all(|material|!material.weighted_ior());
-        slang.unit_boundary_ior = materials.iter().filter(|material|material.transmissive).all(|material|!material.weighted_ior());
-        slang.no_gltf_tint = materials.iter().all(|material|!material.gltf_tint());
-        slang.gaussians = draws.iter().any(|draw|draw.splats.is_some());
-        for draw in draws.iter().filter(|draw|draw.splats.is_some()) {
+        slang.unit_ior = !crate::proofs::Group::Response.disabled() && materials.iter().all(|material|!material.weighted_ior());
+        slang.unit_boundary_ior = !crate::proofs::Group::Response.disabled() && materials.iter().filter(|material|material.transmissive).all(|material|!material.weighted_ior());
+        slang.no_gltf_tint = !crate::proofs::Group::Response.disabled() && materials.iter().all(|material|!material.gltf_tint());
+        slang.native_curves = draws.iter().any(|draw|draw.curves.is_some());
+        slang.triangle_flight &= !slang.native_curves;
+        slang.procedural_hits = slang.native_curves || draws.iter().any(|draw|draw.procedural_points.is_some());
+        for draw in draws.iter().filter(|draw|draw.procedural_points.as_ref().is_some_and(|shape|!shape.sphere)) {
             ensure!(!materials[draw.material].solid_transmission(),"Gaussian splats have no closed dielectric boundary; use a closed triangle mesh or a thin-walled std/openpbr material");
         }
         slang.no_points = !draws.iter().any(|draw|draw.exit_geometry.as_ref().is_some_and(|g|!g.point_centers.is_empty()));
-        let installed_materials: Vec<_> = materials.iter().map(materials::PendingMaterial::finish).collect();
+        let mut installed_materials: Vec<_> = materials.iter().map(materials::PendingMaterial::finish).collect();
+        // Pick the stage from the original facts before widening the response keys.
+        slang.no_film = !crate::proofs::Group::Stages.disabled()
+            && materials::installed_features(&installed_materials) & materials::FEATURE_FILM == 0;
+        if crate::proofs::Group::Response.disabled() {
+            use crate::forward_variant::*;
+            for material in &mut installed_materials {
+                material.features |= FEATURE_COAT | FEATURE_FUZZ | FEATURE_TINT | FEATURE_FILM
+                    | FEATURE_ANISOTROPY | FEATURE_COAT_ANISOTROPY | FEATURE_WEIGHTED_IOR;
+            }
+        }
+        // Volume continuations can reach the carrier through its occupancy mask.
+        // The general closest traversal explicitly skips medium-only boundaries.
+        slang.triangle_flight &= !slang.procedural_hits && !draws.iter().any(|draw| installed_materials[draw.material].medium_boundary);
+        slang.native_triangle_closest = !crate::proofs::Group::Coverage.disabled() && slang.triangle_flight && !slang.procedural_hits && !medium_sources && !program_trace
+            && !crate::catcher::has_catchers(input);
+        slang.closest_filter_programs = draws.iter().map(|draw| &installed_materials[draw.material])
+            .filter(|material| material.closest_coverage == materials::ClosestCoverage::Filtered)
+            .map(|material| material.program).collect();
         slang.surface_coverage = draws.iter().any(|draw|installed_materials[draw.material].surface_coverage);
+        slang.evaluated_coverage = rays && draws.iter().any(|draw| {
+            crate::rt::uses_evaluated_coverage(draw, &installed_materials[draw.material])
+        });
         slang.attribute_coverage = attributes != 0 && draws.iter().any(|draw|installed_materials[draw.material].coverage_inputs == materials::CoverageInputs::Attribute);
         slang.connection_transmission = rays && (draws.iter().any(|draw|materials[draw.material].transmissive) || input.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit)));
         // Field carriers are absent from the triangle ray masks. Their exact
         // crossing walk owns absorption; triangle containment cannot find them.
-        slang.no_shadow_containment=!draws.iter().any(|draw| {
+        slang.no_shadow_containment=!crate::proofs::Group::Constant.disabled() && !draws.iter().any(|draw| {
             if !materials[draw.material].solid_absorption() {return false;}
             let node=&nodes[roots[draw.object as usize].node].node;
             !matches!(&node.kind,NodeKind::Mesh {geometry,..} if matches!(input.geometry[geometry].topology,vork_scene::v2::Topology::Implicit))
@@ -2163,11 +2427,40 @@ impl InstalledScene {
         // Compute placement is not installed yet; reserve all domains when it
         // can change placements. Ordinary animation/deformation is already known.
         let shadow_solids=if rays {crate::passes::path::solids_for(&draws,&roots,|m|materials[m].solid_transmission())?} else {Default::default()};
+        let pane_geometry = effects.path && slang.connection_transmission && slang.triangle_flight
+            && !slang.procedural_hits && slang.medium.is_none() && slang.propagation.is_none()
+            && draws.iter().any(|draw| materials[draw.material].pane_candidate()
+                && draw.instances.clone().any(|row| shadow_solids.boundaries[row as usize] != u32::MAX));
+        // Retain the suns whose power can affect the installed Surface.
+        let pane_suns: Vec<_> = light_plan.nodes.iter().copied().filter(|&id| {
+            if !pane_geometry { return false; }
+            let NodeKind::Light { shape: vork_scene::LightShape::Sun, .. } = &nodes[id].node.kind else { return false };
+            let events = constants::RAY_DIFFUSE | constants::RAY_SPECULAR | constants::RAY_TRANSMISSION;
+            let animated = nodes[id].dynamic;
+            links.illuminates(id).all && links.shadowed_by(id).all && crate::rt::traces_shadows(&nodes[id].node.kind)
+                && (animated || buffers::node_visibility_mask(&nodes, id) & events == events)
+        }).collect();
+        slang.pane_connection = pane_suns.iter().any(|&id| {
+            let NodeKind::Light { energy, color, .. } = &nodes[id].node.kind else { unreachable!() };
+            nodes[id].dynamic || lights::sun_powered(*energy, *color)
+        });
         // Retain the closure proof before compiling capacity-specialized shadows.
         crate::passes::path::prove_solid_closure(&shadow_solids, &draws, &mut roots,
-            |material| programs.as_ref().is_some_and(|p| p.displaces(materials[material].record.tag[0])));
+            |draw, node| {
+                if programs.as_ref().is_some_and(|p| p.displaces(materials[draw.material].record.tag[0])) {
+                    return None;
+                }
+                if draw.computed {
+                    let NodeKind::Mesh { geometry, .. } = &nodes[node].node.kind else { return None; };
+                    let g = &input.geometry[geometry];
+                    if g.count.is_some() || g.status.is_some() { return None; }
+                    return Some(draw.deform.is_some() || crate::computed_geometry::spatial(input, g));
+                }
+                Some(draw.deform.is_some())
+            });
         // Prove absence of the contact/priority feature independently of the
         // conservative volume occupancy bound (open media may have finite faces).
+        timing.begin("bound dielectric contact and shadow occupancy");
         let contact_solids=crate::passes::path::occupancy(&shadow_solids,&draws,&roots,&nodes,&objects,None,&animation,&targets).solids;
         slang.no_boundary_transactions=shadow_solids.count>0 && !nodes.iter().any(|n|crate::compute::places_instances(input,&n.node))
             && !input.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit))
@@ -2208,7 +2501,8 @@ impl InstalledScene {
                 crate::gpu_memory::DeviceLimit("surface transport needs mesh-thickness or RGB light-connection ray queries and hit buffers; use a GPU supporting ray queries".into()));
 
         }
-        ensure!(!rays || !program_coverage || r.device.features().contains(crate::rt::HIT_BUFFER_FEATURES), crate::gpu_memory::DeviceLimit("ray material visibility requires storage buffer binding arrays".into()));
+        let coverage_hits = program_coverage || slang.evaluated_coverage;
+        ensure!(!rays || !coverage_hits || r.device.features().contains(crate::rt::HIT_BUFFER_FEATURES), crate::gpu_memory::DeviceLimit("ray material visibility requires storage buffer binding arrays".into()));
         (slang.textures,slang.samplers)=textures.counts()?;
         let descriptor_elements=u64::from(slang.textures)+u64::from(slang.samplers)
             +u64::from(crate::passes::decoupled::evaluation_pages(&limits,slang.aov_count))
@@ -2219,7 +2513,7 @@ impl InstalledScene {
             crate::gpu_memory::device_limit("scene material/ray tables", format_args!("{descriptor_elements} descriptors"), format_args!("max_binding_array_elements_per_shader_stage={}",limits.max_binding_array_elements_per_shader_stage), "reduce material image inputs or geometry buffer pool sizes"));
         // The shared builtin registry is point-capable. Preserve the no-point
         // proof by using the scene-keyed registry for its lean hit variants.
-        let builtin=!slang.gaussians && !slang.software_raster && !slang.no_points && propagation.is_none() && !spectral && camera_programs.is_empty() && slang.environment.is_none() && programs.is_none() && medium.is_none()
+        let builtin=!slang.procedural_hits && !slang.software_raster && !slang.no_points && propagation.is_none() && !spectral && camera_programs.is_empty() && slang.environment.is_none() && programs.is_none() && medium.is_none()
             && !ray_shadows && !slang.ray_refraction && !slang.connection_transmission && !slang.surface_coverage && !effects.denoise && !effects.probes && render.aovs.is_empty()
             && slang.attributes==0 && slang.textures==vork_slang::registry::MATERIAL_TEXTURE_CAPACITY && slang.samplers==vork_slang::registry::MATERIAL_SAMPLER_CAPACITY;
         // Material bindings can be prepared before kernel planning. The final
@@ -2232,26 +2526,35 @@ impl InstalledScene {
                 }
             }
         }
-        phase("plan transport and draw layouts");
-        let material_bind_start = Instant::now();
+        timing.begin("pack material and slot tables");
         // One immutable storage array in the scene material table.
         // Keep a sentinel for scenes without geometry (zero-sized bindings are invalid).
-        // A material's taps may read only texture coordinate sets its geometry has.
-        for draw in &draws {
-            let missing = materials[draw.material].uv_sets() & !draw.uv_sets;
-            ensure!(
-                missing == 0,
-                "a material texture reads TEXCOORD_{} (uv{}), which its geometry lacks; add that UV set to the geometry or change the texture binding",
-                materials[draw.material].uv_sources[missing.trailing_zeros() as usize],
-                materials[draw.material].uv_sources[missing.trailing_zeros() as usize]
-            );
-        }
         // Texture taps follow the program words; identical tap lists share words.
         let mut tap_offsets = std::collections::HashMap::<Vec<u32>, u32>::new();
         let mut records = Vec::with_capacity(materials.len().max(1));
-        for material in &materials {
+        let mut surface_buckets = std::collections::HashMap::new();
+        for (material, installed) in materials.iter().zip(&installed_materials) {
+            use crate::forward_variant::*;
             let mut record = material.record;
+            let features = installed.features;
+            let possible = [
+                features & FEATURE_COAT != 0, features & FEATURE_FUZZ != 0,
+                features & FEATURE_FILM != 0, features & FEATURE_TRANSMISSION != 0,
+                installed.subsurface, features & FeatureMask::from(SHADING_METAL) != 0
+                    && !material.zero_surface_metal,
+            ];
+            let mask = possible.into_iter().enumerate().fold(0u8, |mask, (bit, on)| mask | (u8::from(on) << bit));
+            // Keep callable locality within each variant. All unsupported masks use the generic body.
+            let variant = match mask { 0 | 32 | 1 | 33 | 40 | 48 => mask, _ => 63 };
+            let program = if record.tag[2] & vork_slang::registry::FLAG_CONSTANT_SURFACE != 0 { 0 } else { record.tag[0] };
+            let next_bucket = surface_buckets.len() as u32;
+            let bucket = *surface_buckets.entry((program, variant)).or_insert(next_bucket);
+            // The material table fits a u32 byte address and each record exceeds 64 bytes.
+            record.extra[3] = f32::from_bits((bucket << 6) | u32::from(mask));
             // Every fact it reads is final here: programs, tracks and imports are installed.
+            if crate::proofs::Group::Coverage.disabled() {
+                record.tag[2] &= !vork_slang::registry::FLAG_OPAQUE_BLOCKER;
+            }
             record.tag[2] &= !vork_slang::registry::FLAG_CONSTANT_PROGRAM_EMISSION;
             if material.emits() && material.constant_source_emission() {
                 record.tag[2] |= vork_slang::registry::FLAG_CONSTANT_PROGRAM_EMISSION;
@@ -2285,9 +2588,6 @@ impl InstalledScene {
             programs::bind_inputs(&mut animation,&primary.material,&primary.layout,
                 &mut material_words[..primary.words.len()],record_words as usize,0.)?;
         }
-        for object in &mut objects {
-            if object.material_index[2] != 0 { object.material_index[1] += record_words; }
-        }
         for (record, material) in records.iter_mut().zip(&materials) {
             if record.tag[0] != 0 {
                 record.tag[3] += record_words;
@@ -2304,7 +2604,12 @@ impl InstalledScene {
             let static_models = roots.iter().zip(&objects).map(|(root,object)|
                 (!nodes[root.node].dynamic && root.imported_pose.is_none()).then_some(object.model)
             ).collect::<Vec<_>>();
-            medium.mesh_words(&static_models, input, &draws, &roots, &native_ids, qualified_media && !force_general).with_context(|| {
+            medium.mesh_words(&static_models, input, &draws, &roots, &native_ids, &buffer_data, |object| {
+                match &nodes[roots[object as usize].node].node.kind {
+                    NodeKind::Mesh { geometry, .. } => Some(&input.geometry[geometry]),
+                    _ => None,
+                }
+            }, stages, qualified_media && !force_general).with_context(|| {
                 let names=stages.iter().filter(|(_,stage)|stage.medium).map(|(name,_)|name.as_str())
                     .chain(environment.settings.medium.as_deref()).collect();
                 format!("medium domains: {}",medium_use_sites(&scene.nodes,&names).join(", "))
@@ -2331,10 +2636,10 @@ impl InstalledScene {
                         .map_err(|error| crate::texture_source::decode_context(error, "decode IES emission profile", &path))
                         .with_context(|| format!("images.{name}.file: expected LM-63 Type C photometry"))?;
                     let address=record_words+u32::try_from(material_words.len())?;
-                    material_words.extend(profile.words());
+                    if !approximate_path_looks { material_words.extend(profile.words()); }
                     profile_assets.insert(name.clone(),address);address
                 };
-                emitter_profiles.insert(id,address);
+                if !approximate_path_looks { emitter_profiles.insert(id,address); }
             }
         }
         if !emitter_profiles.is_empty() {
@@ -2351,37 +2656,63 @@ impl InstalledScene {
         let mut generated_offsets = std::collections::HashMap::new();
         let mut instance_attribute_rows = std::collections::HashMap::new();
         let mut material_attribute_sources = Vec::new();
+        let reads_primitive_ids = compute_trace || programs.as_ref().is_some_and(|p| p.native.is_some());
         for (draw_index, draw) in draws.iter().enumerate() {
-            let (minimum, maximum) = draw.generated_bounds;
-            let extent = maximum - minimum;
-            let (lo, hi) = if draw.splats.is_some() {draw.generated_bounds} else {draw.bounds};
-            // Deformation may leave the installed bounds; keep those instances eligible.
-            let bounded = !draw.evaluated() && lo.is_finite() && hi.is_finite();
-            let words = [minimum.x, minimum.y, minimum.z, extent.x, extent.y, extent.z,
-                lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, if bounded { 1. } else { 0. }].map(f32::to_bits);
-            let provenance = programs.as_ref().is_some_and(|p|p.native.is_some()).then_some(draw.exit_geometry.as_ref()).flatten();
+            let words = draw.bound_words();
+            let point_attributes = point_columns.get(&roots[draw.object as usize].node);
+            let provenance = (reads_primitive_ids && point_attributes.is_none() && draw.procedural_points.is_none())
+                .then_some(draw.exit_geometry.as_ref()).flatten();
+            let source_ids = provenance.map(|geometry| {
+                let first = draw.primitive_start as usize;
+                &geometry.primitive_ids[first..first + draw.count as usize / 3]
+            });
+            let (id_mode, id_words) = if draw.curves.is_none() {
+                source_ids.map_or((PRIMITIVE_ID_EXPLICIT, &[][..]), primitive_id_row)
+            } else {
+                (PRIMITIVE_ID_EXPLICIT, source_ids.unwrap_or_default())
+            };
+            let provenance = provenance.filter(|_| id_mode != PRIMITIVE_ID_LOCAL);
             let identity=provenance.map(|geometry|(false,std::sync::Arc::as_ptr(geometry) as usize,draw.primitive_start,draw.count))
                 // Gaussian source IDs are the identity map for the complete
                 // capture. Every storage chunk of an object shares this row.
-                .or_else(||draw.splats.as_ref().map(|geometry|(true,0,0,geometry.capture_count)));
+                .or_else(||draw.procedural_points.as_ref().map(|geometry|(true,0,0,geometry.capture_count)));
             for object in draw.instances.clone() {
                 let root = &roots[object as usize];
                 let node = &nodes[root.node].node;
-                let mut row = vec![0u32; 1 + attribute_names.len() * 4];
+                let mut row = vec![0u32; 3 + attribute_names.len() * 4];
                 let mut published = Vec::new();
                 for (slot, name) in attribute_names.iter().enumerate() {
                     let source = match &node.kind {
-                        NodeKind::Mesh { instances: Some(instances), .. } => instances.attributes.get(name),
+                        NodeKind::Mesh { geometry, instances: Some(instances), .. } =>
+                            instances.attributes.get(crate::attributes::instance_name(input, geometry, name)),
                         _ => None,
                     };
+                    if let Some(name) = source {
+                        let column=&buffer_data.data[name];
+                        match crate::attributes::scalar(column.element_type) {
+                            vork_slang::AttributeScalar::Int => row[1] |= 1 << slot,
+                            vork_slang::AttributeScalar::Uint => row[2] |= 1 << slot,
+                            _ => (),
+                        }
+                    }
+                    if vork_scene::v2::is_color_attribute(name) {
+                        row[3 + slot * 4 + 3] = if (row[1]|row[2]) & (1 << slot) != 0 {1} else {1f32.to_bits()};
+                    }
                     if let Some(source) = source.filter(|source| computed_attribute_sources.contains(source)) {
                         row[0] |= 1 << slot;
-                        if vork_scene::v2::is_color_attribute(name) { row[1 + slot * 4 + 3] = 1f32.to_bits(); }
                         let NodeKind::Mesh { instances: Some(instances), .. } = &node.kind else { unreachable!() };
                         published.push((source.clone(), instances.count.clone(), root.instance_index.expect("instance row"), slot));
-                    } else if let Some(value) = crate::attributes::instance_value(node, root.instance_index, name, &buffer_data) {
+                    } else if let Some(source) = source.filter(|_| (row[1]|row[2]) & (1 << slot) != 0) {
+                        let column=&buffer_data.data[source];
+                        let start=root.instance_index.context("missing instance row")? as usize * column.width;
                         row[0] |= 1 << slot;
-                        row[1+slot*4..1+(slot+1)*4].copy_from_slice(&value.map(f32::to_bits));
+                        let at=3 + slot*4;
+                        row[at..at+column.width].copy_from_slice(&column.words[start..start+column.width]);
+                    } else if let Some(value) = point_attributes.and_then(|columns| columns.get(name))
+                        .and_then(|source| buffer_data.data[source].point_value((object - draw.instances.start) as usize))
+                        .or_else(|| crate::attributes::instance_value(input, node, root.instance_index, name, &buffer_data)) {
+                        row[0] |= 1 << slot;
+                        row[3+slot*4..3+(slot+1)*4].copy_from_slice(&value.map(f32::to_bits));
                     }
                 }
                 // Computed rows cannot alias by their initial values: each row
@@ -2390,7 +2721,7 @@ impl InstalledScene {
                     let offset = record_words + material_words.len() as u32;
                     material_words.extend_from_slice(&row);
                     material_attribute_sources.extend(published.into_iter().map(|(source, count, index, slot)|
-                        (source, count, index, offset + 1 + slot as u32 * 4)));
+                        (source, count, index, offset + 3 + slot as u32 * 4)));
                     offset
                 } else if row[0] == 0 { 0 } else {
                     *instance_attribute_rows.entry(row).or_insert_with_key(|row| {
@@ -2399,22 +2730,25 @@ impl InstalledScene {
                         offset
                     })
                 };
-                let offset = *generated_offsets.entry((words, identity, attribute_row,
+                let offset = *generated_offsets.entry((words, identity, id_mode, attribute_row,
                     draw.deform.as_ref().map(|_|draw_index),
                     programs.as_ref().is_some_and(|p|p.displaces(records[draw.material].tag[0]))
                         .then_some((draw.material,root.time_offset.to_bits())))).or_insert_with(|| {
                     let offset = record_words + material_words.len() as u32;
-                    material_words.extend_from_slice(&words);
-                    material_words.push(attribute_row);
-                    if let Some(geometry)=provenance {
-                        let first=draw.primitive_start as usize;
-                        material_words.extend_from_slice(&geometry.primitive_ids[first..first+draw.count as usize/3]);
-                    } else if let Some(geometry)=&draw.splats {
+                    let mut header = [0; OBJECT_HEADER_WORDS];
+                    header[..OBJECT_ATTRIBUTE_ROW_WORD].copy_from_slice(&words);
+                    header[OBJECT_ATTRIBUTE_ROW_WORD] = attribute_row;
+                    material_words.extend_from_slice(&header);
+                    material_words.extend_from_slice(id_words);
+                    if let Some(geometry)=&draw.procedural_points {
                         material_words.extend(0..geometry.capture_count);
                     }
                     offset
                 });
                 objects[object as usize].metadata[2] = offset;
+                if id_mode != PRIMITIVE_ID_EXPLICIT {
+                    objects[object as usize].material_index[1] = id_mode;
+                }
             }
         }
         for name in animation.material_inputs().into_iter().map(|(name, _)| name).collect::<std::collections::BTreeSet<_>>() {
@@ -2447,8 +2781,39 @@ impl InstalledScene {
             asset.attach_plan(std::sync::Arc::clone(&animation));
         }
         links.finish(&mut material_words, record_words, &mut objects)?;
-        let mut record_bytes = bytemuck::cast_slice::<_, u8>(&records).to_vec();
-        record_bytes.extend_from_slice(bytemuck::cast_slice(&material_words));
+        let mut dynamic_material_buffers = Vec::new();
+        let mut buffer_addresses = std::collections::BTreeMap::new();
+        if let Some(programs) = &programs {
+            for (name, &slot) in &native_ids {
+                let material = &input.materials[name];
+                if material.buffer_inputs().next().is_none() { continue; }
+                for copy in std::iter::once(slot).chain(phased.iter().filter(|((s,_),_)| *s == slot).map(|(_, &copy)| copy)) {
+                    let record = &records[copy];
+                    if record.tag[0] == 0 { continue; }
+                    let layout = programs.input_layout(record.tag[0]);
+                    let descriptors = (record.tag[3] - record_words) as usize + layout.words;
+                    for (index, (_, buffer)) in material.buffer_inputs().enumerate() {
+                        let data = &buffer_data.data[buffer];
+                        let address = match buffer_addresses.entry(buffer) {
+                            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let address = record_words.checked_add(u32::try_from(material_words.len())?).context("material buffer address overflow")?;
+                                material_words.extend_from_slice(&data.words);
+                                if compute::writes_buffer(input, buffer) {
+                                    dynamic_material_buffers.push((buffer.clone(), address));
+                                }
+                                *entry.insert(address)
+                            }
+                        };
+                        let offset = descriptors + index * 2;
+                        material_words[offset] = address;
+                        material_words[offset + 1] = u32::try_from(data.count())?;
+                    }
+                }
+            }
+        }
+        let table_bytes = std::mem::size_of_val(records.as_slice()) as u64 + material_words.len() as u64 * 4;
+        admit_material_table(&r.device.limits(), table_bytes, 0)?;
         // Surface/compute consumers sample the exposure clock. Main final-only
         // compositor images sample the nominal output clock after accumulation.
         let mut sampled_media:std::collections::BTreeSet<_>=textures.footage.keys().cloned().collect();
@@ -2498,14 +2863,9 @@ impl InstalledScene {
             };
             (name, (offset, signature, records[slot].tag[2] & vork_slang::registry::FLAG_CONSTANT_SURFACE != 0, slot))
         }).collect();
-        phase("pack material and slot tables");
-        let material_table = textures.table(&mat_layout, record_bytes, shadow_solids.count>0)?;
+        let material_bind_ms = timing.begin("plan geometry, compute and transport");
         drop(materials);
         let mut materials = installed_materials;
-        // Camera refraction reaches off-camera materials too. Use the complete
-        // installed union before raster variant budgeting widens its keys.
-        let installed_features = materials::installed_features(&materials);
-        slang.no_film = installed_features & materials::FEATURE_FILM == 0;
         if rays {
             crate::rt::prepare_coverage(&mut draws, &materials)?;
         }
@@ -2528,10 +2888,13 @@ impl InstalledScene {
                 let record = &records[draw.material];
                 if !program.displaces(record.tag[0]) { return None; }
                 let node = roots[draw.object as usize].node;
-                let NodeKind::Mesh { instances: Some(instances), .. } = &nodes[node].node.kind else { return None; };
+                let NodeKind::Mesh { geometry, instances: Some(instances), .. } = &nodes[node].node.kind else { return None; };
                 program.displacement_descriptors(record.tag[0], (record.tag[3] - record_words) as usize, &material_words)
-                    .iter().any(|(_, descriptor)| instances.attributes.get(&attribute_names[(descriptor[0] & 255) as usize])
-                        .is_some_and(|source| computed_attribute_sources.contains(source)))
+                    .iter().any(|(_, descriptor)| {
+                        let name = &attribute_names[(descriptor[0] & 255) as usize];
+                        instances.attributes.get(crate::attributes::instance_name(input, geometry, name))
+                            .is_some_and(|source| computed_attribute_sources.contains(source))
+                    })
                     .then_some((draw.material, node))
             }).collect() };
             let displaces = |draw: &Draw| programs.as_ref().unwrap()
@@ -2546,7 +2909,7 @@ impl InstalledScene {
                 // Record displaced assignments first, then check rigid siblings.
                 for displaced_pass in [true, false] {
                     for draw in group {
-                        if displaces(draw) != displaced_pass { continue; }
+                        if displaces(draw) != displaced_pass || draw.procedural_points.is_some() { continue; }
                         let Some(geometry) = draw.exit_geometry.as_ref() else { continue; };
                         // Source POSITION accessor/index identities survive imported
                         // normal/attribute splits. Only referenced vertices participate.
@@ -2572,7 +2935,7 @@ impl InstalledScene {
                 };
                 let node=&nodes[roots[draw.object as usize].node].node;
                 let implicit=matches!(&node.kind,NodeKind::Mesh {geometry,..} if matches!(input.geometry[geometry].topology,vork_scene::v2::Topology::Implicit));
-                if implicit || computed_instance_displacement.contains(&(draw.material, roots[draw.object as usize].node)) { continue; }
+                if implicit || draw.procedural_points.is_some() || computed_instance_displacement.contains(&(draw.material, roots[draw.object as usize].node)) { continue; }
                 let root = &roots[draw.object as usize];
                 let descriptors = programs.displacement_descriptors(
                     record.tag[0],
@@ -2604,7 +2967,7 @@ impl InstalledScene {
                     for (width, descriptor) in &descriptors {
                         let slot = (descriptor[0] & 255) as usize;
                         let channel = descriptor[0] >> 8;
-                        let instance = crate::attributes::instance_value(&nodes[root.node].node,
+                        let instance = crate::attributes::instance_value(input, &nodes[root.node].node,
                             root.instance_index, &attribute_names[slot], &buffer_data);
                         let attribute = instance.as_ref().or_else(|| geometry.attributes
                             .get(&attribute_names[slot]).map(|values| &values[vertex]))
@@ -2675,7 +3038,9 @@ impl InstalledScene {
                     let mesh = if let Some(mesh) = displacement_meshes.get(&key) {
                         std::sync::Arc::clone(mesh)
                     } else {
-                        let mesh = displacement::Mesh::new(r, geometry, &attribute_names, timed)?;
+                        let mesh = displacement::Mesh::new(r, geometry, &attribute_names, timed)
+                            .with_context(|| format!("node {:?}, material displacement setup",
+                                nodes[roots[draw.object as usize].node].node.name))?;
                         displacement_meshes.insert(key, mesh.clone());
                         mesh
                     };
@@ -2725,13 +3090,29 @@ impl InstalledScene {
             let demand=nodes.iter().any(|n| crate::compute::places_instances(input,&n.node));
             crate::probes::placement::Field::in_frame(&volume,&draws,&objects,&eyes,demand,probe_frame.unwrap_or_default(),&r.device)
         }).transpose()?;
+        let camera_obstructions = if options.diagnose_camera {
+            let included = render.root.as_deref()
+                .map(|root| crate::render_images::included_nodes(&nodes, Some(root)))
+                .transpose()?;
+            let initial = animation.camera_at_request(&options.initial_time, camera).ok();
+            let can_switch = options.keep_camera_diagnostics && !animation.has_camera_tracks()
+                && probe_field.is_none() && curve_sides.is_empty() && planned_image_order.is_empty()
+                && crate::camera_program::default_optics(&nodes[camera]);
+            let alternatives = nodes.iter().enumerate().filter_map(|(index, node)| {
+                (can_switch && Some(index) != initial && crate::camera_program::default_optics(node)
+                    && camera_views.contains_key(&node.node.name)).then_some(index)
+            });
+            crate::camera_obstruction::detect_views(input, &nodes, initial.into_iter().chain(alternatives),
+                &draws, &roots, &objects, &materials, included.as_deref(), &animation,
+                &options.initial_time, fixed_visibility)
+        } else { Default::default() };
         let mut refit_topology = std::collections::HashMap::new();
         for draw in &mut draws {
             // A program can fold its displacement away. Such points retain the
             // installed vertex streams and must not select compact vertex pulling.
-            if !draw.computed && draw.displacement.is_none() {draw.layout.points=false;}
+            if draw.curves.is_none() && !draw.computed && draw.displacement.is_none() {draw.layout.points=false;}
             if let Some(geometry) = draw.exit_geometry.take() {
-                if rays && draw.evaluated() && !draw.layout.points {
+                if rays && draw.evaluated() && !draw.layout.points && draw.procedural_points.is_none() {
                     draw.refit_indices = Some(refit_topology.entry(draw.indices.clone()).or_insert_with(|| {
                         init(&r.device, "immutable BLAS topology", bytemuck::cast_slice(&geometry.indices), wgpu::BufferUsages::BLAS_INPUT)
                     }).clone());
@@ -2764,17 +3145,22 @@ impl InstalledScene {
                 deform.job = *jobs.entry(key).or_insert(next);
             }
         }
+        let medium_materials: std::collections::HashSet<usize> = transport.finite_media.iter()
+            .filter(|_| medium.is_some()).filter_map(|name| native_ids.get(name).copied()).collect();
         // CPU-fitted fibre captures cannot bound GPU-written placements.
         // Probe support covers the cameras' complete clip regions and captures
         // through the current computed TLAS after placement publication.
         if rays && !compute_nodes.is_empty() {
             ensure!(!effects.fibre,
                 "computed ray placement does not support CPU-fitted fibre captures; render with path transport");
-            let moving_medium=compute_nodes.iter().any(|&index| matches!(&nodes[index].node.kind,
-                NodeKind::Mesh { materials, .. } if materials.iter().any(|name|stages.get(name).is_some_and(|stages|stages.medium))));
+            let moving_medium = draws.iter().any(|draw| medium_materials.contains(&draw.material)
+                && compute_nodes.contains(&roots[draw.object as usize].node));
             ensure!(!moving_medium,
                 "computed ray placement does not support moving medium boundaries; certified medium domains must follow the same GPU placement snapshot");
         }
+        let mut carrier_rows = if medium.as_ref().is_some_and(|m| m.words[1] != 0) {
+            vec![0; objects.len()]
+        } else { Vec::new() };
         let draw_groups = group_draws(
             &nodes,
             &compute_nodes,
@@ -2782,10 +3168,31 @@ impl InstalledScene {
             &mut draws,
             &mut objects,
             &mut roots,
+            &mut carrier_rows,
             r.device
                 .features()
                 .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
         );
+        let mut solids = if effects.path || ray_refraction || shadow_occupancy {
+            crate::passes::path::solids(&draws, &roots, &materials)?
+        } else { Default::default() };
+        if let Some(medium) = &medium {
+            // Draw grouping assigns final object rows and dense dielectric IDs.
+            // Both independent fog and surface-owned volumes use the final rows.
+            let start = (medium_base - record_words + medium.words[0]) as usize;
+            let count = medium.words[1] as usize;
+            let descriptors = &mut material_words[start..start + count * constants::MEDIUM_BOUND_WORDS];
+            for descriptor in descriptors.chunks_exact_mut(constants::MEDIUM_BOUND_WORDS) {
+                let object = carrier_rows[descriptor[0] as usize];
+                descriptor[0] = object;
+                if descriptor[3] >> 31 != 0 {
+                    descriptor[5] = solids.boundaries.get(object as usize).copied().unwrap_or(u32::MAX);
+                }
+            }
+        }
+        let mut record_bytes = bytemuck::cast_slice::<_, u8>(&records).to_vec();
+        record_bytes.extend_from_slice(bytemuck::cast_slice(&material_words));
+        let material_table = textures.table(&mat_layout, record_bytes, shadow_solids.count>0)?;
         let mut leaders = std::collections::HashMap::new();
         for (index, draw) in draws.iter_mut().enumerate() {
             if let Some(deform) = &mut draw.deform {
@@ -2842,14 +3249,13 @@ impl InstalledScene {
                 let geometry=&input.geometry[geometry];
                 if matches!(geometry.topology,vork_scene::v2::Topology::Implicit) {
                     ensure!(!draw.evaluated(), "implicit geometry cannot use skinning or displacement; evolve the scalar field instead");
-                    if let NodeKind::Mesh {materials:bindings,..}=&node.kind {
-                        for name in bindings {
-                            ensure!(!stages[name].medium, "implicit geometry does not yet support a material medium stage");
-                            let subsurface=if let Some(instance)=programs::instance(input,name)? {
-                                programs.as_ref().context("implicit material program")?.is_subsurface(&instance)
-                            } else {materials::openpbr_values(input,Some(name),animated_inputs.get(name).unwrap_or(&Default::default()),|_|Ok(0))?.capabilities.subsurface};
-                            ensure!(!subsurface, "implicit geometry does not yet support subsurface scattering");
-                        }
+                    ensure!(!medium_materials.contains(&draw.material), "implicit geometry does not yet support a material medium stage");
+                    // Implicit fields have one surface and no material ranges.
+                    if let NodeKind::Mesh {materials:bindings,..}=&node.kind && let Some(name)=bindings.first() {
+                        let subsurface=if let Some(instance)=programs::instance(input,name)? {
+                            programs.as_ref().context("implicit material program")?.is_subsurface(&instance)
+                        } else {materials::openpbr_values(input,Some(name),animated_inputs.get(name).unwrap_or(&Default::default()),|_|Ok(0))?.capabilities.subsurface};
+                        ensure!(!subsurface, "implicit geometry does not yet support subsurface scattering");
                     }
                     let name=geometry.attributes.values().next().unwrap();
                     let pages=program_buffers.as_ref().unwrap();
@@ -2872,19 +3278,22 @@ impl InstalledScene {
                 }
             }
         }
-        if options.geometry_stages.is_none() {
-            for draw in &draws {
-                let name=&nodes[roots[draw.object as usize].node].node.name;
-                for (stage,active) in [(vork_scene::v2::GeometryStage::Deform,draw.deform.is_some()),(vork_scene::v2::GeometryStage::Compute,draw.computed),(vork_scene::v2::GeometryStage::Displace,draw.displacement.is_some())] {
-                    ensure!(!active || input.geometry_stages.contains(&stage),"geometry_stages omits {} required by node {:?}; add \"{}\" to geometry_stages",stage.name(),name,stage.name());
-                }
+        for draw in &mut draws {
+            use crate::geometry_chain::Kind;
+            draw.final_stage = geometry_stages.iter().copied().rev().find(|stage| match stage {
+                Kind::Deform => draw.deform.is_some(),
+                Kind::Compute => draw.computed,
+                Kind::Displace => draw.displacement.is_some(),
+            });
+            let name=&nodes[roots[draw.object as usize].node].node.name;
+            for (stage,active) in [(vork_scene::v2::GeometryStage::Deform,draw.deform.is_some()),(vork_scene::v2::GeometryStage::Compute,draw.computed),(vork_scene::v2::GeometryStage::Displace,draw.displacement.is_some())] {
+                ensure!(!active || input.geometry_stages.contains(&stage),"geometry_stages omits {} required by node {:?}; add \"{}\" to geometry_stages",stage.name(),name,stage.name());
             }
         }
         let sources: Vec<_> = nodes.iter().enumerate().map(|(i,n)|
             (!crate::compute::places_instances(input,&n.node) || compute_nodes.contains(&i)).then_some(&n.node)).collect();
         // A source row cannot represent several displaced flat corners when
         // deformation can change their normals independently.
-        let reference_names=compute::reference_geometries(input, &prepared_compute)?;
         for draw in draws.iter().filter(|draw|draw.deform.is_some() && draw.displacement.is_some()) {
             let root=&roots[draw.object as usize];
             let node=&nodes[root.node].node;
@@ -2914,9 +3323,13 @@ impl InstalledScene {
                 NodeKind::Mesh {geometry,..} if compute::geometry_has_deformation(input,&input.geometry[geometry]) || draw.displacement.is_some())) {
             let required = compute::predecessor_geometries(&prepared_compute)?;
             crate::geometry_sampling::Inputs::new(r, input, &buffer_data,
-                program_buffers.as_ref().context("geometry input buffers")?, &required, &reference_names,
+                program_buffers.as_ref().context("geometry input buffers")?, &required, &reference_names, &rest_positions,
                 &nodes, &assets, &animation, &targets, &roots, &draws,
                 &geometry_stages, displacement.as_ref(), &material_table, &objects, &attribute_names)?
+        } else { None };
+        let takes = if input.geometry.values().any(|g| g.take.is_some()) {
+            crate::take_playback::Takes::install(input, base, &buffer_data, &nodes, &roots, &draws,
+                program_buffers.as_ref().context("missing take destination buffers")?, animation.clone())?
         } else { None };
         let mut compute = if scene_inputs {compute::Compute::install(
             r,
@@ -2931,7 +3344,9 @@ impl InstalledScene {
             render.fps,
             render.duration.clone(),
             geometry_inputs,
+            takes,
             None,
+            &dynamic_material_buffers,
             opened,
         )?} else {None};
         if let Some(compute) = &mut compute {
@@ -2961,14 +3376,14 @@ impl InstalledScene {
         }
         let computed_geometry = draws.iter().map(|draw| {
             if !draw.computed { return Ok(None); }
-            ensure!(!materials[draw.material].needs_nonopaque_triangles(), "computed geometry requires opaque coverage; dynamic ray alpha and moving medium boundaries are unsupported");
             let node = &nodes[roots[draw.object as usize].node].node;
             let NodeKind::Mesh { geometry, .. } = &node.kind else { unreachable!() };
             let buffers = compute.as_ref().and_then(|compute| compute.geometry_buffers(draw.object))
                 .context("computed geometry requires object-private solver storage")?;
             let historical_attributes=draw.displacement.is_some() && draw.layout.custom!=0 && crate::geometry_chain::Kind::before(&geometry_stages,
                 crate::geometry_chain::Kind::Compute,crate::geometry_chain::Kind::Displace);
-            crate::computed_geometry::Mesh::new(r, &input.geometry[geometry], draw, &attribute_names, buffers,historical_attributes).map(Some)
+            crate::computed_geometry::Mesh::new(r, &input.geometry[geometry], draw, &attribute_names, buffers,historical_attributes)
+                .map(Some).with_context(|| format!("node {:?}, computed geometry setup", node.name))
         }).collect::<Result<Vec<_>>>()?;
         let path_media=medium.as_ref().map(|m|m.words[1]);
         let plan = crate::plan::ScenePlan::new(
@@ -2980,28 +3395,29 @@ impl InstalledScene {
             plan.decoupled=false; plan.screen_refraction=false; plan.cluster=false;
             plan.effects.path=false;
         }
-        let mut solids = if plan.effects.path || ray_refraction || shadow_occupancy {
-            crate::passes::path::solids(&draws, &roots, &materials)?
-        } else { Default::default() };
         if (ray_refraction || plan.effects.path) && solids.boundaries.is_empty() {
             // Thin-only transport still queries the common per-object/instance
             // identity tables. Every entry explicitly denotes no solid owner.
             solids.boundaries.resize(objects.len(),u32::MAX);
             solids.owners.resize(objects.len(),u32::MAX);
         }
+        timing.begin("bound path dielectric occupancy");
         let occupancy=crate::passes::path::occupancy(&solids,&draws,&roots,&nodes,&objects,compute.as_ref(),&animation,&targets);
         // Camera containment can only find an interior if some sample starts
         // within a solid's bounds. Prove that none does, for every reachable
         // camera at every view size and for the whole install, or keep the query.
+        let kept_view = options.previous_resources.is_some() || options.view_picture;
+        let film_radius = render.settings.integrator.path().map(|p| p.quality.film_filter.width);
         let camera_exterior = plan.effects.path && occupancy.camera_exterior(|| {
             let resolutions:Vec<[u32;2]>=std::iter::once(render.resolution)
                 .chain(crate::camera_program::views(input,&nodes,&animation,&options.initial_time,&planned_image_order).into_values().flatten()).collect();
-            crate::camera_program::origin_balls(&camera_programs,&nodes,&materials::animated_inputs(input)?,&resolutions,
+            crate::camera_program::origin_balls(&camera_programs,&nodes,&animated_inputs,&resolutions,film_radius,
                 |node|crate::passes::path::position_at_rest(node,&nodes,&animation,&targets))
         })?;
         // A thin-only walk retains an empty occupancy state. One unused slot
         // keeps the existing transport specialization distinct from no transport;
         // real solid capacity remains the geometry-derived bound.
+        timing.begin("prepare render graph and transport queues");
         let refraction_capacity=occupancy.refraction_capacity(ray_refraction);
         if plan.decoupled {
             crate::passes::decoupled::supported(&plan, !ray_refraction && medium.as_ref().is_some_and(|m|m.words[1]>0) && draws.iter().any(|d|materials[d.material].solid_transmission))?;
@@ -3018,48 +3434,35 @@ impl InstalledScene {
         let random_walk=plan.effects.path && material_spatial_subsurface
             && render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::RandomWalk);
         let subsurface_ids=if random_walk {crate::passes::path::mesh_identities(&draws,&roots)?} else {Vec::new()};
-        // Node topology is fixed at install, including imported and extracted suns.
-        // Dynamic lights may cross zero size; retain both emitter implementations.
-        // The light_plan covers installed/imported sources and render-image map
-        // consumers. Shadow permission survives zero energy and animation.
-        let mut light_features = 0;
-
+        // All-directional and all-area scenes benefit from folding emitter sampling
+        // in the hit kernels. Point, spot and mixed scenes share the record path.
+        use crate::forward_variant::{FEATURE_LIGHT_AREA, FEATURE_LIGHT_SUN, FEATURE_LIGHT_TYPES};
+        use vork_scene::LightShape;
+        let mut kinds = 0;
+        for &index in &light_plan.nodes {
+            if let NodeKind::Light { shape, .. } = &nodes[index].node.kind {
+                kinds |= match shape {
+                    LightShape::Sun => FEATURE_LIGHT_SUN,
+                    LightShape::Rectangle | LightShape::Ellipse => FEATURE_LIGHT_AREA,
+                    LightShape::Point | LightShape::Spot => FEATURE_LIGHT_TYPES,
+                    LightShape::Environment => 0,
+                };
+            }
+        }
+        let mut light_features = match kinds {
+            // Environment lighting has its own path and needs no local-emitter code.
+            0 => 0,
+            _ => {
+                let types = match kinds {
+                    FEATURE_LIGHT_SUN | FEATURE_LIGHT_AREA => kinds,
+                    _ => FEATURE_LIGHT_TYPES,
+                };
+                types | materials::FEATURE_PUNCTUAL | materials::FEATURE_FINITE
+                    | materials::FEATURE_RECTANGLE | materials::FEATURE_ELLIPSE
+            }
+        };
         if light_plan.nodes.iter().any(|&i| crate::rt::traces_shadows(&nodes[i].node.kind)) {
             light_features |= materials::FEATURE_SHADOW_RAYS;
-        }
-        for node in &nodes {
-            if let NodeKind::Light {
-                shape,
-                radius,
-                angle,
-                ..
-            } = &node.node.kind
-            {
-                use vork_scene::LightShape;
-                let (kind, finite) = match shape {
-                    LightShape::Environment => continue,
-                    LightShape::Sun => (0, *angle * 0.5 != 0.),
-                    LightShape::Point => (1, *radius != 0.),
-                    LightShape::Spot => (2, *radius != 0.),
-                    LightShape::Rectangle | LightShape::Ellipse => (3, true),
-                };
-                light_features |= 1 << (materials::FEATURE_LIGHT_SHIFT + kind);
-                light_features |= if finite {
-                    materials::FEATURE_FINITE
-                } else {
-                    materials::FEATURE_PUNCTUAL
-                };
-                if node.dynamic {
-                    light_features |= materials::FEATURE_FINITE | materials::FEATURE_PUNCTUAL;
-                }
-                if finite || node.dynamic {
-                    light_features |= if matches!(shape, LightShape::Rectangle) {
-                        materials::FEATURE_RECTANGLE
-                    } else {
-                        materials::FEATURE_ELLIPSE
-                    };
-                }
-            }
         }
         // Ray hits can reach every installed material, including off-camera draws.
         // Capture the union before raster's variant budget can replace individual
@@ -3068,7 +3471,6 @@ impl InstalledScene {
         if let Some(compute) = &mut compute {
             compute.prepare_bridge(r, &draws, &objects)?;
         }
-        let material_bind_ms = material_bind_start.elapsed().as_secs_f64() * 1000.;
         // Ray shadow candidates read other materials' opacity, not only the
         // receiver's textures. Never prune that lookup using the receiver key.
         let ray_alpha = if ray_shadows {
@@ -3088,7 +3490,7 @@ impl InstalledScene {
         // raster’s receiver-only alpha expansion would erase that global proof.
         let features = hit_material_features | light_features;
         let mut visibility = vec![plan.visibility_samples];
-        if animation.has_shutter_animation() { visibility.push(1); }
+        if !render.settings.pinhole_instant && animation.has_shutter_animation() { visibility.push(1); }
         if plan.decoupled {
             for settings in &views[1..] {
                 visibility.push(crate::render_images::camera_sampling(&nodes, settings, camera)?.2);
@@ -3147,17 +3549,19 @@ impl InstalledScene {
                     if !matches!(shape, vork_scene::LightShape::Environment) && (medium.is_some() || solids.count!=0 || n.node.kind.casts_shadows())))),
             // A kept camera may later enter a solid. Retain its boundary
             // pipeline with the installation and use the current proof at dispatch.
-            camera_boundary: !camera_exterior || (options.previous_resources.is_some() && !occupancy.solids.is_empty()),
+            camera_boundary: !camera_exterior || (kept_view && !occupancy.solids.is_empty()),
             solid: solids.count != 0,
             walk: random_walk,
-            measure_optics: camera_programs.iter().any(|c| c.program.sensor_entry.is_some()),
-            weight_arrivals: spectral || camera_programs.iter().any(|c| c.spectral || c.program.sensor_entry.is_some()),
+            measure_optics: camera_programs.iter().any(|c| c.sensor),
+            weight_arrivals: spectral || camera_programs.iter().any(|c| c.spectral || c.sensor),
             thickness: render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness),
             shadow_shade: records.iter().any(|r| r.tag[2] & (opaque | constants::FLAG_VERTEX_ALPHA) != opaque),
         };
+        timing.begin("install path trace stages");
         let trace = if plan.effects.path && transport_needed {
-            crate::passes::path::install_trace(r, &slang, installed_programs, options.previous_resources.is_some(), queues)?
+            crate::passes::path::install_trace(r, &slang, installed_programs, options, queues)?
         } else { None };
+        timing.begin("plan and compile pipelines");
         // The staged engine retains one solid list per live path. Slots recycle
         // after every tile, including between pictures of different sizes.
         let mut reservations = reservations;
@@ -3184,7 +3588,7 @@ impl InstalledScene {
             .collect();
         // The GI bit can omit fractional triangles only if no geometric trace
         // or compact probe evaluator observes it. Compute snapshots own a separate TLAS.
-        let full_coverage_masks = if rays && !plan.effects.trace && !plan.effects.path && !plan.effects.probes
+        let full_coverage_masks = if !crate::proofs::Group::Coverage.disabled() && rays && !plan.effects.trace && !plan.effects.path && !plan.effects.probes
             && draws.iter().any(|d| d.ray_nonopaque && materials[d.material].fractional_coverage) {
             let mut equivalent = if fixed_visibility { constants::RAY_VISIBILITY_ALL } else { 0 };
             for &(draw, object) in &instances {
@@ -3207,18 +3611,21 @@ impl InstalledScene {
         slang.no_spatial_lighting = emission_only || mesh_source_lighting
             || !plan.effects.denoise || plan.transparent || plan.effects.path || plan.effects.subsurface
             || medium.is_some() || spectral || records.iter().any(|record|record.tag[0]!=0)
-            || light_plan.nodes.len()>vork_slang::renderer_registry::REG_ANALYTIC_LIGHT_SAMPLES as usize;
+            || light_plan.capacity()>vork_slang::renderer_registry::REG_ANALYTIC_LIGHT_SAMPLES as usize;
         // Emission-only views also use the compact centroid kernel. Their view
         // flags skip the gather, and they need no general transparency walks.
         slang.centroid_composition = (!slang.no_spatial_lighting || emission_only) && camera_kernels.as_ref().is_some_and(|camera| camera.implicit_slots)
             && !plan.effects.subsurface && !plan.screen_refraction;
         let pipelines=if builtin {r.cached_pipelines(raster_samples)} else {r.program_pipelines(RESOLVE,raster_samples,ray_shadows,slang.clone(),&geometry_keys,&kernels)?};
-        phase("plan and compile pipelines");
+        timing.begin("finish textures and pipelines");
         let cached=&*pipelines;
         let effects_compiler=Some({let pipelines=pipelines.clone();scope.spawn(move ||pipelines.ensure_effects(r,effects))});
         // Independently authored AOVs and catcher references require fixed sampling.
-        let adaptive = crate::constants::PATH_USE_ADAPTIVE_SAMPLING && render.aovs.is_empty() && !crate::catcher::has_catchers(input);
-        let path = trace.map(|trace| crate::passes::path::Pipeline::new(r, trace, adaptive, random_walk, path_media, options));
+        let path = trace.map(|trace| {
+            let quality = &render.settings.integrator.path().expect("path trace").quality;
+            let adaptive = quality.adaptive.enabled && render.aovs.is_empty() && !crate::catcher::has_catchers(input) && std::env::var_os("VORK_AUDIT_FIXED_SAMPLES").is_none();
+            crate::passes::path::Pipeline::new(r, trace, adaptive, random_walk, path_media, quality.bounces.volume, options)
+        });
         let asset_pipeline_start = Instant::now();
         let (decoupled, reflections, gi, geometry_pipelines) = std::thread::scope(|scope| {
             let assets = scope.spawn(|| cached.ensure_assets(r, &plan));
@@ -3236,14 +3643,18 @@ impl InstalledScene {
              gi.map(join).transpose()?,
              join(geometry)?))
         })?;
-        let software_geometry = (pipelines.software_raster && !plan.decoupled).then(|| crate::passes::decoupled::RasterGeometry::new(r,&draws,&plan)).transpose()?;
+        let software_geometry = (pipelines.software_raster && !plan.decoupled && graph.rasterizes()).then(|| crate::passes::decoupled::RasterGeometry::new(r,&draws,&plan)).transpose()?;
         // Stop at a driver failure creating these pipelines instead of building
         // the rest of the scene on a lost device.
         r.errors.check()?;
+        let mut default_channels=vec![0f32,0.,0.,0.,1.,1.,1.,1.];
+        if let Some(stride)=draws.iter().filter(|d|d.curves.is_some() && d.rasterized()).map(|d|d.layout.attribute_stride()).max() {
+            default_channels.resize(default_channels.len().max(stride as usize/4),0.);
+        }
         let vertex_defaults = init(
             &r.device,
             "default vertex channels",
-            bytemuck::cast_slice(&[0f32, 0., 0., 0., 1., 1., 1., 1.]),
+            bytemuck::cast_slice(&default_channels),
             wgpu::BufferUsages::VERTEX,
         );
         pipeline_ms +=
@@ -3293,18 +3704,20 @@ impl InstalledScene {
         let shared_emitter_sources = medium_sources || capture_emitter_sources;
         let retained_blas = options.previous_resources.as_ref()
             .map(|previous| (previous.blas.as_ref(), &mut static_resources.blas));
-        phase("finish textures and pipelines");
-        let rays = rays
-            .then(|| crate::rt::Rays::new(r, &draws, &instances, &objects, &plan.casters.instances[0], ray_refraction || effects.ray_indirect || effects.reflections || crate::rt::other_hit_surfaces(&scene) || program_coverage || program_trace, &materials, &render.settings.integrator, &solids.boundaries, &solids.owners, &subsurface_ids, &occupancy.solids, shared_emitter_sources, retained_blas))
+        timing.begin("install acceleration structures");
+        // Compute queries have their own immutable acceleration snapshot.
+        // View acceleration structures are consumed only by rendered frames.
+        let rays = (rays && !options.simulation_outputs_only)
+            .then(|| crate::rt::Rays::new(r, &draws, &instances, &objects, &plan.casters.instances[0], ray_refraction || effects.ray_indirect || effects.reflections || crate::rt::other_hit_surfaces(&scene) || program_coverage || program_trace, &materials, &render.settings.integrator, film_radius, &solids.boundaries, &solids.owners, &subsurface_ids, &occupancy.solids, shared_emitter_sources, retained_blas))
             .transpose()?;
-        phase("install acceleration structures");
+        timing.begin("release installation temporaries");
         // Point shape construction and immutable compute-query snapshots need
         // the retained source topology. Only computed publications keep it after
         // their installation lowerings have acquired the shared shape.
         for draw in &mut draws {
             if !draw.computed && draw.exit_geometry.as_ref().is_some_and(|g|!g.point_centers.is_empty()) {draw.exit_geometry=None;}
         }
-        phase("release installation temporaries");
+        timing.begin("finish scene resources and join install workers");
         let capture_controls = input.materials.values().any(|m| {
             m.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr
                 && m.inputs.values().any(|v| {
@@ -3326,11 +3739,11 @@ impl InstalledScene {
         } else {None};
         let probes = render.settings.integrator.probe_volume().map(|(_volume, bounces)| {
             let dependencies = programs.as_ref().map_or(Default::default(), |p| p.dependencies());
-            let timed = dependencies.time || medium.as_ref().is_some_and(|m|m.native.time_dependent) || compute.is_some() || plan.deform || animation.has_material_bindings();
+            let timed = dependencies.time || medium.as_ref().is_some_and(|m| crate::proofs::Group::Fog.disabled() || m.native.time_dependent) || compute.is_some() || plan.deform || animation.has_material_bindings();
             {
                 let mut field=probe_field.context("retained indirect lighting: missing receiver field")?;
                 if let Some(rays)=rays.as_ref().filter(|r|r.probe_emitters) {field.header.visibility_policy[3]=rays.emitters;}
-                crate::probes::Volume::new(r, &pipelines, field, bounces, timed, plan.exposure_samples, animation.has_shutter_animation(), dependencies, dependencies.time || compute.is_some() || plan.deform || animation.has_material_bindings(), !programs.as_ref().is_some_and(|p|p.has_lit()), features, variants)
+                crate::probes::Volume::new(r, &pipelines, field, bounces, timed, plan.exposure_samples, !render.settings.pinhole_instant && animation.has_shutter_animation(), dependencies, dependencies.time || compute.is_some() || plan.deform || animation.has_material_bindings(), !programs.as_ref().is_some_and(|p|p.has_lit()), features, variants)
             }
         }).transpose()?;
         for draw in &mut draws {
@@ -3351,13 +3764,30 @@ impl InstalledScene {
         if let Some(capture) = &compiler_inputs {
             ensure!(capture.lock().unwrap().valid(), "compiler inputs changed during installation; retry the command");
         }
+        let mut take_indices = std::collections::BTreeMap::new();
+        if options.simulation_outputs_only {
+            for (name, geometry) in &input.geometry {
+                if matches!(geometry.topology, vork_scene::Topology::Triangles)
+                    && crate::computed_geometry::dynamic(input, geometry) {
+                    take_indices.insert(name.clone(), crate::take_capture::triangle_indices(geometry, &buffer_data)?);
+                }
+            }
+        }
         Ok(Self {
+            take_indices,
+            pinned_variants: options.variants.fallback()
+                && !path.as_ref().is_some_and(crate::passes::path::Pipeline::allows_stage_specialization),
+            ray_history: None,
+            initial_pose_time: options.initial_time.clone(),
             warnings: Default::default(),
             opened: opened.clone(),
             nested_world: options.view_picture,
             compiler_inputs,
             editable_camera_poses: Vec::new(),
-            edit_animated_inputs: Default::default(),
+            edit_animated_inputs: if kept_view {animated_inputs} else {Default::default()},
+            first_program_material: native_ids.iter().find(|(_, slot)| materials[**slot].program != 0)
+                .map(|(name, _)| scene.origins.get(&format!("materials.{name}"))
+                    .filter(|_| name.starts_with('~')).map(|paths| paths.join(", ")).unwrap_or_else(|| name.clone())),
             editable_bindings,
             static_resources,
             has_catchers: crate::catcher::has_catchers(&scene) && (allocation_dependencies.beauty || allocation_dependencies.catcher),
@@ -3377,8 +3807,10 @@ impl InstalledScene {
             rays,
             animation,
             dynamic_objects,
+            instance_poses: Default::default(),
             pipelines,
-            camera_solids: if options.previous_resources.is_some() && plan.effects.path && occupancy.solids.iter().all(|solid| solid.rest_bounds.is_some()) {occupancy.solids} else {Vec::new()},
+            camera_obstructions,
+            camera_solids: if kept_view && plan.effects.path && occupancy.solids.iter().all(|solid| solid.rest_bounds.is_some()) {occupancy.solids} else {Vec::new()},
             plan,
             graph,
             transients,
@@ -3398,15 +3830,19 @@ impl InstalledScene {
             shared_connection_visibility,
             full_coverage_masks,
             propagation_base: record_words + propagation_offset as u32,
-            curve_projection: if options.previous_resources.is_some() {curve_projection} else {Default::default()},
+            curve_projection: if kept_view {curve_projection} else {Default::default()},
             curve_sides, camera_views,
             camera_exterior,
+            film_radius,
             camera_programs,
             spectral,
+            dispersion_only,
             links,
+            medium_edit: if options.previous_resources.is_some() { medium.as_ref().map(|m| m.edit_layout()).transpose()?.flatten() } else { None },
             medium_base,
             environment_base: record_words,
             has_media: medium.is_some(),
+            has_interior_media: medium.is_some() && transport.finite_media.iter().any(|name| stages[name].surface),
             mesh_source_lighting,
             medium_certified_times: medium.as_ref().filter(|m|m.native.tracking).map(|_|medium::certification_times(input)),
             emitter_profiles,
@@ -3427,22 +3863,99 @@ impl InstalledScene {
             object_ids: std::sync::Arc::new(serde_json::Value::Array(object_ids)),
             camera,
             light_plan,
+            pane_suns,
             draws,
             implicit_fields:implicit_fields.into_values().collect(),
             draw_groups,
             materials,
-            objects,
+            surface_bucket_count: (surface_buckets.len() as u32).max(1),
+            objects: std::sync::Arc::new(objects),
             display_program,
             surface_dependencies: programs.as_ref().map_or(Default::default(), |p|p.program_dependencies()),
             main_subset: None,
             capture_controls,
             readback,
             install_time: Duration::ZERO,
+            install_stages_ms: Vec::new(),
         })
     }
+    pub(crate) fn set_request_denoise(&mut self, renderer: &Renderer, settings: &vork_scene::Settings) -> Result<bool> {
+        let active = &self.render.settings;
+        let denoiser = settings.integrator.denoiser();
+        if active.integrator.denoiser() == denoiser && active.reconstruct == settings.reconstruct
+            && active.explicit_denoise == settings.explicit_denoise { return Ok(true); }
+        if !self.image_order.is_empty() || self.scene.has_composition_parts()
+            || self.warnings.contains_code("denoiser_unavailable")
+            || active.integrator.is_path() != settings.integrator.is_path()
+            || (settings.reconstruct || denoiser.is_some()) && !self.plan.effects.denoise
+            || denoiser.is_some() && crate::denoise::ensure_runtime(renderer).is_err()
+            || settings.emissive_ray_lighting && settings.explicit_denoise.is_none() {
+            return Ok(false);
+        }
+        for current in [&mut self.render.settings, &mut self.scene.render.settings] {
+            let slot = match &mut current.integrator {
+                vork_scene::Integrator::Path(path) => &mut path.denoiser,
+                vork_scene::Integrator::Raster(raster) => &mut raster.denoiser,
+            };
+            *slot = denoiser.cloned();
+            current.reconstruct = settings.reconstruct;
+            current.explicit_denoise = settings.explicit_denoise;
+        }
+        Ok(true)
+    }
+
+    /// Frame slots own the output attachments. Reuse the world when the new
+    /// camera extent preserves its install-time geometry and camera proofs.
+    pub(crate) fn resize_view(&mut self, renderer: &Renderer, scene: &Scene) -> Result<bool> {
+        let size = scene.render.resolution;
+        let old = self.render.resolution;
+        if old == size { return Ok(true); }
+        let fibre_side = |[w, h]: [u32; 2]| crate::constants::FIBRE_CAPTURE_RESOLUTION.max(w.max(h));
+        if self.fibre.is_some() && fibre_side(old) != fibre_side(size) { return Ok(false); }
+        // Custom or animated optics can lose their calibration at a new aspect.
+        // Re-evaluate a static standard lens at the requested extent.
+        if u64::from(old[0]) * u64::from(size[1]) != u64::from(size[0]) * u64::from(old[1]) {
+            for camera in &self.camera_programs {
+                if !camera.standard_camera || self.edit_animated_inputs.contains_key(&camera.material) {
+                    return Ok(false);
+                }
+                let state = self.nodes[camera.node].camera.as_ref().expect("installed camera");
+                state.calibration(size[0] as f32 / size[1] as f32)?;
+            }
+        }
+        let views = crate::camera_program::views(scene, &self.nodes, &self.animation, &self.initial_pose_time, &self.image_order);
+        if !self.curve_sides.is_empty() && crate::curves::project(scene, &self.nodes, &self.curve_projection, &self.animation, &views)? != self.curve_sides {
+            return Ok(false);
+        }
+        let mut render = self.render.clone();
+        render.resolution = size;
+        if let Some(camera) = &self.decoupled {
+            let graph = crate::graph::Graph::for_outputs(&self.plan, self.readback.any(), Some(self.main_outputs))?;
+            check_visibility_budget(&renderer.device.limits(), &graph, &render, self.plan.visibility_samples,
+                camera.view_shape(&self.plan, self.reservations.visibility_pool), self.plan.effects.implicit, self.has_media)?;
+        }
+        if !self.camera_solids.is_empty() {
+            let resolutions: Vec<_> = std::iter::once(size).chain(views.values().flatten().copied()).collect();
+            let balls = crate::camera_program::origin_balls(&self.camera_programs, &self.nodes, &self.edit_animated_inputs,
+                &resolutions, self.film_radius, |id| crate::passes::path::position_at_rest(id, &self.nodes, &self.animation, &self.targets))?;
+            self.camera_exterior = crate::passes::path::camera_exterior(&self.camera_solids, balls.as_deref());
+        }
+        self.render = render;
+        self.scene.render.resolution = size;
+        self.camera_views = views;
+        let camera = &mut self.graph.views.entries[self.graph.views.camera];
+        camera.extent = size;
+        camera.path_budget = Default::default();
+        self.transients.submit.lock().unwrap().invalidate_captures();
+        self.gi_budget = Default::default();
+        self.reflection_budget = Default::default();
+        if let Some(camera) = &mut self.decoupled { camera.reset_budgets(); }
+        Ok(true)
+    }
+
     /// Retained shots have released their frame slots before changing budgets.
-    pub(crate) fn set_sample_budget(&mut self, r: &Renderer, samples: u32) -> Result<()> {
-        if samples == self.render.settings.samples {
+    pub(crate) fn set_sampling(&mut self, r: &Renderer, samples: u32, seed: u32) -> Result<()> {
+        if samples == self.render.settings.samples && seed == self.render.settings.seed {
             return Ok(());
         }
         use vork_limits::{MAX_RENDER_SAMPLES, MIN_RENDER_SAMPLES};
@@ -3450,6 +3963,7 @@ impl InstalledScene {
             "render samples must be in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}");
         let mut render = self.render.clone();
         render.settings.samples = samples;
+        render.settings.seed = seed;
         let (exposure, visibility, passes) =
             crate::plan::ScenePlan::sample_reservations(&render, self.plan.effects.path, self.animation.has_shutter_animation());
         if let Some(decoupled) = &mut self.decoupled {
@@ -3482,6 +3996,7 @@ impl InstalledScene {
             self.transients.submit.lock().unwrap().invalidate_captures();
         }
         self.scene.render.settings.samples = samples;
+        self.scene.render.settings.seed = seed;
         self.render = render;
         self.sampling = sampling;
         self.gi_budget = Default::default();
@@ -3494,6 +4009,34 @@ impl InstalledScene {
     pub fn render(&self) -> &vork_scene::Render {
         &self.render
     }
+    /// Change the fallback used by the frame and the authored camera cut track.
+    /// A different camera is reusable only where the installation already proved
+    /// its optics and origins, and no installed view or geometry depends on the choice.
+    pub(crate) fn select_camera(&mut self, name: Option<&str>, diagnostic: Option<&vork_time::Request>) -> bool {
+        if self.scene.render.camera.as_deref() == name { return true; }
+        if self.animation.has_camera_tracks() || self.probes.is_some() || !self.curve_sides.is_empty()
+            || !self.image_order.is_empty() || !crate::camera_program::default_optics(&self.nodes[self.camera]) {
+            return false;
+        }
+        let Some(camera) = self.nodes.iter().position(|node| matches!(node.node.kind, NodeKind::Camera { .. })
+            && name.is_none_or(|name| node.node.name == name)) else { return false };
+        let node = &self.nodes[camera];
+        if !crate::camera_program::default_optics(node) || node.camera.is_none()
+            || !self.camera_views.get(&node.node.name).is_some_and(|sizes| sizes.contains(&self.render.resolution))
+            || diagnostic.is_some_and(|request| !self.camera_obstructions.covers(camera, request)) {
+            return false;
+        }
+        self.camera = camera;
+        self.render.camera = name.map(str::to_owned);
+        self.scene.render.camera.clone_from(&self.render.camera);
+        true
+    }
+
+    pub(crate) fn obstruction_at(&self, request: &vork_time::Request) -> Option<crate::camera_obstruction::Obstruction> {
+        let camera = self.animation.camera_at_request(request, self.camera).ok()?;
+        self.camera_obstructions.get(camera, request)
+    }
+
     /// The name of the camera that renders at `time` (camera cuts included).
     pub fn camera_name_at_request(&self, time:&vork_time::Request) -> Result<&str> {
         Ok(&self.nodes[self.animation.camera_at_request(time,self.camera)?].node.name)
@@ -3509,7 +4052,7 @@ impl InstalledScene {
     pub fn depth_unit_m(&self) -> f32 {
         self.nodes[self.camera].camera.as_ref().and_then(|c|c.calibration(self.render.resolution[0] as f32/self.render.resolution[1] as f32).ok().flatten()).map_or(1.,|c|c[1][1]/65535.)
     }
-    fn refresh_frame_slot(&self, r: &Renderer, slot: &mut FrameSlot) -> Result<()> {
+    pub(crate) fn refresh_frame_slot(&self, r: &Renderer, slot: &mut FrameSlot) -> Result<()> {
         ensure!(!slot.pending, "cannot replace a submitted frame slot");
         let precision = if slot.view.float_output { crate::ReadbackPrecision::Float } else { crate::ReadbackPrecision::Packed };
         let mut replacement = self.create_frame_slot(r, precision)?;
@@ -3664,6 +4207,7 @@ fn group_draws(
     draws: &mut Vec<Draw>,
     objects: &mut Vec<Object>,
     roots: &mut Vec<MeshRoot>,
+    carrier_rows: &mut [u32],
     transparent_instancing: bool,
 ) -> Vec<std::ops::Range<usize>> {
     let mut group_ids = std::collections::HashMap::new();
@@ -3731,6 +4275,7 @@ fn group_draws(
         instances.sort_by_key(|&(order, _, _)| order);
         for (order, draw, original) in instances {
             let object = objects.len() as u32;
+            if !carrier_rows.is_empty() { carrier_rows[original as usize] = object; }
             objects.push(old_objects[original as usize]);
             roots.push(old_roots[original as usize].clone());
             if private {
@@ -3761,9 +4306,46 @@ pub(crate) struct StaticResources {
     buffers: std::sync::Arc<std::collections::HashMap<(blake3::Hash, u32), wgpu::Buffer>>,
 }
 
+fn admit_material_table(limits: &wgpu::Limits, bytes: u64, hair: u64) -> Result<()> {
+    crate::gpu_memory::storage_binding(limits,
+        &format!("material table including {hair} bytes of hair exit geometry and {} other bytes", bytes - hair),
+        bytes, "reduce material data or hair exit geometry, or use a GPU with a larger storage binding limit")
+}
+
 #[cfg(test)]
 mod static_geometry_tests {
     use super::*;
+
+    #[test]
+    fn mixed_material_table_checks_total_binding_size() -> Result<()> {
+        let limits = wgpu::Limits {max_storage_buffer_binding_size: 200, ..Default::default()};
+        admit_material_table(&limits, 200, 100)?;
+        let error = admit_material_table(&limits, 210, 100).unwrap_err().to_string();
+        assert!(error.contains("100 bytes of hair exit geometry and 110 other bytes"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn point_sphere_key_is_independent_of_triangle_name_and_order() -> Result<()> {
+        use serde_json::json;
+        let r = crate::test_renderer()?;
+        let mut value = json!({"version":2,"render":{"resolution":[8,8]},
+            "buffers":{"p":{"type":"vec3","data":[[0,0,-2]]},"w":{"type":"f32","data":[0.2]},
+                       "t":{"type":"vec3","data":[[-1,-1,-3],[1,-1,-3],[0,1,-3]]}},
+            "geometry":{"dust":{"topology":"points","attributes":{"POSITION":"p"},"widths":"w"},
+                        "dust:unit-sphere":{"attributes":{"POSITION":"t"}}},
+            "materials":{"m":{"program":"std/openpbr"}},
+            "nodes":[{"type":"mesh","geometry":"dust","materials":["m"]},
+                     {"type":"mesh","geometry":"dust:unit-sphere","materials":["m"]},{"type":"camera"}]});
+        for point in [0,1] {
+            let installed = r.install(vork_scene::v2::from_test_value(value.clone())?, Path::new("."))?;
+            assert!(installed.draws[point].count > 3);
+            assert_eq!(installed.draws[1-point].count, 3);
+            value["nodes"].as_array_mut().unwrap().swap(0,1);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
@@ -3803,5 +4385,38 @@ mod static_geometry_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "install_subsurface_tests.rs"]
+mod subsurface_tests;
+
 #[cfg(all(test, vork_private_tests))]
 include!("install_material_binding_tests_private.rs");
+
+fn primitive_id_row(ids: &[u32]) -> (u32, &[u32]) {
+    let Some(base) = ids.first() else {
+        return (PRIMITIVE_ID_LOCAL, &[]);
+    };
+    if ids.iter().enumerate().all(|(local, &id)| id.checked_sub(*base) == Some(local as u32)) {
+        if *base == 0 {
+            (PRIMITIVE_ID_LOCAL, &[])
+        } else {
+            (PRIMITIVE_ID_AFFINE, std::slice::from_ref(base))
+        }
+    } else {
+        (PRIMITIVE_ID_EXPLICIT, ids)
+    }
+}
+
+#[cfg(test)]
+mod primitive_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn split_draws_reconstruct_authored_rows() {
+        let source = [0, 1, 2, 3, 4, 5, 4, 3, 3];
+        assert_eq!(primitive_id_row(&source[..3]), (PRIMITIVE_ID_LOCAL, &[][..]));
+        assert_eq!(primitive_id_row(&source[3..6]), (PRIMITIVE_ID_AFFINE, &[3][..]));
+        assert_eq!(primitive_id_row(&source[6..]), (PRIMITIVE_ID_EXPLICIT, &[4, 3, 3][..]));
+        assert_eq!(primitive_id_row(&[u32::MAX, 0]), (PRIMITIVE_ID_EXPLICIT, &[u32::MAX, 0][..]));
+    }
+}

@@ -109,11 +109,11 @@ pub(super) fn pass(
     let temporal = word(std::mem::offset_of!(Uniform, temporal));
     let scene = word(std::mem::offset_of!(Uniform, scene));
     let normalization = match accumulated {
-        Normalization::Frame => format!("frame.words[{temporal}].y"),
+        Normalization::Frame => format!("frame.words[{temporal}].z"),
         Normalization::None => "1.".into(),
     };
     let original_normalization = match original_normalization {
-        Normalization::Frame => format!("frame.words[{temporal}].y"),
+        Normalization::Frame => format!("frame.words[{temporal}].z"),
         Normalization::None => "1.".into(),
     };
     // Image sizes are runtime words, so one shader serves every resolution:
@@ -308,12 +308,15 @@ pub(super) fn pass(
     let shutter = word(std::mem::offset_of!(Uniform, composite_shutter));
     let step = word(std::mem::offset_of!(Uniform, composite_step));
     let display = word(std::mem::offset_of!(Uniform, display));
-    let frame_hi = match sources {
-        Sources::Canvas { .. } => format!("frame.words[{scene}].z"),
-        Sources::World(..) => "0.".to_owned(),
+    let (frame_lo, frame_hi) = match sources {
+        Sources::Canvas { .. } => (format!("frame.words[{scene}].y"), format!("frame.words[{scene}].z")),
+        Sources::World(..) => {
+            let index = format!("bitcast<u32>(frame.words[{scene}].y)");
+            (format!("f32({index} & 0xffffu)"), format!("f32({index} >> 16u)"))
+        }
     };
     let context = format!(
-        "fn vork_compositor_context(i:u32)->vec4<f32>{{if i<4u{{return frame.words[{view}u+i];}}if i<8u{{return frame.words[{projection}u+i-4u];}}switch i{{case 8u:{{return frame.words[{optics}];}}case 9u:{{return frame.words[{sensor}];}}case 10u:{{return frame.words[{aperture}];}}case 11u:{{return frame.words[{clip}];}}case 12u:{{return vec4(frame.words[{scene}].y,frame.words[{step}].z,{frame_hi},0.);}}case 13u:{{return frame.words[{shutter}];}}case 14u:{{return frame.words[{step}];}}default:{{return vec4(vec2<f32>(image_sizes[1].xy),frame.words[{display}].yz);}}}}}}"
+        "fn vork_compositor_context(i:u32)->vec4<f32>{{if i<4u{{return frame.words[{view}u+i];}}if i<8u{{return frame.words[{projection}u+i-4u];}}switch i{{case 8u:{{return frame.words[{optics}];}}case 9u:{{return frame.words[{sensor}];}}case 10u:{{return frame.words[{aperture}];}}case 11u:{{return frame.words[{clip}];}}case 12u:{{return vec4({frame_lo},frame.words[{step}].z,{frame_hi},0.);}}case 13u:{{return frame.words[{shutter}];}}case 14u:{{return frame.words[{step}];}}default:{{return vec4(vec2<f32>(image_sizes[1].xy),frame.words[{display}].yz);}}}}}}"
     );
     let call = format!(
             "let sizes=image_sizes[0];if gid.x>=sizes.x||gid.y>=sizes.y{{return;}}var result:array<vec4<f32>,1>;{entry_name}((vec2<f32>(gid.xy)+.5)/vec2<f32>(sizes.xy),vec2<f32>(sizes.zw),frame.words[{scene}].x,0u,&result);{store}"
@@ -411,6 +414,7 @@ pub(super) fn pass(
     } else {
         crate::timing::shader_module(d,wgpu::ShaderModuleDescriptor {label:Some("compositor image pass"),source:wgpu::ShaderSource::Wgsl(shader.into())})
     };
+    crate::setup_audit::scene_dependent(d, &module);
     let bindings_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("compositor image pass"),
         entries: &layout,
@@ -426,7 +430,7 @@ pub(super) fn pass(
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
     Ok(Pass { layout: bindings_layout, pipeline, groups, bindings })
 }

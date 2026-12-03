@@ -1,0 +1,6 @@
+sim advances state in fixed ticks. dt inherits scene.simulation.dt (seconds).
+Use gravity=[0,-9.81,0] in m/s² and collider for a node name or list.
+A domain gives origin and full size in metres and resolution in cubic cells.
+Emit from a mesh node, point buffer or program. Set wind, turbulence, drag or a force program.
+SDK modules add resources with a caller-chosen prefix such as rain_ and return their names grouped by kind.
+The existing cloth, fluid and smoke libraries still provide their solvers.

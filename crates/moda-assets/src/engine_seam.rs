@@ -18,7 +18,7 @@
 
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::pattern::ImageFillState;
+use crate::ImageFillState;
 use crate::AssetStore;
 
 mod reads;

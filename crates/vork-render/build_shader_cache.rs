@@ -61,10 +61,49 @@ pub fn toolchain(exe: &Path) -> blake3::Hasher {
 pub struct Cache {
     common: blake3::Hasher,
     digests: Mutex<BTreeMap<PathBuf, blake3::Hash>>,
+    shared: Option<SharedCache>,
+}
+
+struct SharedCache {
+    root: PathBuf,
+    identity: PathBuf,
+    // Apple can strip DYLD_* when launching the system Python. Slang must
+    // still receive the original Cargo loader path.
+    dyld_fallback: Option<std::ffi::OsString>,
+}
+
+const SHARED_SCRIPT: &str = "../../scripts/slang-cache.py";
+
+impl SharedCache {
+    fn new(out: &Path, compiler: &Path) -> Option<Self> {
+        println!("cargo:rerun-if-env-changed=VORK_SLANG_SHARED_CACHE");
+        let root = PathBuf::from(std::env::var_os("VORK_SLANG_SHARED_CACHE")?);
+        if !root.is_absolute() || std::env::var_os("VORK_BUILD_CACHE_SCRIPT").is_some()
+            || std::env::vars_os().any(|(name, _)| {
+                name.as_encoded_bytes().starts_with(b"DYLD_") && name != "DYLD_FALLBACK_LIBRARY_PATH"
+            }) {
+            return None;
+        }
+        println!("cargo:rerun-if-changed={SHARED_SCRIPT}");
+        println!("cargo:rerun-if-changed=../../scripts/shader_compiler.py");
+        let identity = out.join("shared-slang-compiler.json");
+        let result = Command::new("python3").args([SHARED_SCRIPT, "--identity"])
+            .arg(compiler).env("PYTHONDONTWRITEBYTECODE", "1")
+            .output().ok().filter(|output| output.status.success());
+        if let Some(result) = result && fs::write(&identity, result.stdout).is_ok() {
+            return Some(Self {
+                root,
+                identity,
+                dyld_fallback: std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH"),
+            });
+        }
+        println!("cargo:warning=Shared Slang cache unavailable; compiling directly");
+        None
+    }
 }
 
 impl Cache {
-    pub fn new(mut common: blake3::Hasher, includes: &[&Path]) -> Self {
+    pub fn new(mut common: blake3::Hasher, includes: &[&Path], out: &Path, compiler: &Path) -> Self {
         // Commands use relative source and include paths, while Slang records
         // resolved paths in its depfile. A shared OUT_DIR may have receipts
         // from a different, still-present checkout.
@@ -80,7 +119,14 @@ impl Cache {
             }
         }
         for dir in includes { names(&mut common, dir); }
-        Self { common, digests: Default::default() }
+        Self { common, digests: Default::default(), shared: SharedCache::new(out, compiler) }
+    }
+
+    pub fn prune_shared(&self) {
+        if let Some(shared) = &self.shared {
+            let _ = Command::new("python3").args([SHARED_SCRIPT, "--prune"]).arg(&shared.root)
+                .env("PYTHONDONTWRITEBYTECODE", "1").status();
+        }
     }
 
     fn key(&self, command: &Command, depfile: &Path) -> Option<String> {
@@ -117,7 +163,19 @@ impl Cache {
             && let Ok(old) = fs::read_to_string(&receipt)
             && self.key(&command, &deps).as_ref() == Some(&old) { return Ok(()); }
         if receipt.exists() { fs::remove_file(&receipt).map_err(|e| e.to_string())?; }
-        let mut work = Command::new(command.get_program());
+        let mut work = if let Some(shared) = &self.shared && reflection.is_some() {
+            let mut work = Command::new("python3");
+            work.args([SHARED_SCRIPT, "--shared"]).arg(&shared.root).arg(command.get_program())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("VORK_VM_SHADER_CACHE", "0")
+                .env("VORK_BUILD_COMPILER_IDENTITY_FILE", &shared.identity);
+            if let Some(path) = &shared.dyld_fallback {
+                work.env("VORK_BUILD_DYLD_FALLBACK_LIBRARY_PATH", path);
+            }
+            work
+        } else {
+            Command::new(command.get_program())
+        };
         work.args(command.get_args());
         super::slang::run(work, log)?;
         finish()?;

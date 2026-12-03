@@ -9,6 +9,7 @@ import surface;
 import frame;
 import material;
 import stream;
+import loop_bound;
 struct SceneImplicitGrid<G:IHitGeometry> : IImplicitGrid {
     G g;
     uint descriptor;
@@ -47,7 +48,8 @@ FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,floa
     SceneImplicitGrid<G> grid;grid.g=g;grid.descriptor=descriptor;
     let root=implicit_grid_hit(grid,0.,p,d,minimum,maximum);
     FieldHit h={};h.found=root.found && root.valid;h.t=root.distance;h.local=p+d*h.t;
-    if(!root.valid || (root.found && (!all(isfinite(root.gradient)) || all(root.gradient==float3(0.))))) {
+    if(root.exhausted) {loop_report(REG_LOOP_SITE_FIELD_MARCH);h.found=false;}
+    else if(!root.valid || (root.found && (!all(isfinite(root.gradient)) || all(root.gradient==float3(0.))))) {
         InterlockedMax(shader_errors[0],REG_IMPLICIT_INVALID);InterlockedMin(shader_errors[1],object);h.found=false;
     }
     h.normal=h.found ? normalize(mul(root.gradient,(float3x3)inverse)) : float3(0.,1.,0.);

@@ -462,6 +462,73 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires Vulkan ray queries and pinned Slang"]
+    fn inward_fibre_ray_exits_posed_strand() -> Result<()> {
+        let r = crate::test_renderer()?;
+        // Metal uses an infinitesimal ribbon. The Vulkan tube has a far wall.
+        if r.adapter_info.backend != wgpu::Backend::Vulkan { return Ok(()); }
+        let scene = serde_json::json!({
+            "version":2, "nodes":[{"type":"mesh","geometry":"strand"},{"type":"camera","translation":[0,0,3]}],
+            "buffers":{"rest":{"type":"vec3","data":[[0,-1,0],[0,1,0]]},
+                "p":{"type":"vec3","data":[[0,-1,0],[0,1,0]]},
+                "w":{"type":"f32","data":[0.4,0.4]},"n":{"type":"u32","data":[2]}},
+            "geometry":{"strand":{"topology":"curves","widths":"w","curve_vertex_counts":"n","attributes":{"POSITION":"p"}}},
+            "programs":{"move":{"schedule":"frame","dispatch":2,
+                "source":"struct Inputs {}; void compute(ComputeContext c, Inputs i){p_store(c.id.x,rest_load(c.id.x)+float3(c.time,0,0));}"}},
+            "materials":{"move":{"program":"move","inputs":{"p":{"buffer":"p"},"rest":{"buffer":"rest"}}}},
+            "render":{"resolution":[8,8],"duration":2,"settings":{"integrator":"path","samples":1,"denoiser":null}}
+        });
+        let mut installed = r.install(vork_scene::v2::from_test_value(scene)?,Path::new("."))?;
+        let mut frame = installed.create_frame_slot(&r,crate::ReadbackPrecision::Float)?;
+        installed.render_frame(&r,&mut frame,1.)?;
+        let rays = installed.rays.as_ref().unwrap();
+        let posed = frame.rays.as_ref().unwrap();
+        let object = rays.instances.iter().find(|&&(draw,_)| installed.draws[draw].curves.is_some()).unwrap().1;
+        let source = format!(r#"
+import curve_geometry;
+import hit_geometry;
+import vork_constants;
+[[vk::binding(0,0)]] RaytracingAccelerationStructure scene;
+[[vk::binding(1,0)]] StructuredBuffer<uint> words;
+[[vk::binding(2,0)]] StructuredBuffer<uint> buffers[REG_RAY_HIT_BUFFERS];
+[[vk::binding(3,0)]] RWStructuredBuffer<float> result;
+[shader("compute")][numthreads(1,1,1)] void numerical_test() {{
+    let exit=curve_strand_origin(scene,RayGeometry(words,buffers),{object}u,0u,
+        float3(1.,0.,.2),float3(1e-5),float3(0.,0.,1.),float3(0.,0.,-1.));
+    result[0]=exit.z;
+}}"#);
+        let stages = wgpu::ShaderStages::COMPUTE;
+        let [scene_entry,words_entry] = crate::rt::layout_entries(0,stages);
+        let entries = [scene_entry,words_entry,crate::rt::hit_buffers_entry(2,stages),
+            crate::pipelines::buffer_entry(3,stages,wgpu::BufferBindingType::Storage{read_only:false})];
+        let pipeline = crate::medium::test_pipeline_defines(&r,&source,&Default::default(),&entries,(1,1,1),&["-DVORK_NATIVE_CURVES=1"])?;
+        let buffer = |usage| r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:4,usage,mapped_at_creation:false});
+        let output = buffer(wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
+        let buffers = posed.hit_bindings();
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
+                crate::entry(0,posed.tlas.as_binding()),crate::entry(1,rays.alpha.as_entire_binding()),
+                crate::entry(2,wgpu::BindingResource::BufferArray(&buffers)),crate::entry(3,output.as_entire_binding())]});
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0,&bind,&[]);
+            pass.dispatch_workgroups(1,1,1);
+        }
+        encoder.copy_buffer_to_buffer(&output,0,&read,0,4);
+        let index = r.queue.submit([encoder.finish()]);
+        let (tx,rx) = std::sync::mpsc::channel();
+        read.map_async(wgpu::MapMode::Read,..,move |v| {let _=tx.send(v);});
+        r.wait(Some(index))?;
+        rx.recv()??;
+        let z = bytemuck::cast_slice::<u8,f32>(&read.get_mapped_range(..))[0];
+        assert!((z+0.20001).abs()<1e-5,"inward fibre ray should emerge beyond the far wall, got z={z}");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn diffuse_hair_reserves_no_physical_capture_or_exit_tree() -> Result<()> {
         let r = crate::test_renderer()?;
@@ -476,7 +543,7 @@ mod tests {
             if physical { vork_scene::v2::replace_integrator(&mut scene, serde_json::json!({"integrator":"path"})); }
             let installed = r.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
             assert!(installed.fibre.is_none(), "{model:?}");
-            assert_eq!(installed.objects.iter().any(|o| o.material_index[2] != 0), physical, "{model:?}");
+            assert!(installed.draws.iter().any(|d|d.curves.is_some()), "{model:?}");
         }
         let mut mixed = fixture.clone();
         mixed["materials"]["diffuse"] = mixed["materials"]["hair"].clone();
@@ -491,7 +558,7 @@ mod tests {
         let installed = r.install(vork_scene::v2::from_test_value(mixed)?, Path::new("."))?;
         assert!(installed.fibre.is_none());
         assert_eq!(installed.plan.draws.iter().filter(|d| d.hair).count(), 1);
-        assert_eq!(installed.objects.iter().filter(|o| o.material_index[2] != 0).count(), 1);
+        assert!(installed.objects.iter().all(|o|o.material_index[2]==0));
         Ok(())
     }
 

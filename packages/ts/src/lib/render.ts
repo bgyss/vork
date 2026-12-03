@@ -1,8 +1,9 @@
 import type { OutputDestination } from '../schema.js';
 import { engine, launchError } from './engine.js';
 import {callKeys} from './call-keys.js';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, extname, join, sep } from 'node:path';
 import { checkOptions } from './validate.js';
 
@@ -15,11 +16,11 @@ export interface RenderOptions {
   frameStart?: number;
   /** Last frame index to render (inclusive, absolute; `--frame-end`). */
   frameEnd?: number;
-  /** Render settings profile: `std/final` (default), `std/previs`, `std/draft`, `std/path` or a profile file. */
+  /** Render settings profile: `std/final` (default), `std/previs`, `std/path` or a profile file. */
   profile?: string;
   /** Render-call fields; scene content and animation are authored in the scene. */
   set?: { resolution?: [number, number];
-    fps?: number | string; seed?: number; samples?: number; denoise?: boolean };
+    fps?: number | string; seed?: number; samples?: number; denoise?: boolean; camera?: string };
   /** Default color; ["all"] includes controls and declared AOVs. */
   channels?: string[];
 }
@@ -58,17 +59,55 @@ export function render(scene: string, options: RenderOptions): RenderResult {
   const warnings = new Map<string, RenderWarning>();
   for (const destination of Array.isArray(options.out) ? options.out : [options.out]) {
     const output = typeof destination === 'string' ? destination : destination.file;
-    const directory = output.endsWith('/') || output.endsWith(sep);
-    const file = !directory && ['.png','.mp4','.mov','.exr'].includes(extname(output).toLowerCase());
-    let name = basename(output);
-    const index = name.indexOf('%06d');
-    if (index >= 0) name = name.slice(0,index).replace(/[._-]+$/, '') + name.slice(index+4);
-    const sidecar = name.startsWith('.') && !name.slice(1).includes('.') ? 'meta.json' : `${name}.meta.json`;
-    const metadata = JSON.parse(readFileSync(file ? join(dirname(output),sidecar) : join(output,'meta.json'), 'utf8'));
+    const metadata = JSON.parse(readFileSync(completionRecord(output, options.frameStart, options.frameEnd), 'utf8'));
     for (const warning of metadata.warnings) warnings.set(JSON.stringify(warning), warning);
     if (metadata.exposure != null) exposure.push({output, exposure: metadata.exposure});
   }
   return {exposure, warnings: [...warnings.values()]};
+}
+/** The meta.json a finished render of `output` wrote (vork help outputs, Sidecars). */
+function completionRecord(output: string, frameStart?: number, frameEnd?: number): string {
+  const directory = output.endsWith('/') || output.endsWith(sep);
+  const extension = extname(output).toLowerCase();
+  const file = !directory && ['.png','.mp4','.mov','.wav','.exr'].includes(extension);
+  let name = basename(output);
+  const folder = file ? dirname(output) : output;
+  if ((!file || extension === '.exr') && (frameStart !== undefined || frameEnd !== undefined)) {
+    // A range of a sequence is a chunk: FIRST-LAST takes the frame number's place.
+    const parts = (file ? `${name}.meta.json` : '%06d.meta.json').split('%06d');
+    const first = String(frameStart ?? 0).padStart(6, '0');
+    if (frameEnd !== undefined) return join(folder, parts.join(`${first}-${String(frameEnd).padStart(6, '0')}`));
+    // The chunk ran to the clip's end and cleared every other record starting at FIRST.
+    const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const [head = '', ...rest] = parts;
+    const pattern = new RegExp(`^${escape(head)}${first}-(\\d{6,})${rest.map((part, i) => (i ? `${first}-\\1` : '') + escape(part)).join('')}$`);
+    let records = readdirSync(folder || '.').filter((entry) => pattern.test(entry));
+    if (records.length > 1) {
+      // A whole export of a different EXR pattern can look like a chunk.
+      records = records.filter((entry) => {
+        const key = createHash('sha256').update(entry).digest('hex');
+        const bounds = Buffer.alloc(8);
+        bounds.writeUInt32LE(frameStart ?? 0);
+        const last = Number(pattern.exec(entry)![1]);
+        if (last > 0xffffffff) return false;
+        bounds.writeUInt32LE(last, 4);
+        const identity = Buffer.concat([Buffer.from('vork output record 1\0' + (file ? name : '') + '\0'), bounds]);
+        try {
+          return readFileSync(join(folder, '.vork-record-' + key)).equals(identity);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+      });
+    }
+    const [record, ...others] = records;
+    if (record === undefined || others.length) throw new Error(`expected one completion record for ${output} from frame ${frameStart}`);
+    return join(folder, record);
+  }
+  const index = name.indexOf('%06d');
+  if (index >= 0) name = name.slice(0,index).replace(/[._-]+$/, '') + name.slice(index+4);
+  const sidecar = name.startsWith('.') && !name.slice(1).includes('.') ? 'meta.json' : `${name}.meta.json`;
+  return file ? join(folder, sidecar) : join(output, 'meta.json');
 }
 /** The `vork render` command line for a scene file and options. */
 function renderArguments(scene: string, options: RenderOptions): string[] {

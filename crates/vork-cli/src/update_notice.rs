@@ -42,6 +42,15 @@ fn allowed() -> bool {
         std::env::var_os("VORK_NO_UPDATE_NOTIFIER").is_some(),
     )
 }
+fn installed_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let runtime = exe.parent()?;
+    // Archives, npm packages and native wheels all ship this runtime layout.
+    // A source build can prepare shaders locally, so the manifest alone is insufficient.
+    (runtime.join("shaders/manifest.json").is_file()
+        && runtime.join("vork-release.json").is_file())
+    .then_some(exe)
+}
 fn path() -> Option<PathBuf> {
     let absolute_env = |key| {
         std::env::var_os(key)
@@ -81,8 +90,11 @@ fn notice(cache: &Cache, installed: &str, command: &str) -> Option<String> {
     }
     let latest = semver::Version::parse(&release.version).ok()?;
     let current = semver::Version::parse(installed).ok()?;
-    // Development builds and prereleases must not be advertised as stable releases.
-    if !latest.pre.is_empty() || !current.pre.is_empty() || !latest.cmp_precedence(&current).is_gt()
+    // Main builds can upgrade to a stable release. Keep advice quiet on other
+    // prerelease channels, and only advertise stable releases.
+    if !latest.pre.is_empty()
+        || (!current.pre.is_empty() && current.pre.as_str() != "dev")
+        || !latest.cmp_precedence(&current).is_gt()
     {
         return None;
     }
@@ -157,6 +169,9 @@ pub(crate) fn after_command() {
     if !allowed() {
         return;
     }
+    let Some(exe) = installed_executable() else {
+        return;
+    };
     let Some(path) = path() else {
         return;
     };
@@ -167,7 +182,7 @@ pub(crate) fn after_command() {
     if let Some(line) = notice(
         &cache,
         env!("CARGO_PKG_VERSION"),
-        upgrade_command(std::env::current_exe().ok().as_deref()),
+        upgrade_command(Some(&exe)),
     ) {
         // Broken stderr is advisory too: never let it change the command status.
         let _ = writeln!(std::io::stderr().lock(), "{line}");
@@ -175,9 +190,6 @@ pub(crate) fn after_command() {
     if fresh(&cache, now()) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
     let verbose = std::env::args_os().any(|arg| arg == "--verbose");
     let mut child = Command::new(exe);
     child
@@ -217,7 +229,7 @@ pub(crate) fn worker_entry() -> bool {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(WORKER)) {
         return false;
     }
-    if allowed() {
+    if allowed() && installed_executable().is_some() {
         if let Some(path) = path() {
             let result = refresh(&path, now(), fetch);
             if std::env::args_os().any(|arg| arg == "--verbose") {
@@ -524,6 +536,22 @@ mod tests {
             .is_none()
         );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn development_builds_follow_semver_precedence() {
+        for (version, shows_notice) in [("0.7.0", false), ("0.8.0", true), ("0.8.1", true)] {
+            let cache = Cache {
+                checked: DAY,
+                release: Some(Release {
+                    version: version.into(),
+                    advice: Advice::default(),
+                }),
+            };
+            assert_eq!(
+                notice(&cache, "0.8.0-dev", "upgrade").is_some(),
+                shows_notice
+            );
+        }
     }
     #[test]
     fn switches_and_versions() {

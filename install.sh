@@ -2,10 +2,12 @@
 # Download, verify, and install without gh or sudo. curl ... | sh
 # Environment: VERSION, PREFIX, VORK_REPO, VORK_DOWNLOAD_BASE; VORK_SKIP_SETUP=1 skips `vork setup` (GPU-free CI);
 # VORK_MODIFY_PATH=1 opts a custom PREFIX into startup-file edits; VORK_NO_MODIFY_PATH=1 always disables edits.
+# Keep the call in a final compound command so a partial download cannot run it with missing arguments.
+install_vork() {
 set -eu
 repo=${VORK_REPO:-voyager-so/vork}
 # Default version is generated from Cargo.toml by scripts/sync-version.
-version=${VERSION:-0.7.0}
+version=${VERSION:-0.8.0}
 default_prefix=$HOME/.local
 prefix=${PREFIX:-"$default_prefix"}
 # POSIX shell literals for copy/paste, including embedded quotes and $/backticks.
@@ -224,7 +226,7 @@ if [ "${VORK_SKIP_SETUP:-}" = 1 ]; then
     echo 'Skipping vork setup (VORK_SKIP_SETUP=1); run `vork setup` before rendering.'
 else
     echo 'Preparing shaders for this GPU; native progress reports the current phase...'
-    "$prefix/bin/vork" setup || {
+    VORK_DOWNLOAD_BASE="$base" "$prefix/bin/vork" setup || {
         echo "vork is installed at $prefix/bin/vork, but setup failed. Follow the report above, then run: $quoted_exe setup" >&2
         if [ -n "$path_note" ]; then printf '%s\n' "$path_note" >&2; fi
         exit 1
@@ -232,3 +234,5 @@ else
 fi
 echo "Installed to $prefix/bin/vork."
 if [ -n "$path_note" ]; then printf '%s\n' "$path_note"; fi
+}
+{ install_vork "$@"; }

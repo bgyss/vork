@@ -1,6 +1,70 @@
 //! NanoVDB bytes are opaque grid resources, never numeric vertex attributes.
 use super::*;
 
+/// Main and source builds use the development prerelease set by cut-release.
+pub fn vdb_development_build() -> bool {
+    env!("CARGO_PKG_VERSION_PRE") == "dev"
+}
+
+// macOS can report the installer symlink from current_exe. The converter and
+// its failure receipt belong to the versioned runtime, regardless of launcher.
+fn vdb_directory(executable: &Path) -> PathBuf {
+    executable.canonicalize().as_deref().unwrap_or(executable).with_file_name("vdb")
+}
+
+/// Location shared by setup and the renderer, relative to the running vork executable.
+pub fn vdb_helper_path(executable: &Path) -> PathBuf {
+    vdb_directory(executable)
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(format!("vork-vdb{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Last failed setup attempt for the running vork version.
+pub fn vdb_setup_error_path(executable: &Path) -> PathBuf {
+    vdb_directory(executable).join(concat!(env!("CARGO_PKG_VERSION"), ".setup-error"))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn installer_symlink_and_runtime_share_converter_and_error_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = root.path().join("runtime");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let binary = runtime.join("vork");
+    let launcher = bin.join("vork");
+    std::fs::write(&binary, []).unwrap();
+    std::os::unix::fs::symlink(&binary, &launcher).unwrap();
+    assert_eq!(vdb_helper_path(&launcher), vdb_helper_path(&binary));
+    assert_eq!(vdb_setup_error_path(&launcher), vdb_setup_error_path(&binary));
+}
+
+fn helper_unavailable(path: &Path, error: &anyhow::Error) -> anyhow::Error {
+    let setup_error = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::read_to_string(vdb_setup_error_path(&exe)).ok());
+    let cause = setup_error.unwrap_or_else(|| format!("{error:#}"));
+    let remedy = if vdb_development_build() {
+        "Set VORK_VDB to a local vork-vdb or use a release build."
+    } else {
+        "Re-run `vork setup`."
+    };
+    anyhow::anyhow!(
+        "OpenVDB converter unavailable for {}: {cause}. {remedy}",
+        path.display()
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct OverrideLaunch;
+
+impl std::fmt::Display for OverrideLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenVDB converter from VORK_VDB could not start. Correct or unset VORK_VDB")
+    }
+}
+
 pub(crate) struct Grid {
     pub(crate) words: Vec<u32>,
     pub(crate) bounds: (Vec3, Vec3),
@@ -39,13 +103,27 @@ impl Grid {
             protocol.extend(bytes);
             return Self::decode(&protocol,width);
         }
-        let helper = std::env::var_os("VORK_VDB").unwrap_or_else(|| "vork-vdb".into());
-        let output = std::process::Command::new(helper)
+        let override_path = std::env::var_os("VORK_VDB");
+        let overridden = override_path.is_some();
+        let helper = override_path.or_else(|| {
+            let installed = vdb_helper_path(&std::env::current_exe().ok()?);
+            installed.is_file().then(|| installed.into_os_string())
+        }).unwrap_or_else(|| "vork-vdb".into());
+        let output = std::process::Command::new(&helper)
             .arg(&path)
             .arg(name)
             .arg(kind)
             .output()
-            .context("run vork-vdb loader; install tools/vdb or set VORK_VDB")?;
+            .with_context(|| format!("run converter {}", Path::new(&helper).display()))
+            .map_err(|error| {
+                if overridden {
+                    error.context(OverrideLaunch)
+                } else if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    helper_unavailable(&path, &error)
+                } else {
+                    error.context(format!("load grid {name:?} from {}", path.display()))
+                }
+            })?;
         ensure!(
             output.status.success(),
             "load grid {name:?} from {}: {}",

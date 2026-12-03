@@ -25,7 +25,7 @@ docker build --platform linux/amd64 -t vork-gpu:local /tmp/vork-image-context
 docker run --rm --gpus all vork-gpu:local vork setup
 docker run --rm --gpus all \
   -v /absolute/job:/job:ro -v /absolute/results:/results \
-  vork-gpu:local vork render scene.json --out /results/video.mp4 --profile std/draft
+  vork-gpu:local vork render scene.json --out /results/video.mp4 --profile std/final
 ```
 
 Create the results directory first. The image runs as root by default; use
@@ -43,12 +43,16 @@ selected by `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`). Its `ICD.library_path` must
 load and expose Vulkan entry points. `VK_LOADER_DEBUG=error,warn vork setup`
 prints loader diagnostics. GPU visibility alone does not validate this library.
 
-The packaged engine discovers mounted NVIDIA EGL/GLX entry points itself when
-the Vulkan loader supports direct driver loading; normal ICD discovery remains
-available. The image leaves host ICDs unchanged and preserves explicit operator
-`VK_DRIVER_FILES`/`VK_ICD_FILENAMES` selections. Slang and OIDN resolve beside the
+The engine can load mounted NVIDIA EGL/GLX entry points directly on loaders
+that support `VK_LUNARG_direct_driver_loading`. On older loaders such as
+Debian 12's, the CLI retries with the mounted `libEGL_nvidia.so.0` if a headless
+container has GLX-only NVIDIA manifests and default Vulkan discovery fails to
+find a supported GPU. The retry uses a private temporary ICD manifest in a
+worker and preserves host ICDs and explicit loader selections. Slang and OIDN resolve beside the
 engine. The entrypoint supplies executable and FFmpeg library paths for SSH
 sessions, without creating manifests or supplying runtime-path overrides.
+On Linux, vork raises its soft open-file limit to the inherited hard limit
+when the container permits it.
 NVIDIA graphics, compute, utility and video capabilities are
 requested; native NVENC handles MP4 encoding. FFmpeg is built with GPL/nonfree
 features disabled and shared LGPL libraries, with matching source and notices
@@ -56,7 +60,7 @@ retained in `/opt/ffmpeg/notices`. There is no libx264 fallback in this image;
 a working NVIDIA video encoder is required for H.264 video. `vork setup` reports libx264 as absent: native NVENC needs FFmpeg to mux, not
 libx264. Setup exits successfully without libx264. Slang, OIDN, portable
 shaders, the Preview License and all release notices accompany the executable.
-The GPL Blender bridge is excluded. Ubuntu OS utilities retain their own
+Ubuntu OS utilities retain their own
 licenses, including GPL; the FFmpeg license check applies to its configured
 binaries.
 
@@ -64,7 +68,7 @@ binaries.
 
 Bare-metal rendering also supports AMD GPUs with ray queries and storage buffer
 arrays on Mesa RADV. GPU denoising additionally needs the ROCm runtime
-(`libamdhip64.so.7` for the bundled OIDN). Without it, draft and final use their
+(`libamdhip64.so.7` for the bundled OIDN). Without it, final uses its
 undenoised sample budgets; `--set denoise=true` explicitly selects CPU denoising.
 The contributor tested an RX 7900 XTX with Mesa RADV 26.0.8 and ROCm 7.
 AMD containers have not been qualified; the NVIDIA image and commands above

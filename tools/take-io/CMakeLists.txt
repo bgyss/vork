@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(vork_take_io LANGUAGES CXX)
+find_package(Alembic 1.8 CONFIG REQUIRED)
+if(Alembic_HAS_HDF5)
+    message(FATAL_ERROR "vork requires an Ogawa-only build of Alembic (-DUSE_HDF5=OFF)")
+endif()
+find_package(OpenVDB 13 REQUIRED)
+find_package(Boost REQUIRED)
+add_executable(vork-take-io main.cc)
+target_compile_features(vork-take-io PRIVATE cxx_std_17)
+target_include_directories(vork-take-io PRIVATE ${Boost_INCLUDE_DIRS})
+target_link_libraries(vork-take-io PRIVATE Alembic::Alembic OpenVDB::openvdb)
+install(TARGETS vork-take-io RUNTIME DESTINATION bin)
+install(FILES dependencies.json Alembic-LICENSE.txt
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libraries/std/third_party/OpenVDB-LICENSE"
+    DESTINATION share/vork-take-io)

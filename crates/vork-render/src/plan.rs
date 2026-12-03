@@ -24,6 +24,7 @@ pub(crate) struct EffectPlan {
     /// A full-resolution reflection output exists, traced through scene rays.
     pub(crate) reflections: bool,
     pub(crate) indirect: bool,
+    pub(crate) studio_contact: bool,
     pub(crate) denoise: bool,
     pub(crate) compositor: bool,
     /// The hemisphere images come from hardware rays with hit shading (indirect: ray).
@@ -67,6 +68,7 @@ impl EffectPlan {
             implicit: crate::splats::present(scene) || scene.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit)),
             indirect,
             ray_indirect,
+            studio_contact: scene.render.settings.studio_clay.is_some(),
             reflections: matches!(
                 integrator.reflections(),
                 Some(vork_scene::Reflections::Auto | vork_scene::Reflections::Ray)
@@ -142,12 +144,16 @@ pub(crate) struct ScenePlan {
 /// Whether a frame recording `colour_samples` exposure strata can follow them with
 /// one nominal (unjittered, nominal-time) control pass; the frame records it only
 /// when a depth, id, normal or motion output needs it.
-pub(crate) fn nominal_control_pass(colour_samples: u32, temporal: bool, motion_blur: bool) -> bool {
-    colour_samples > 1 || temporal || motion_blur
+pub(crate) fn nominal_control_pass(colour_samples: u32, path: bool, motion_blur: bool) -> bool {
+    colour_samples > 1 || path || motion_blur
 }
+pub(crate) fn effective_shutter(render: &vork_scene::Render) -> Option<&vork_scene::MotionBlur> {
+    render.motion_blur.as_ref().filter(|_| !render.settings.pinhole_instant)
+}
+
 /// Exposure strata and the visibility budget each stratum integrates.
 pub(crate) fn sampling_counts(render: &vork_scene::Render, allow_shutter: bool) -> (u32, u32) {
-    let per_stratum = render.settings.integrator.is_path() || (allow_shutter && render.motion_blur.as_ref().is_some_and(|m| m.shutter > 0.));
+    let per_stratum = render.settings.integrator.is_path() || (allow_shutter && effective_shutter(render).is_some_and(|m| m.shutter > 0.));
     (if per_stratum { render.settings.samples } else { 1 }, if per_stratum { 1 } else { render.settings.samples })
 }
 
@@ -155,12 +161,13 @@ impl ScenePlan {
     pub(crate) fn sample_reservations(render: &vork_scene::Render, path: bool, animated_shutter: bool) -> (u32, u32, u64) {
         let (mut exposure, mut visibility) = sampling_counts(render, true);
         // A shutter track can require either recorded visibility layout later.
+        let animated_shutter = animated_shutter && !render.settings.pinhole_instant;
         if animated_shutter {
             exposure = render.settings.samples;
             if !path { visibility = render.settings.samples; }
         }
-        let shutter = render.motion_blur.as_ref().is_some_and(|m| m.shutter > 0.) || animated_shutter;
-        let passes = u64::from(exposure) + u64::from(nominal_control_pass(exposure, false, shutter));
+        let shutter = effective_shutter(render).is_some_and(|m| m.shutter > 0.) || animated_shutter;
+        let passes = u64::from(exposure) + u64::from(nominal_control_pass(exposure, path, shutter));
         (exposure, visibility, passes)
     }
 
@@ -262,6 +269,18 @@ mod caster_plan_tests {
         render.settings.integrator = vork_scene::v2::Integrator::Path(Default::default());
         render.motion_blur.as_mut().unwrap().shutter = 0.;
         assert_eq!(sampling_counts(&render,true),(64,1));
+        Ok(())
+    }
+
+    #[test]
+    fn pinhole_views_reserve_spatial_samples_even_with_an_animated_shutter() -> Result<()> {
+        let scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({"version":2,
+            "render":{"motion_blur":{"shutter":1}}, "nodes":[]}))?;
+        let mut render = scene.render.clone();
+        render.settings = vork_scene::Profile::load("std/previs")?
+            .resolve(serde_json::json!({"samples":8}).as_object().unwrap())?;
+        assert_eq!(sampling_counts(&render, true), (1, 8));
+        assert_eq!(ScenePlan::sample_reservations(&render, false, true), (1, 8, 1));
         Ok(())
     }
 

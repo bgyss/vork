@@ -67,9 +67,9 @@ fn cloth_numeric_contract(functions: &[(&str, &str)], setup: &str, checks: &str)
                 result_store(i,ok?1u:0u);
             }}
         }}"#));
-    let scene: v2::Scene = serde_json::from_value(serde_json::json!({
+    let scene: v2::Scene = serde_json::from_value(serde_json::json!({"materials":{"probe":{"program":"probe","inputs":{"result":{"buffer":"result"}}}},
         "version":2,"nodes":[],"buffers":{"result":{"type":"u32","data":[0,0,0,0,0,0]}},
-        "programs":{"probe":{"source":source,"schedule":"install","dispatch":1,"bindings":{"result":"result"}}}
+        "programs":{"probe":{"source":source,"schedule":"install","dispatch":1}}
     }))?;
     let decoded = buffers::SceneBuffers::decode(&scene, Path::new("."))?;
     let attrs = ProgramBuffers::install(&r, &scene, &decoded)?;

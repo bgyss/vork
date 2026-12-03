@@ -20,7 +20,7 @@
         for (node, world) in installed.nodes.iter().zip(&values.worlds) {
             assert!(node.world.abs_diff_eq(*world, 1e-6));
         }
-        for (root, object) in installed.roots.iter().zip(&installed.objects) {
+        for (root, object) in installed.roots.iter().zip(installed.objects.iter()) {
             assert!(object.model.abs_diff_eq(root.world(&values.worlds), 1e-6));
         }
         let mut coincident = document;
@@ -100,6 +100,51 @@
     }
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn instances_phase_a_looping_node_translation_on_raster_and_path() -> Result<()> {
+        use serde_json::json;
+
+        let renderer = crate::test_renderer()?;
+        let base = Path::new(".");
+        let offsets = [0_f32, 0.2, 0.4, 0.6, 0.8];
+        let sizes = [[0.35; 3]; 5];
+        let mut input = json!({
+            "version":2,
+            "render":{"resolution":[32,32],"duration":2},
+            "buffers":{
+                "phases":{"type":"f32","data":offsets},
+                "placements":{"type":"vec3","data":[[-2,0,0],[-1,0,0],[0,0,0],[1,0,0],[2,0,0]]},
+                "sizes":{"type":"vec3","data":sizes}
+            },
+            "nodes":[
+                {"type":"camera","translation":[0,0,5],"material":{"program":"std/camera",
+                    "inputs":{"projection":"ortho","ortho_scale":6}}},
+                {"type":"light","shape":"sun","energy":3},
+                {"type":"mesh","name":"boxes","geometry":{"std":"box"},
+                    "instances":{"attributes":{"TRANSLATION":"placements","SCALE":"sizes","time_offset":"phases"}},
+                    "animation":[{"loop":true,"tracks":[
+                        {"path":["translation"],"keys":[[0,[0,1,0]],[1,[0,-1,0]]]}
+                    ]}]}
+            ]
+        });
+        for integrator in ["raster", "path"] {
+            input["render"]["settings"] = json!({"integrator":integrator,"samples":1,"denoiser":null});
+            let mut scene = renderer.install(crate::test_scene(input.clone(), base)?, base)?;
+            let mut frame = scene.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            for time in [0_f32, 0.3, 0.7, 0.] {
+                scene.render_frame(&renderer, &mut frame, time)?;
+                assert_eq!(frame.object_values.len(), offsets.len());
+                for (index, (object, offset)) in frame.object_values.iter().zip(offsets).enumerate() {
+                    let expected = Vec3::new(index as f32 - 2., 1. - 2. * (time + offset).rem_euclid(1.), 0.);
+                    let actual = object.model.w_axis.truncate();
+                    assert!(actual.abs_diff_eq(expected, 1e-5),
+                        "{integrator} at {time}, instance {index}: {actual} != {expected}");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn additive_rotation_layers_compose_after_target_and_move_children() -> Result<()> {
         let renderer = crate::test_renderer()?;
         let input=vork_scene::v2::from_test_value(serde_json::json!({"version":2,
@@ -165,5 +210,49 @@
             targets.push((worlds[subject].w_axis.truncate(), worlds[held].w_axis.truncate()));
         }
         assert!(targets.windows(2).all(|pair| pair[0].0.distance(pair[1].0) > 1e-4 && pair[0].1.distance(pair[1].1) > 1e-4), "{targets:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn shared_pose_expansion_preserves_shutter_frames_and_seeks() -> Result<()> {
+        use serde_json::json;
+        let r = crate::test_renderer()?;
+        let base = Path::new(".");
+        let mut source = json!({
+            "version": 2,
+            "render": {"resolution":[72,48],"fps":4,"duration":2,"motion_blur":{"shutter":0.8}},
+            "buffers": {
+                "phases":{"type":"f32","data":[0,0.25,0,0.25]},
+                "positions":{"type":"vec3","data":[[-2,0,0],[-1,0,0],[1,0,0],[2,0,0]]}
+            },
+            "nodes": [
+                {"type":"camera","translation":[0,0,8]},
+                {"type":"light","shape":"sun","energy":3},
+                {"type":"mesh","geometry":{"std":"box"},"name":"boxes",
+                 "instances":{"attributes":{"TRANSLATION":"positions","time_offset":"phases"}},
+                 "animation":[{"loop":true,"tracks":[
+                    {"path":["translation"],"keys":[[0,[0,-1,0]],[1,[0,1,0]]]},
+                    {"path":["scale"],"interpolation":"STEP","keys":[[0,[1,1,1]],[0.5,[0,1,1]],[0.75,[1,1,1]]]}
+                 ]}]}
+            ]
+        });
+        for integrator in ["path", "raster"] {
+            source["render"]["settings"] = json!({"integrator":integrator,"samples":4,"denoiser":null});
+            let mut cpu = r.install(crate::test_scene(source.clone(), base)?, base)?;
+            cpu.instance_poses.take();
+            assert!(cpu.instance_poses.set(None).is_ok());
+            let mut gpu = r.install(crate::test_scene(source.clone(), base)?, base)?;
+            let mut a = cpu.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            let mut b = gpu.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            assert!(b.instance_poses.is_some());
+            for time in [0.25, 0.5, 0.75, 0.25] {
+                let reference = cpu.render_frame(&r, &mut a, time)?;
+                let actual = gpu.render_frame(&r, &mut b, time)?;
+                assert!(!reference.rgba.is_empty());
+                assert_eq!(actual.rgba, reference.rgba, "{integrator} shutter at {time}");
+                assert_eq!(actual.motion, reference.motion);
+            }
+        }
         Ok(())
     }

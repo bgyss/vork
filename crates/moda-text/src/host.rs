@@ -74,19 +74,24 @@ impl Drop for VfsLease {
     }
 }
 
-/// Read immutable font bytes without making another persistent binary copy.
-pub fn read_file_shared(path: &Path) -> Result<Arc<Vec<u8>>, String> {
+pub(crate) fn overlay_file(path: &Path) -> Option<Arc<Vec<u8>>> {
     let key = path.to_string_lossy();
     if let Some(vfs) = SCOPED_VFS.get() {
         if let Some(file) = vfs.lock().unwrap().get(key.as_ref()).and_then(std::sync::Weak::upgrade) {
-            return Ok(file.bytes.clone());
+            return Some(file.bytes.clone());
         }
     }
     if let Some(vfs) = VFS.get() {
         if let Some(bytes) = vfs.read().unwrap().get(key.as_ref()) {
-            return Ok(bytes.clone());
+            return Some(bytes.clone());
         }
     }
+    None
+}
+
+/// Read immutable font bytes without making another persistent binary copy.
+pub fn read_file_shared(path: &Path) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(bytes) = overlay_file(path) { return Ok(bytes); }
     let bytes = if path.extension().is_some_and(|extension| extension == "font-face") {
         crate::collection::read(path)?
     } else {
@@ -195,7 +200,8 @@ pub struct RgbaImage {
 
 pub struct TextHost {
     vfs_lease: Option<Arc<VfsLease>>,
-    pub catalog: Catalog,
+    pub catalog: Arc<Catalog>,
+    authored_fonts: Option<Arc<crate::authored_fonts::AuthoredFonts>>,
     pub families_index: serde_json::Map<String, Value>,
     /// The fonts dir this host was loaded from — the dir whose `catalog.json`
     /// produced [`Self::catalog`] and whose `MANIFEST.json` vendored its bytes.
@@ -264,7 +270,7 @@ impl TextHost {
     pub fn load_with_files(fonts_root: &Path, files: HashMap<String, Vec<u8>>) -> Result<TextHost, String> {
         let lease = Arc::new(VfsLease::install(files));
         let mut host = Self::load(fonts_root)?;
-        if host.manifest.get("systemFonts").and_then(Value::as_bool) == Some(false) {
+        if host.authored_fonts.is_none() && host.manifest.get("systemFonts").and_then(Value::as_bool) == Some(false) {
             host.ambient = crate::degraded::FontInputs::current();
         }
         host.vfs_lease = Some(lease);
@@ -280,7 +286,7 @@ impl TextHost {
             serde_json::from_str(&s).map_err(|e| format!("parse {p:?}: {e}"))
         };
         let catalog_json = read_json("catalog.json")?;
-        let catalog = Catalog::from_catalog_json(&catalog_json);
+        let catalog = Arc::new(Catalog::from_catalog_json(&catalog_json));
         let manifest = read_json("MANIFEST.json")?;
         let families_index = read_json("families-index.json")?
             .get("families")
@@ -288,12 +294,17 @@ impl TextHost {
             .cloned()
             .ok_or("families-index.json missing families object")?;
 
+        let vector_files = crate::vector::manifest_files(&manifest);
+        let authored_fonts = manifest.get("fontLists").map(|lists| {
+            crate::authored_fonts::AuthoredFonts::load(fonts_root, catalog.clone(), &vector_files, lists).map(Arc::new)
+        }).transpose()?;
         Ok(TextHost {
             vfs_lease: None,
             catalog,
             families_index,
             root: fonts_root.to_path_buf(),
-            vector_files: crate::vector::manifest_files(&manifest),
+            vector_files,
+            authored_fonts,
             manifest,
             ambient: None,
             canvas_engine: OnceLock::new(),
@@ -319,6 +330,7 @@ impl TextHost {
     pub fn vector_font_store_lenient(&self) -> crate::vector::VectorFontStore {
         let mut store = crate::vector::VectorFontStore::from_files(&self.root, self.vector_files.clone(), true);
         store.vfs_lease = self.vfs_lease.clone();
+        store.authored_fonts = self.authored_fonts.clone();
         store
     }
 
@@ -329,6 +341,7 @@ impl TextHost {
     }
 
     pub fn uses_current_font_inputs(&self) -> bool {
+        if self.authored_fonts.is_some() { return true; }
         match (&self.ambient, crate::degraded::FontInputs::current()) {
             (Some(a), Some(b)) => a.same(&b),
             (None, None) => true,
@@ -337,6 +350,9 @@ impl TextHost {
     }
 
     fn build_engine(&self, canvas: bool) -> crate::degraded::DegradedEngine {
+        if let Some(fonts) = &self.authored_fonts {
+            return crate::degraded::DegradedEngine::from_authored(fonts.clone(), canvas);
+        }
         match &self.ambient {
             Some(inputs) => inputs.engine(&self.root, &self.manifest, canvas),
             None => crate::degraded::build_host_engine(&self.root, &self.manifest, canvas),

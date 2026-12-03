@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'cargo-build-root.py'
 spec = importlib.util.spec_from_file_location('cargo_build_root', SCRIPT)
@@ -14,6 +16,18 @@ spec.loader.exec_module(b)
 
 
 class CheckoutTests(unittest.TestCase):
+    def test_compilation_caps_cargo_jobs_without_a_private_target(self):
+        for requested, expected in ((None, '60'), ('180', '60'), ('12', '12')):
+            with self.subTest(requested=requested), patch.dict(os.environ, clear=True), \
+                    patch.object(sys, 'argv', [str(SCRIPT), 'test', '--no-run']), \
+                    patch.object(b.os, 'execv', side_effect=SystemExit) as execv:
+                if requested is not None:
+                    os.environ['CARGO_BUILD_JOBS'] = requested
+                with self.assertRaises(SystemExit):
+                    b.main()
+                self.assertEqual(os.environ['CARGO_BUILD_JOBS'], expected)
+                execv.assert_called_once()
+
     def test_unowned_populated_target_and_other_checkout_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

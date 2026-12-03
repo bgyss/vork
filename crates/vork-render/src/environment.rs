@@ -142,7 +142,7 @@ impl Environment {
                 module: &module,
                 entry_point: Some("filter_main"),
                 compilation_options: Default::default(),
-                cache: r.cache.as_ref(),
+                cache: r.compiler.cache(),
             })
         })
     }
@@ -627,6 +627,12 @@ fn distribution(dw: u32, dh: u32, proposal: &[f32]) -> Vec<[f32; 2]> {
 #[path = "environment_tests.rs"]
 mod tests;
 
+pub(crate) fn warm_evaluation(r: &Renderer) {
+    let source = environment_program::source_texture(r, [1, 1]);
+    evaluated::Evaluation::new(r, &source);
+    evaluated::Evaluation::validation(r, &source);
+}
+
 pub(crate) fn reduce_pipeline(r: &Renderer) -> &wgpu::ComputePipeline {
  let d = &r.device;
  r.pipelines.environment_reduce.get_or_init(|| {
@@ -646,7 +652,7 @@ pub(crate) fn reduce_pipeline(r: &Renderer) -> &wgpu::ComputePipeline {
             module: &module,
             entry_point: Some(native::ENVIRONMENT_REDUCE_REDUCE_ENVIRONMENT.entry),
             compilation_options: Default::default(),
-            cache: r.cache.as_ref(),
+            cache: r.compiler.cache(),
         })
     })
 }

@@ -1,0 +1,58 @@
+{
+  "version": 2,
+  "composition": {
+    "space": "3d",
+    "view": {"program": "std/standard", "inputs": {}}
+  },
+  "render": {
+    "camera": "camera",
+    "resolution": [97, 97],
+    "fps": 24,
+    "duration": 0.5,
+    "motion_blur": {"shutter": 1}
+  },
+  "buffers": {
+    "p": {"type": "vec3", "data": [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]]},
+    "n": {"type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]]},
+    "i": {"type": "u32", "data": [0, 1, 2, 0, 2, 3]}
+  },
+  "geometry": {
+    "quad": {"attributes": {"POSITION": "p", "NORMAL": "n"}, "indices": "i"}
+  },
+  "materials": {
+    "surface": {
+      "inputs": {
+        "base_color": [0.5, 0.5, 0.5],
+        "specular_weight": 0,
+        "emission_luminance": 1,
+        "emission_color": [1, 1, 1]
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "name": "camera",
+      "translation": [0, 0, 5],
+      "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 3}}
+    },
+    {
+      "type": "mesh",
+      "name": "edge",
+      "geometry": "quad",
+      "materials": ["surface"],
+      "translation": [2, 0, 0],
+      "scale": [1, 0.5, 1]
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": ["nodes", "edge", "translation"],
+          "keys": [[0, [2, -0.25, 0]], [0.5, [2, 0.25, 0]]]
+        }
+      ]
+    }
+  ]
+}

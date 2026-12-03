@@ -35,13 +35,18 @@ impl PaintFragment {
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
         let physical: Option<(u32, u32)> = None;
         let limit = physical.map_or(array, |(sampled, resources)| self.capacity(array, sampled, resources));
-        anyhow::ensure!(count <= limit, "{consumer} needs {count} texture slots, device supports {limit} with this fragment layout");
-        Ok(())
+        check_paint_image_slots(consumer, count, limit)
     }
 
     // Solid path records and placements, mask uniform and texture, material
     // words, error word and sampler flags. The frame projection is vertex-only.
     pub const PATH: Self = Self { textures: 1, buffers: 6 };
+}
+
+fn check_paint_image_slots(consumer: &str, count: u32, limit: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(count <= limit,
+        "{consumer} requires {count} image slots, exceeding this device's limit of {limit} image slots for the fragment layout");
+    Ok(())
 }
 
 /// Native storage and written range, reported by the resource builder after packing.
@@ -65,6 +70,11 @@ impl PageAdmission<'_> {
 /// Storage estimate for backends without native allocation sizes, including block rounding and mips.
 pub fn estimated_texture_bytes(size: wgpu::Extent3d, dimension: wgpu::TextureDimension,
     format: wgpu::TextureFormat, levels: u32, samples: u32) -> u64 {
+    // These portable formats can be backed by a 32-bit depth + stencil image.
+    let format = match format {
+        wgpu::TextureFormat::Depth24PlusStencil8 | wgpu::TextureFormat::Stencil8 => wgpu::TextureFormat::Depth32FloatStencil8,
+        _ => format,
+    };
     (0..levels).map(|level| format.theoretical_memory_footprint(size.mip_level_size(level, dimension)))
         .sum::<u64>() * u64::from(samples)
 }
@@ -74,17 +84,17 @@ pub fn estimated_texture_bytes(size: wgpu::Extent3d, dimension: wgpu::TextureDim
 /// with every other pipeline; without a host, creation is the device's own.
 pub trait PipelineHost: Send + Sync {
     fn gpu_lost(&self) -> bool { false }
-    /// A host that supervises GPU loss supplies its completion policy.
-    fn wait_for_gpu(&self, _queue: &wgpu::Queue, _submission: Option<wgpu::SubmissionIndex>) -> Option<anyhow::Result<()>> { None }
+    /// A host that supervises GPU loss may bound completion of the original submission.
+    fn wait_for_gpu(&self, _queue: &wgpu::Queue, _submission: Option<wgpu::SubmissionIndex>,
+        _completion_timeout: Option<std::time::Duration>) -> Option<anyhow::Result<()>> { None }
     fn poll_failed(&self, _error: &wgpu::PollError) {}
     fn creation_failed(&self, _error: &wgpu::Error) {}
     /// Admit one optional family on a worker. The callback builds directly through
     /// the supplied cache so required allocation recovery never consumes its errors.
     #[cfg(not(target_arch = "wasm32"))]
-    fn optional(&self, family: &'static str, build: OptionalBuild<'_>) -> anyhow::Result<()>;
+    fn optional(&self, family: &'static str, hint: Option<&str>, build: OptionalBuild<'_>) -> anyhow::Result<()>;
     /// Hints from successful canvas builds select the descriptors to prepare on a later device.
     fn has_capture_hint(&self, _hint: &str) -> bool { false }
-    fn remember_capture_hint(&self, _hint: &str) {}
     /// `descriptor.cache` is the host's to choose.
     fn render_pipeline(&self, descriptor: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline;
     /// `descriptor.cache` is the host's to choose.
@@ -164,13 +174,28 @@ pub fn poll(device: &wgpu::Device, mode: wgpu::PollType) -> Result<wgpu::PollSta
 }
 
 pub fn wait(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) -> anyhow::Result<()> {
+    wait_with_retries(device, submission, 0, None)
+}
+
+pub fn wait_with_retries(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>,
+    timeout_retries: u32, completion_timeout: Option<std::time::Duration>) -> anyhow::Result<()> {
     if let Some(owner) = device_host(device) {
         if let (Some(host), Some(queue)) = (&owner.host, &owner.queue) {
-            if let Some(result) = host.wait_for_gpu(queue, submission.clone()) { return result; }
+            if let Some(result) = host.wait_for_gpu(queue, submission.clone(), completion_timeout) {
+                return result;
+            }
         }
     }
-    poll(device, wgpu::PollType::Wait { submission_index: submission, timeout: None })?;
-    Ok(())
+    for attempt in 0..timeout_retries {
+        match poll(device, wgpu::PollType::Wait { submission_index: submission.clone(), timeout: None }) {
+            Ok(_) => return Ok(()),
+            Err(wgpu::PollError::Timeout) => {
+                eprintln!("moda-engine: warn: readback poll timed out (slow frame); retry {}/{timeout_retries}", attempt + 1);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    poll(device, wgpu::PollType::Wait { submission_index: submission, timeout: None }).map(|_| ()).map_err(Into::into)
 }
 
 /// The engine supplies the concrete type so the text crate need not depend on the engine.
@@ -292,19 +317,15 @@ impl OptionalCompiler {
         self.host().is_some_and(|h| h.has_capture_hint(hint))
     }
 
-    pub fn remember_capture_hint(&self, hint: &str) {
-        if let Some(h) = self.host() { h.remember_capture_hint(hint); }
-    }
-
     pub fn enqueue(&self, job: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
         let owner = self.owner.as_ref().ok_or_else(|| anyhow::anyhow!("canvas pipeline device is closed"))?;
         owner.jobs.enqueue(Box::new(job))
     }
 
-    pub fn compile<T>(&self, family: &'static str, build: impl FnOnce(&wgpu::Device, Option<&wgpu::PipelineCache>) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    pub fn compile<T>(&self, family: &'static str, hint: Option<&str>, build: impl FnOnce(&wgpu::Device, Option<&wgpu::PipelineCache>) -> anyhow::Result<T>) -> anyhow::Result<T> {
         if let Some(host) = self.host() {
             let mut value = None;
-            host.optional(family, Box::new(|cache| { value = Some(build(&self.device, cache)?); Ok(()) }))?;
+            host.optional(family, hint, Box::new(|cache| { value = Some(build(&self.device, cache)?); Ok(()) }))?;
             value.ok_or_else(|| anyhow::anyhow!("optional pipeline host omitted creation"))
         } else {
             scoped_creation(&self.device, || build(&self.device, None))
@@ -332,6 +353,18 @@ impl PipelineCreation<'_> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn paint_image_slot_refusal_names_required_count_and_layout_limit() -> anyhow::Result<()> {
+        let layout = PaintFragment::PATH;
+        let limit = layout.capacity(32, 30, 28);
+        assert_eq!(limit, 20);
+        check_paint_image_slots("canvas paint", 20, limit)?;
+        let error = check_paint_image_slots("canvas paint", 21, limit).unwrap_err();
+        assert_eq!(error.to_string(),
+            "canvas paint requires 21 image slots, exceeding this device's limit of 20 image slots for the fragment layout");
+        Ok(())
+    }
 
     #[test]
     fn close_discards_queued_jobs_and_joins_the_active_job() -> anyhow::Result<()> {
@@ -378,7 +411,7 @@ mod tests {
         let (finished, joined) = mpsc::channel();
 
         compiler.enqueue(move || {
-            let result = worker.compile("teardown test", |device, _| {
+            let result = worker.compile("teardown test", None, |device, _| {
                 started.send(())?;
                 let owner = worker.owner.as_ref().unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

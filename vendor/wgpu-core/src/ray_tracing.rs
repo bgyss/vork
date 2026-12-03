@@ -25,7 +25,7 @@ use crate::{
     device::{DeviceError, MissingFeatures},
     id::{BlasId, BufferId, TlasId},
     resource::{
-        Blas, BlasCompactCallback, BlasPrepareCompactResult, DestroyedResourceError,
+        Blas, BlasCompactCallback, BlasPrepareCompactResult, Buffer, DestroyedResourceError,
         InvalidResourceError, MissingBufferUsageError, ResourceErrorIdent, Tlas,
     },
 };
@@ -45,6 +45,8 @@ pub(crate) fn trace_build_size(message: core::fmt::Arguments<'_>) {
 pub enum CreateBlasError {
     #[error("Acceleration structure requires {0} bytes for {1}, exceeding max_buffer_size ({2} bytes)")]
     BufferLimit(u64, &'static str, u64),
+    #[error("Round cubic Bézier geometry requires Metal, at least four controls and one segment, and does not support triangle transform or vertex-return flags")]
+    UnsupportedCurves,
     #[error("AABB geometry does not support flag {0:?}")]
     InvalidAabbFlag(wgt::AccelerationStructureFlags),
     #[error(transparent)]
@@ -72,6 +74,7 @@ impl WebGpuError for CreateBlasError {
             Self::MissingFeatures(e) => e.webgpu_error_type(),
             Self::BufferLimit(..)
             | Self::MissingIndexData
+            | Self::UnsupportedCurves
             | Self::InvalidAabbFlag(..)
             | Self::InvalidVertexFormat(..)
             | Self::TooManyGeometries(..)
@@ -309,6 +312,7 @@ pub struct BlasTriangleGeometry<'a> {
 }
 
 pub enum BlasGeometries<'a> {
+    Curves { controls: BufferId, indices: BufferId },
     AabbGeometries(Box<dyn Iterator<Item = BlasAabbGeometry<'a>> + 'a>),
     TriangleGeometries(Box<dyn Iterator<Item = BlasTriangleGeometry<'a>> + 'a>),
 }
@@ -400,7 +404,7 @@ pub(crate) struct AsBuild {
 /// validation of an unsubmitted build must never authorize a later UPDATE.
 #[derive(Default)]
 pub(crate) struct AsUpdateValidation {
-    pub blas: crate::FastHashMap<crate::track::TrackerIndex, Option<Vec<ArcBlasTriangleGeometry>>>,
+    pub blas: crate::FastHashMap<crate::track::TrackerIndex, Option<ArcBlasGeometries>>,
     pub tlas: crate::FastHashMap<crate::track::TrackerIndex, Option<u32>>,
 }
 
@@ -441,23 +445,38 @@ pub type ArcBlasTriangleGeometry = OwnedBlasTriangleGeometry<ArcReferences>;
 #[derive(Debug, Clone)]
 pub(crate) struct SubmittedBlasRefit {
     pub generation: core::num::NonZeroU64,
-    pub geometries: Vec<ArcBlasTriangleGeometry>,
+    pub geometries: ArcBlasGeometries,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct BlasRefitBuild {
     pub blas: Arc<Blas>,
-    pub geometries: Vec<ArcBlasTriangleGeometry>,
+    pub geometries: ArcBlasGeometries,
     /// Recorded as a native UPDATE of the build preceding it in queue order.
     pub update: bool,
 }
 
-pub(crate) fn refit_compatible(a: &[ArcBlasTriangleGeometry], b: &[ArcBlasTriangleGeometry]) -> bool {
+pub(crate) fn refit_compatible(a: &ArcBlasGeometries, b: &ArcBlasGeometries) -> bool {
+    let immutable_indices = |a: &Arc<Buffer>, b: &Arc<Buffer>| {
+        Arc::ptr_eq(a, b) && !b.usage.intersects(
+            wgt::BufferUsages::COPY_DST | wgt::BufferUsages::STORAGE | wgt::BufferUsages::MAP_WRITE)
+    };
+    let (a, b) = match (a, b) {
+        (ArcBlasGeometries::Curves { indices: a, .. }, ArcBlasGeometries::Curves { indices: b, .. }) => {
+            // Segment and control counts belong to the immutable BLAS descriptor.
+            return immutable_indices(a, b);
+        }
+        (ArcBlasGeometries::AabbGeometries(a), ArcBlasGeometries::AabbGeometries(b)) => {
+            return a.len() == b.len() && a.iter().zip(b).all(|(a, b)|
+                a.size == b.size && a.stride == b.stride && a.offset == b.offset);
+        }
+        (ArcBlasGeometries::TriangleGeometries(a), ArcBlasGeometries::TriangleGeometries(b)) => (a, b),
+        _ => return false,
+    };
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
         let indices_match = match (&a.index_buffer, &b.index_buffer) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) && !b.usage.intersects(
-                wgt::BufferUsages::COPY_DST | wgt::BufferUsages::STORAGE | wgt::BufferUsages::MAP_WRITE),
+            (Some(a), Some(b)) => immutable_indices(a, b),
             _ => false,
         };
         a.size == b.size && indices_match
@@ -472,6 +491,7 @@ pub type TraceBlasTriangleGeometry = OwnedBlasTriangleGeometry<IdReferences>;
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", apply(serde_object_reference_struct))]
 pub enum OwnedBlasGeometries<R: ReferenceType> {
+    Curves { controls: R::Buffer, indices: R::Buffer },
     AabbGeometries(Vec<OwnedBlasAabbGeometry<R>>),
     TriangleGeometries(Vec<OwnedBlasTriangleGeometry<R>>),
 }

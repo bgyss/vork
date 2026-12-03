@@ -16,13 +16,15 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate)
     // as sorted text, and the geometry table is visited by name. The document is sorted once, where it is
     // admitted.
     fn expand(value: &mut Value, owner: &str, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, apply: bool, evaluate: &Evaluate) -> Result<()> {
-        let Some(shape) = value.get("std") else {
+        let library = if value.get("geo").is_some() { "geo" } else { "std" };
+        let Some(shape) = value.get(library) else {
             return Ok(());
         };
         let shape = shape
             .as_str()
             .context("std must name a geometry builder")?
             .to_owned();
+        if library == "geo" { ensure!(shape == "terrain", "geo geometry accepts terrain"); }
         let key = serde_json::to_string(value)?;
         if let Some((result, remaining)) = built.get_mut(&key) {
             if apply {
@@ -34,7 +36,7 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate)
             return Ok(());
         }
         let mut options = value.as_object().context("std geometry object")?.clone();
-        options.remove("std");
+        options.remove(library);
         ensure!(
             !options.contains_key("name"),
             "std geometry uses its table key or inline position, not name"
@@ -49,7 +51,7 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate)
             }
         }
         let argument = serde_json::to_string(&Value::Object(options))?;
-        let built_fragment = evaluate(owner, value, &shape, &argument).map_err(|error| {
+        let built_fragment = evaluate(owner, value, if library == "geo" { "geo/terrain" } else { &shape }, &argument).map_err(|error| {
             if shape == "text"
                 && let Some(font) = value.get("font").and_then(Value::as_str)
                 && error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
@@ -62,7 +64,7 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate)
         })?;
         let mut fragment: Value = serde_json::from_str(&built_fragment)?;
         let mut geometry = fragment
-            .pointer_mut("/geometry/shape")
+            .pointer_mut(if library == "geo" { "/geometry/shape_mesh" } else { "/geometry/shape" })
             .context("std builder must return geometry")?
             .take();
         let mut uses = BTreeMap::<String, usize>::new();
@@ -102,7 +104,7 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate)
     }
     fn nodes(value: &mut Value, parent: &str, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, errors: &mut Vec<anyhow::Error>, apply: bool, evaluate: &Evaluate) {
         for (index, node) in value.as_array_mut().into_iter().flatten().enumerate() {
-            if node.get("geometry").is_some_and(|geometry| geometry.get("std").is_some()) {
+            if node.get("geometry").is_some_and(|geometry| geometry.get("std").is_some() || geometry.get("geo").is_some()) {
                 let name = node.get("name").and_then(Value::as_str);
                 let owner = name.map_or_else(|| format!("{parent}[{index}]"), |name| format!("node {name:?}"));
                 if let Err(error) = expand(&mut node["geometry"], &owner, base, built, apply, evaluate) {

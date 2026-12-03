@@ -44,6 +44,10 @@ Local patch: `src/metal/command.rs` orders the next encoder-boundary timestamp
 samples after a preceding counter resolve. The existing pre-resolve event only
 orders writes before reads; counter reuse also needs reads before later writes.
 
+Local diagnostic: the opt-in `macci-capture` feature captures installed Slang
+MSL through the no-op HAL. It shares Metal's immediate and argument-buffer
+slot assignment and flexible-array specialization in `src/metal_shader.rs`.
+
 Upstream examples (`halmark`, `raw-gles`, `ray-traced-triangle`), their target
 declarations and example-only dev dependencies are omitted. The renderer uses
 the library only.
@@ -139,25 +143,25 @@ Regression: GPU-free `scripts/prepare-shaders`; remove when upstream's no-op
 backend supplies equivalent native descriptor construction.
 
 Local patch: Metal `PipelineCache` holds `MTLBinaryArchive` segments (`src/metal/{mod,device,adapter}.rs`).
-`PIPELINE_CACHE` is advertised where binary archives are supported. Loaded segments
-are staged in temporary files and remain read-only; one fresh writable archive
-receives this process's pipelines. Adding a render pipeline that shares a vertex
-function with a different stored fragment partner can make a file-loaded archive's
-serialization fail and empty it, losing earlier pipelines on the next save.
+`PIPELINE_CACHE` is advertised where binary archives are supported. Loaded and
+successfully serialized segments stay read-only. New pipelines go to a fresh
+writable archive between checkpoints. Adding to an exported archive can cause
+the Metal archiver to reject and empty it.
 Pipeline creation first asks all loaded segments and the writable archive with
 `FailOnBinaryArchiveMiss`; a miss compiles as without an archive and then records
-the pipeline in the writable archive. Mesh render pipelines are not archived.
+the pipeline in the writable archive. Mesh and vertex-only render pipelines
+bypass recording. The archiver may accept a vertex-only descriptor at record
+time but fail to export the segment with a missing-fragment-stage error.
 Cache data is an envelope: a little-endian u32 segment count, that many
 little-endian u64 byte lengths, then each segment's bytes in order. Saves preserve
-the loaded segments byte for byte and append the writable archive once it has
-gained pipelines. There is no merge, compaction or segment cap. The validation key
+previous checkpoints byte for byte and append new segments. After a destructive
+serialization error pending descriptors are replayed in fresh archives, splitting
+failing batches to isolate any individually rejected descriptor. An unrecoverable
+export failure returns `None` and leaves pending descriptors available to retry.
+There is no merge, compaction or segment cap. The validation key
 hashes `wgpu-metal-binary-archives-v2`, the GPU name and the OS build that supplies
 the Metal compiler, invalidating the former single-archive format.
-An unchanged save reuses the writable archive's last serialized file rather than
-asking Metal to serialize it again; repeated unchanged serialization can move its
-backing file away. A serialization failure latches for the cache's lifetime:
-subsequent data requests return `None`, so a later partial archive cannot replace
-the persisted cache. Malformed envelopes and data Metal cannot open are
+Malformed envelopes and data Metal cannot open are
 `PipelineCacheError::Rejected` (`src/lib.rs`),
 a validation error, never device loss. Apple's shared shader cache evicts large
 pipelines, so it is not a dependable warm path. Regression:

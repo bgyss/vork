@@ -86,7 +86,8 @@ pub(crate) fn install_source_in(
     opened: &crate::footage::Opened,
 ) -> Result<(Source, Option<Program>)> {
     let material = &scene.materials[name];
-    let (source, origin) = if let Some(source) = vork_slang::module_source(&material.program) {
+    let bundled_source = vork_slang::module_source(&material.program);
+    let (source, origin) = if let Some(source) = bundled_source {
         (
             source.to_owned(),
             PathBuf::from(format!("{}.slang", material.program)),
@@ -106,7 +107,9 @@ pub(crate) fn install_source_in(
         .iter()
         .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let installed = bake_animated(r, &source, &origin, &values, Some((scene, base, name)), opened)?;
+    let installed = bake_animated(
+        r, &source, &origin, bundled_source.is_none(), &values, Some((scene, base, name)), opened,
+    )?;
     Ok(installed)
 }
 
@@ -134,6 +137,7 @@ fn bake_animated(
     r: &Renderer,
     source: &str,
     origin: &Path,
+    authored: bool,
     values: &std::collections::BTreeMap<String, serde_json::Value>,
     animation_source: Option<(&v2::Scene, &Path, &str)>,
     opened: &crate::footage::Opened,
@@ -201,7 +205,7 @@ fn bake_animated(
         |[w,h]|[w.max(constants::ENVIRONMENT_PROGRAM_SIZE[0]),h.max(constants::ENVIRONMENT_PROGRAM_SIZE[1])]);
     let mut shader = program.wgsl.clone();
     shader.push_str(&format!("\n@group(0) @binding(0) var<storage,read> words:array<u32>;\n@group(0) @binding(1) var pixels:texture_storage_2d_array<rgba32uint,write>;\n@group(0) @binding(2) var<uniform> bake:vec4<f32>;\nfn {}(i:u32)->u32 {{return words[i];}}\n@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{let size=textureDimensions(pixels);if any(gid.xy>=size) {{return;}}let theta=(f32(gid.y)+.5)*bake.z;let phi=fma(f32(gid.x),bake.y,bake.w);let direction=vec3(sin(theta)*cos(phi),cos(theta),sin(theta)*sin(phi));var result:array<vec4<f32>,2>;{}(vec3<f32>(0.),direction,bake.x,0u,&result);textureStore(pixels,vec2<i32>(gid.xy),0,bitcast<vec4<u32>>(result[1]));textureStore(pixels,vec2<i32>(gid.xy),1,bitcast<vec4<u32>>(result[0]));}}\n",vork_slang::MATERIAL_WORD,program.entry));
-    if let Some(images)=&images {shader.push_str(&images.shader());}
+    if images.is_some() {shader.push_str(&images::sampling_shader());}
     let mut hash = blake3::Hasher::new();
     hash.update(bytemuck::cast_slice(&image_words));
     if let Some(images)=&images {hash.update(images.identity().as_bytes());}
@@ -226,6 +230,9 @@ fn bake_animated(
         label: Some("environment program"),
         source: wgpu::ShaderSource::Wgsl(shader.into()),
     });
+    if authored {
+        crate::setup_audit::scene_dependent(d, &module);
+    }
     // Constant programs may optimize away all input reads. Keep the two bindings
     // explicit so zero-input and reflected-input modules share the bake ABI.
     let mut entries=vec![
@@ -254,7 +261,7 @@ fn bake_animated(
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
     let input = init(
         d,
@@ -599,7 +606,7 @@ float3 environment(EnvironmentContext ctx,Inputs inputs) {
         let shader=format!("{}\nfn {}(i:u32)->u32 {{return 0u;}}\n@group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>>;\n@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{var value:array<vec4<f32>,2>;{}(vec3<f32>(f32(gid.x),0.,0.),vec3<f32>(0.,0.,-1.),0.,0u,&value);result[gid.x]=value[0];}}",program.wgsl,vork_slang::MATERIAL_WORD,program.entry);
         let r=Renderer::new()?;let d=&r.device;
         let module=crate::timing::shader_module(d,wgpu::ShaderModuleDescriptor {label:Some("Schwarzschild numerical check"),source:wgpu::ShaderSource::Wgsl(shader.into())});
-        let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:None,layout:None,module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.cache.as_ref()});
+        let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:None,layout:None,module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:r.compiler.cache()});
         let output=init(d,"geodesic results",&[0;80],wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
         let read=init(d,"geodesic readback",&[0;80],wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,output.as_entire_binding())]});

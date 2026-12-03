@@ -32,7 +32,7 @@ pub(crate) struct PredecessorPlan {
 pub(crate) fn predecessor_plan(named: &ProgramBuffers, geometry: &v2::Geometry) -> Result<PredecessorPlan> {
     let names = geometry.attributes.values().chain(geometry.widths.iter())
         .chain(geometry.count.iter()).chain(geometry.ids.iter()).cloned().collect();
-    let plan = private_geometry_plan(named,&names,&names)?;
+    let plan = private_geometry_plan(named,&names,&names,&BTreeSet::new())?;
     let sizes = plan.pages.into_iter().map(|page| match page {
         GeometryPage::Private(bytes) => bytes,
         GeometryPage::Shared(_) => unreachable!("all predecessor columns are packed"),
@@ -59,33 +59,27 @@ impl PreviousState {
         }
     }
 }
-fn readonly_accessor(
-    header: &mut String, name: &str, layout: &AttributeBinding,
-    kind: v2::BufferType, prefix: &str,
-) -> Result<()> {
-    layout.count.checked_mul(layout.width).context("geometry input exceeds u32 word addressing")?;
-    writeln!(header, "static const uint {name}_count = {}u; uint _vork_{name}_load(uint word) {{", layout.count)?;
-    for span in &layout.spans {
-        let first = span.first * layout.width;
-        let end = (span.first + span.count) * layout.width;
-        writeln!(header, "if(word >= {first}u && word < {end}u) return {prefix}_{}[{}u+word-{first}u];", span.page, span.offset)?;
-    }
-    header.push_str("return 0u; }\n");
-    typed_element_accessors(header, name, kind, false)
+fn readonly_accessor(header:&mut String, name:&str, layout:&AttributeBinding, kind:v2::BufferType, pages:&BTreeSet<u32>,table:&mut BindingTable) -> Result<()> {
+    let record=table.add(layout,None,pages)?;
+    address_header(header,name,record)?;
+    load_header(header,name,name,"vork_geometry_read")?;
+    typed_element_accessors(header,name,kind,false)
 }
 fn geometry_input_header(
     header: &mut String, scene: &v2::Scene, geometry: Option<&v2::Geometry>, packed: bool,
-    named: &ProgramBuffers, state: &ProgramBuffers, program: &v2::Program,
-    used: &BTreeSet<u32>, first_binding: u32,
+    named: &ProgramBuffers, material: &v2::Material,
+    used: &BTreeSet<u32>, first_binding: u32, table:&mut BindingTable,
 ) -> Result<Vec<GeometryInputBinding>> {
     let mut bindings = Vec::new();
     for &page in used {
         let binding = first_binding + bindings.len() as u32;
-        writeln!(header, "[[vk::binding({binding},0)]] StructuredBuffer<uint> vork_previous_page_{page};")?;
         bindings.push(GeometryInputBinding { binding, input: GeometryInput::Previous(page) });
     }
-    for (alias, buffer) in &program.bindings {
-        readonly_accessor(header, &format!("previous_{alias}"), &state.bindings[buffer], scene.buffers[buffer].element_type, "vork_previous_page")?;
+    for (column, (alias, buffer)) in material.buffer_inputs().enumerate() {
+        let previous=format!("previous_{alias}");
+        writeln!(header,"property uint {previous}_count {{get {{return {alias}_count;}}}}")?;
+        writeln!(header,"uint _vork_{previous}_load(uint word) {{return vork_previous_read(_vork_{alias}_address(word),{column}u);}}")?;
+        typed_element_accessors(header,&previous,scene.buffers[buffer].element_type,false)?;
     }
     if let Some(geometry) = geometry {
         let packed = (packed || geometry_has_deformation(scene,geometry)).then(|| predecessor_plan(named,geometry)).transpose()?;
@@ -93,39 +87,39 @@ fn geometry_input_header(
         let names: BTreeSet<_> = geometry.attributes.values().chain(geometry.widths.iter())
             .chain(geometry.count.iter()).chain(geometry.ids.iter()).collect();
         let pages: BTreeSet<_> = names.iter().flat_map(|name| named.bindings[*name].spans.iter().map(|span| span.page)).collect();
-        for page in pages {
+        for page in pages.iter().copied() {
             let binding = first_binding + bindings.len() as u32;
-            writeln!(header, "[[vk::binding({binding},0)]] StructuredBuffer<uint> vork_geometry_page_{page};")?;
             bindings.push(GeometryInputBinding { binding, input: GeometryInput::Predecessor(page) });
         }
         writeln!(header, "static const uint geometry_attribute_count = {}u;", geometry.attributes.len())?;
         for (index, (semantic, buffer)) in geometry.attributes.iter().enumerate() {
             let name = format!("geometry_attribute_{index}");
-            readonly_accessor(header, &name, &named.bindings[buffer], scene.buffers[buffer].element_type, "vork_geometry_page")?;
+            readonly_accessor(header, &name, &named.bindings[buffer], scene.buffers[buffer].element_type, &pages,table)?;
             // Semantic aliases are reserved for the built-in glTF channels.
             // Numbered accessors retain unrestricted custom attribute names.
             if matches!(semantic.as_str(), "POSITION" | "NORMAL" | "TANGENT")
                 || ["TEXCOORD_", "COLOR_", "JOINTS_", "WEIGHTS_"].iter().any(|prefix|
                     semantic.strip_prefix(*prefix).is_some_and(|index| !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()))) {
-                readonly_accessor(header, &format!("geometry_{semantic}"), &named.bindings[buffer], scene.buffers[buffer].element_type, "vork_geometry_page")?;
+                readonly_accessor(header, &format!("geometry_{semantic}"), &named.bindings[buffer], scene.buffers[buffer].element_type, &pages,table)?;
             }
         }
         for (alias, buffer) in [("width", &geometry.widths), ("id", &geometry.ids), ("count", &geometry.count)] {
             if let Some(buffer) = buffer {
-                readonly_accessor(header, &format!("geometry_{alias}"), &named.bindings[buffer], scene.buffers[buffer].element_type, "vork_geometry_page")?;
+                readonly_accessor(header, &format!("geometry_{alias}"), &named.bindings[buffer], scene.buffers[buffer].element_type, &pages,table)?;
             }
         }
-        let capacity = named.bindings[&geometry.attributes["POSITION"]].count;
-        writeln!(header, "static const uint geometry_vertex_capacity = {capacity}u;")?;
+        let capacity = "geometry_POSITION_count";
+        writeln!(header, "property uint geometry_vertex_capacity {{get {{return {capacity};}}}}")?;
         writeln!(header, "uint geometry_vertex_count() {{ return {}; }}",
-            if geometry.count.is_some() {format!("min(geometry_count_load(0u),{capacity}u)")} else {format!("{capacity}u")})?;
-        writeln!(header, "uint geometry_source_vertex(uint i) {{return i<{capacity}u ? i : 0xffffffffu;}}")?;
+            if geometry.count.is_some() {format!("min(geometry_count_load(0u),{capacity})")} else {format!("{capacity}")})?;
+        writeln!(header, "uint geometry_source_vertex(uint i) {{return i<{capacity} ? i : 0xffffffffu;}}")?;
     }
-    let referenced=scene.materials.values().filter(|material|scene.programs.get(&material.program).is_some_and(|candidate|std::ptr::eq(candidate,program)))
-        .any(|material|material.inputs.values().any(|input|matches!(input,v2::Input::Geometry(_))));
+    let referenced = material.inputs.values().any(|input| matches!(input, v2::Input::Geometry(_)));
     if referenced {
-        let binding=first_binding+bindings.len() as u32;
-        header.push_str(&crate::geometry_reference::header(binding,crate::geometry_reference::names(scene).len()));
+        let binding=3;
+        let count_record=table.records.len();
+        table.records.push([crate::geometry_reference::names(scene).len().try_into()?,0,0,0]);
+        header.push_str(&crate::geometry_reference::header(binding,count_record));
         bindings.push(GeometryInputBinding {binding,input:GeometryInput::Reference});
     }
     Ok(bindings)

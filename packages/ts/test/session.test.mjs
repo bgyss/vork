@@ -17,6 +17,8 @@ process.stdin.on("data",chunk=>{buffer+=chunk;let i;while((i=buffer.indexOf("\\n
   :{id:r.id,ok:true,revision,reuse:requests.filter(q=>q.op==="render").length===1?"reinstalled":"updated",installs:1,provisional:r.provisional===true,result:{warnings:[{code:"x",requested:{},dropped:"y"}],exposure:[{output:r.out[0],exposure:{frames:1}}],frames:1}};
  else if(r.op==="ask") reply={id:r.id,ok:true,answers:r.questions.map(q=>q.kind)};
  else reply={id:r.id,ok:true};
+ if(reply.ok&&r.op==="open") reply._internal={revision,install_count:0,install_ms:0,wall_ms:1};
+ if(reply.ok&&r.op==="render") reply._internal={revision,reuse:reply.reuse,install_count:Number(reply.reuse==="reinstalled"),install_ms:0};
  process.stdout.write(JSON.stringify(reply)+"\\n");
  if(r.op==="close"){fs.writeFileSync(process.env.VORK_ARGS_CAPTURE,JSON.stringify({argv:process.argv.slice(2),requests}));process.exit(0);}
 }});
@@ -32,7 +34,7 @@ test('Session speaks the worker protocol and surfaces refusals as errors', async
    const s=new Session({gpu:'cpu'});
    const out=[];
    out.push(await s.open('shot.json'));
-   out.push(await s.render({out:'a.png',at:0.5,profile:'std/draft',set:{samples:4,denoise:false}}));
+   out.push(await s.render({out:'a.png',at:0.5,profile:'std/draft',set:{samples:4,denoise:false,camera:'side view'}}));
    out.push(await s.open({version:2,nodes:[{name:'key',type:'light',energy:1400}]},{base:'shots'}));
    out.push(await s.render({out:['b.png','c.mov'],frameStart:2,frameEnd:5,channels:['all']}));
    out.push(await s.render({out:'early.png',provisional:true}));
@@ -62,7 +64,7 @@ test('Session speaks the worker protocol and surfaces refusals as errors', async
   assert.deepEqual(argv,['session','--gpu','cpu']);
   assert.deepEqual(requests,[
    {id:1,op:'open',scene:'shot.json'},
-   {id:2,op:'render',out:['a.png'],at:0.5,profile:'std/draft',set:{samples:4,denoise:false}},
+   {id:2,op:'render',out:['a.png'],at:0.5,profile:'std/draft',set:{samples:4,denoise:false,camera:'side view'}},
    {id:3,op:'open',document:{version:2,nodes:[{name:'key',type:'light',energy:1400}]},base:'shots'},
    {id:4,op:'render',out:['b.png','c.mov'],frame_start:2,frame_end:5,channels:['all']},
    {id:5,op:'render',out:['early.png'],provisional:true},

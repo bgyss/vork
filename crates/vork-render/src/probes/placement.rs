@@ -40,7 +40,7 @@ impl Bricks {
             return Err(MemoryPressure(crate::gpu_memory::device_limit("probe storage",
                 format_args!("{nodes} nodes; {} metadata rows; bindings in bytes: records={}, moments={}, sums={}, metadata={}, traced={}", sizes.metadata/std::mem::size_of::<Grid>() as u64, sizes.records,sizes.moments,sizes.sums,sizes.metadata,sizes.traced),
                 format_args!("{} nodes and metadata rows; binding={}",u32::MAX,self.binding_limit.map_or_else(|| "not reported".to_owned(), |bytes| format!("{bytes} bytes"))),
-                "reduce geometry density or choose --profile std/draft").0).into());
+                "reduce geometry density or choose --profile std/previs").0).into());
         }
         self.check(sizes.retained())
     }
@@ -67,7 +67,7 @@ impl Bricks {
         if let Some(headroom) = available.filter(|headroom| bytes > *headroom) {
             return Err(MemoryPressure(crate::gpu_memory::device_limit("probe storage",
                 format_args!("{bytes} bytes"), format_args!("{headroom} bytes of native memory headroom"),
-                "reduce geometry density or choose --profile std/draft, or close other GPU applications").0).into());
+                "reduce geometry density or choose --profile std/previs, or close other GPU applications").0).into());
         }
         Ok(())
     }
@@ -495,7 +495,7 @@ impl Field {
     }
     fn grow_with(&self,requests:&BTreeSet<[i32;3]>,level:u32,bricks:bool,mut target:u32)->Result<Self> {
         loop {
-            ensure!(target<127,crate::gpu_memory::device_limit("probe spatial level under device pressure", target, 126, "reduce geometry density or choose --profile std/draft"));
+            ensure!(target<127,crate::gpu_memory::device_limit("probe spatial level under device pressure", target, 126, "reduce geometry density or choose --profile std/previs"));
             match self.grow_at_level(requests,level,target,bricks) {
                 Err(error) if error.is::<MemoryPressure>()=> {
                     target=target.max(self.header.field[3]).checked_add(1).context("probe spatial level overflow")?;

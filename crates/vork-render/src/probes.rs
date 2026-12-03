@@ -323,7 +323,7 @@ pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, features:crat
         module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
-        cache: r.cache.as_ref(),
+        cache: r.compiler.cache(),
     });
     let kernel=pipelines.drawn_kernel(requested,variants,&r.compiler);
     let trace = pipelines.build_kernel(&r.compiler, kernel, &layout, "probe volume trace", None)?;

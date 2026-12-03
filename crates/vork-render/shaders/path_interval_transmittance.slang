@@ -3,8 +3,7 @@
 #if VORK_PATH_HETEROGENEOUS
         if(!segment.valid) {return float3(0.);}
         if(segment.exponential) {
-            float3 a,b,g;path_world_exponential(a,b,g);
-            let tau=medium_exponential_tau(path_spectrum(a)+path_spectrum(b),dot(g,origin+direction*cursor),dot(g,direction),segment.end-cursor,segment.end==REG_FP32_MAX);
+            let tau=height_tau(segment,origin+direction*cursor,direction,segment.end-cursor,segment.end==REG_FP32_MAX);
             attenuation*=exp(-tau);
             if(!any(attenuation>float3(0.))) {return float3(0.);}
         }

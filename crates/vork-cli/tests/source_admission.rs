@@ -50,10 +50,74 @@ fn source_admission_reports_independent_files_and_references_before_device_start
 fn cheap_refusals_keep_actionable_fixes() {
     for (scene, expected) in [
         (json!({"version":123,"nodes":[{"type":"camera"}]}), "rewrite the scene"),
-        (json!({"version":2,"nodes":[{"type":"camera"},{"type":"asset","file":"scene.fbx"}]}), "glTF/GLB"),
         (json!({"version":2,"nodes":[{"type":"camera"}],"buffers":{"grid":{"type":"f32","grid":"density","file":"missing-volume.vdb"}}}), "restore the grid file"),
         (json!({"version":2,"nodes":[{"type":"camera"}],"materials":{"bad":{"program":"unknown-program"}}}), "choose a material program"),
     ] { let output=check(&scene);let error=String::from_utf8_lossy(&output.stderr);assert!(!output.status.success());assert!(error.contains(expected),"{error}"); }
+
+    let output = check(&json!({
+        "version": 2,
+        "nodes": [{"type": "camera"}, {"type": "asset", "file": "scene.obj"}]
+    }));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("unsupported asset format .obj:") && error.contains("scene.obj"), "{error}");
+    assert!(error.contains("supported formats are glTF/GLB, FBX, SPZ and Gaussian PLY"), "{error}");
+    assert!(!error.contains("not-a-device"), "{error}");
+    assert!(!error.contains("preparing scene, shaders and encoder"), "{error}");
+}
+
+#[test]
+fn missing_fbx_reports_the_file_and_fix() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("scene.fbx");
+    let missing = std::fs::metadata(&path).unwrap_err();
+    let output = check(&json!({
+        "version": 2,
+        "nodes": [{"type": "camera"}, {"type": "asset", "name": "model", "file": path}]
+    }));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains(r#"asset node "model".file"#), "{error}");
+    assert!(error.contains("scene.fbx"), "{error}");
+    assert!(error.contains("restore a valid asset and its referenced files"), "{error}");
+    assert!(error.contains(&missing.to_string()), "{error}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn vdb_override_launch_diagnostics_keep_the_os_cause() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir()?;
+    fs::write(root.path().join("density.vdb"), b"converter input")?;
+    let scene = json!({
+        "version": 2,
+        "nodes": [{"type": "camera"}],
+        "buffers": {"density": {"type": "f32", "grid": "density", "file": "density.vdb"}}
+    });
+    let scene_path = root.path().join("scene.json");
+    fs::write(&scene_path, serde_json::to_vec(&scene)?)?;
+    let missing = root.path().join("missing-vork-vdb");
+    let denied = root.path().join("denied-vork-vdb");
+    fs::write(&denied, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o644))?;
+    for helper in [missing, denied] {
+        let cause = Command::new(&helper).output().unwrap_err();
+        let output = Command::new(binary())
+            .arg("check")
+            .arg(&scene_path)
+            .args(["--profile", "std/path"])
+            .env("VORK_VDB", &helper)
+            .output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{error}");
+        assert!(error.contains(helper.to_str().unwrap()), "{error}");
+        assert!(error.contains("Correct or unset VORK_VDB"), "{error}");
+        assert!(error.contains(&cause.to_string()), "{error}");
+        assert!(!error.contains("found no file"), "{error}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -283,21 +347,20 @@ fn imported_buffer_io_keeps_the_importer_exit_category() {
 }
 
 #[test]
-fn fog_source_admission_refuses_only_shared_surface_boundaries() {
+fn fog_source_admission_accepts_shared_surface_boundaries() {
     let medium = "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext c, Inputs i) { return MediumCoefficients(); }";
     let surface = "import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return Closure(); }";
     let carrier = json!({"type":"mesh","geometry":{"std":"box"},"materials":["mist"]});
     let world = json!({"type":"light","shape":"environment","medium":"mist"});
     let shared = format!("{medium} Closure surface(ShadingContext c, Inputs i) {{ return Closure(); }}");
-    for (node, volume, refused) in [
-        (world, medium, false), (carrier.clone(), medium, false), (carrier, shared.as_str(), true),
+    for (node, volume) in [
+        (world, medium), (carrier.clone(), medium), (carrier, shared.as_str()),
     ] {
         let scene = json!({"version":2,"nodes":[{"type":"camera"},
             {"type":"mesh","geometry":{"std":"box"},"materials":["paint"]},node],
             "programs":{"volume":{"source":volume},"surface":{"source":surface}},
             "materials":{"mist":{"program":"volume"},"paint":{"program":"surface"}}});
-        // An admitted render reaches device selection. A shared-boundary
-        // refusal must precede it and give the same diagnostic as check.
+        // Source admission precedes device selection for all three bindings.
         let mut child = Command::new(binary())
             .args(["render", "-", "--profile", "std/path", "--out", "/tmp/vork-fog-admission-must-not-write.png"])
             .env("WGPU_BACKEND", "not-a-backend")
@@ -305,19 +368,9 @@ fn fog_source_admission_refuses_only_shared_surface_boundaries() {
         child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
         let rendered = child.wait_with_output().unwrap();
         let checked = check(&scene);
-        if refused {
-            for output in [checked, rendered] {
-                let error = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(output.status.code(), Some(3), "{error}");
-                assert!(error.contains("material mist: fog with custom surface callbacks is not supported; remove its medium stage or use std/openpbr for surface materials"), "{error}");
-                assert!(!error.contains("unsupported WGPU_BACKEND") && !error.contains("preparing scene, shaders and encoder"), "{error}");
-                assert_eq!(error.lines().filter(|line| line.starts_with("Error:")).count(), 1, "{error}");
-            }
-        } else {
-            assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
-            let error = String::from_utf8_lossy(&rendered.stderr);
-            assert!(!rendered.status.success() && error.contains("unsupported WGPU_BACKEND"), "{error}");
-        }
+        assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+        let error = String::from_utf8_lossy(&rendered.stderr);
+        assert!(!rendered.status.success() && error.contains("unsupported WGPU_BACKEND"), "{error}");
     }
 }
 
@@ -370,7 +423,7 @@ fn surface_only_source_admission_does_not_start_slang() {
 }
 
 #[test]
-fn indirect_medium_declarations_preserve_shared_boundary_refusal() {
+fn indirect_medium_declarations_admit_shared_boundaries() {
     let root = std::env::temp_dir().join(format!("vork-indirect-fog-admission-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let medium = "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext c, Inputs i) { return MediumCoefficients(); }";
@@ -396,11 +449,7 @@ fn indirect_medium_declarations_preserve_shared_boundary_refusal() {
         child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
         let output = child.wait_with_output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
-        if source.contains("Closure surface") {
-            assert!(error.contains("fog with custom surface callbacks is not supported"), "{error}");
-        } else {
-            assert!(error.contains("unsupported WGPU_BACKEND"), "{error}");
-        }
+        assert!(error.contains("unsupported WGPU_BACKEND"), "{error}");
         assert_eq!(error.lines().filter(|line| line.starts_with("Error:")).count(), 1, "{error}");
         assert!(!root.join("must-not-render.png").exists());
     }

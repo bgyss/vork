@@ -1,0 +1,6 @@
+scatter(scene, name, geometry, instance, density, distance_min=0, seed=0, density_mask=None)
+Sample triangle faces of geometry in their authored coordinates and place instance geometry at each point.
+Supply named geometry with POSITION and optional index buffers. Relative buffer files resolve from the working directory. Positions and distance_min are in metres.
+Density is the expected number of points per square metre. An optional density_mask interpolates weights
+from 0 to 1 at vertices. Minimum spacing reduces realized density. Seed selects the repeatable sample.
+The CLI emits a scene fragment. SDK calls add its resources to scene and return their names.

@@ -132,6 +132,11 @@ _BUF_TYPES = {
     'vec2': (2, 'f32'),
     'vec3': (3, 'f32'),
     'vec4': (4, 'f32'),
+    'ivec2': (2, 'i32'),
+    'ivec3': (3, 'i32'),
+    'ivec4': (4, 'i32'),
+    'uvec2': (2, 'u32'),
+    'uvec3': (3, 'u32'),
     'uvec4': (4, 'u32'),
     'mat4': (16, 'f32'),
 }
@@ -473,7 +478,7 @@ def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict
                      channels: Optional[Sequence[str]] = None) -> list:
     """The `vork render` command line; channels default to color, ["all"] selects all.
 
-    set accepts resolution, fps, seed, samples and denoise only.
+    set accepts resolution, fps, seed, samples, denoise and camera.
     """
     args = ['render', str(scene)]
     for path in [out] if isinstance(out, (str, dict)) else out:
@@ -521,6 +526,47 @@ class RenderResult(TypedDict):
     exposure: list[ExposureOutput]
 
 
+def _completion_record(output: str, frame_start: Optional[int], frame_end: Optional[int]) -> str:
+    """The meta.json a finished render of `output` wrote (vork help outputs, Sidecars)."""
+    directory = output.endswith(os.sep) or output.endswith('/')
+    extension = os.path.splitext(output)[1].lower()
+    file = not directory and extension in ('.png', '.mp4', '.mov', '.wav', '.exr')
+    name = os.path.basename(output)
+    folder = os.path.dirname(output) if file else output
+    if (not file or extension == '.exr') and (frame_start is not None or frame_end is not None):
+        # A range of a sequence is a chunk: FIRST-LAST takes the frame number's place.
+        parts = (name + '.meta.json' if file else '%06d.meta.json').split('%06d')
+        first = f'{frame_start or 0:06d}'
+        if frame_end is not None:
+            return os.path.join(folder, f'{first}-{frame_end:06d}'.join(parts))
+        # The chunk ran to the clip's end and cleared every other record starting at FIRST.
+        pattern = re.escape(parts[0]) + re.escape(first) + r'-(\d{6,})' + ''.join(
+            fr'{re.escape(first)}-\1' + re.escape(part) if i else re.escape(part) for i, part in enumerate(parts[1:]))
+        records = [entry for entry in os.listdir(folder or '.') if re.fullmatch(pattern, entry)]
+        if len(records) > 1:
+            # A whole export of a different EXR pattern can look like a chunk.
+            # The writer records the native destination and selection beside it.
+            def belongs(entry: str) -> bool:
+                key = hashlib.sha256(os.fsencode(entry)).hexdigest()
+                last = int(re.fullmatch(pattern, entry).group(1))
+                identity = b'vork output record 1\0' + (os.fsencode(name) if file else b'') + b'\0'
+                if last > 0xffffffff:
+                    return False
+                try:
+                    with open(os.path.join(folder, '.vork-record-' + key), 'rb') as marker:
+                        return marker.read() == identity + struct.pack('<II', frame_start or 0, last)
+                except FileNotFoundError:
+                    return False
+            records = [entry for entry in records if belongs(entry)]
+        [record] = records
+        return os.path.join(folder, record)
+    if '%06d' in name:
+        before, after = name.split('%06d', 1)
+        name = before.rstrip('._-') + after
+    sidecar = 'meta.json' if name.startswith('.') and '.' not in name[1:] else name + '.meta.json'
+    return os.path.join(folder, sidecar) if file else os.path.join(output, 'meta.json')
+
+
 def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **options: Any) -> RenderResult:
     """Render, print the CLI exposure report, and return full-precision statistics per output.
 
@@ -534,14 +580,7 @@ def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **opti
     warnings = []
     for output in [out] if isinstance(out, (str, dict)) else out:
         output = output["file"] if isinstance(output, dict) else output
-        directory = output.endswith(os.sep) or output.endswith('/')
-        file = not directory and os.path.splitext(output)[1].lower() in ('.png', '.mp4', '.mov', '.exr')
-        name = os.path.basename(output)
-        if '%06d' in name:
-            before, after = name.split('%06d', 1)
-            name = before.rstrip('._-') + after
-        sidecar = 'meta.json' if name.startswith('.') and '.' not in name[1:] else name + '.meta.json'
-        path = os.path.join(os.path.dirname(output), sidecar) if file else os.path.join(output, 'meta.json')
+        path = _completion_record(output, options.get('frame_start'), options.get('frame_end'))
         with open(path, encoding='utf-8') as f:
             metadata = json.load(f)
         for warning in metadata['warnings']:
@@ -597,3 +636,16 @@ def export_asset(scene: str, out: str, *, root: Optional[str] = None,
     _run_engine(args, check=True)
     with open(os.path.splitext(out)[0] + '.export.json', encoding='utf-8') as file:
         return json.load(file)
+
+
+def publish_take(scene: str, output: str) -> str:
+    """Publish the scene's simulated outputs and return the immutable generation."""
+    result = _run_engine(['take', 'publish', str(scene), '--output', str(output)],
+                         check=True, stdout=-1, text=True)
+    return json.loads(result.stdout)['generation']
+
+
+def export_take(take: str, output: str) -> None:
+    """Export the take to a new directory of Alembic and OpenVDB files."""
+    _run_engine(['take', 'export', str(take), '--output', str(output)], check=True)
+from . import geo, sim

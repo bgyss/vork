@@ -4,7 +4,6 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
-import re
 import json
 import os
 from pathlib import Path
@@ -83,26 +82,6 @@ with compiler_proxy() as proxy:
                 row = json.loads(line)
                 counts[row['event']] += 1
     print(f'fixed shader cache: {counts}, build {time.monotonic() - started:.3f}s', flush=True)
-# Bound build-only cache inventories; per-key locks also protect concurrent
-# producers. Never remove lock files (waiters must keep the same inode).
-if result.returncode == 0 and a.cache.exists():
-    entries = []
-    for manifest in a.cache.glob('*/manifest.json'):
-        if re.fullmatch('[0-9a-f]{64}', manifest.parent.name):
-            try:
-                receipt = json.loads(manifest.read_text())
-                if not isinstance(receipt, dict) or receipt.get('key') != manifest.parent.name or not isinstance(receipt.get('files'), list):
-                    continue
-                entries.append((manifest.stat().st_mtime_ns, manifest.parent,
-                                sum(p.stat().st_size for p in manifest.parent.iterdir() if p.is_file())))
-            except (OSError, ValueError):
-                continue
-    total = sum(size for _, _, size in entries)
-    for age, entry, size in sorted(entries):
-        if total <= 2 * 1024**3:
-            break
-        with cache.locked(a.cache/(entry.name+'.lock')):
-            manifest = entry/'manifest.json'
-            if manifest.exists() and manifest.stat().st_mtime_ns == age:
-                shutil.rmtree(entry); total -= size
+if result.returncode == 0:
+    cache.prune(a.cache)
 raise SystemExit(result.returncode)

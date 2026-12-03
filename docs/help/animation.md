@@ -10,9 +10,14 @@ are inactive. A render.camera cut can supply the initial camera.
 Settings and topology are fixed. Nonstructural numeric scene fields and material/program inputs
 use the same track format.
 
-Camera target is structural, including [x,y,z]. Aim at a named node and animate
-its translation. Aim follows the evaluated translation track. Aiming and focus use evaluated poses, including
-install and shutter samples; coincident evaluated aiming origins refuse with node and sample time. Unused base poses may coincide.
+Camera tracks, exact clocks and canvas keys: vork help animation --all.
+Recipes: vork help springs, sequences, captions.
+<!-- all -->
+For a camera with a world-space point target [x,y,z], key ["nodes", camera-name, "target"]
+with three-number vectors. For a named target, animate the named node's translation.
+Aiming and focus use evaluated poses at install, at each frame and at each shutter
+sample. If an evaluated target coincides with the aiming node's origin, the error names
+the node and sample time. Unused base poses may coincide.
 
 Clock fields (duration, image.time, simulation t0/dt, key times) accept numeric
 seconds or rational strings; FPS accepts numeric or rational rates. Transforms,
@@ -26,12 +31,10 @@ Buffer clocks use their stored IEEE values. A left-side cut stays on that side
 through retiming and previous-pose subtraction. Continuous animation uses the
 endpoint value.
 
-STEP changes at the key time and holds until the next key. At FPS p/q, frame n has numerator n*q and
-denominator p in seconds. Use that fraction string for frame-aligned keys, cuts, activation and footage boundaries.
+STEP changes at the key time and holds until the next key. For frame-aligned keys, cuts,
+activation and footage boundaries, use the frame-time formula in vork help sequences.
 
 Canvas paths/text key filter, d, fill, stroke, stroke-* and text styles with
 ordinary track paths. CSS/SVG interpolates per property. Incompatible values switch halfway in LINEAR.
 Structured CSS/SVG keys use LINEAR or STEP with replace; numeric keys also support
 CUBICSPLINE and combine. Resource allocation and composition topology stay fixed.
-
-Fields: vork help animation --all. Recipes: vork help springs, sequences, captions.

@@ -41,7 +41,7 @@ If you send us a contribution, you confirm you have the right to do so, and you 
 
 ## Third-party components
 
-vork includes third-party components under their own licenses, listed in the NOTICE file. Those licenses apply to those components. The Blender bridge in `integrations/blender` is a separate component under GPL-3.0-or-later, and this license does not cover it.
+vork includes third-party components under their own licenses, listed in the NOTICE file. Separately licensed components are governed by their own licenses.
 
 ## Ending this license
 

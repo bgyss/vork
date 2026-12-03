@@ -39,6 +39,11 @@ pub(super) fn full_schema() -> schemars::Schema {
     for (name, definition) in settings_defs.as_object().unwrap() {
         schema.get_mut("$defs").unwrap()[name.as_str()] = definition.clone();
     }
+    // Profile files overlay these records recursively before typed validation.
+    for name in ["PathPicks", "PathBounces", "SampleClamp", "Caustics", "AdaptiveSampling", "PathFilmFilter", "Clay", "StudioRig"] {
+        schema.get_mut("$defs").unwrap()[name].as_object_mut().unwrap().remove("required");
+    }
+    settings["required"] = serde_json::json!(["base"]);
     settings.as_object_mut().unwrap().remove("$schema");
     schema.get_mut("$defs").unwrap()["Profile"] = settings;
     let mut destination = schemars::generate::SchemaSettings::draft2020_12().for_deserialize()
@@ -160,7 +165,20 @@ pub fn schema() -> schemars::Schema {
     let mut builder = schemars::schema_for!(super::StdGeometry).to_value();
     builder.as_object_mut().unwrap().remove("$schema");
     builder["not"] = serde_json::json!({"required": ["name"]});
-    defs["Geometry"] = serde_json::json!({"anyOf": [geometry, builder]});
+    let mut terrain = schemars::schema_for!(crate::libraries::terrain::TerrainOptions).to_value();
+    let fields = terrain.as_object_mut().unwrap();
+    fields.remove("$schema");
+    let nested = fields.remove("$defs").unwrap();
+    for (name, definition) in nested.as_object().unwrap() {
+        defs[name.as_str()] = definition.clone();
+    }
+    terrain["title"] = "TerrainGeometry".into();
+    terrain["properties"].as_object_mut().unwrap().remove("name");
+    terrain["properties"]["geo"] = serde_json::json!({"const":"terrain"});
+    for key in terrain["required"].as_array_mut().unwrap() {
+        if key.as_str() == Some("name") { *key = "geo".into(); }
+    }
+    defs["Geometry"] = serde_json::json!({"anyOf": [geometry, builder, terrain]});
     // Merged branch properties above follow map order; publish sorted keys.
     serde_json::from_value(sorted_keys(schema.to_value())).unwrap()
 }
@@ -377,7 +395,17 @@ pub fn reference(schema: &serde_json::Value) -> String {
             let base = format!("{path}: {help}");
             let mut line = base.clone();
             if let Some(default) = value.get("default") {
-                line.push_str(&format!("; default {}", help_default(default)));
+                let default = help_default(default);
+                if path == "settings.denoise" {
+                    let bundled = ["std/final", "std/path", "std/previs"].map(|name| {
+                        let settings = super::Profile::load(name).expect("bundled profile")
+                            .resolve(&Default::default()).expect("bundled profile settings");
+                        format!("{name} {}", settings.integrator.denoiser().is_some())
+                    });
+                    line.push_str(&format!("; defaults: {}; custom profile files {default}", bundled.join(", ")));
+                } else {
+                    line.push_str(&format!("; default {default}"));
+                }
             }
             // Integrator variants can share a field with different defaults; the help states them.
             if lines.get(path).is_some_and(|seen| *seen != line) {
@@ -832,6 +860,14 @@ pub fn documents() -> Vec<(&'static str, String)> {
         Err(error) => panic!("read authored defaults report: {error}"),
     };
     let defaults = defaults.map(|defaults| {
+        let on_off = |enabled| if enabled { "on" } else { "off" };
+        let previs = super::Profile::load("std/previs").expect("bundled previs profile")
+            .resolve(&Default::default()).expect("resolve bundled previs");
+        let sample_unit = if previs.samples == 1 { "sample" } else { "samples" };
+        let defaults = generated_section(&defaults, "previs", &format!(
+            "The bundled `std/previs` preset uses {} {sample_unit} per pixel, with emissive ray lighting {} and denoising {}. The underlying previs strategy gives custom profiles a direct-light raster baseline for blocking shots.",
+            previs.samples, on_off(previs.emissive_ray_lighting), on_off(previs.integrator.denoiser().is_some()),
+        ));
         let start = "<!-- generated-defaults:start -->";
         let end = "<!-- generated-defaults:end -->";
         let (before, rest) = defaults.split_once(start).expect("defaults start marker");
@@ -854,9 +890,11 @@ Sidecars: OUT/meta.json for directories; OUT.meta.json for files (fps, per-frame
 exposure, warnings [{{code,requested,dropped}}] for omitted/substituted effects); camera.json in directories or OUT.camera.json for files when camera is a channel (videos always; vork help camera-json).
 EXR sidecar names remove {EXR_FRAME_FIELD} and trailing ._- from its filename prefix, keeping
 the extension. A filename of {EXR_FRAME_FIELD}.exr uses directory sidecars in its parent.
-The same naming rule applies to camera.json and timings.json."#));
+The same naming rule applies to camera.json and timings.json.
+A --frame-start/--frame-end range of a directory or EXR sequence (a chunk) puts FIRST-LAST
+where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr.meta.json."#));
     let mut documents = vec![
-        ("docs/help/index.md", call_keys(&index)),
+        ("docs/help/index.md", index),
         ("docs/help/profiles.md", limits_section(include_str!("../../../../docs/help/profiles.md"),
             &format!("--set samples=N overrides the budget ({MIN_RENDER_SAMPLES}..{MAX_RENDER_SAMPLES}); more samples reduce noise at a time cost."))),
         ("docs/help/export.md", limits_section(include_str!("../../../../docs/help/export.md"),
@@ -917,11 +955,9 @@ mod tests {
     fn generated_help_uses_authorable_resource_edges_without_growing_root() {
         let schema = super::authored_schema().to_value();
         let shapes = super::help_shapes(&schema);
-        assert_eq!(shapes["program.bindings"], "{name: string|Buffer object}");
         assert_eq!(shapes["node.instances.attributes (mesh)"], "{name: string|Buffer object}");
         let documents = super::documents();
         let reference = &documents.iter().find(|(path, _)| *path == "crates/vork-scene/src/v2/reference.txt").unwrap().1;
-        assert!(reference.lines().any(|line| line.starts_with("program.bindings: ") && line.ends_with("; JSON shape: {name: string|Buffer object}")));
         let index = &documents.iter().find(|(path, _)| *path == "docs/help/index.md").unwrap().1;
         assert!(!index.contains("JSON shape:"));
     }

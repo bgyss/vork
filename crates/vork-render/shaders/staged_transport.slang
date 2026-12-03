@@ -23,7 +23,7 @@ import surface;
 import hair_lighting;
 import hit;
 import stream;
-#ifndef VORK_NO_GAUSSIANS
+#ifndef VORK_NO_PROCEDURAL_HITS
 import gaussian_geometry;
 static uint gaussian_sample_identity;
 // Fixed launch identity excludes only the originating point. No candidate
@@ -42,6 +42,12 @@ import sample_clamp;
 // Invocation-local: all main/catcher transport belongs to this camera sample.
 static bool path_sample_nonfinite=false;
 import dielectric_scene;
+#ifdef VORK_NATIVE_CURVES
+import curve_geometry;
+#ifdef VORK_METAL_CURVES
+import curve_query;
+#endif
+#endif
 import implicit_scene;
 import path_subsurface;
 import environment_proposal;

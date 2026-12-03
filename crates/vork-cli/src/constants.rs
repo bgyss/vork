@@ -20,7 +20,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "materials",
     "paint",
     "fog",
-    "geometry",
+    "geometry", "curves",
     "buffers",
     "images",
     "programs",

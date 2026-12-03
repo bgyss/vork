@@ -211,7 +211,7 @@
     }
 
     #[test]
-    fn css_blur_plans_large_sigmas_and_names_unaddressable_captures() -> Result<()> {
+    fn css_blur_plans_large_sigmas_and_bounds_negligible_captures() -> Result<()> {
         for group in [false, true] {
             for (sigma, scale) in [
                 (100., 1.), (100.01, 1.), (128., 1.), (500., 1.),
@@ -225,15 +225,29 @@
                 node["scale"] = serde_json::json!([scale, scale, 1.]);
                 let doc = css_document(serde_json::json!([node]), serde_json::json!([]));
                 let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
-                let plan = doc.plan_snapshot(&frame, &[]);
+                let plan = doc.plan_snapshot(&frame, &[])?;
                 if sigma == 1e30 {
-                    let error = plan.err().expect("capture exceeds pixel coordinate range");
-                    assert!(format!("{error:#}").contains("layer capture exceeds the 32-bit pixel coordinate range"), "{error:#}");
-                } else {
-                    plan?;
+                    let capture = plan.items.iter().find_map(|item| match item {
+                        moda_engine::seams::DrawItem::LayerBlurComposite { group, .. } => Some(group),
+                        _ => None,
+                    }).expect("negligible blur must replace the source with a transparent capture");
+                    assert_eq!([capture.width_px, capture.height_px], [1, 1]);
+                    assert_eq!(capture.filters.color_matrices, [[0.; 20]]);
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn css_blur_preserves_the_unaddressable_capture_refusal() -> Result<()> {
+        let doc = css_document(serde_json::json!([{
+            "type":"path", "d":"M0 0H1e13V1e13H0Z", "fill":"red",
+            "filter":"blur(1e13px)"
+        }]), serde_json::json!([]));
+        let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+        let error = doc.plan_snapshot(&frame, &[]).err().expect("capture exceeds pixel coordinate range");
+        assert!(format!("{error:#}").contains("layer capture exceeds the 32-bit pixel coordinate range"), "{error:#}");
         Ok(())
     }
 

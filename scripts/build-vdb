@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Build the optional native OpenVDB converter without building vork."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import tempfile
+import subprocess
+import tarfile
+import tomllib
+import urllib.request
+
+from vdb_dist import check_vdb_asset, vdb_asset
+
+ROOT = Path(__file__).resolve().parents[1]
+DIST = ROOT / 'dist/vdb'
+SOURCES = json.loads((DIST / 'sources.json').read_text())
+PLATFORMS = {
+    ('Linux', 'x86_64'): 'linux-x64',
+    ('Darwin', 'arm64'): 'darwin-arm64',
+    ('Windows', 'amd64'): 'windows-x64',
+}
+
+
+def run(*args):
+    return subprocess.check_call(args)
+
+
+def fetch(name, spec, cache):
+    archive = cache / name
+    if not archive.exists():
+        with urllib.request.urlopen(spec['url'], timeout=90) as response, archive.with_suffix('.partial').open('wb') as out:
+            shutil.copyfileobj(response, out)
+        archive.with_suffix('.partial').replace(archive)
+    with archive.open('rb') as file:
+        actual = hashlib.file_digest(file, 'sha256').hexdigest()
+    if actual != spec['sha256']:
+        raise RuntimeError(f'{archive}: SHA-256 mismatch, remove the cached archive and retry')
+    return archive
+
+
+def build(args, target):
+    work = args.work.resolve()
+    cache = work / 'downloads'
+    cache.mkdir(parents=True, exist_ok=True)
+    source = work / 'src'
+    prefix = work / 'prefix'
+    common = [
+        '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POLICY_VERSION_MINIMUM=3.15',
+        '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_INSTALL_LIBDIR=lib',
+        f'-DCMAKE_INSTALL_PREFIX={prefix.as_posix()}', f'-DCMAKE_PREFIX_PATH={prefix.as_posix()}',
+        '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF', '-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF',
+        '-DBUILD_SHARED_LIBS=OFF', '-DBUILD_TESTING=OFF', '-DCMAKE_SKIP_RPATH=ON',
+    ]
+    if target == 'windows-x64':
+        common += ['-G', 'Visual Studio 17 2022', '-A', 'x64',
+                   '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+                   '-DCMAKE_EXE_LINKER_FLAGS=/Brepro']
+    elif target == 'darwin-arm64':
+        minimum = (ROOT / 'dist/macos-minimum.txt').read_text().strip()
+        common += [f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', '-DCMAKE_OSX_ARCHITECTURES=arm64',
+                   '-DCMAKE_EXE_LINKER_FLAGS=-Wl,-dead_strip']
+    else:
+        common += ['-DCMAKE_C_COMPILER=clang-15', '-DCMAKE_CXX_COMPILER=clang++-15',
+                   '-DCMAKE_CXX_FLAGS=-stdlib=libc++',
+                   '-DCMAKE_EXE_LINKER_FLAGS=--rtlib=compiler-rt --unwindlib=libunwind -static-libstdc++ -Wl,--whole-archive -l:libunwind.a -Wl,--no-whole-archive -Wl,--gc-sections']
+    if target != 'windows-x64':
+        # Keep source/build paths out of assertions in the shipped binary.
+        for language in ('C', 'CXX'):
+            flags = f'-ffile-prefix-map={work}=. -ffile-prefix-map={ROOT}=.'
+            common += [f'-DCMAKE_{language}_FLAGS_RELEASE=-O2 -DNDEBUG -ffunction-sections -fdata-sections {flags}']
+
+    def cmake(name, path, flags, targets=()):
+        binary = work / 'build' / name
+        run(args.cmake, '-S', path, '-B', binary, *common, *flags)
+        target_args = ['--target', *targets] if targets else []
+        run(args.cmake, '--build', binary, '--config', 'Release', '--parallel', str(args.jobs), *target_args)
+        run(args.cmake, '--install', binary, '--config', 'Release')
+
+    trees = {}
+    for name, spec in SOURCES.items():
+        if 'directory' not in spec:
+            continue
+        archive = fetch(name, spec, cache)
+        tree = source / spec['directory']
+        if not tree.is_dir():
+            source.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=source) as temporary, tarfile.open(archive) as tar:
+                tar.extractall(temporary, filter='data')
+                (Path(temporary) / tree.name).rename(tree)
+        trees[name] = tree
+
+    cmake('zlib', trees['zlib'], ['-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_TESTING=OFF'])
+    zlib = prefix / 'lib' / ('zs.lib' if target == 'windows-x64' else 'libz.a')
+    zlib_flags = [f'-DZLIB_LIBRARY={zlib.as_posix()}', f'-DZLIB_INCLUDE_DIR={(prefix / "include").as_posix()}']
+    cmake('blosc', trees['blosc'], [
+        '-DBUILD_STATIC=ON', '-DBUILD_SHARED=OFF', '-DBUILD_TESTS=OFF',
+        '-DBUILD_BENCHMARKS=OFF', '-DBUILD_FUZZERS=OFF', '-DDEACTIVATE_SNAPPY=ON',
+        '-DPREFER_EXTERNAL_ZLIB=ON', *zlib_flags,
+    ])
+    cmake('tbb', trees['tbb'], ['-DTBB_TEST=OFF', '-DTBB_STRICT=OFF',
+                               '-DTBBMALLOC_BUILD=OFF', '-DTBB_ENABLE_IPO=OFF'])
+    cmake('imath', trees['imath'], ['-DIMATH_INSTALL_PKG_CONFIG=OFF'])
+    cmake('boost', trees['boost'], [
+        '-DBOOST_INCLUDE_LIBRARIES=iostreams;interprocess', '-DBOOST_RUNTIME_LINK=static',
+        *[f'-DBOOST_IOSTREAMS_ENABLE_{codec}=OFF' for codec in ('ZLIB', 'BZIP2', 'LZMA', 'ZSTD')],
+    ])
+    vdb_flags = [
+        '-DUSE_STATIC_DEPENDENCIES=ON', '-DUSE_PKGCONFIG=OFF',
+        '-DBoost_USE_STATIC_RUNTIME=ON',
+        '-DOPENVDB_USE_STATIC_LIBS=ON',
+        f'-DTBB_ROOT={prefix.as_posix()}', f'-DBlosc_ROOT={prefix.as_posix()}',
+        f'-DBoost_DIR={(prefix / "lib/cmake" / ("Boost-" + SOURCES["boost"]["version"])).as_posix()}',
+        f'-DImath_DIR={(prefix / "lib/cmake/Imath").as_posix()}', *zlib_flags,
+    ]
+    cmake('openvdb', trees['openvdb'], [
+        '-DOPENVDB_CORE_SHARED=OFF', '-DOPENVDB_BUILD_BINARIES=OFF',
+        '-DOPENVDB_BUILD_PYTHON_MODULE=OFF', '-DOPENVDB_BUILD_AX=OFF',
+        '-DOPENVDB_BUILD_NANOVDB=OFF', '-DUSE_VCL=OFF', '-DUSE_IMATH_HALF=ON',
+        '-DUSE_EXPLICIT_INSTANTIATION=OFF', '-DCONCURRENT_MALLOC=None', '-DUSE_CCACHE=OFF',
+        *vdb_flags,
+    ])
+    suffix = '.lib' if target == 'windows-x64' else '.a'
+    cmake('helper', ROOT / 'tools/vdb', [
+        f'-DCMAKE_MODULE_PATH={(prefix / "lib/cmake/OpenVDB").as_posix()}',
+        f'-DNANOVDB_INCLUDE_DIR={(trees["openvdb"] / "nanovdb").as_posix()}',
+        f'-DBLOSC_INCLUDE_DIR={(prefix / "include").as_posix()}',
+        f'-DBLOSC_LIBRARY={(prefix / "lib" / ("libblosc" + suffix)).as_posix()}',
+        f'-DOpenVDB_openvdb_LIBRARY={(prefix / "lib" / ("libopenvdb" + suffix)).as_posix()}',
+        *vdb_flags,
+    ], ['vork-vdb', 'vork-vdb-fixture', 'vork-vdb-witness'] if args.fixture else [])
+    return prefix, trees
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True)
+
+
+def imports(executable, target):
+    if target == 'linux-x64':
+        text = output('readelf', '-d', executable)
+        names = re.findall(r'\(NEEDED\).*?\[(.*?)\]', text)
+        interpreter = re.findall(r'Requesting program interpreter: (.*?)\]', output('readelf', '-l', executable))
+        if interpreter != ['/lib64/ld-linux-x86-64.so.2'] or 'RUNPATH' in text or 'RPATH' in text:
+            raise RuntimeError('unexpected Linux loader or library search path')
+        versions = output('readelf', '--version-info', executable)
+        abi = sorted({tuple(map(int, number.split('.'))) for number in re.findall(r'GLIBC_(\d+\.\d+)', versions)})
+        return names, {'interpreter': interpreter[0], 'glibc_minimum': '.'.join(map(str, abi[-1]))}, {
+            'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1',
+        }
+    if target == 'darwin-arm64':
+        names = [line.split()[0] for line in output('otool', '-L', executable).splitlines()[1:]]
+        return names, {}, {'/usr/lib/libc++.1.dylib', '/usr/lib/libSystem.B.dylib'}
+    readobj = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'LLVM/bin/llvm-readobj.exe'
+    text = output(readobj if readobj.is_file() else 'llvm-readobj', '--coff-imports', executable)
+    names = re.findall(r'^\s*Name: (\S+\.dll)\s*$', text, re.I | re.M)
+    return [name.upper() for name in names], {}, {
+        'KERNEL32.DLL', 'ADVAPI32.DLL', 'BCRYPT.DLL', 'SHELL32.DLL', 'USER32.DLL',
+    }
+
+
+def package(args, target, prefix, trees):
+    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    executable = prefix / 'bin' / ('vork-vdb.exe' if target == 'windows-x64' else 'vork-vdb')
+    if target == 'linux-x64':
+        run('llvm-strip-15', '--strip-all', executable)
+    if target == 'darwin-arm64':
+        run('strip', '-x', executable)
+        run('codesign', '--force', '--sign', '-', executable)
+    names, platform_info, permitted = imports(executable, target)
+    if not names or (unexpected := set(names) - permitted):
+        raise RuntimeError(f'unexpected {target} native imports: {names}; allowed: {sorted(permitted)}')
+
+    def source_files(name, *paths):
+        return {f'{name}-{Path(path).name}': trees[name] / path for path in paths}
+
+    licenses = {
+        'openvdb': {
+            **source_files('openvdb', 'LICENSE', 'RE-LICENSE_NOTE.txt'),
+            'OpenVDB-NOTICE.txt': DIST / 'OpenVDB-NOTICE.txt',
+        },
+        'boost': source_files('boost', 'LICENSE_1_0.txt'),
+        'tbb': source_files('tbb', 'LICENSE.txt', 'third-party-programs.txt'),
+        'imath': source_files('imath', 'LICENSE.md'),
+        'blosc': source_files('blosc', 'LICENSE.txt', 'LICENSES/BITSHUFFLE.txt', 'LICENSES/FASTLZ.txt', 'LICENSES/STDINT.txt'),
+        'zlib': source_files('zlib', 'LICENSE'),
+    }
+    components = [{
+        'name': name, 'version': spec['version'], 'url': spec['url'],
+        'source_sha256': spec['sha256'], 'license': spec['license'],
+        'linkage': 'static and headers' if name == 'openvdb' else 'static',
+        'notices': sorted(licenses[name]),
+    } for name, spec in SOURCES.items()]
+
+    def add_component(name, version, license, linkage, files, source):
+        licenses[name] = files
+        components.append(dict(name=name, version=version, license=license, linkage=linkage,
+                               notices=sorted(files), source=source))
+
+    add_component('vork-vdb', version, 'LicenseRef-vork-Preview', 'executable source',
+                  {'vork-LICENSE.txt': ROOT / 'LICENSE'}, 'tools/vdb')
+    add_component('LZ4', '1.9.4', 'BSD-2-Clause', 'static via Blosc',
+                  source_files('blosc', 'LICENSES/LZ4.txt'), 'c-blosc source archive')
+    add_component('Bitshuffle and FastLZ', SOURCES['blosc']['version'], 'MIT', 'static via Blosc',
+                  {name: file for name, file in licenses['blosc'].items() if name.endswith(('BITSHUFFLE.txt', 'FASTLZ.txt'))},
+                  'c-blosc source archive')
+    add_component('Zstandard', '1.5.6', 'BSD-3-Clause', 'static via Blosc',
+                  {'zstd-BSD.txt': DIST / 'zstd-BSD.txt'}, 'c-blosc source archive, using the BSD licence')
+    if target == 'linux-x64':
+        llvm_packages = ['libc++-15-dev', 'libc++abi-15-dev', 'libunwind-15-dev', 'libclang-common-15-dev']
+        for name in llvm_packages:
+            version_string = output('dpkg-query', '-W', '-f=${Version}', name).strip()
+            filename = name.replace('+', 'x') + '-copyright.txt'
+            add_component(name, version_string, 'Apache-2.0 WITH LLVM-exception', 'static',
+                          {filename: Path(f'/usr/share/doc/{name}/copyright')},
+                          'Ubuntu LLVM 15 toolchain')
+        add_component('glibc', output('getconf', 'GNU_LIBC_VERSION').strip(), 'LGPL-2.1-or-later',
+                      'OS libraries and startup objects', {
+                          'glibc-copyright.txt': Path('/usr/share/doc/libc6/copyright'),
+                          'glibc-LGPL-2.1.txt': Path('/usr/share/common-licenses/LGPL-2.1'),
+                      }, 'Ubuntu system toolchain')
+    elif target == 'windows-x64':
+        add_component('MSVC CRT and C++ standard library', 'Visual Studio 2022', 'Microsoft terms',
+                      'static', {'MSVC-terms.txt': ROOT / 'dist/licenses/msvc-runtime.txt'},
+                      'Microsoft Visual Studio redistributable code')
+    else:
+        add_component('Apple Clang compiler-rt', output('xcrun', 'clang', '--version').splitlines()[0],
+                      'Apache-2.0 WITH LLVM-exception', 'compiler builtins',
+                      {'LLVM-compiler-rt-LICENSE.txt': DIST / 'LLVM-compiler-rt-LICENSE.txt'},
+                      'Apple Xcode toolchain')
+        add_component('Apple libc++ and libSystem', platform.mac_ver()[0], 'Apple system terms',
+                      'OS libraries', {}, 'macOS system libraries')
+    manifest = {
+        'platform': target, 'version': version, 'executable': executable.name,
+        'executable_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
+        'native_imports': sorted(names), **platform_info, 'components': components,
+    }
+    args.output.mkdir(parents=True, exist_ok=True)
+    archive = args.output / vdb_asset(version, target)
+    files = {executable.name: executable.read_bytes(),
+             'dependencies.json': (json.dumps(manifest, indent=2) + '\n').encode()}
+    for notices in licenses.values():
+        files.update({f'licenses/{name}': file.read_bytes() for name, file in notices.items()})
+    with archive.open('wb') as stream, gzip.GzipFile(fileobj=stream, filename='', mode='wb', mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+            for name, data in sorted(files.items()):
+                info = tarfile.TarInfo(name)
+                info.mode = 0o755 if name == executable.name else 0o644
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    check_vdb_asset(archive, version, target)
+    sums = args.output / 'SHA256SUMS'
+    sums.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n', newline='\n')
+    print(f'{archive}: {archive.stat().st_size} compressed bytes, {sum(map(len, files.values()))} installed bytes')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--cmake', default='cmake')
+    parser.add_argument('--jobs', default=min(os.cpu_count() or 1, 8), type=int)
+    parser.add_argument('--fixture', action='store_true', help='also build the non-shipping import witness generator')
+    args = parser.parse_args()
+    target = PLATFORMS.get((platform.system(), platform.machine().lower()))
+    if not target:
+        parser.error('build natively on Linux x86_64, macOS arm64 or Windows x86_64')
+    prefix, trees = build(args, target)
+    package(args, target, prefix, trees)
+
+
+if __name__ == '__main__':
+    main()

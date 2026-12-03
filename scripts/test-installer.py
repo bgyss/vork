@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real POSIX and PowerShell installers against local release fixtures."""
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import os
 import platform
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+from threading import Thread
 import shutil
 import unittest
 import zipfile
@@ -17,6 +19,90 @@ from test_support import write_executable
 INSTALLER = Path(__file__).resolve().parents[1] / 'install.sh'
 TAR_READS_XZ = os.name != 'nt' and 'liblzma' in subprocess.run(['tar', '--version'], capture_output=True, text=True).stdout
 PS_INSTALLER = INSTALLER.with_name('install.ps1')
+
+
+class InstallerDownloadTests(unittest.TestCase):
+    def check_download(self, shell, language, installer, url, complete_probe, parse_error):
+        readme = INSTALLER.with_name('README.md').read_text(encoding='utf-8')
+        command = readme.split(f'```{language}\n', 1)[1].split('\n```', 1)[0]
+        skill = (INSTALLER.parent / 'skills/vork/SKILL.md').read_text(encoding='utf-8')
+        self.assertIn(f'`{command}`', skill)
+        script = installer.read_bytes()
+        if language == 'sh':
+            # The complete function definition must be inert without the final call.
+            definition = script.rstrip().rsplit(b'\n', 1)[0]
+            truncated = definition.rstrip()[:-1]
+        else:
+            truncated = script.rstrip()[:-1]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, body, length = responses[self.path]
+                self.send_response(status)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Length', str(length))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        responses = {
+            '/empty': (200, b'', 0),
+            '/truncated': (200, truncated, len(truncated)),
+            '/interrupted': (200, truncated, len(script)),
+            '/missing': (404, b'', 0),
+            '/complete': (200, complete_probe, len(complete_probe)),
+        }
+        if language == 'sh':
+            responses['/definition'] = (200, definition, len(definition))
+        with HTTPServer(('127.0.0.1', 0), Handler) as server, tempfile.TemporaryDirectory() as tmp:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                prefix = Path(tmp) / 'prefix'
+                for path in responses:
+                    with self.subTest(path=path):
+                        local_url = f'http://127.0.0.1:{server.server_port}{path}'
+                        result = subprocess.run(
+                            [*shell, command.replace(url, local_url)], cwd=tmp,
+                            env={**os.environ, 'PREFIX': str(prefix), 'NO_PROXY': '127.0.0.1'},
+                            capture_output=True, text=True, timeout=15)
+                        if path == '/complete':
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(result.stdout.strip(), 'Installer ran')
+                        elif language == 'sh' and path in ('/empty', '/definition', '/missing'):
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(result.stdout, '')
+                            if path == '/missing':
+                                self.assertIn('404', result.stderr)
+                            else:
+                                self.assertEqual(result.stderr, '')
+                        else:
+                            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertEqual(result.stdout, '')
+                            self.assertTrue(result.stderr)
+                            if path == '/missing':
+                                self.assertIn('404', result.stderr)
+                            if path == '/truncated':
+                                self.assertIn(parse_error.casefold(), result.stderr.casefold())
+                        self.assertFalse(prefix.exists())
+            finally:
+                server.shutdown()
+                worker.join()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX installer')
+    def test_posix_documented_download_treats_empty_input_as_a_noop_and_curl_reports_404(self):
+        self.check_download(['sh', '-c'], 'sh', INSTALLER, 'https://vork.world/install',
+                            b'echo Installer ran\n', 'Syntax error')
+
+    @unittest.skipUnless(shutil.which('pwsh') or (os.name == 'nt' and shutil.which('powershell')), 'needs PowerShell')
+    def test_powershell_documented_download(self):
+        shell = shutil.which('pwsh') or 'powershell'
+        self.check_download([shell, '-NoProfile', '-NonInteractive', '-Command'], 'powershell',
+                            PS_INSTALLER, 'https://vork.world/install.ps1', b"Write-Output 'Installer ran'\n",
+                            'Missing closing')
+
 
 @unittest.skipIf(os.name == 'nt', 'POSIX installer')
 class InstallerTests(unittest.TestCase):
@@ -404,8 +490,52 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('SHA256SUMS', result.stdout)
         self.assertFalse((self.root / 'prefix').exists())
 
+    def test_piped_dry_run_waits_for_the_complete_final_line(self):
+        script = INSTALLER.read_bytes()
+        final_line = script.splitlines(keepends=True)[-1]
+        start = len(script) - len(final_line)
+        end = start + len(final_line.rstrip(b'\r\n'))
+        for cut in range(start, len(script) + 1):
+            with self.subTest(final_line_bytes=cut - start):
+                prefix = self.root / f'prefix-{cut - start}'
+                result = subprocess.run(['sh', '-s', '--', '--dry-run'], input=script[:cut],
+                                        cwd=self.root, env={**self.env, 'PREFIX': str(prefix)},
+                                        capture_output=True, timeout=15)
+                self.assertFalse(prefix.exists(), result.stdout + result.stderr)
+                if cut < end:
+                    self.assertEqual(result.stdout, b'')
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(b'Checksums:', result.stdout)
+
 @unittest.skipUnless(shutil.which('pwsh') or (os.name == 'nt' and shutil.which('powershell')), 'needs PowerShell')
 class PowerShellLiteralTests(unittest.TestCase):
+    def test_dry_run_waits_for_the_complete_final_line(self):
+        script = PS_INSTALLER.read_bytes()
+        final_line = script.splitlines(keepends=True)[-1]
+        start = len(script) - len(final_line)
+        end = start + len(final_line.rstrip(b'\r\n'))
+        shell = shutil.which('pwsh') or 'powershell'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installer = root / 'install.ps1'
+            prefix = root / 'prefix'
+            env = dict(os.environ, PREFIX=str(prefix), PROCESSOR_ARCHITEW6432='AMD64',
+                       VERSION='test', VORK_DOWNLOAD_BASE=root.as_uri())
+            for cut in range(start, len(script) + 1):
+                with self.subTest(final_line_bytes=cut - start):
+                    installer.write_bytes(script[:cut])
+                    result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-File', str(installer), '-DryRun'],
+                                            cwd=root, env=env, capture_output=True, timeout=15)
+                    self.assertFalse(prefix.exists(), result.stdout + result.stderr)
+                    if cut < end:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, b'')
+                        self.assertIn(b'ParserError', result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(b'Checksums:', result.stdout)
+
     def test_custom_prefix_path_opt_in_and_no_modify_precedence(self):
         source = PS_INSTALLER.read_text()
         block = source[source.index('    # Let a new window'):source.index("    if ($env:VORK_SKIP_SETUP")]

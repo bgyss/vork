@@ -27,6 +27,7 @@ use crate::depth;
 use crate::layer_blur::batch::FilterSurface;
 use crate::device::GpuContext;
 use crate::paint;
+use crate::paint::stroke_stencil::{StrokeStencil, append_reversed_triangles};
 use crate::seams::{
     BlendMode, BodyPaint, CoveragePlan, DrawItem, PageInstance, PaintInstance, Phase,
     ProgramBody, SolidPathInstance, TessellatedGeometry, INFINITE_CLIP,
@@ -323,7 +324,7 @@ impl PlanWarnings {
     pub fn ensure_drawn(&self) -> Result<()> {
         if let Some(line) = self.dropped.iter().chain(
             self.skipped.iter().filter(|line| {
-                !line.ends_with("): empty geometry") && !line.ends_with(tess::stroke_coverage::WARNING)
+                !line.ends_with("): empty geometry")
             })
         ).next() {
             bail!("Moda's engine did not draw part of this frame: {line}");
@@ -565,7 +566,12 @@ fn placed_values(a: &moda_scene::types::Affine, opacity: f64, recipe: &Translati
         let old = f64::from_bits(recipe.opacity_bits);
         // Both drawn, and on the same side of opaque: the phase and the display list stand.
         if !(opacity > 0.0 && old > 0.0 && (opacity < 1.0) == (old < 1.0)) { return None; }
-        Some((placed_alphas(recipe.alphas?, opacity), opacity.to_bits()))
+        let authored = recipe.alphas?;
+        let next = placed_alphas(authored, opacity);
+        let old_stroke = placed_alphas(authored, old)[1];
+        let translucent = |a: f32| a > 0. && a < 1.;
+        if translucent(old_stroke) != translucent(next[1]) { return None; }
+        Some((next, opacity.to_bits()))
     };
     Some(Placed { model: Model2d::from(a), ordered_parent: (recipe.geometry == PlacementGeometry::Ordered).then_some([a.e, a.f]), alphas })
 }
@@ -1050,50 +1056,6 @@ pub(crate) fn build_coverage_plan_cached_with_dl(
     // Per-page export/snapshot path: z starts at 0 (each page is its own target).
     let (plan, warnings, _, _) = build_coverage_plan_inner(
         scene, page_index, opts, caches, None, None, 0, None, prebuilt_dl, None, None, None,
-    )?;
-    Ok((plan, warnings))
-}
-
-/// Tiled export: the coverage plan for ONE tile (`region`, in output pixels)
-/// of a page's raster. Identical draw items to [`build_coverage_plan`] — only
-/// the target size and the view-projection differ — so a stitched grid of
-/// these reproduces the single-target render (the tiled-seam golden pins it).
-/// Errors on pages with active backdrop / layer-blur content
-/// ([`REGION_BACKDROP_ERROR`] / [`REGION_LAYER_BLUR_ERROR`]): those sample the
-/// target and cannot tile without seams.
-pub(crate) fn build_coverage_plan_region(
-    scene: &Scene,
-    page_index: usize,
-    opts: &RenderOptions,
-    region: PageRegionPx,
-) -> Result<(CoveragePlan, PlanWarnings)> {
-    build_coverage_plan_region_cached(scene, page_index, opts, region, None)
-}
-
-/// [`build_coverage_plan_region`] through plan caches.
-pub(crate) fn build_coverage_plan_region_cached(
-    scene: &Scene,
-    page_index: usize,
-    opts: &RenderOptions,
-    region: PageRegionPx,
-    caches: Option<(
-        &mut crate::residency::PlanCaches,
-        &dyn crate::residency::NodeHashSource,
-    )>,
-) -> Result<(CoveragePlan, PlanWarnings)> {
-    let (plan, warnings, _, _) = build_coverage_plan_inner(
-        scene,
-        page_index,
-        opts,
-        caches,
-        None,
-        Some(region),
-        0,
-        None,
-        None,
-        None,
-        None,
-        None,
     )?;
     Ok((plan, warnings))
 }
@@ -6058,9 +6020,6 @@ fn build_body_item_inner(
             .dropped
             .push(format!("{} ({node_type}): stroke dropped: {why}", node.id()));
     }
-    if let Some(why) = geometry.stroke_warning {
-        warnings.skipped.push(format!("{} ({node_type}): {why}, {}", node.id(), tess::stroke_coverage::WARNING));
-    }
     if geometry.vertex_count == 0 {
         return Ok(Vec::new());
     }
@@ -6260,8 +6219,13 @@ fn build_body_item_inner(
                         geometry.bounds[3] as f64,
                     ])
             });
-            let inst = paint::build_pattern_instance(&paint::PatternInstanceContext {
+            let (placement, adjust, sampler) = paint::pattern::image_fill_parts(fill_paint);
+            let binding_sampler = sampler.unwrap_or_else(|| paint::draw::placement_sampler(placement.mode() != "tile"));
+            let inst = paint::build_pattern_instance(paint::PatternInstanceContext {
                 node,
+                placement,
+                adjust,
+                sampler,
                 model_matrix,
                 depth: depth_val,
                 page_clip_bounds: page_clip,
@@ -6274,10 +6238,9 @@ fn build_body_item_inner(
                 // M3c: SVG/small-raster upscale compensation.
                 texture_scale_factor: texture.scale_factor,
             });
-            let (placement, _, sampler) = paint::pattern::image_fill_parts(node);
             BodyPaint::Pattern(Box::new(paint::PatternBody {
                 instance: inst,
-                sampler: sampler.unwrap_or_else(|| paint::draw::placement_sampler(placement.mode() != "tile")),
+                sampler: binding_sampler,
                 texture,
                 texture_slot: None,
             }))
@@ -7090,21 +7053,26 @@ struct CapturePipelines {
 
 impl CapturePipelines {
     #[cfg(not(target_arch = "wasm32"))]
-    fn layer_hint(module: &str, desc: usize, samples: u32, blend: BlendMode) -> String {
-        format!("canvas/source/{module}/{desc}/{samples}/{}", blend.manifest_key())
+    fn layer_hint(module: &str, desc: usize, samples: u32, blend: BlendMode, stencil: StrokeStencil) -> String {
+        let key = format!("canvas/source/{module}/{desc}/{samples}/{}", blend.manifest_key());
+        match stencil {
+            StrokeStencil::Disabled => key,
+            StrokeStencil::Paint => format!("{key}/stroke-paint"),
+            StrokeStencil::Reset => format!("{key}/stroke-reset"),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn layer(&self, device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &'static str,
-        desc: usize, samples: u32, blend: BlendMode) -> std::sync::Arc<crate::device::OptionalPipeline<wgpu::RenderPipeline>> {
-        let key = (module, desc, samples, blend.manifest_key(), self.format);
+        desc: usize, samples: u32, blend: BlendMode, stencil: StrokeStencil) -> std::sync::Arc<crate::device::OptionalPipeline<wgpu::RenderPipeline>> {
+        let key = (module, desc, samples, blend.manifest_key(), self.format, stencil);
         let task = self.layers.lock().unwrap().entry(key).or_default().clone();
         let width = capture_view_mask(module).expect("layered pipeline").get().count_ones();
         let shader = self.shaders[width.ilog2() as usize].clone();
         let working = self.working;
         let layout = layout.clone();
         let format = self.format;
-        task.request(device, "layered source", move || Some(Self::layer_hint(module, desc, samples, blend)), move |device, cache| {
+        task.request(device, "layered source", move || Some(Self::layer_hint(module, desc, samples, blend, stencil)), move |device, cache| {
             let module_shader = match shader.get() {
                 Some(shader) => shader.clone(),
                 None => {
@@ -7117,7 +7085,7 @@ impl CapturePipelines {
                     shader.get_or_init(|| compiled).clone()
                 }
             };
-            Engine::create_path_pipeline(device, &module_shader, &layout, module, desc, samples, blend, format,
+            Engine::create_path_pipeline(device, &module_shader, &layout, module, desc, samples, blend, format, stencil,
                 moda_text_draw::device::PipelineCreation::Optional(cache))
         });
         task
@@ -7136,10 +7104,43 @@ impl CapturePipelines {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn warm_layer_variants(
+    module: &'static str, desc: usize, samples: u32,
+    has_hint: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (BlendMode, StrokeStencil)> {
+    // Transparent captures can use either the ordinary draw or the stroke pair.
+    BlendMode::ALL.into_iter().filter(move |&blend| {
+        blend == BlendMode::Normal || (desc == 1 && blend.fixed_function() == blend)
+    }).flat_map(move |blend| {
+        StrokeStencil::variants(blend, desc == 1)
+            .filter(move |&(_, stencil)| blend == BlendMode::Normal || stencil != StrokeStencil::Reset)
+    }).filter(move |&(blend, stencil)| has_hint(&CapturePipelines::layer_hint(module, desc, samples, blend, stencil)))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn capture_warmup_replays_recorded_stroke_variants() {
+    let module = CAPTURE_PIPELINES[1];
+    let recorded = [
+        format!("canvas/source/{module}/1/4/normal/stroke-paint"),
+        format!("canvas/source/{module}/1/4/normal/stroke-reset"),
+        format!("canvas/source/{module}/1/4/screen/stroke-paint"),
+    ];
+    let warm: Vec<_> = warm_layer_variants(module, 1, 4, |hint| recorded.iter().any(|key| key == hint)).collect();
+    assert_eq!(warm, [
+        (BlendMode::Normal, StrokeStencil::Paint),
+        (BlendMode::Normal, StrokeStencil::Reset),
+        (BlendMode::Screen, StrokeStencil::Paint),
+    ]);
+    assert_eq!(warm_layer_variants(module, 0, 4, |_| true).count(), 1);
+    assert_eq!(warm_layer_variants(module, 1, 1, |hint| recorded.iter().any(|key| key == hint)).count(), 0);
+}
+
 /// Start the common sRGB capture families when a host opens a device for an effectful canvas.
 /// The same slots accept other colour encodings, blend modes and target formats on demand.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn prepare_capture_pipelines(device: &wgpu::Device) {
+pub fn prepare_capture_pipelines(device: &wgpu::Device, counts: crate::device::SampleCounts) {
     use moda_text_draw::device::OptionalCompiler;
     let library = CaptureLibraries::for_device(device);
     let profile = library.profile(wgpu::TextureFormat::Rgba8Unorm, None);
@@ -7149,23 +7150,28 @@ pub fn prepare_capture_pipelines(device: &wgpu::Device) {
     let _ = compiler.enqueue(move || {
         // Scope the bootstrap resources as well as each optional pipeline. Never publish invalid layouts.
         let Ok(layouts) = library.layouts(|| moda_text_draw::device::scoped_creation(&device, || Ok(Layouts::new(&device)))) else { return };
-        // Native canvas output uses four samples. All filter descriptors are shared
-        // across composite sample counts, so one renderer can replay their history.
-        let Ok(primary) = profile.filters(&device, &layouts, 4, true) else { return };
+        // All filter descriptors are shared across composite sample counts.
+        let preferred = counts.frame(profile.format, 4);
+        let Ok(primary) = profile.filters(&device, &layouts, preferred, true) else { return };
         primary.layer_composite(&device);
-        if history.has_capture_hint("canvas/composite/1") {
-            if let Ok(renderer) = profile.filters(&device, &layouts, 1, true) { renderer.layer_composite(&device); }
+        for samples in [1, 2, 4] {
+            if samples != preferred && counts.frame(profile.format, samples) == samples
+                && history.has_capture_hint(&format!("canvas/composite/{samples}"))
+            {
+                if let Ok(renderer) = profile.filters(&device, &layouts, samples, true) { renderer.layer_composite(&device); }
+            }
         }
         let features = device.features();
         if features.contains(wgpu::Features::MULTIVIEW) {
             let limit = device.limits().max_multiview_view_count.min(device.limits().max_texture_array_layers);
             for (i, &module) in CAPTURE_PIPELINES.iter().enumerate().skip(1) {
                 if 1 << i > limit { break; }
-                for samples in [1, 4] {
+                for samples in [1, 2, 4] {
+                    if counts.frame(profile.format, samples) != samples { continue; }
                     if samples > 1 && !features.contains(wgpu::Features::MULTISAMPLE_ARRAY) { continue; }
                     for desc in 0..2 {
-                        if history.has_capture_hint(&CapturePipelines::layer_hint(module, desc, samples, BlendMode::Normal)) {
-                            profile.layer(&device, &layouts.solid_layout, module, desc, samples, BlendMode::Normal);
+                        for (blend, stencil) in warm_layer_variants(module, desc, samples, |hint| history.has_capture_hint(hint)) {
+                            profile.layer(&device, &layouts.solid_layout, module, desc, samples, blend, stencil);
                         }
                     }
                 }
@@ -7417,6 +7423,8 @@ impl PreparedFrame {
 /// Commands and the physical capture and mask textures sampled by their replay.
 #[derive(Clone)]
 struct PreparedBundle {
+    stroke_stencil: bool,
+    stroke_checks: Option<std::sync::Arc<path_program::StrokeChecks>>,
     mask_revisions: Vec<Option<u64>>,
     isolation_runs: Option<std::sync::Arc<IsolationCommands>>,
     commands: std::sync::Arc<[wgpu::RenderBundle]>,
@@ -7481,9 +7489,6 @@ pub struct GroupTranslation {
     _end_padding: [f32; 2],
 }
 impl GroupTranslation {
-    #[cfg(test)]
-    pub(crate) fn range(&self) -> std::ops::Range<usize> { self.first as usize..self.end as usize }
-
     pub(crate) fn new(first: u32, end: u32, anchor: [f32; 2], position: [f64; 2], grid: [f32; 2]) -> Self {
         let high = position.map(|v| v as f32);
         let [x, y] = position.map(path_instances::translation_words);
@@ -7784,7 +7789,6 @@ impl PacketRecords {
     fn put_body(&mut self, k: usize, index: u32, packed: &PackedBody, fields: BodyFields, before: Option<&DrawItem>) -> std::result::Result<bool, &'static str> {
         const _: () = {
             assert!(std::mem::offset_of!(paint::GradientInstance, model_matrix) == 0);
-            assert!(std::mem::offset_of!(paint::PatternInstance, model_matrix) == 0);
         };
         let range = |size| match fields {
             BodyFields::All | BodyFields::SolidPaint => 0..size,
@@ -7819,7 +7823,16 @@ impl PacketRecords {
                     self.gradient[k].put(index, record)
                 }
             }
-            PackedBody::Pattern(record, _) => self.pattern[k].put_range(index, record, range(std::mem::size_of_val(record))),
+            PackedBody::Pattern(record, _) => {
+                let offset = std::mem::offset_of!(paint::PatternInstance, model_matrix);
+                let bytes = range(std::mem::size_of_val(record));
+                let bytes = match fields {
+                    BodyFields::Matrix | BodyFields::Translation | BodyFields::OrderedTranslation =>
+                        bytes.start + offset..bytes.end + offset,
+                    _ => bytes,
+                };
+                self.pattern[k].put_range(index, record, bytes)
+            }
         }
     }
 
@@ -8056,13 +8069,27 @@ impl VertexStreams {
 /// resident, the packing ordinal otherwise), so adjacent bodies can merge into one draw.
 const INSTANCE_OWNER: u32 = u32::MAX;
 
+fn append_body_positions(out: &mut Vec<f32>, geometry: &TessellatedGeometry) {
+    if geometry.stroke_uv.is_empty() {
+        out.extend_from_slice(&geometry.positions);
+    } else {
+        append_body_stroke_order(out, &geometry.positions, geometry);
+    }
+}
+
+fn append_body_stroke_order(out: &mut Vec<f32>, stream: &[f32], geometry: &TessellatedGeometry) {
+    let (fill, stroke) = stream.split_at(2 * geometry.fill_vertices() as usize);
+    out.extend_from_slice(fill);
+    append_reversed_triangles(out, stroke);
+}
+
 /// Solids use the otherwise-unused stroke-UV stream as integer occurrence ownership.
 /// Other paint families keep their original UV bytes. Never perform floating-point arithmetic on owner words.
 fn append_body_aux(out: &mut Vec<f32>, geometry: &TessellatedGeometry, owner: Option<u32>) {
     if let Some(owner) = owner {
         for _ in 0..geometry.vertex_types.len() { out.extend_from_slice(&[f32::from_bits(owner), 0.]); }
     } else if geometry.stroke_uv.len() == 2 * geometry.vertex_types.len() {
-        out.extend_from_slice(&geometry.stroke_uv);
+        append_body_stroke_order(out, &geometry.stroke_uv, geometry);
     } else {
         out.resize(out.len() + 2 * geometry.vertex_types.len(), 0.);
     }
@@ -8500,8 +8527,8 @@ impl Engine {
     /// depth) — the single clamp every frame attachment and pipeline
     /// `MultisampleState.count` derives from. Format-aware: a BGRA
     /// frame engine consults the BGRA intersection.
-    fn max_frame_sample_count(&self) -> u32 {
-        self.gpu.max_sample_count_for(self.frame_format)
+    fn frame_sample_count(&self, requested: u32) -> u32 {
+        self.gpu.sample_counts.frame(self.frame_format, requested)
     }
 
     /// Share immutable image textures between engines using the same device.
@@ -9248,7 +9275,7 @@ impl Engine {
             mip_level_count: 1,
             sample_count,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth24Plus,
+            format: crate::depth::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -9283,17 +9310,21 @@ impl Engine {
             });
             let target = self.scratch.texture(device, &desc);
             let msaa = (sample_count > 1).then(|| attachment(self.frame_format));
-            return (target, msaa, attachment(wgpu::TextureFormat::Depth24Plus));
+            return (target, msaa, attachment(crate::depth::FORMAT));
         }
         let key = (width, height, sample_count);
-        let texels = u64::from(width) * u64::from(height) * u64::from(sample_count);
-        let bytes = texels * (u64::from(self.frame_format.block_copy_size(None).unwrap_or(4)) + 4);
         let mut kept = self.scratch_attachments.lock().unwrap();
         let tick = kept.iter().map(|e| e.tick).max().unwrap_or(0) + 1;
         let cached = kept.iter_mut().find(|e| e.key == key).map(|e| {
             e.tick = tick;
-            (e.msaa.clone(), e.depth.clone())
+            (e.msaa.clone(), e.depth.clone(), e.bytes)
         });
+        let bytes = cached.as_ref().map_or_else(|| {
+            let price = |format| self.scratch.texture_price(device, crate::scratch::TexKey::capture(
+                width, height, 1, sample_count, format, wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ));
+            price(depth::FORMAT) + if sample_count > 1 { price(self.frame_format) } else { 0 }
+        }, |(_, _, bytes)| *bytes);
         if cached.is_none() && bytes <= SCRATCH_ATTACHMENT_BYTES {
             // The cache's byte/slot limit includes the incoming attachment set,
             // not just the sets left after its allocation succeeds.
@@ -9309,7 +9340,7 @@ impl Engine {
         // A layer capture's target lives as long as its render's generation (its filters read it there); the
         // outermost render's is the caller's.
         let target = self.scratch.owned_texture(device, &desc);
-        if let Some((msaa, depth)) = cached {
+        if let Some((msaa, depth, _)) = cached {
             // Pressure may have removed the cache's copy, but these active
             // handles kept the exact-size attachments alive. Keep reusing them.
             let mut kept = self.scratch_attachments.lock().unwrap();
@@ -9336,7 +9367,7 @@ impl Engine {
             mip_level_count: 1,
             sample_count,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth24Plus,
+            format: crate::depth::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -9514,6 +9545,11 @@ impl Engine {
         blend: BlendMode,
         layout: &wgpu::PipelineLayout,
     ) -> Result<()> {
+        self.path_pipeline(module_id, desc_index, sample_count, blend, layout, StrokeStencil::Disabled)
+    }
+
+    fn path_pipeline(&self, module_id: &'static str, desc_index: usize, sample_count: u32,
+        blend: BlendMode, layout: &wgpu::PipelineLayout, stencil: StrokeStencil) -> Result<()> {
         // Split-only modes (darken, …) outside a blend split fall back to a
         // fixed-function state; the cache key (`manifest_key`) is that state's.
         let blend = blend.fixed_function();
@@ -9523,6 +9559,7 @@ impl Engine {
             sample_count,
             blend.manifest_key(),
             self.frame_format,
+            stencil,
         );
         if self.pipelines.borrow().contains_key(&key) {
             return Ok(());
@@ -9532,26 +9569,26 @@ impl Engine {
         // the ~12-hot-pipeline prewarm list is derived from.
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
             eprintln!(
-                "moda-pipeline-stat: {module_id} desc={desc_index} msaa={sample_count} blend={}",
+                "moda-pipeline-stat: {module_id} desc={desc_index} msaa={sample_count} stencil={stencil:?} blend={}",
                 blend.manifest_key()
             );
         }
         self.shader_module(module_id)?;
         let modules = self.shader_modules.borrow();
         let pipeline = Self::create_path_pipeline(&self.gpu.device, &modules[module_id], layout, module_id,
-            desc_index, sample_count, blend, self.frame_format, moda_text_draw::device::PipelineCreation::Required)?;
+            desc_index, sample_count, blend, self.frame_format, stencil, moda_text_draw::device::PipelineCreation::Required)?;
         std::sync::Arc::make_mut(&mut *self.pipelines.borrow_mut()).insert(key, pipeline);
         Ok(())
     }
 
     /// Ordinary pages can always draw while a device-specific layered variant compiles.
-    fn layer_pipeline_ready(&self, module: &'static str, desc: usize, samples: u32, blend: BlendMode) -> bool {
+    fn layer_pipeline_ready(&self, module: &'static str, desc: usize, samples: u32, blend: BlendMode, stencil: StrokeStencil) -> bool {
         let blend = blend.fixed_function();
-        let key = (module, desc, samples, blend.manifest_key(), self.frame_format);
+        let key = (module, desc, samples, blend.manifest_key(), self.frame_format, stencil);
         if self.pipelines.borrow().contains_key(&key) { return true; }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let task = self.captures.layer(&self.gpu.device, &self.layouts.solid_layout, module, desc, samples, blend);
+            let task = self.captures.layer(&self.gpu.device, &self.layouts.solid_layout, module, desc, samples, blend, stencil);
             if let Some(pipeline) = task.ready() {
                 std::sync::Arc::make_mut(&mut *self.pipelines.borrow_mut()).insert(key, pipeline.clone());
                 return true;
@@ -9561,13 +9598,15 @@ impl Engine {
     }
 
     fn create_path_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
-        module_id: &str, desc_index: usize, sample_count: u32, blend: BlendMode, format: wgpu::TextureFormat, creation: moda_text_draw::device::PipelineCreation)
+        module_id: &str, desc_index: usize, sample_count: u32, blend: BlendMode, format: wgpu::TextureFormat, stencil: StrokeStencil, creation: moda_text_draw::device::PipelineCreation)
         -> Result<wgpu::RenderPipeline> {
         let view_mask = capture_view_mask(module_id);
         let manifest = moda_shaders::manifest();
         // An agent fill uses its template fill's descriptors (crate::agent_fill::MANIFEST_TEMPLATE).
         let ordered = module_id == "ordered-paths";
-        let check_coverage = module_id == "path-paint-coverage";
+        let check_stroke = module_id == "path-stroke-coverage";
+        let check_coverage = check_stroke || module_id == "path-paint-coverage";
+        let reset_stroke = stencil == StrokeStencil::Reset;
         let manifest_id = if check_coverage { "path-gradient" } else if view_mask.is_some() || ordered { "path-solid" } else { module_id };
         let meta = manifest
             .modules
@@ -9642,8 +9681,8 @@ impl Engine {
                     // Main-pass color targets render into the
                     // engine's frame attachment, whose format is per-engine.
                     format: frame_color_target_format(&t.format, format),
-                    blend: blend_state,
-                    write_mask: if check_coverage { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                    blend: if check_stroke { None } else { blend_state },
+                    write_mask: if check_stroke { wgpu::ColorWrites::RED } else if check_coverage || reset_stroke { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                 })
             })
             .collect();
@@ -9655,10 +9694,10 @@ impl Engine {
             .depth_stencil
             .as_ref()
             .map(|d| wgpu::DepthStencilState {
-                format: texture_format(&d.format),
-                depth_write_enabled: Some(!check_coverage && d.depth_write_enabled && blend == BlendMode::Normal),
-                depth_compare: Some(if check_coverage { wgpu::CompareFunction::Always } else { compare_function(&d.depth_compare) }),
-                stencil: wgpu::StencilState::default(),
+                format: crate::depth::FORMAT,
+                depth_write_enabled: Some(!check_coverage && stencil == StrokeStencil::Disabled && d.depth_write_enabled && blend == BlendMode::Normal),
+                depth_compare: Some(if check_coverage || reset_stroke { wgpu::CompareFunction::Always } else { compare_function(&d.depth_compare) }),
+                stencil: stencil.state(),
                 bias: wgpu::DepthBiasState::default(),
             });
 
@@ -9678,7 +9717,7 @@ impl Engine {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some(if check_coverage { "checkCoverage" } else { &fragment.entry_point }),
+                    entry_point: Some(if reset_stroke { "resetStroke" } else if check_stroke { "checkStrokeCoverage" } else if check_coverage { "checkCoverage" } else { &fragment.entry_point }),
                     compilation_options: Default::default(),
                     targets: &targets,
                 }),
@@ -9728,6 +9767,7 @@ impl Engine {
             sample_count,
             shape_variant(desc_index, sample_count, clear_is_opaque),
             self.frame_format,
+            StrokeStencil::Disabled,
         );
         if self.pipelines.borrow().contains_key(&key) {
             return Ok(());
@@ -9813,7 +9853,7 @@ impl Engine {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24Plus,
+                    format: crate::depth::FORMAT,
                     depth_write_enabled: Some(opaque),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
@@ -9986,7 +10026,7 @@ impl Engine {
         if plan.region_viewport.is_some() || !plan.masks.is_empty() { return None; }
         let clear = self.plan_clear(plan, None);
         let opaque = clear[3] >= 1.;
-        let sample_count = plan.sample_count.min(self.max_frame_sample_count()).max(1);
+        let sample_count = self.frame_sample_count(plan.sample_count);
         let old = {
             let pf = self.prepared_frame.borrow();
             let p = pf.as_ref()?;
@@ -10214,7 +10254,7 @@ impl Engine {
         crate::device::VARIANT_DRAWS.with_borrow_mut(|draws| draws.insert("layered source"));
         let count = pages.len() as u32;
         let module = CAPTURE_PIPELINES[count.ilog2() as usize];
-        let samples = first.plan.sample_count.min(self.max_frame_sample_count()).max(1);
+        let samples = self.frame_sample_count(first.plan.sample_count);
         let extent = wgpu::Extent3d {
             width: first.plan.width_px, height: first.plan.height_px, depth_or_array_layers: count,
         };
@@ -10227,7 +10267,7 @@ impl Engine {
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let usage = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
         let target = texture(physical, self.frame_format, 1, usage);
-        let depth = texture(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment);
+        let depth = texture(physical, crate::depth::FORMAT, samples, attachment);
         let msaa = (samples > 1).then(|| texture(physical, self.frame_format, samples, attachment));
         let mut items = Vec::new();
         let mut destinations = Vec::new();
@@ -10333,8 +10373,8 @@ impl Engine {
         let texture_price = |[w, h]: [u32; 2]| {
             let price = |samples, format, usage| self.scratch.texture_price(&self.gpu.device,
                 crate::scratch::TexKey::capture(w, h, 1, samples, format, usage));
-            let samples = self.max_frame_sample_count().min(4);
-            let depth = price(samples, wgpu::TextureFormat::Depth24Plus, attachment);
+            let samples = self.frame_sample_count(4);
+            let depth = price(samples, crate::depth::FORMAT, attachment);
             let msaa = if samples > 1 { price(samples, self.frame_format, attachment) } else { 0 };
             let surface = attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
             let resolved = price(1, self.frame_format, surface);
@@ -10579,14 +10619,14 @@ impl Engine {
         // Device-resilience clamp: the plan is GPU-agnostic and asks for the
         // configured MSAA count (default 4), but some adapters (Adreno /
         // Android-Vulkan tiers) do NOT advertise 4× for every multisampled
-        // attachment format in use (notably Depth24Plus). Creating the depth
+        // attachment format in use (notably Depth24PlusStencil8). Creating the depth
         // texture / pipelines at an unsupported count fails the whole pass.
         // Clamp to what THIS adapter supports for all those formats (computed
         // once at GpuContext creation; desktop/sim stay at 4; format-aware for
         // the engine's frame format). This single local feeds the
         // MSAA color + depth textures (`frame_targets`) AND every pipeline
         // `MultisampleState.count`, so they always agree.
-        let sample_count = plan.sample_count.min(self.max_frame_sample_count()).max(1);
+        let sample_count = self.frame_sample_count(plan.sample_count);
 
         // The effective clear color for the pass (consumed by the first-segment
         // clear in the encode section below) — computed ONCE here so the A2C
@@ -10809,7 +10849,7 @@ impl Engine {
                     let price = |format, samples, usage| self.scratch.texture_price(device,
                         crate::scratch::TexKey::capture(eff_width_px, eff_height_px, 1, samples, format, usage));
                     let resolved = price(self.frame_format, 1, att | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
-                    let private = price(wgpu::TextureFormat::Depth24Plus, sample_count, att)
+                    let private = price(crate::depth::FORMAT, sample_count, att)
                         + if sample_count > 1 { price(self.frame_format, sample_count, att) } else { 0 };
                     (resolved, private)
                 });
@@ -11466,7 +11506,7 @@ impl Engine {
                         None => {
                             let base = residency[k].as_ref().map_or(0, |r| r.total);
                             let o = base + (verts.len() / 2) as u32;
-                            verts.extend_from_slice(&geometry.positions);
+                            append_body_positions(verts, geometry);
                             types.extend_from_slice(&geometry.vertex_types);
                             let uvs = match phase {
                                 Phase::Opaque => &mut opaque_uvs,
@@ -11534,7 +11574,17 @@ impl Engine {
                         };
                         self.pipeline(module, 1, sample_count, draw.blend, layout)?;
                     }
-                    if let Some(unit) = draw.program { self.prepare_path_program(unit, sample_count, draw.blend)?; }
+                    if let Some(unit) = draw.program {
+                        self.prepare_path_program(unit, sample_count, draw.blend, draw.stroke_once.is_some(), draw.program_stroke)?;
+                    } else if layer.is_none() && draw.stroke_once.is_some() {
+                        let (module, layout) = match draw.kind {
+                            PaintDrawKind::Solid => ("path-solid", &self.layouts.solid_layout),
+                            PaintDrawKind::Gradient => ("path-gradient", &self.layouts.path_gradient_layout),
+                            PaintDrawKind::Pattern => ("path-pattern", &self.layouts.pattern_layout),
+                        };
+                        self.path_pipeline(module, 1, sample_count, draw.blend, layout, StrokeStencil::Paint)?;
+                        self.path_pipeline(module, 1, sample_count, BlendMode::Normal, layout, StrokeStencil::Reset)?;
+                    }
                     note(item_at, instance_index, vertex_offset);
                     draw.instance_index = instance_index;
                     draw.instanced = instanced;
@@ -12276,7 +12326,7 @@ impl Engine {
                 // has no readers after its own backdrop passes until final output.
                 (texture(self.frame_format, 1, resolved, !final_span), Some(color))
             };
-            let depth = || texture(wgpu::TextureFormat::Depth24Plus, sample_count, attachment, discard_depth);
+            let depth = || texture(crate::depth::FORMAT, sample_count, attachment, discard_depth);
             let depth = if discard_depth { depth() } else { page.depth.get_or_insert_with(depth).clone() };
             (target, msaa, depth)
         } else { match &layer {
@@ -12372,7 +12422,7 @@ impl Engine {
         let mask_atlas = if self.retained && !plan.masks.is_empty() {
             let mut guard = self.retained_masks.borrow_mut();
             if guard.is_none() {
-                *guard = Some(crate::effects::MaskCache::new(device, queue, self.working.as_ref())?);
+                *guard = Some(crate::effects::MaskCache::new(device, queue, self.working.as_ref(), self.gpu.sample_counts)?);
             }
             let cache = guard.as_mut().expect("mask cache just ensured");
             match packet_plan.and_then(|packet| packet.pinned) {
@@ -12414,6 +12464,7 @@ impl Engine {
                 mask_px_scale,
                 &mask_surfaces, &self.scratch, &mask_programs,
                 self.working.as_ref(),
+                self.gpu.sample_counts,
             )?
         };
 
@@ -12464,6 +12515,22 @@ impl Engine {
             if let Some(s) = &snapshots { self.scratch.record_reads(encoder, queue, s.textures()); }
         };
         snapshot_reads(&encoder);
+        let bodies = trans_draws.iter().filter_map(|d| Some(path_program::CoverageDraw {
+            unit: d.program?, stroke: d.program_stroke, streams: &trans_streams, group: &trans_bg,
+            first: d.vertex_offset, count: d.vertex_count, instance: d.instance_index,
+        }));
+        let masks = mask_coverage.iter().flat_map(|mask| mask.coverage_draws());
+        let coverage_draws = bodies.chain(masks).filter(|draw| draw.count != 0);
+        let diagnostic_viewport = (guarded || region_viewport.is_some()).then_some(viewport);
+        let stroke_checks = if let Some(inputs) = &program_inputs {
+            self.record_stroke_checks(sample_count, coverage_draws.clone().filter(|draw| draw.stroke),
+                &frame_bg, mask_bg, inputs, &coverage_pipelines)
+                .map(std::sync::Arc::new)
+        } else { None };
+        if let Some(checks) = &stroke_checks {
+            let fresh_color = (!resumed).then_some((msaa_view.as_ref().unwrap_or(&target_view), &target_view));
+            checks.encode(self, &mut encoder, &depth_view, fresh_color, scissor, diagnostic_viewport);
+        }
         let mut bundles = Vec::new();
         // An effect split's composite draws as the first draw of the next segment's pass instead of in a pass of
         // its own (`BackdropRenderer::draw_composite_in_frame`): same order, same pixels, one full-target pass
@@ -12509,6 +12576,7 @@ impl Engine {
             v
         };
         let mut merged_bodies = 0u64;
+        let stroke_stencil = trans_draws.iter().any(|d| d.stroke_once.is_some());
         // An opacity split can exist for every text node without any capture to release.
         let release_by_segment = if !layer_blur_bucket_draws.is_empty()
             && !prepared_eligible && !captures_reused && !splits.is_empty()
@@ -12582,6 +12650,7 @@ impl Engine {
                 store_color: layer.is_none() || resolve_view.is_none(),
                 color_format: self.frame_format(),
                 depth_format: depth_tex.format(),
+                stroke_stencil,
                 samples: sample_count,
                 view_mask: layer.as_ref().and_then(|layer| capture_view_mask(layer.module)),
                 scissor,
@@ -12600,27 +12669,9 @@ impl Engine {
                         crate::gpu_profile::CountedPass::Bundle(p) => self.text.check_coverage(p, chunk, program_inputs.as_ref()),
                     }
                 }
-                // Diagnose both uses on the picture raster. Atlas sampling and depth ordering
-                // affect the visible paint only. Record the checks in retained bundles as well.
-                let bodies = trans_draws.iter().filter_map(|d| Some((d.program?, &trans_streams,
-                    &trans_bg, d.vertex_offset, d.vertex_count, d.instance_index)));
-                let masks = mask_coverage.iter().flat_map(|mask| mask.draws.iter().enumerate().map(|(i, &(unit, first, count))|
-                    (unit, &mask.streams, &mask.group, first, count, i as u32)));
-                for (unit, streams, group, start, count, instance) in bodies.chain(masks) {
-                    if count == 0 {
-                        continue;
-                    }
-                    pass.set_pipeline(&coverage_pipelines[&(unit, sample_count)]);
-                    pass.set_bind_group(0, &frame_bg, &[]);
-                    pass.set_bind_group(1, group, &[]);
-                    pass.set_bind_group(2, mask_bg, &[]);
-                    pass.set_bind_group(3, inputs, &[]);
-                    streams.draw(
-                        &mut pass,
-                        &mut None,
-                        start..start + count,
-                        instance..instance + 1,
-                    );
+                for draw in coverage_draws.clone().filter(|draw| !draw.stroke) {
+                    let pipeline = &coverage_pipelines[&(draw.unit, sample_count, false)];
+                    draw.record(&mut pass, pipeline, &frame_bg, mask_bg, inputs);
                 }
             }
             // The previous split's composite, first.
@@ -12876,8 +12927,6 @@ impl Engine {
                                     },
                                     &[],
                                 );
-                                // The SDF pipelines replace the path pipeline
-                                // and bind groups: the next path draw rebinds.
                                 bound = Some(want);
                                 bound_mask = None;
                             }
@@ -13013,7 +13062,7 @@ impl Engine {
                             }
                             let z = f64::from_bits(d.z_bucket);
                             if let Some(r) = solid_run.as_mut() {
-                                let extends = d.program == r.program && d.kind == PaintDrawKind::Solid
+                                let extends = d.stroke_once.is_none() && d.program == r.program && d.kind == PaintDrawKind::Solid
                                     && d.blend == r.blend
                                     && d.mask == r.mask
                                     && d.vertex_count > 0
@@ -13077,7 +13126,7 @@ impl Engine {
                                 }
                                 PaintDrawKind::Solid if d.program.is_some() => {
                                     let unit = d.program.unwrap();
-                                    pass.set_pipeline(&program_pipelines[&(unit, sample_count, d.blend)]);
+                                    pass.set_pipeline(&program_pipelines[&(unit, sample_count, d.blend, StrokeStencil::Disabled)]);
                                     pass.set_bind_group(0, &frame_bg, &[]);
                                     pass.set_bind_group(1, &trans_bg, &[]);
                                     pass.set_bind_group(2, mask_bg, &[]);
@@ -13110,7 +13159,27 @@ impl Engine {
                                 pass.set_bind_group(2, bg, &[]);
                                 bound_mask = Some(d.mask);
                             }
-                            if d.program.is_none() && d.kind == PaintDrawKind::Solid && d.vertex_count > 0 && self.solid_run_merging.get() {
+                            if let Some(stroke) = d.stroke_once {
+                                let instance = d.instance_index..d.instance_index + 1;
+                                let end = d.vertex_offset + d.vertex_count;
+                                trans_streams.draw(&mut pass, &mut trans_chunk, d.vertex_offset..stroke, instance.clone());
+                                for (stencil, blend) in [(StrokeStencil::Paint, d.blend), (StrokeStencil::Reset, BlendMode::Normal)] {
+                                    let pipeline = if let Some(unit) = d.program {
+                                        &program_pipelines[&(unit, sample_count, blend, stencil)]
+                                    } else {
+                                        let module = match d.kind {
+                                            PaintDrawKind::Solid => solid_module,
+                                            PaintDrawKind::Gradient => "path-gradient",
+                                            PaintDrawKind::Pattern => "path-pattern",
+                                        };
+                                        snap_path_pipe(&pipeline_snapshot, (module, 1, sample_count, blend), stencil)
+                                    };
+                                    pass.set_pipeline(pipeline);
+                                    trans_streams.draw(&mut pass, &mut trans_chunk, stroke..end, instance.clone());
+                                }
+                                bound = None;
+                                bound_mask = None;
+                            } else if d.program.is_none() && d.kind == PaintDrawKind::Solid && d.vertex_count > 0 && self.solid_run_merging.get() {
                                 // Held as a run: the next solid body may join it (drawn at the next flush).
                                 solid_run = Some(SolidRun {
                                     chunk: trans_streams.chunk(d.vertex_offset),
@@ -13147,7 +13216,11 @@ impl Engine {
                         trans_chunk = None;
                     }
                 }
-                flush_sdf!();
+                // No draw follows this segment's final SDF flush.
+                #[allow(unused_assignments)]
+                {
+                    flush_sdf!();
+                }
                 flush_run!();
             }
             if let Some(bundle) = pass.finish_bundle("frame bundle") {
@@ -13299,6 +13372,8 @@ impl Engine {
         direct_items.sort_unstable();
         direct_items.shrink_to_fit();
         let mut frame_bundle = (!bundles.is_empty()).then(|| PreparedBundle {
+            stroke_stencil,
+            stroke_checks,
             mask_revisions: mask_programs.revisions,
             isolation_runs: (!fade_commands.is_empty()).then(|| std::sync::Arc::new(IsolationCommands { bytes: fade_bytes.unwrap_or_default(), extra_words, direct_items, runs: fade_commands })),
             commands: std::sync::Arc::from(bundles), reads: bundle_reads.into_iter().collect(),
@@ -13473,6 +13548,12 @@ impl Engine {
             PatchBase::Whole(old) => !std::ptr::eq(old.masks.as_ptr(), new_plan.masks.as_ptr()) && old.masks != new_plan.masks,
             PatchBase::Written { masks_changed, .. } => masks_changed,
         };
+        // Picture-space diagnostics have their own mask geometry buffers.
+        // This patch writes the ordinary body columns, so a changed programmed
+        // mask needs a fresh upload as well as a new bundle.
+        if masks_changed && new_plan.masks.iter().any(|mask| mask.paint_bindings().next().is_some()) {
+            return Err("programmed mask diagnostic geometry changed");
+        }
         let mut text_writes = Vec::new();
         let sdf_opaque_lane = sample_count > 1 && clear_is_opaque;
         // The packet's vertex residency (a slot-owned body's new geometry takes its old one's place in it), and
@@ -13556,11 +13637,15 @@ impl Engine {
                         if pa != pb || za.to_bits() != zb.to_bits() || ba != bb || ma.as_ref().map(|m| m.mask_id) != mb.as_ref().map(|m| m.mask_id) {
                             return Err("body draw");
                         }
+                        if stroke_once_start(o) != stroke_once_start(n)
+                            || (matches!(qa, BodyPaint::Program(_)) && ga.fill_vertices() != gb.fill_vertices()) {
+                            return Err("stroke coverage range");
+                        }
                         if std::mem::discriminant(qa) != std::mem::discriminant(qb) {
                             return Err("body paint family");
                         }
                         // The same family draws through the same pipeline when it binds the same module and texture.
-                        if matches!((qa, qb), (BodyPaint::Program(a), BodyPaint::Program(b)) if a.binding.unit != b.binding.unit) || self.body_binding(qa) != self.body_binding(qb) {
+                        if matches!((qa, qb), (BodyPaint::Program(a), BodyPaint::Program(b)) if a.binding.unit != b.binding.unit || a.stroke != b.stroke) || self.body_binding(qa) != self.body_binding(qb) {
                             return Err("body pipeline");
                         }
                         if let (BodyPaint::Pattern(a), BodyPaint::Pattern(b)) = (qa, qb) {
@@ -13619,8 +13704,10 @@ impl Engine {
                             }
                         }
                         if !same_geometry {
-                            if ga.positions != gb.positions {
-                                writes.push((VERTEX_STREAM_LABELS[k][0], u64::from(vo) * 8, bytes(bytemuck::cast_slice(&gb.positions))));
+                            if ga.positions != gb.positions || (!gb.stroke_uv.is_empty() && ga.vertex_types != gb.vertex_types) {
+                                let mut positions = Vec::with_capacity(gb.positions.len());
+                                append_body_positions(&mut positions, gb);
+                                writes.push((VERTEX_STREAM_LABELS[k][0], u64::from(vo) * 8, bytes(bytemuck::cast_slice(&positions))));
                             }
                             if ga.vertex_types != gb.vertex_types {
                                 writes.push((VERTEX_STREAM_LABELS[k][1], u64::from(vo) * 4, bytes(bytemuck::cast_slice(&gb.vertex_types))));
@@ -14026,6 +14113,10 @@ impl Engine {
         let mut encoder = crate::scratch::encoder(&self.gpu.device, &self.gpu.queue, &wgpu::CommandEncoderDescriptor {
             label: Some("Frame bundle replay"),
         });
+        if let Some(checks) = &bundles.stroke_checks {
+            let fresh_color = Some((color_view, resolve_view.unwrap_or(color_view)));
+            checks.encode(self, &mut encoder, depth_view, fresh_color, None, None);
+        }
         self.scratch.record_reads(&encoder, &self.gpu.queue, bundles.reads.iter());
         let target = resolve_view.unwrap_or(color_view).texture();
         let fades = bundles.isolation_runs.as_deref();
@@ -14037,6 +14128,7 @@ impl Engine {
                 clear: (segment == 0).then_some(clear_color), clear_depth: !previous_capture,
                 last: fades.is_none() || segment + 1 == bundles.commands.len(), store_color: true,
                 color_format: self.frame_format(), depth_format: depth_view.texture().format(),
+                stroke_stencil: bundles.stroke_stencil,
                 samples: color_view.texture().sample_count(), view_mask: None, scissor: None, viewport: None,
             };
             let mut pass = description.begin(&mut encoder, color_view, resolve_view, depth_view);
@@ -14117,10 +14209,10 @@ impl Engine {
     }
 }
 
-/// The engine's render pipelines by (module, descriptor index, sample count, blend / variant key, color target
-/// format). The format is in the key so a pipeline built for one color target is never bound to another: the frame
+/// The engine's pipelines by module, descriptor, sample count, blend or variant,
+/// color format and stencil mode. The frame
 /// format (8-bit) and the pixel graph's `Rgba16Float` capture targets (motion-model.md §10.1) must never share one.
-type PipelineKey = (&'static str, usize, u32, &'static str, wgpu::TextureFormat);
+type PipelineKey = (&'static str, usize, u32, &'static str, wgpu::TextureFormat, StrokeStencil);
 type PipelineMap = std::collections::HashMap<PipelineKey, wgpu::RenderPipeline>;
 
 const CAPTURE_MULTIVIEW: &str = "path-solid-capture-layers";
@@ -14167,6 +14259,28 @@ struct PathDraw {
     /// A solid whose vertices are shared with other bodies: the draw's instance names its record.
     instanced: bool,
     program: Option<u32>,
+    program_stroke: bool,
+    /// First vertex in the draw that needs one paint contribution per sample.
+    stroke_once: Option<u32>,
+}
+
+/// An opaque source-over stroke already replaces its covered samples, or
+/// writes their depth in the opaque phase. Masked and other blending strokes
+/// must claim coverage even when their own paint has alpha one.
+fn stroke_once_start(item: &DrawItem) -> Option<u32> {
+    let DrawItem::Body { phase: Phase::Transparent, geometry, paint, instance, blend_mode, mask, .. } = item else { return None; };
+    if geometry.vertex_types.last().is_none_or(|&kind| kind < 0.5) {
+        return None;
+    }
+    let (alpha, varying_alpha) = match paint {
+        BodyPaint::Instances { .. } | BodyPaint::Program(ProgramBody { stroke: false, .. }) => return None,
+        BodyPaint::Program(_) => (instance.stroke_color[3], true),
+        BodyPaint::Solid => (instance.stroke_color[3], false),
+        BodyPaint::Pattern(paint) => (paint.instance.stroke_color[3], false),
+        BodyPaint::Gradient(paint) => (paint.stroke_color[3], paint.stroke_stops.iter().any(|stop| stop[4] < 1.)),
+    };
+    (alpha > 0. && (alpha < 1. || varying_alpha || !geometry.stroke_uv.is_empty() || mask.is_some() || blend_mode.fixed_function() != BlendMode::Normal))
+        .then(|| geometry.fill_vertices())
 }
 
 impl PathDraw {
@@ -14185,7 +14299,7 @@ impl PathDraw {
         let (program, start, count) = if let BodyPaint::Program(body) = paint {
             // Lyon emits fill triangles followed by the stroke. Only submit the
             // covered band, including when a stroke-only contour encloses area.
-            let fill = geometry.vertex_types.partition_point(|&kind| kind < 0.5) as u32;
+            let fill = geometry.fill_vertices();
             let (start, end) = if body.stroke { (fill, geometry.vertex_count) } else { (0, fill) };
             (Some(body.binding.unit), start, end - start)
         } else { (None, 0, geometry.vertex_count) };
@@ -14194,6 +14308,8 @@ impl PathDraw {
             z_bucket: z.to_bits(), blend: if *phase == Phase::Opaque { BlendMode::Normal } else { *blend_mode },
             mask: mask.as_ref().map(|m| m.mask_id), tex, segment, instanced: false,
             program,
+            program_stroke: matches!(paint, BodyPaint::Program(body) if body.stroke),
+            stroke_once: stroke_once_start(item).map(|start| vertex_offset + start),
         })
     }
 }
@@ -14254,7 +14370,7 @@ impl CapturePage {
     fn multiview_capacity(&self, engine: &Engine) -> usize {
         let device = &engine.gpu.device;
         if !self.solid() || !device.features().contains(wgpu::Features::MULTIVIEW)
-            || (self.plan.sample_count > 1 && !device.features().contains(wgpu::Features::MULTISAMPLE_ARRAY)) {
+            || (engine.frame_sample_count(self.plan.sample_count) > 1 && !device.features().contains(wgpu::Features::MULTISAMPLE_ARRAY)) {
             return 1;
         }
         let limits = device.limits();
@@ -14268,7 +14384,7 @@ impl CapturePage {
         footprint: &mut crate::layer_blur::batch::CaptureFootprint, undo: &mut Vec<Option<SourceBatch>>) {
         let incoming = pages.last().expect("appended page");
         let limit = incoming.multiview_capacity(engine);
-        let samples = incoming.plan.sample_count.min(engine.max_frame_sample_count()).max(1);
+        let samples = engine.frame_sample_count(incoming.plan.sample_count);
         let mut count = 1;
         while count * 2 <= limit && batches.last().is_some_and(|batch| batch.count == count) {
             let group = &pages[pages.len() - 2 * count..];
@@ -14283,7 +14399,9 @@ impl CapturePage {
                 for item in &page.plan.items {
                     let DrawItem::Body { phase, blend_mode, .. } = item else { unreachable!("flat solid capture") };
                     let (desc, blend) = if *phase == Phase::Opaque { (0, BlendMode::Normal) } else { (1, *blend_mode) };
-                    ready &= engine.layer_pipeline_ready(module, desc, samples, blend);
+                    for (blend, stencil) in StrokeStencil::variants(blend, stroke_once_start(item).is_some()) {
+                        ready &= engine.layer_pipeline_ready(module, desc, samples, blend, stencil);
+                    }
                 }
             }
             if !ready { break; }
@@ -14300,7 +14418,7 @@ impl CapturePage {
         let usage = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
         let padded = physical != [w, h];
         let color = price([w,h], engine.frame_format, 1, if padded { usage | wgpu::TextureUsages::COPY_DST } else { usage });
-        let private = price(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment)
+        let private = price(physical, crate::depth::FORMAT, samples, attachment)
             + if samples > 1 { price(physical, engine.frame_format, samples, attachment) } else { 0 }
             + if padded { price(physical, engine.frame_format, 1, usage) } else { 0 };
         let mut peak = previous.peak.max(previous.resolved + color + private);
@@ -14331,7 +14449,7 @@ impl CapturePage {
             let (batch, rest) = remaining.split_at(count);
             remaining = rest;
             let page = &batch[0];
-            let samples = page.plan.sample_count.min(engine.max_frame_sample_count()).max(1);
+            let samples = engine.frame_sample_count(page.plan.sample_count);
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
             let [w, h] = page.attachment_size();
             if page.tiles.is_some() { *retained.entry(page.output.attachment_key()).or_default() += 1; }
@@ -14347,7 +14465,7 @@ impl CapturePage {
                     *retained.entry(key([w,h], engine.frame_format, 1, usage | wgpu::TextureUsages::COPY_DST)).or_default() += 1;
                 }
             }
-            private.insert(key(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment));
+            private.insert(key(physical, crate::depth::FORMAT, samples, attachment));
             if samples > 1 { private.insert(key(physical, engine.frame_format, samples, attachment)); }
             if count > 1 {
                 for p in batch.iter().filter(|p| p.output.individual()) { *retained.entry(p.output.attachment_key()).or_default() += 1; }
@@ -14407,6 +14525,7 @@ struct PreparedPagePass {
     store_color: bool,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
+    stroke_stencil: bool,
     samples: u32,
     view_mask: Option<std::num::NonZeroU32>,
     scissor: Option<[u32; 4]>,
@@ -14418,7 +14537,7 @@ impl PreparedPagePass {
         crate::gpu_profile::CountedPass::bundle(device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
             label: Some("frame bundle"), color_formats: &[Some(self.color_format)],
             depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-                format: self.depth_format, depth_read_only: false, stencil_read_only: true,
+                format: self.depth_format, depth_read_only: false, stencil_read_only: !self.stroke_stencil,
             }),
             sample_count: self.samples, multiview: self.view_mask,
         }))
@@ -14426,7 +14545,7 @@ impl PreparedPagePass {
 
     fn begin<'p>(&self, encoder: &'p mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView) -> crate::gpu_profile::CountedPass<'p> {
-        let (color, depth) = frame_pass_attachments(color, resolve, depth, self.clear, self.clear_depth, self.last, self.store_color);
+        let (color, depth) = frame_pass_attachments(color, resolve, depth, self.clear, self.clear_depth, self.last, self.store_color, self.stroke_stencil);
         // Only a real pass writes timestamps. A bundle borrows the enclosing pass's queries.
         let timestamps = crate::gpu_profile::pass_timestamps();
         let mut pass = crate::gpu_profile::CountedPass::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -14441,7 +14560,7 @@ impl PreparedPagePass {
 
 fn frame_pass_attachments<'a>(
     color: &'a wgpu::TextureView, resolve: Option<&'a wgpu::TextureView>, depth: &'a wgpu::TextureView,
-    clear: Option<[f32; 4]>, clear_depth: bool, last: bool, store_color: bool,
+    clear: Option<[f32; 4]>, clear_depth: bool, last: bool, store_color: bool, stroke_stencil: bool,
 ) -> (wgpu::RenderPassColorAttachment<'a>, wgpu::RenderPassDepthStencilAttachment<'a>) {
     let color = wgpu::RenderPassColorAttachment {
         view: color, resolve_target: resolve, depth_slice: None,
@@ -14458,7 +14577,7 @@ fn frame_pass_attachments<'a>(
             load: if clear_depth { wgpu::LoadOp::Clear(1.) } else { wgpu::LoadOp::Load },
             store: if last { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
         }),
-        stencil_ops: None,
+        stencil_ops: stroke_stencil.then_some(StrokeStencil::CLEAR),
     };
     (color, depth)
 }
@@ -14472,7 +14591,11 @@ struct PipeSnap {
 
 /// A pipeline from a snapshot of the engine's map, by the key `Engine::with_pipeline` takes.
 fn snap_pipe<'m>(m: &'m PipeSnap, key: (&'static str, usize, u32, BlendMode)) -> &'m wgpu::RenderPipeline {
-    &m.map[&(key.0, key.1, key.2, key.3.manifest_key(), m.format)]
+    snap_path_pipe(m, key, StrokeStencil::Disabled)
+}
+
+fn snap_path_pipe<'m>(m: &'m PipeSnap, key: (&'static str, usize, u32, BlendMode), stencil: StrokeStencil) -> &'m wgpu::RenderPipeline {
+    &m.map[&(key.0, key.1, key.2, key.3.manifest_key(), m.format, stencil)]
 }
 
 /// A shape-SDF pipeline from a snapshot of the engine's map, by the key `Engine::with_shape_pipeline` takes.
@@ -14489,6 +14612,7 @@ fn snap_shape_pipe<'m>(
         sample_count,
         shape_variant(desc_index, sample_count, clear_is_opaque),
         m.format,
+        StrokeStencil::Disabled,
     )]
 }
 
@@ -14783,6 +14907,240 @@ mod tests {
                 scene.apply_node_edits(vec![restore], &[], &[], None).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn stroke_samples_are_local_to_each_paint_and_retained_replay() -> Result<()> {
+        use moda_scene::value::json;
+        let gpu = gpu("overlapping stroke samples");
+        let stroke = |id, x, points| json!({
+            "id": id, "type": "path", "x": x, "closed": false, "points": points,
+            "strokes": [{"id":"ink", "width":6, "paint":{"type":"solid","color":"#ffffff80"}}],
+        });
+        let cross = json!([
+            {"type":"move","x":4,"y":16}, {"type":"line","x":28,"y":16},
+            {"type":"move","x":16,"y":4}, {"type":"line","x":16,"y":28},
+        ]);
+        let mut matte = stroke("matte", 64, cross.clone());
+        matte["maskType"] = json!("alpha");
+        matte["y"] = json!(0.25);
+        let scene = Scene::load(&json!({
+            "nodes":[stroke("cross",0,cross), stroke("over",0,json!([
+                    {"type":"move","x":16,"y":12}, {"type":"line","x":16,"y":20}
+                ])), matte,
+                {"id":"owner","type":"group","children":["matte","body"],"clipMaskNodeId":"matte"},
+                {"id":"body","type":"rectangle","x":64,"width":32,"height":32,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]}],
+            "pages":[{"id":"page","width":96,"height":32,"nodeIds":["cross","over","owner"]}]
+        }))?;
+        for (samples, single_sample_stencil) in [(1, false), (4, false), (4, true)] {
+            let mut gpu = gpu.clone();
+            if single_sample_stencil { gpu.sample_counts.limit_mask_stencil_to_single_sample(); }
+            let mut engine = Engine::new(gpu)?;
+            engine.set_retained(true);
+            let mut options = present_test_options(samples);
+            options.transparent = true;
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &options)?;
+            warnings.ensure_drawn()?;
+            assert!(plan.masks.iter().any(|mask| mask.stroke_stencil()));
+            let plan = std::sync::Arc::new(plan);
+            let before = engine.prepared_frame_stats().bundle_replays;
+            for _ in 0..3 {
+                let tex = engine.render_retained_plan_to_texture(&plan)?;
+                let pixels = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &tex, 96, 32)?;
+                let alpha = |x: usize, y: usize| pixels[(y * 96 + x) * 4 + 3];
+                assert_eq!(alpha(8, 16), 128, "single arm");
+                assert_eq!(alpha(16, 16), 192, "two separate strokes in painter order");
+                assert_eq!(alpha(72, 16), 128, "matte arm");
+                assert_eq!(alpha(80, 16), 128, "matte intersection");
+                if engine.gpu.sample_counts.masks().stencil == 1 {
+                    assert_eq!(alpha(72, 13), 128, "single-sample stencil mask stores coverage directly");
+                }
+            }
+            assert!(engine.prepared_frame_stats().bundle_replays > before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn masks_render_with_single_sample_r8_capabilities() -> Result<()> {
+        use moda_scene::value::json;
+        use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as C};
+
+        let gpu = gpu("single-sample R8 masks");
+        let scene = Scene::load(&json!({
+            "nodes":[
+                {"id":"ink","type":"path","closed":false,"maskType":"alpha","points":[
+                     {"type":"move","x":4,"y":16}, {"type":"line","x":28,"y":16}
+                 ],"strokes":[{"id":"s","width":6,"paint":{"type":"solid","color":"#ffffff80"}}]},
+                {"id":"oval","type":"ellipse","x":32,"y":8,"width":16,"height":16,"maskType":"alpha",
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#ffffff80"}}]},
+                {"id":"a","type":"rectangle","width":32,"height":32,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]},
+                {"id":"b","type":"rectangle","x":32,"width":32,"height":32,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]},
+                {"id":"stroke","type":"group","children":["ink","a"],"clipMaskNodeId":"ink"},
+                {"id":"fill","type":"group","children":["oval","b"],"clipMaskNodeId":"oval"}
+            ],
+            "pages":[{"id":"page","width":64,"height":32,"nodeIds":["stroke","fill"]}]
+        }))?;
+        let options = RenderOptions { sample_count: 4, transparent: true, ..Default::default() };
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &options)?;
+        warnings.ensure_drawn()?;
+        assert!(plan.masks.iter().any(|mask| mask.stroke_stencil()));
+        assert!(plan.masks.iter().any(|mask| !mask.stroke_stencil()));
+        let plan = std::sync::Arc::new(plan);
+        for r8 in [C::MULTISAMPLE_RESOLVE, C::MULTISAMPLE_X4] {
+            let mut gpu = gpu.clone();
+            let page = gpu.sample_counts.frame(F::Rgba8Unorm, 4);
+            let flags = if page == 4 { C::MULTISAMPLE_X4 | C::MULTISAMPLE_RESOLVE } else { C::empty() };
+            gpu.sample_counts = crate::device::SampleCounts::from_format_flags(|f| if f == F::R8Unorm { r8 } else { flags });
+            let mut engine = Engine::new(gpu)?;
+            let fresh = engine.render_plan(&plan)?;
+            let alpha = |x: usize, y: usize| fresh[(y * 64 + x) * 4 + 3];
+            assert_eq!((alpha(16, 16), alpha(40, 16), alpha(55, 16)), (128, 128, 0), "{r8:?}");
+            engine.set_retained(true);
+            for _ in 0..2 {
+                let tex = engine.render_retained_plan_to_texture(&plan)?;
+                let retained = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &tex, 64, 32)?;
+                assert!(fresh.chunks_exact(4).zip(retained.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn programmed_stroke_diagnoses_only_winning_picture_samples() -> Result<()> {
+        use moda_scene::value::json;
+        use std::sync::Arc;
+        use wgpu::BufferUsages as U;
+
+        let mut engine = Engine::new(gpu("programmed stroke diagnostics"))?;
+        engine.set_retained(true);
+        let gpu = &engine.gpu;
+        let errors = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stroke diagnostic words"), size: 8,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST, mapped_at_creation: false,
+        });
+        let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stroke diagnostic readback"), size: 8,
+            usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false,
+        });
+        let sources = Arc::from([paint::PathProgramSource {
+            image_count: 0, input_words: vec![], time: false, image_inputs: vec![],
+            entry: "ink".into(),
+            wgsl: "fn ink(p: vec2f, uv: vec2f, s: vec2f, t: f32, base: u32, inkBox: vec4f, glyph: u32, count: u32, line: u32, ordinal: u32, run: u32, glyphUV: vec2f) -> vec4f {
+                if all(abs(p - vec2f(20., 16.)) < vec2f(1.5)) && s.x > 0.6 {
+                    return vec4f(bitcast<f32>(0x7fc00000u));
+                }
+                return vec4f(0.5);
+            }".into(),
+        }]);
+        engine.set_path_programs(&sources, &[0, 0], &Arc::default(), Some(&errors))?;
+        let horizontal = [
+            json!({"type":"move","x":4,"y":16}), json!({"type":"line","x":28,"y":16}),
+        ];
+        let vertical = [
+            json!({"type":"move","x":20,"y":4}), json!({"type":"line","x":20,"y":28}),
+        ];
+        for samples in [1, 4] {
+            for masked in [false, true] {
+                for bad_wins in [false, true] {
+                    let points = if bad_wins { [&vertical, &horizontal] } else { [&horizontal, &vertical] };
+                    let points = points.into_iter().flatten().cloned().collect::<Vec<_>>();
+                    let path = json!({
+                        "id":"cross", "type":"path", "maskType":"alpha", "points":points,
+                        "strokes":[{"id":"s","width":8,"paint":{
+                            "type":"program","unit":0,"inputs":1,"site":3,"stroke_uv":true
+                        }}],
+                    });
+                    let cover = json!({"id":"cover","type":"rectangle","width":32,"height":32,
+                        "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]});
+                    let (nodes, roots) = if masked {
+                        (vec![path, cover, json!({"id":"group","type":"group","children":["cross","cover"],
+                            "clipMaskNodeId":"cross"})], vec!["group"])
+                    } else {
+                        // The later opaque body covers the entire crossing. The diagnostic must still run.
+                        (vec![path, cover], vec!["cross", "cover"])
+                    };
+                    let scene = Scene::load(&json!({"nodes":nodes,
+                        "pages":[{"id":"page","width":32,"height":32,"nodeIds":roots}]}))?;
+                    let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(samples))?;
+                    warnings.ensure_drawn()?;
+                    let plan = Arc::new(plan);
+                    let before = engine.prepared_frame_stats().bundle_replays;
+                    for _ in 0..3 {
+                        engine.clear_path_errors();
+                        engine.render_retained_plan_to_texture(&plan)?;
+                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                        encoder.copy_buffer_to_buffer(&errors, 0, &read, 0, 8);
+                        let submission = gpu.queue.submit([encoder.finish()]);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        read.map_async(wgpu::MapMode::Read, .., move |result| tx.send(result).unwrap());
+                        moda_text_draw::device::wait(&gpu.device, Some(submission))?;
+                        rx.recv()??;
+                        let mapped = read.slice(..).get_mapped_range();
+                        let words: &[u32] = bytemuck::cast_slice(&mapped);
+                        assert_eq!(words[0], if bad_wins { 8 } else { 0 },
+                            "requested samples={samples}, painted mask={masked}, bad arm last={bad_wins}");
+                        if bad_wins { assert_eq!(words[1], 1, "winning stroke material inputs"); }
+                        drop(mapped);
+                        read.unmap();
+                    }
+                    assert!(engine.prepared_frame_stats().bundle_replays > before, "exercise retained replay");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn retained_mask_matches_fresh_coverage_after_motion_and_geometry_edits() -> Result<()> {
+        use moda_scene::value::json;
+
+        let gpu = gpu("retained mask coverage after edits");
+        let fresh = Engine::new(gpu.clone())?;
+        let mut retained = Engine::new(gpu)?;
+        retained.set_retained(true);
+        let mut previous = None;
+
+        // A power-of-two viewport keeps the two fractional moves on the same coverage grid.
+        for (edit, x, corner) in [
+            ("initial picture", 8., 18.),
+            ("integer translation", 23., 18.),
+            ("fractional translation", 23.25, 18.),
+            ("fractional phase on the same texel grid", 23.5, 18.),
+            ("geometry edit within the same bounds", 23.5, 11.),
+        ] {
+            let scene = Scene::load(&json!({
+                "nodes": [
+                    {"id":"group","type":"group","children":["mask","ink"],"clipMaskNodeId":"mask"},
+                    {"id":"mask","type":"path","x":x,"y":8,"closed":true,"maskType":"vector",
+                     "points":[{"type":"move","x":0,"y":0},{"type":"line","x":30,"y":0},
+                               {"type":"line","x":corner,"y":24},{"type":"line","x":0,"y":24}]},
+                    {"id":"ink","type":"rectangle","width":64,"height":64,
+                     "fills":[{"id":"fill","paint":{"type":"solid","color":"#e02020"}}]}
+                ],
+                "pages":[{"id":"p","width":64,"height":64,"nodeIds":["group"]}]
+            }))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(4))?;
+            warnings.ensure_drawn()?;
+            let expected = fresh.render_plan(&plan)?;
+            if let Some(previous) = &previous {
+                assert!(*previous != expected, "{edit} must change visible coverage");
+            }
+            let actual = retained.render_plan(&plan)?;
+            assert_eq!(actual.len(), expected.len(), "{edit}: retained frame size");
+            let mismatches = actual.chunks_exact(4).zip(expected.chunks_exact(4))
+                .filter(|(a, b)| a != b).count();
+            assert_eq!(mismatches, 0, "{edit}: retained coverage differs from fresh");
+            previous = Some(expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -15700,6 +16058,49 @@ mod tests {
         assert!((x1 - 1.0).abs() < 1e-6 && (y1 + 1.0).abs() < 1e-6);
     }
 
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn separate_shadows_survive_transparent_sdf_batches() -> Result<()> {
+        use moda_scene::value::json;
+
+        let solid = json!({"type":"solid","color":"#0000ff"});
+        let gradient = json!({"type":"linear","start":{"x":0,"y":0},"end":{"x":16,"y":0},
+            "stops":[{"offset":0,"color":"#0000ff"},{"offset":1,"color":"#00ffff"}]});
+        let engine = Engine::new(gpu("shadow/SDF binding transitions"))?;
+        let pixels = |paint: moda_scene::value::Value| -> Result<[[u8; 4]; 4]> {
+            let shape = |id, x, color, paint| json!({
+                "id":id,"type":"rectangle","x":x,"y":8,"width":16,"height":16,"opacity":0.5,
+                "fills":[{"id":"f","paint":paint}],
+                "effects":[{"id":"s","type":"drop-shadow","color":color,"blur":0,
+                    "offset":{"x":24,"y":0}}]
+            });
+            let scene = Scene::load(&json!({
+                "nodes":[shape("a", 8, "#ff0000", paint), shape("b", 64, "#00ff00", solid.clone())],
+                "pages":[{"id":"p","width":112,"height":32,"nodeIds":["a","b"]}]
+            }))?;
+            let opts = RenderOptions { transparent: true, ..present_test_options(1) };
+            let plan = build_coverage_plan(&scene, 0, &opts)?.0;
+            assert_eq!(plan.items.iter().filter(|item| matches!(item, DrawItem::Shadow { .. })).count(), 2);
+            assert_eq!(plan.items.iter().filter(|item| matches!(item,
+                DrawItem::SolidShapeSdf { phase: Phase::Transparent, .. } |
+                DrawItem::GradientShapeSdf { phase: Phase::Transparent, .. })).count(), 2);
+            let rgba = engine.render_plan(&plan)?;
+            Ok([16, 40, 72, 96].map(|x| {
+                let offset = (16 * 112 + x) * 4;
+                rgba[offset..offset + 4].try_into().unwrap()
+            }))
+        };
+
+        let observed = [pixels(solid.clone())?, pixels(gradient)?];
+        for [first_body, first_shadow, second_body, second_shadow] in observed {
+            assert!(first_body[2] >= 250 && (127..=128).contains(&first_body[3]), "{observed:?}");
+            assert!(second_body[2] >= 250 && (127..=128).contains(&second_body[3]), "{observed:?}");
+            assert!(first_shadow[0] >= 250 && first_shadow[1] <= 5 && first_shadow[3] > 0, "{observed:?}");
+            assert!(second_shadow[1] >= 250 && second_shadow[0] <= 5 && second_shadow[3] > 0, "{observed:?}");
+        }
+        Ok(())
+    }
+
     /// Shadow knockout: a fully-opaque SDF body flags its drop shadow
     /// (`shadow_offset.w == 1`) so the shader skips the coverage knockout — the
     /// opaque body occludes its own shadow, so the knockout would only carve an
@@ -15983,7 +16384,7 @@ mod tests {
         let device = &engine.gpu.device;
         let start = std::time::Instant::now();
         let module = CAPTURE_PIPELINES[5];
-        while !engine.layer_pipeline_ready(module, 0, 1, BlendMode::Normal) {
+        while !engine.layer_pipeline_ready(module, 0, 1, BlendMode::Normal, StrokeStencil::Disabled) {
             assert!(start.elapsed() < std::time::Duration::from_secs(30), "32-view variant was never published");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -15993,10 +16394,10 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
         }).create_view(&Default::default());
         let color = attachment(engine.frame_format);
-        let depth = attachment(wgpu::TextureFormat::Depth24Plus);
-        let (color, depth) = frame_pass_attachments(&color, None, &depth, Some([0.; 4]), true, true, true);
+        let depth = attachment(crate::depth::FORMAT);
+        let (color, depth) = frame_pass_attachments(&color, None, &depth, Some([0.; 4]), true, true, true, false);
         let pipelines = engine.pipelines.borrow();
-        let pipeline = &pipelines[&(module, 0, 1, BlendMode::Normal.manifest_key(), engine.frame_format)];
+        let pipeline = &pipelines[&(module, 0, 1, BlendMode::Normal.manifest_key(), engine.frame_format, StrokeStencil::Disabled)];
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -16312,7 +16713,7 @@ mod tests {
             fn compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor) -> wgpu::ComputePipeline {
                 self.device.create_compute_pipeline(desc)
             }
-            fn optional(&self, family: &'static str, build: OptionalBuild<'_>) -> anyhow::Result<()> {
+            fn optional(&self, family: &'static str, _hint: Option<&str>, build: OptionalBuild<'_>) -> anyhow::Result<()> {
                 let (guard, timeout) = self.wake.wait_timeout_while(self.pending.lock().unwrap(),
                     std::time::Duration::from_secs(60), |hold| *hold).unwrap();
                 drop(guard);
@@ -16525,7 +16926,7 @@ mod tests {
         assert!(references.iter().all(|r| r.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255)));
         if pages[0].multiview_capacity(&engine) >= 2 {
             let start = std::time::Instant::now();
-            while !engine.layer_pipeline_ready(CAPTURE_PIPELINES[1], 0, 4, BlendMode::Normal) {
+            while !engine.layer_pipeline_ready(CAPTURE_PIPELINES[1], 0, 4, BlendMode::Normal, StrokeStencil::Disabled) {
                 assert!(start.elapsed().as_secs() < 30, "two-view path unavailable");
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -17082,7 +17483,7 @@ mod tests {
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::TextureFormat::R8Unorm,
             wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureFormat::Depth24Plus,
+            crate::depth::FORMAT,
         ] {
             assert!(
                 !is_supported_frame_format(illegal),
@@ -17199,20 +17600,18 @@ mod tests {
             plan
         };
 
-        // Probe the adapter's per-format MSAA ceilings FIRST (reusing this
-        // GpuContext for the RGBA engine below). When they differ — the very
-        // hardware class `max_sample_count_bgra` exists for — the two engines
-        // would LEGITIMATELY diverge at MSAA 4 (one edge-antialiased, one not),
-        // so the main fixtures drop to sample_count 1 there: this test proves
-        // format threading + canonicalization, not cross-format MSAA parity.
+        // Compare the frame formats at a common sample count so the fixture
+        // isolates format threading and canonicalization.
         let gpu_rgba = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let msaa = if gpu_rgba.max_sample_count == gpu_rgba.max_sample_count_bgra {
-            4
+        let rgba_samples = gpu_rgba.sample_counts.frame(wgpu::TextureFormat::Rgba8Unorm, 4);
+        let bgra_samples = gpu_rgba.sample_counts.frame(wgpu::TextureFormat::Bgra8Unorm, 4);
+        let msaa = if rgba_samples == bgra_samples {
+            rgba_samples
         } else {
             eprintln!(
                 "rgba_and_bgra_engines_render_identical_canonical_bytes: per-format MSAA \
                  ceilings differ (rgba {} vs bgra {}) — main fixtures run single-sample",
-                gpu_rgba.max_sample_count, gpu_rgba.max_sample_count_bgra
+                rgba_samples, bgra_samples
             );
             1
         };
@@ -19610,7 +20009,7 @@ mod deferred_mask_tests {
                     gpu.device.limits().max_texture_dimension_2d)?;
                 let requests: Vec<_> = placements.into_iter().zip(plan.masks.iter())
                     .map(|(grid, mask)| CoverageRequest::new(grid, mask)).collect();
-                device_coverage_budget(&requests, &gpu.device, &engine.scratch, None)?.bytes
+                device_coverage_budget(&requests, &gpu.device, &engine.scratch, None, gpu.sample_counts.masks())?.bytes
             };
             engine.set_scratch_memory_policy(move || Some(room), |_| {});
             let pixels = engine.render_plan(&plan)?;
@@ -19807,7 +20206,7 @@ mod retained_teardown_tests {
                 frame_uniform: Some((buffer, group)),
                 targets: std::sync::Arc::new(std::sync::Mutex::new(vec![TargetEntry {
                     key: (4, 4, 1), target: texture(wgpu::TextureFormat::Rgba8Unorm),
-                    msaa: None, depth: texture(wgpu::TextureFormat::Depth24Plus), tick: 0,
+                    msaa: None, depth: texture(crate::depth::FORMAT), tick: 0,
                 }])),
                 tick: 0,
                 bufs: Default::default(),

@@ -36,13 +36,19 @@ uint tex_hash4(int4 p) { return tex_hash(tex_hash(uint(p.x),uint(p.y),uint(p.z))
 float tex_perlin_nd(float4 p, int dimensions) {
     dimensions=clamp(dimensions,1,4);
     if(dimensions==3) return tex_perlin(p.xyz);
-    for(int axis=dimensions;axis<4;axis++) p[axis]=0.;
+    for(int lane=0;lane<4;lane++) {
+        int axis=dimensions+lane;
+        if(axis>=4) break;
+        p[axis]=0.;
+    }
     int4 cell=int4(floor(p)); float4 f=frac(p), t=f*f*f*(f*(f*6.-15.)+10.);
     float sum=0.;
-    for(int corner=0;corner<(1<<dimensions);corner++) {
+    for(int corner=0;corner<16;corner++) {
+        if(corner>=(1<<dimensions)) break;
         int4 delta=int4(corner&1,(corner>>1)&1,(corner>>2)&1,(corner>>3)&1);
         uint h=tex_hash4(cell+delta); float weight=1., gradient=0.;
-        for(int axis=0;axis<dimensions;axis++) {
+        for(int axis=0;axis<4;axis++) {
+            if(axis>=dimensions) break;
             weight*=delta[axis]!=0?t[axis]:1.-t[axis];
             gradient+=((h&(1u<<axis))!=0u?1.:-1.)*(f[axis]-float(delta[axis]));
         }
@@ -58,7 +64,8 @@ float tex_fractal(float4 p, int dimensions, float detail, float roughness,
     float sum=0., amplitude=1., amplitude_sum=0., previous=1., weight=1.;
     if(int(type) == int(NoiseType.Multifractal)) sum=1.;
     int whole=int(floor(detail));
-    for(int i=0;i<=whole+1;i++) {
+    for(int i=0;i<17;i++) {
+        if(i>whole+1) break;
         float n=tex_perlin_nd(p,dimensions), next=sum;
         if(int(type) == int(NoiseType.FBM)) next=sum+n*amplitude;
         else if(int(type) == int(NoiseType.Multifractal)) next=sum*(1.+n*amplitude);
@@ -93,8 +100,10 @@ float tex_noise(float3 vector, float scale, float detail, float roughness,
     p+=seed;
     if(distortion!=0.) {
         float4 warped=p;
-        for(int axis=0;axis<dimensions;axis++)
+        for(int axis=0;axis<4;axis++) {
+            if(axis>=dimensions) break;
             warped[axis]+=distortion*tex_perlin_nd(p+float4(13.5+axis*19.1,7.2+axis*3.4,19.1+axis*11.2,5.7+axis*8.3),dimensions);
+        }
         p=warped;
     }
     return tex_fractal(p,dimensions,detail,roughness,lacunarity,normalize,type,offset,gain);
@@ -128,7 +137,8 @@ float4 tex_point_random(int4 p,int dimensions) {
 }
 float tex_distance_nd(float4 v,int dimensions,DistanceMetric metric,float exponent) {
     float sum=0.,hi=0.;
-    for(int i=0;i<dimensions;i++) {
+    for(int i=0;i<4;i++) {
+        if(i>=dimensions) break;
         float a=abs(v[i]);hi=max(hi,a);
         sum+=int(metric) == int(DistanceMetric.Manhattan)?a:int(metric) == int(DistanceMetric.Minkowski)?pow(a,exponent):a*a;
     }
@@ -143,19 +153,34 @@ VoronoiResult tex_voronoi(float4 p,float scale,int dimensions,float randomness,
     float d1=1.e20,d2=1.e20;float4 pos1=0.,pos2=0.;float3 col1=0.,col2=0.;
     int extent=int(feature) == int(VoronoiFeature.Smooth_F1)?2:1;
     int ey=dimensions>1?extent:0,ez=dimensions>2?extent:0,ew=dimensions>3?extent:0;
-    for(int w=-ew;w<=ew;w++) for(int z=-ez;z<=ez;z++) for(int y=-ey;y<=ey;y++) for(int x=-extent;x<=extent;x++) {
-        int4 offset=int4(x,y,z,w);float4 point=float4(offset)+randomness*tex_point_random(cell+offset,dimensions);
-        for(int axis=dimensions;axis<4;axis++) point[axis]=0.;
-        float d=tex_distance_nd(point-local,dimensions,metric,max(exponent,0.000001));
-        float3 color=tex_point_random(cell+offset,dimensions).xyz;
-        if(int(feature) == int(VoronoiFeature.Smooth_F1) && smoothness>0.) {
-            // d1 starts as a sentinel, not a distance, so it never enters lerp.
-            if(d1==1.e20) {d1=d;pos1=point;col1=color;continue;}
-            float h=smoothstep(0.,1.,0.5+0.5*(d1-d)/smoothness),correction=smoothness*h*(1.-h);
-            d1=lerp(d1,d,h)-correction;correction/=1.+3.*smoothness;
-            col1=lerp(col1,color,h)-correction;pos1=lerp(pos1,point,h)-correction;
-        } else if(d<d1) {d2=d1;pos2=pos1;col2=col1;d1=d;pos1=point;col1=color;}
-        else if(d<d2) {d2=d;pos2=point;col2=color;}
+    for(int iw=0;iw<5;iw++) {
+        if(iw>2*ew) break;
+        for(int iz=0;iz<5;iz++) {
+            if(iz>2*ez) break;
+            for(int iy=0;iy<5;iy++) {
+                if(iy>2*ey) break;
+                for(int ix=0;ix<5;ix++) {
+                    if(ix>2*extent) break;
+                    int4 offset=int4(ix-extent,iy-ey,iz-ez,iw-ew);
+                    float4 point=float4(offset)+randomness*tex_point_random(cell+offset,dimensions);
+                    for(int lane=0;lane<4;lane++) {
+                        int axis=dimensions+lane;
+                        if(axis>=4) break;
+                        point[axis]=0.;
+                    }
+                    float d=tex_distance_nd(point-local,dimensions,metric,max(exponent,0.000001));
+                    float3 color=tex_point_random(cell+offset,dimensions).xyz;
+                    if(int(feature) == int(VoronoiFeature.Smooth_F1) && smoothness>0.) {
+                        // d1 starts as a sentinel, not a distance, so it never enters lerp.
+                        if(d1==1.e20) {d1=d;pos1=point;col1=color;continue;}
+                        float h=smoothstep(0.,1.,0.5+0.5*(d1-d)/smoothness),correction=smoothness*h*(1.-h);
+                        d1=lerp(d1,d,h)-correction;correction/=1.+3.*smoothness;
+                        col1=lerp(col1,color,h)-correction;pos1=lerp(pos1,point,h)-correction;
+                    } else if(d<d1) {d2=d1;pos2=pos1;col2=col1;d1=d;pos1=point;col1=color;}
+                    else if(d<d2) {d2=d;pos2=point;col2=color;}
+                }
+            }
+        }
     }
     VoronoiResult result;result.distance=d1;result.color=col1;result.radius=0.;
     if(int(feature) == int(VoronoiFeature.F2)) {result.distance=d2;result.color=col2;pos1=pos2;}
@@ -164,14 +189,26 @@ VoronoiResult tex_voronoi(float4 p,float scale,int dimensions,float randomness,
     if(dimensions==1) result.position=float3(0.);
     if(int(feature) == int(VoronoiFeature.Distance_To_Edge) || int(feature) == int(VoronoiFeature.N_Sphere_Radius)) {
         float edge=1.e20,radius=1.e20;int4 nearest=int4(floor(pos1));
-        for(int w=dimensions>3?-1:0;w<=(dimensions>3?1:0);w++)
-        for(int z=dimensions>2?-1:0;z<=(dimensions>2?1:0);z++)
-        for(int y=dimensions>1?-1:0;y<=(dimensions>1?1:0);y++) for(int x=-1;x<=1;x++) {
-            int4 offset=nearest+int4(x,y,z,w);
-            float4 point=float4(offset)+randomness*tex_point_random(cell+offset,dimensions);
-            for(int axis=dimensions;axis<4;axis++) point[axis]=0.;
-            float4 between=point-pos1;float len=length(between);
-            if(len>0.0001) {radius=min(radius,len*0.5);edge=min(edge,dot((point+pos1)*0.5-local,between/len));}
+        int ry=dimensions>1?1:0,rz=dimensions>2?1:0,rw=dimensions>3?1:0;
+        for(int iw=0;iw<3;iw++) {
+            if(iw>2*rw) break;
+            for(int iz=0;iz<3;iz++) {
+                if(iz>2*rz) break;
+                for(int iy=0;iy<3;iy++) {
+                    if(iy>2*ry) break;
+                    for(int x=-1;x<=1;x++) {
+                        int4 offset=nearest+int4(x,iy-ry,iz-rz,iw-rw);
+                        float4 point=float4(offset)+randomness*tex_point_random(cell+offset,dimensions);
+                        for(int lane=0;lane<4;lane++) {
+                            int axis=dimensions+lane;
+                            if(axis>=4) break;
+                            point[axis]=0.;
+                        }
+                        float4 between=point-pos1;float len=length(between);
+                        if(len>0.0001) {radius=min(radius,len*0.5);edge=min(edge,dot((point+pos1)*0.5-local,between/len));}
+                    }
+                }
+            }
         }
         result.radius=radius;if(int(feature) == int(VoronoiFeature.Distance_To_Edge)) result.distance=edge;
     }
@@ -183,12 +220,17 @@ public VoronoiResult voronoi(float3 vector,float scale=5.,float randomness=1.,
     float detail=0.,float roughness=0.5,float lacunarity=2.,bool normalize=false) {
     dimensions=clamp(dimensions,1,4);float4 p=float4(vector,w)*scale;
     if(dimensions==1) p=float4(w*scale,0.,0.,0.);
-    for(int axis=dimensions;axis<4;axis++) p[axis]=0.;
+    for(int lane=0;lane<4;lane++) {
+        int axis=dimensions+lane;
+        if(axis>=4) break;
+        p[axis]=0.;
+    }
     detail=clamp(detail,0.,15.);roughness=saturate(roughness);
     VoronoiResult result={};float amplitude=1.,weight=0.,frequency=1.;
     int whole=int(floor(detail));
     if(int(feature) == int(VoronoiFeature.N_Sphere_Radius)) whole=0;
-    for(int octave=0;octave<=whole+1;octave++) {
+    for(int octave=0;octave<17;octave++) {
+        if(octave>whole+1) break;
         float blend=octave==whole+1?frac(detail):1.;
         if(int(feature) == int(VoronoiFeature.N_Sphere_Radius) && octave>0) break;
         if(blend==0.) break;
@@ -214,7 +256,11 @@ public struct WhiteNoiseResult { public float value; public float3 color; };
 public WhiteNoiseResult white_noise(float3 vector,int dimensions=3,float w=0.) {
     dimensions=clamp(dimensions,1,4);float4 p=float4(vector,w);
     if(dimensions==1) p=float4(w,0.,0.,0.);
-    for(int axis=dimensions;axis<4;axis++) p[axis]=0.;
+    for(int lane=0;lane<4;lane++) {
+        int axis=dimensions+lane;
+        if(axis>=4) break;
+        p[axis]=0.;
+    }
     int4 bits;for(int axis=0;axis<4;axis++) bits[axis]=int(asuint(p[axis]==0.?0.:p[axis]));
     float4 random=tex_random4(bits);WhiteNoiseResult result;result.value=random.x;result.color=random.xyz;return result;
 }
@@ -227,21 +273,25 @@ public GaborResult gabor(float3 vector,float scale=5.,float frequency=2.,float a
     float3 axis=dimensions==2?float3(cos(orientation),sin(orientation),0.):direction;
     axis=dot(axis,axis)>0.?normalize(axis):float3(1.,0.,0.);
     // Compact Gaussian-windowed sparse convolution, independent impulse process.
-    for(int z=dimensions==3?-1:0;z<=(dimensions==3?1:0);z++)
-    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-        int3 offset=int3(x,y,z);
-        for(int impulse=0;impulse<8;impulse++) {
-            int3 key=cell+offset+int3(impulse*101,impulse*47,impulse*19);
-            float3 random=tex_random3(key),delta=float3(offset)+random-local;
-            if(dimensions==2) delta.z=0.;
-            float r2=dot(delta,delta);if(r2>=1.) continue;
-            float3 random_axis=tex_random3(key+int3(73,29,11))*2.-1.;
-            if(dimensions==2) {float angle=random_axis.x*TEX_PI;random_axis=float3(cos(angle),sin(angle),0.);}
-            float3 dir=lerp(random_axis,axis,saturate(anisotropy));
-            dir=dot(dir,dir)>0.?normalize(dir):axis;
-            float phase=2.*TEX_PI*(max(frequency,0.)*dot(dir,delta)+tex_random(key+int3(17,59,83)));
-            float envelope=exp(-TEX_PI*3.*r2)-exp(-TEX_PI*3.);
-            sum+=envelope*float2(cos(phase),sin(phase));
+    int ez=dimensions==3?1:0;
+    for(int index=0;index<3;index++) {
+        if(index>2*ez) break;
+        int z=index-ez;
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+            int3 offset=int3(x,y,z);
+            for(int impulse=0;impulse<8;impulse++) {
+                int3 key=cell+offset+int3(impulse*101,impulse*47,impulse*19);
+                float3 random=tex_random3(key),delta=float3(offset)+random-local;
+                if(dimensions==2) delta.z=0.;
+                float r2=dot(delta,delta);if(r2>=1.) continue;
+                float3 random_axis=tex_random3(key+int3(73,29,11))*2.-1.;
+                if(dimensions==2) {float angle=random_axis.x*TEX_PI;random_axis=float3(cos(angle),sin(angle),0.);}
+                float3 dir=lerp(random_axis,axis,saturate(anisotropy));
+                dir=dot(dir,dir)>0.?normalize(dir):axis;
+                float phase=2.*TEX_PI*(max(frequency,0.)*dot(dir,delta)+tex_random(key+int3(17,59,83)));
+                float envelope=exp(-TEX_PI*3.*r2)-exp(-TEX_PI*3.);
+                sum+=envelope*float2(cos(phase),sin(phase));
+            }
         }
     }
     GaborResult result;
@@ -295,7 +345,8 @@ public MagicResult magic(float3 vector,float scale=5.,float distortion=1.,int de
     // Coupled trigonometric iteration; each pass feeds the next channel.
     float3 p=vector*scale*5.;
     float3 v=float3(sin(p.x+p.y+p.z),cos(-p.x+p.y-p.z),-cos(-p.x-p.y+p.z));
-    for(int i=0;i<clamp(depth,0,10);i++) {
+    for(int i=0;i<10;i++) {
+        if(i>=depth) break;
         int axis=i%3;
         v[axis]=sin((v[(axis+1)%3]+v[(axis+2)%3])*distortion);
     }

@@ -1,5 +1,5 @@
 //! Eligibility and allocation prices for exact layered mask coverage.
-use super::{MaskAtlasPacking, MaskAtlasTarget, MaskLevels, MaskTiles, MASK_SAMPLE_COUNT};
+use super::{MaskAtlasPacking, MaskAtlasTarget, MaskLevels, MaskTiles};
 use std::collections::{HashMap, HashSet};
 
 /// Limit the incremental native allocation for layered R8 attachments even
@@ -9,7 +9,7 @@ pub(super) const MASK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) fn pack(
     device: &wgpu::Device, queue: &wgpu::Queue, scratch: &crate::scratch::ScratchPool,
     levels: &MaskLevels, sizes: &[[u32; 2]], layers: u32,
-    mandatory: u64, cache_room: u64,
+    samples: u32, mandatory: u64, cache_room: u64,
 ) -> MaskAtlasPacking {
     let price = |[w, h]: [u32; 2], layers, samples, usage| scratch.texture_price(device,
         crate::scratch::TexKey::capture(w, h, layers, samples, wgpu::TextureFormat::R8Unorm, usage));
@@ -19,7 +19,7 @@ pub(super) fn pack(
     let room = scratch.capture_room(queue, cache_room, &Default::default());
     let allowance = scratch.group_allowance(room.saturating_sub(mandatory), MASK_BATCH_BYTES);
     pack_exact_masks(levels, sizes, device.limits().max_texture_dimension_2d, layers, allowance, |size, layers| {
-        [1, MASK_SAMPLE_COUNT].into_iter().map(|samples| {
+        [1, samples].into_iter().map(|samples| {
             price(size, layers, samples, coverage_attachment(size, layers, samples).usage)
         }).sum()
     })
@@ -60,41 +60,48 @@ fn pack_exact_masks(
 /// Reserve each native destination and the shared attachments needed to render
 /// its tiles individually, including halo reads and feather intermediates.
 pub(crate) fn mandatory_coverage_bytes(
-    grids: impl Iterator<Item = (MaskTiles, bool)>,
-    price: impl Fn([u32; 2], u32, wgpu::TextureUsages) -> u64,
+    grids: impl Iterator<Item = (MaskTiles, bool, bool)>,
+    samples: crate::device::MaskSampleCounts,
+    price: impl Fn([u32; 2], u32, wgpu::TextureFormat, wgpu::TextureUsages) -> u64,
 ) -> u64 {
-    use wgpu::TextureUsages as U;
+    use wgpu::{TextureFormat as F, TextureUsages as U};
     let mut destinations = HashMap::new();
     let mut shared = HashSet::new();
-    for (tiles, filtered) in grids {
+    for (tiles, filtered, stroke_stencil) in grids {
         let tiled = tiles.len() > 1;
         *destinations.entry((tiles.grid.tex, tiled, filtered)).or_insert(0u64) += 1;
         for size in tiles.attachment_sizes() {
-            shared.insert((size, MASK_SAMPLE_COUNT, U::RENDER_ATTACHMENT));
+            let samples = samples.for_pass(stroke_stencil);
+            if samples > 1 {
+                shared.insert((size, samples, F::R8Unorm, U::RENDER_ATTACHMENT));
+            }
+            if stroke_stencil {
+                shared.insert((size, samples, F::Stencil8, U::RENDER_ATTACHMENT));
+            }
             if tiled {
-                shared.insert((size, 1, U::TEXTURE_BINDING | U::COPY_SRC | U::RENDER_ATTACHMENT));
+                shared.insert((size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::COPY_SRC | U::RENDER_ATTACHMENT));
             }
             if filtered {
-                shared.insert((size, 1, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT));
+                shared.insert((size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT));
             }
         }
     }
     let mut bytes = 0u64;
     for ((size, tiled, filtered), count) in destinations {
         let destination = if tiled {
-            price(size, 1, U::TEXTURE_BINDING | U::COPY_DST)
+            price(size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST)
         } else if filtered {
-            price(size, 1, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT)
+            price(size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT)
         } else {
             // The batch decision follows this reservation. A single tile may
             // resolve directly or receive a copy from a layered attachment.
-            price(size, 1, U::TEXTURE_BINDING | U::COPY_DST)
-                .max(price(size, 1, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT))
+            price(size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST)
+                .max(price(size, 1, F::R8Unorm, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT))
         };
         bytes = bytes.saturating_add(count.saturating_mul(destination));
     }
-    for (size, samples, usage) in shared {
-        bytes = bytes.saturating_add(price(size, samples, usage));
+    for (size, samples, format, usage) in shared {
+        bytes = bytes.saturating_add(price(size, samples, format, usage));
     }
     bytes
 }

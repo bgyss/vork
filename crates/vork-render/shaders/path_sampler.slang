@@ -25,8 +25,10 @@
 // The table has no end: group g at any depth hashes its own shuffle and scrambles,
 // so arbitrarily deep paths keep fully stratified groups (padding with independently
 // scrambled Sobol rather than white noise).
+// Groups starting at 2^31 are reserved for the first homogeneous scattering
+// interval of each straight segment: distance and guide emitter point.
 // Consumers that draw a data-dependent number of values keep the hashed white-noise
-// stream (`path_random` below): free-flight and delta tracking in media, random-walk
+// stream (`path_random` below): further medium intervals and delta tracking, random-walk
 // subsurface, opacity and lobe choices along connection rays, light-sampling threshold
 // kills and lit-stage shadow rays. Shutter time is not a per-pixel dimension: the host
 // poses the scene once per exposure sample (sampling::shutter_time), and the per-pixel
@@ -66,8 +68,16 @@ public uint path_owen_reversed(uint x,uint seed) {
     seed=pixel_hash(seed);
     x^=x*0x3d20adeau;x+=seed;x*=(seed>>16u)|1u;x^=x*0x05526c56u;x^=x*0x53a22864u;return x;
 }
+static const float PATH_SAMPLE_BINS=8388608.;
 // A 32-bit fraction to (0,1): centres of 2^23 buckets, exact in float.
-public float sample_unit(uint x) {return (float(x>>9u)+.5)*(1./8388608.);}
+public float sample_unit(uint x) {return (float(x>>9u)+.5)/PATH_SAMPLE_BINS;}
+// Quantize a positive connection's probability to the draw's bins. Use the
+// same probability for rejection and weighting, even if strength/threshold underflows.
+public float3 analytic_light_roulette(float3 value,float strength,float threshold,float draw) {
+    if (strength<=0.) return float3(0.);
+    let keep=max(1.,ceil(strength/threshold*PATH_SAMPLE_BINS))/PATH_SAMPLE_BINS;
+    return draw<keep ? value/keep : float3(0.);
+}
 // Hashed white noise for consumers that draw a data-dependent number of values;
 // every fixed path dimension comes from the groups below.
 public float path_random(inout uint state) {state=pixel_hash(state+REG_PIXEL_HASH_STREAM_STEP);return sample_unit(state);}
@@ -112,12 +122,22 @@ public float path_opacity(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE
 public float path_subsurface_entry(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).y;}
 public float path_roulette(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).z;}
 
+// Keep the medium namespace separate so existing path dimensions retain their
+// sample identities. Free flight owns xy and equiangular distance owns z.
+public float3 path_medium_distance(PathSampler s) {return path_sample_group(s,0x80000000u+2u*s.vertex).xyz;}
+// This point defines the equiangular PDF, so it needs dimensions independent
+// of both distances and of the later direct-light connection.
+public float2 path_medium_guide_point(PathSampler s) {return path_sample_group(s,0x80000001u+2u*s.vertex).xy;}
+
 // A dedicated unused coordinate, stratified for every adaptive power-of-two prefix.
 public float path_wavelength_sample(PathSampler s) {return path_sample_group(s,PATH_SAMPLE_FIRST_VERTEX+PATH_SAMPLE_DECISIONS).w;}
 
 // Radiance eta^-2 is a change of measure, not lost survival energy. Both
 // continuation providers compensate the current/camera IOR before roulette.
-public float path_survival(float3 throughput,float relative_ior) {
+public float path_survival_weight(float3 throughput,float relative_ior) {
     let energy=throughput*(relative_ior*relative_ior);
-    return clamp(max(energy.x,max(energy.y,energy.z)),REG_PATH_ROULETTE_MIN,REG_PATH_ROULETTE_MAX);
+    return max(energy.x,max(energy.y,energy.z));
+}
+public float path_survival(float3 throughput,float relative_ior) {
+    return clamp(path_survival_weight(throughput,relative_ior),REG_PATH_ROULETTE_MIN,REG_PATH_ROULETTE_MAX);
 }

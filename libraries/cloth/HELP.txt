@@ -41,13 +41,13 @@ normals); the general Geometry input samples it at canonical tick
 left endpoints. No continuous collision detection: motion per tick must be small
 relative to contact distances; reduce dt to resolve fast motion.
 
-collision_margin is a positive finite distance in world metres, default .004.
+collision_margin must be positive and finite.
 Body contact uses that margin; self-contact separation is 6*collision_margin
 (three margins per surface). Vertex/triangle and edge/edge pairs whose closest
 rest-pose distance is below that separation are excluded from self-contact.
 Edges and altitudes may be shorter than the separation. Rest exclusions persist
 through deformation, including initially overlapping layers. Increasing margin
-increases separation and exclusions; use smaller dt for fast motion.
+increases separation and exclusions.
 
 Surface contact uses point/face and edge/edge constraints and Coulomb friction .6.
 Contact planes refresh up to eight times per tick. Limit: 512 combined
@@ -62,5 +62,4 @@ or initial intersections, or reduce dt for fast motion and extreme folding.
 Publication reconstructs area-weighted normals and UV0 tangents/handedness;
 without UV0 it supplies a finite geometric frame. Duplicated seam vertices are
 independent unless connected by triangles. State stays on GPU; no runtime
-position readback. Cost grows with contacts and iterations; contact-heavy cloth has no interactive
-performance guarantee.
+position readback. Cost grows with contacts and iterations.

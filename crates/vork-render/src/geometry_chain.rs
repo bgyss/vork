@@ -14,11 +14,16 @@ impl Geometry {
     fn publish(&mut self, s: &InstalledScene, mut output: EvaluatedGeometry) -> Result<()> {
         let draw = &s.draws[self.draw];
         let bytes = u64::from(draw.vertex_count) * std::mem::size_of::<DeformedVertex>() as u64;
-        let capacity_matches=if let Some((capacity,shape_vertices))=output.point_domain {
+        let capacity_matches=if let Some(shape)=&draw.curves {
+            output.output.size == shape.controls.size() && output.previous_output.size == 2 * shape.controls.size()
+        } else if let Some((capacity,shape_vertices))=output.point_domain {
             u64::from(capacity)*u64::from(shape_vertices)==u64::from(draw.vertex_count)
                 && output.output.size==(2+u64::from(capacity)*10+u64::from(shape_vertices)*5)*4
                 && output.previous_output.size==u64::from(capacity)*80
-        } else {output.output.size==bytes && output.previous_output.size==bytes*2};
+        } else {
+            output.output.size == bytes && (output.previous_output.size == bytes * 2
+                || (output.previous_output.size == 0 && self.evaluated.is_none() && draw.deform.is_some()))
+        };
         ensure!(
             capacity_matches,
             "geometry stage changed vertex capacity without a topology transition for draw {}",
@@ -33,15 +38,20 @@ impl Geometry {
                 output.previous_attributes=self.evaluated.as_ref().and_then(|input|input.previous_attributes.clone());
             }
         }
+        let attribute_bytes = if draw.curves.is_some() {
+            draw.attributes.size()
+        } else {
+            u64::from(output.point_domain.map_or(draw.vertex_count, |p| p.0)) * draw.layout.attribute_stride()
+        };
         if let Some(attributes) = &output.attributes {
             ensure!(
-                attributes.size() >= u64::from(output.point_domain.map_or(draw.vertex_count,|p|p.0)) * draw.layout.attribute_stride(),
+                attributes.size() >= attribute_bytes,
                 "geometry stage lost carried attribute rows for draw {}",
                 self.draw
             );
         }
         if let Some(attributes)=&output.previous_attributes {
-            ensure!(attributes.size()>=u64::from(output.point_domain.map_or(draw.vertex_count,|p|p.0))*draw.layout.attribute_stride()*2,
+            ensure!(attributes.size()>=attribute_bytes*2,
                 "geometry stage lost historical attribute rows for draw {}",self.draw);
         }
         self.evaluated = Some(output);
@@ -85,16 +95,7 @@ trait Stage: Send + Sync {
     fn displacements(&self) -> &[Option<displacement::Frame>] {
         &[]
     }
-    fn prepare_history(
-        &self,
-        _: &Renderer,
-        _: &InstalledScene,
-        _: &[vork_time::Request],
-        _: bool,
-        _: &mut Option<compute::Checkpoint>,
-    ) -> Result<()> {
-        Ok(())
-    }
+    fn computed_frames(&self) -> &[Option<computed_geometry::Frame>] { &[] }
     fn spatial_dirty(&self, _: usize, _: &values::ChangeTracker) -> bool {
         false
     }
@@ -108,6 +109,7 @@ trait Stage: Send + Sync {
         _: &mut wgpu::CommandEncoder,
         _: &InstalledScene,
         _: Option<&wgpu::QuerySet>,
+        _: Option<&values::ChangeTracker>,
     ) {}
     fn evaluate(
         &self,
@@ -201,8 +203,11 @@ impl Stage for Deform {
         encoder: &mut wgpu::CommandEncoder,
         s: &InstalledScene,
         queries: Option<&wgpu::QuerySet>,
+        changes: Option<&values::ChangeTracker>,
     ) {
-        passes::deform::dispatch(encoder, s, &self.skin, queries);
+        passes::deform::dispatch(encoder, s, &self.skin, queries, |draw| {
+            changes.is_none_or(|changes| self.spatial_dirty(draw, changes))
+        });
     }
     fn evaluate(&self, _: &[Box<dyn Stage>], e: &mut Evaluation<'_>) -> Result<Vec<Option<(Vec3,Vec3)>>> {
         if e.in_prefix { return Ok(Vec::new()); }
@@ -280,26 +285,7 @@ impl Stage for Compute {
     fn append_inputs(&self, changes:&values::ChangeTracker, inputs:&mut Vec<u8>) {
         for source in &self.sources {inputs.extend(changes.stream_version(source).to_le_bytes());}
     }
-    fn prepare_history(
-        &self,
-        r: &Renderer,
-        s: &InstalledScene,
-        samples: &[vork_time::Request],
-        cut: bool,
-        checkpoint: &mut Option<compute::Checkpoint>,
-    ) -> Result<()> {
-        let times = samples
-            .iter()
-            .map(|request| {
-                if cut {
-                    Ok(request.clone())
-                } else {
-                    request.previous(s.render.fps)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        computed_geometry::prepare_history(r, s, &self.frames, &times, checkpoint)
-    }
+    fn computed_frames(&self) -> &[Option<computed_geometry::Frame>] { &self.frames }
     fn evaluate(
         &self,
         predecessors: &[Box<dyn Stage>],
@@ -321,7 +307,7 @@ impl Stage for Compute {
             let upload=init(&e.r.device,"carried geometry pose uploads",&e.changes.bytes,wgpu::BufferUsages::COPY_SRC);
             for (destination,offset,source,size) in &e.changes.uploads {encoder.copy_buffer_to_buffer(&upload,*source,destination,*offset,*size);}
         }
-        encode_prefix(predecessors,&mut encoder,e.s,None);
+        encode_prefix(predecessors,&mut encoder,e.s,None,None);
         for (_,job) in &self.carried {job.encode(&mut encoder);}
         let submission=crate::command_finish::Segments::submit(&e.r.queue,encoder);
         e.r.errors.check()?;
@@ -399,7 +385,7 @@ impl Stage for Displace {
             e.previous_time,
             e.next_time,
             e.predecessor_inputs.as_deref(),
-            |encoder| encode_prefix(predecessors, encoder, e.s, None),
+            |encoder| encode_prefix(predecessors, encoder, e.s, None, None),
         )
     }
 }
@@ -544,36 +530,13 @@ impl Frame {
         let blocks = std::iter::once(0..4)
             .chain((0..deform.joints).map(|joint| 4 + joint * 16..4 + (joint + 1) * 16))
             .chain((4 + deform.joints * 16..params.len()).map(|index| index..index + 1));
-        for block in blocks {
-            changes.upload(
-                if current {
-                    &frame.params
-                } else {
-                    &frame.previous_params
-                },
-                (block.start * std::mem::size_of::<f32>()) as u64
-                    + if pose == 2 {
-                        frame.previous_params.size() / 2
-                    } else {
-                        0
-                    },
-                bytemuck::cast_slice(&params[block]),
-            );
-        }
+        let buffer = if current { &frame.params } else { &frame.previous_params };
+        let offset = if pose == 2 { buffer.size() / 2 } else { 0 };
+        changes.upload_pose_blocks(buffer, offset, &params, blocks);
         Ok(bounds_out)
     }
-    pub(crate) fn prepare_history(
-        &self,
-        r: &Renderer,
-        s: &InstalledScene,
-        samples: &[vork_time::Request],
-        cut: bool,
-        checkpoint: &mut Option<compute::Checkpoint>,
-    ) -> Result<()> {
-        for stage in &self.stages {
-            stage.prepare_history(r, s, samples, cut, checkpoint)?;
-        }
-        Ok(())
+    pub(crate) fn computed_frames(&self) -> &[Option<computed_geometry::Frame>] {
+        self.stages.iter().map(|stage| stage.computed_frames()).find(|frames| !frames.is_empty()).unwrap_or(&[])
     }
     pub(crate) fn spatial_dirty(&self, draw: usize, changes: &values::ChangeTracker) -> bool {
         changes.dirty(values::ChangeKey::ComputedPositions(draw))
@@ -592,8 +555,9 @@ impl Frame {
         encoder: &mut wgpu::CommandEncoder,
         s: &InstalledScene,
         queries: &wgpu::QuerySet,
+        changes: &values::ChangeTracker,
     ) {
-        encode_prefix(&self.stages, encoder, s, Some(queries));
+        encode_prefix(&self.stages, encoder, s, Some(queries), Some(changes));
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate(
@@ -662,9 +626,10 @@ fn encode_prefix(
     encoder: &mut wgpu::CommandEncoder,
     s: &InstalledScene,
     queries: Option<&wgpu::QuerySet>,
+    changes: Option<&values::ChangeTracker>,
 ) {
     for stage in stages {
         if !stage.can_encode_prefix() { break; }
-        stage.encode_prefix(encoder, s, queries);
+        stage.encode_prefix(encoder, s, queries, changes);
     }
 }

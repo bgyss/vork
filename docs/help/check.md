@@ -1,5 +1,5 @@
 CHECK
-vork check SCENE|- [--profile P] [--shaders]
+vork check SCENE|- [--profile P] [--set KEY=VALUE ...] [--shaders]
 CPU-only validation. Match the render profile (default std/final). Assets resolve
 beside SCENE or from cwd for stdin.
 
@@ -10,8 +10,9 @@ files; later sequence frames can still fail to decode.
 Check runs the render loader and install validation, including JSON/schema, expansion, resolution, bindings,
 feature/fog admission, assets, shutter sanity, animation/timeline
 checks, program reflection and effect proofs. Use the render Slang toolchain;
-caches and error messages/categories are shared. --shaders also compiles portable shaders for the target
-without opening a GPU driver; this can take minutes.
+caches and error messages/categories are shared. --shaders also compiles the selected profile's
+portable scene shaders for the host platform without opening a GPU driver. The fixed path engine
+stages come from the package or cache when available.
 
 Success prints `Scene checked successfully` and exits 0; see vork help errors.
 Validate GPU features/memory, encoder setup and frame-execution effects by rendering.

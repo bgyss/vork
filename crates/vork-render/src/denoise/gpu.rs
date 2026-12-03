@@ -16,34 +16,6 @@ const EXTERNAL_HANDLE: ash::vk::ExternalMemoryHandleTypeFlags = ash::vk::Externa
 const OIDN_EXTERNAL_TYPE: u32 = 1;
 #[cfg(target_os = "windows")]
 const OIDN_EXTERNAL_TYPE: u32 = 4;
-// OIDN device types that can share Vulkan memory, most preferred first. CUDA
-// stays first so NVIDIA hosts keep selecting the backend they used before;
-// HIP follows on Linux so AMD hosts can use the same zero-copy path.
-#[cfg(target_os = "linux")]
-const GPU_BACKENDS: &[(i32, &str, Identity)] = &[
-    (3, "CUDA", Identity::VulkanUuid),
-    (4, "HIP", Identity::PciAddress),
-];
-#[cfg(target_os = "windows")]
-const GPU_BACKENDS: &[(i32, &str, Identity)] = &[(3, "CUDA", Identity::VulkanUuid)];
-#[cfg(target_os = "linux")]
-const GPU_BACKENDS_LABEL: &str = "CUDA or HIP";
-#[cfg(target_os = "windows")]
-const GPU_BACKENDS_LABEL: &str = "CUDA";
-
-/// How an OIDN backend names the renderer's adapter.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Identity {
-    /// The backend reports the 16-byte UUID Vulkan exposes (CUDA).
-    VulkanUuid,
-    /// OIDN's HIP backend names an AMD device by its hardware UUID, which RADV
-    /// does not expose (RADV derives its own Vulkan UUID), so HIP devices are
-    /// matched by PCI address, which both OIDN and VK_EXT_pci_bus_info report.
-    #[cfg(target_os = "linux")]
-    PciAddress,
-}
-
 /// `domain:bus:device.function`, the PCI address spelling used in diagnostics.
 #[cfg(target_os = "linux")]
 fn pci_bdf(address: [u32; 4]) -> String {
@@ -51,7 +23,7 @@ fn pci_bdf(address: [u32; 4]) -> String {
 }
 
 /// Query PCI properties only when the driver advertises VK_EXT_pci_bus_info.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn adapter_pci(r: &Renderer, instance: &ash::Instance, physical: ash::vk::PhysicalDevice) -> std::result::Result<Option<[u32; 4]>, String> {
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
         .map_err(|error| {
@@ -69,7 +41,7 @@ fn adapter_pci(r: &Renderer, instance: &ash::Instance, physical: ash::vk::Physic
 
 /// The physical device's `domain:bus:device.function`, if OIDN reports it.
 /// Only the HIP backend populates this; CUDA devices may leave it unset.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn oidn_pci(api: &Api, index: i32) -> Option<[u32; 4]> {
     if unsafe { (api.physical_int)(index, c"pciAddressSupported".as_ptr()) } == 0 { return None; }
     Some([
@@ -85,7 +57,7 @@ unsafe extern "system" { fn CloseHandle(handle: Handle) -> i32; }
 
 /// Return an already committed GPU device that can share this renderer's memory,
 /// or why there is none. Metal must retain its queue at commit.
-pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<Handle, String> {
+pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<(Handle, Transfer), String> {
     let committed = |handle: Handle, name: &str| -> std::result::Result<Handle, String> {
         if handle.is_null() { return Err(format!("OIDN could not create its {name} device")); }
         unsafe { (api.commit_device)(handle); }
@@ -108,65 +80,63 @@ pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<Handle, Str
         let extension = ash::khr::external_memory_fd::NAME;
         #[cfg(target_os = "windows")]
         let extension = ash::khr::external_memory_win32::NAME;
-        if !hal.enabled_device_extensions().contains(&extension) {
-            return Err(format!("its Vulkan driver lacks {}", extension.to_string_lossy()));
-        }
+        #[cfg(target_os = "linux")]
+        let backends = [(3, "CUDA"), (4, "HIP")];
+        #[cfg(target_os = "windows")]
+        let backends = [(3, "CUDA")];
         let instance = hal.shared_instance().raw_instance();
-        let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(STORAGE_USAGE).handle_type(EXTERNAL_HANDLE);
-        let mut external = vk::ExternalBufferProperties::default();
-        unsafe { instance.get_physical_device_external_buffer_properties(hal.raw_physical_device(), &query, &mut external); }
-        if !external.external_memory_properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
-            return Err("its Vulkan driver cannot export storage memory".into());
-        }
+        let physical = hal.raw_physical_device();
         let mut id = vk::PhysicalDeviceIDProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
-        unsafe { instance.get_physical_device_properties2(hal.raw_physical_device(), &mut properties); }
-        #[cfg(target_os = "linux")]
-        let mut adapter = None;
-        let count = unsafe { (api.physical_count)() };
+        unsafe { instance.get_physical_device_properties2(physical, &mut properties); }
         #[cfg(target_os = "linux")]
         let mut hip_seen = false;
-        for &(device_type, label, identity) in GPU_BACKENDS {
-            #[cfg(target_os = "linux")]
-            if identity == Identity::PciAddress {
-                adapter = adapter_pci(r, instance, hal.raw_physical_device())?;
-            }
+        let mut adapter = None;
+        let count = unsafe { (api.physical_count)() };
+        for (kind, label) in backends {
+            if kind != 3 && adapter.is_none() { adapter = adapter_pci(r, instance, physical)?; }
             for index in 0..count {
-                if unsafe { (api.physical_int)(index, c"type".as_ptr()) } != device_type { continue; }
+                if unsafe { (api.physical_int)(index, c"type".as_ptr()) } != kind { continue; }
                 #[cfg(target_os = "linux")]
-                if device_type == 4 { hip_seen = true; }
-                let matching = match identity {
-                    Identity::VulkanUuid => {
-                        let mut bytes = 0;
-                        let uuid = unsafe { (api.physical_data)(index, c"uuid".as_ptr(), &mut bytes) };
-                        let uuid = if bytes == 16 && !uuid.is_null() {
-                            Some(unsafe { &*uuid.cast::<[u8; 16]>() })
-                        } else { None };
-                        device_match::matches(device_type, &id.device_uuid, None, uuid, None)
-                    }
-                    #[cfg(target_os = "linux")]
-                    Identity::PciAddress => device_match::matches(device_type, &id.device_uuid, adapter, None, oidn_pci(api, index)),
+                { hip_seen |= kind == 4; }
+                let data_matches = |field: &CStr, expected: &[u8]| {
+                    let mut bytes = 0;
+                    let data = unsafe { (api.physical_data)(index, field.as_ptr(), &mut bytes) };
+                    !data.is_null() && bytes == expected.len() &&
+                        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) } == expected
                 };
-                if !matching { continue; }
+                let pci = if kind == 3 { None } else { oidn_pci(api, index) };
+                let uuid_matches = unsafe { (api.physical_int)(index, c"uuidSupported".as_ptr()) } != 0 &&
+                    data_matches(c"uuid", &id.device_uuid);
+                if !(uuid_matches || device_match::same_pci(adapter, pci)) { continue; }
                 let handle = committed(unsafe { (api.new_by_id)(index) }, label)?;
-                let supported = unsafe { (api.device_int)(handle, c"externalMemoryTypes".as_ptr()) };
-                if supported as u32 & OIDN_EXTERNAL_TYPE == 0 {
-                    unsafe { (api.release_device)(handle); }
-                    return Err(format!("OIDN's {label} device cannot import Vulkan memory"));
+                let supported = unsafe { (api.device_int)(handle, c"externalMemoryTypes".as_ptr()) } as u32;
+                let (native_type, oidn_type) = (EXTERNAL_HANDLE, OIDN_EXTERNAL_TYPE);
+                let extensions_ok = hal.enabled_device_extensions().contains(&extension);
+                if extensions_ok && supported & (oidn_type | (1 << 30)) == (oidn_type | (1 << 30)) {
+                    let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(STORAGE_USAGE).handle_type(native_type);
+                    let mut external = vk::ExternalBufferProperties::default();
+                    unsafe { instance.get_physical_device_external_buffer_properties(physical, &query, &mut external); }
+                    if external.external_memory_properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
+                        return Ok((handle, Transfer::Shared));
+                    }
                 }
-                return Ok(handle);
+                if kind == 4 { return Ok((handle, Transfer::Host)); }
+                unsafe { (api.release_device)(handle); }
+                return Err(format!("OIDN's {label} device cannot share Vulkan memory"));
             }
         }
+        let backends = if cfg!(windows) { "CUDA" } else { "CUDA or HIP" };
         #[cfg(target_os = "linux")]
         return Err(match adapter {
             Some(address) if hip_seen =>
-                format!("OIDN found no {GPU_BACKENDS_LABEL} device matching it at PCI {}", pci_bdf(address)),
+                format!("OIDN found no {backends} device matching it at PCI {}", pci_bdf(address)),
             Some(address) =>
-                format!("OIDN found no {GPU_BACKENDS_LABEL} device matching it at PCI {}; for AMD, OIDN's HIP backend needs the ROCm runtime", pci_bdf(address)),
-            None => format!("OIDN found no {GPU_BACKENDS_LABEL} device matching it; its Vulkan driver reports no PCI address (VK_EXT_pci_bus_info)"),
+                format!("OIDN found no {backends} device matching it at PCI {}; for AMD, OIDN's HIP backend needs the ROCm runtime", pci_bdf(address)),
+            None => format!("OIDN found no {backends} device matching it; its Vulkan driver reports no PCI address (VK_EXT_pci_bus_info)"),
         });
         #[cfg(target_os = "windows")]
-        return Err(format!("OIDN found no {GPU_BACKENDS_LABEL} device matching it"));
+        return Err(format!("OIDN found no {backends} device matching it"));
     }
     #[cfg(target_os = "macos")]
     if let Some(hal) = unsafe { r.device.as_hal::<wgpu::hal::api::Metal>() } {
@@ -178,7 +148,7 @@ pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<Handle, Str
             let ptr = &*queue as *const _ as *mut c_void;
             // Commit while the caller's queue is alive: MetalEngine retains it
             // during initialization (OIDN 2.5.1 metal_engine.mm).
-            return committed(unsafe { (api.new_metal)(&ptr, 1) }, "Metal");
+            return committed(unsafe { (api.new_metal)(&ptr, 1) }, "Metal").map(|h| (h, Transfer::Shared));
         }
         return Err("OIDN does not support this Metal device".into());
     }
@@ -191,21 +161,41 @@ struct Shared {
     oidn: Buffer,
     buffer: wgpu::Buffer,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    raw: ash::vk::Buffer,
+    raw: Option<ash::vk::Buffer>,
+    staging: Option<wgpu::Buffer>,
 }
 impl Shared {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn staged(r: &Renderer, device: &Arc<Device>, bytes: u64) -> Result<Self> {
+        let create = |label, usage| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+            label: Some(label), size: bytes, usage, mapped_at_creation: false,
+        });
+        let oidn = device.buffer(bytes as usize, true)?;
+        let buffer = create("OIDN packed images", wgpu::BufferUsages::STORAGE |
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        let staging = create("OIDN packed readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        Ok(Self { oidn, buffer, staging: Some(staging), raw: None })
+    }
+
     fn new(r: &Renderer, device: &Arc<Device>, bytes: u64) -> Result<Self> {
         ensure!(bytes <= u64::from(r.device.limits().max_storage_buffer_binding_size)
             && bytes <= r.device.limits().max_buffer_size, crate::gpu_memory::device_limit("OIDN workspace", format_args!("{bytes} bytes"), format_args!("storage binding={} bytes, buffer={} bytes",r.device.limits().max_storage_buffer_binding_size,r.device.limits().max_buffer_size), "reduce resolution or disable denoising with --set denoise=false"));
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if device.transfer == Transfer::Host { return Self::staged(r, device, bytes); }
+        Self::import(r, device, bytes)
+    }
+
+    fn import(r: &Renderer, device: &Arc<Device>, bytes: u64) -> Result<Self> {
         let desc = wgpu::BufferDescriptor {label: Some("OIDN shared images"), size: bytes,
             usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false};
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             use ash::vk;
             let hal = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }.context("OIDN needs Vulkan")?;
+            let (native_type, oidn_type) = (EXTERNAL_HANDLE, OIDN_EXTERNAL_TYPE);
             let raw = hal.raw_device();
             let instance = hal.shared_instance().raw_instance();
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(EXTERNAL_HANDLE);
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(native_type);
             let info = vk::BufferCreateInfo::default().size(bytes).usage(STORAGE_USAGE)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE).push_next(&mut external);
             let buffer = unsafe { raw.create_buffer(&info, None) }?;
@@ -217,7 +207,7 @@ impl Shared {
                 unsafe { raw.destroy_buffer(buffer, None); }
                 return Err(anyhow::anyhow!("No device-local memory for OIDN").context(crate::failure::FailureKind::Device));
             };
-            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(EXTERNAL_HANDLE);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(native_type);
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let allocation = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(memory_type)
                 .push_next(&mut export).push_next(&mut dedicated);
@@ -231,9 +221,9 @@ impl Shared {
                 let handle = {
                     use std::os::fd::{FromRawFd, IntoRawFd, AsRawFd, OwnedFd};
                     let extension = ash::khr::external_memory_fd::Device::new(instance, raw);
-                    let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(EXTERNAL_HANDLE);
+                    let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(native_type);
                     let fd = unsafe { OwnedFd::from_raw_fd(extension.get_memory_fd(&info)?) };
-                    let handle = unsafe { (device.api.shared_fd)(device.handle as Handle, OIDN_EXTERNAL_TYPE | (1 << 30), fd.as_raw_fd(), requirements.size as usize) };
+                    let handle = unsafe { (device.api.shared_fd)(device.handle as Handle, oidn_type | (1 << 30), fd.as_raw_fd(), requirements.size as usize) };
                     // OIDN consumes the fd only on success, including when a later
                     // error query fails. OwnedFd handles every failed import.
                     if !handle.is_null() { let _ = fd.into_raw_fd(); }
@@ -242,9 +232,9 @@ impl Shared {
                 #[cfg(target_os = "windows")]
                 let handle = {
                     let extension = ash::khr::external_memory_win32::Device::new(instance, raw);
-                    let info = vk::MemoryGetWin32HandleInfoKHR::default().memory(memory).handle_type(EXTERNAL_HANDLE);
+                    let info = vk::MemoryGetWin32HandleInfoKHR::default().memory(memory).handle_type(native_type);
                     let native = unsafe { extension.get_memory_win32_handle(&info)? } as Handle;
-                    let handle = unsafe { (device.api.shared_win32)(device.handle as Handle, OIDN_EXTERNAL_TYPE | (1 << 30), native, std::ptr::null(), requirements.size as usize) };
+                    let handle = unsafe { (device.api.shared_win32)(device.handle as Handle, oidn_type | (1 << 30), native, std::ptr::null(), requirements.size as usize) };
                     // Unlike an fd, CUDA keeps its own reference; the exported handle stays ours.
                     unsafe { CloseHandle(native); }
                     handle
@@ -260,7 +250,7 @@ impl Shared {
             };
             let native = unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, requirements.size) };
             let owned = unsafe { r.device.create_buffer_from_hal::<wgpu::hal::api::Vulkan>(native, &desc) };
-            Ok(Self { oidn, buffer: owned, raw: buffer })
+            Ok(Self { oidn, buffer: owned, raw: Some(buffer), staging: None })
         }
         #[cfg(target_os = "macos")]
         {
@@ -274,7 +264,7 @@ impl Shared {
             if handle.is_null() { return Err(anyhow::anyhow!("OIDN returned null Metal buffer").context(crate::failure::FailureKind::Device)); }
             let native = unsafe { wgpu::hal::metal::Device::buffer_from_raw(native, bytes) };
             let buffer = unsafe { r.device.create_buffer_from_hal::<wgpu::hal::api::Metal>(native, &desc) };
-            Ok(Self {oidn, buffer})
+            Ok(Self {oidn, buffer, staging: None})
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         return Err(anyhow::anyhow!("No OIDN memory sharing backend").context(crate::failure::FailureKind::Device));
@@ -284,9 +274,10 @@ impl Shared {
         {
             use ash::vk;
             let hal = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
+            let Some(raw) = self.raw else { return; };
             let family = hal.queue_family_index();
             let access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
-            let barrier = vk::BufferMemoryBarrier::default().buffer(self.raw).offset(0).size(vk::WHOLE_SIZE)
+            let barrier = vk::BufferMemoryBarrier::default().buffer(raw).offset(0).size(vk::WHOLE_SIZE)
                 .src_queue_family_index(if release {family} else {vk::QUEUE_FAMILY_EXTERNAL})
                 .dst_queue_family_index(if release {vk::QUEUE_FAMILY_EXTERNAL} else {family})
                 .src_access_mask(if release {access} else {vk::AccessFlags::empty()})
@@ -412,20 +403,20 @@ pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         }).collect()
 }
 
-pub(super) struct Stage {
+pub(crate) struct Stage {
     layout: wgpu::BindGroupLayout,
     pack: wgpu::ComputePipeline,
     unpack: wgpu::ComputePipeline,
 }
 impl Stage {
-    pub(super) fn new(r: &Renderer) -> Self {
+    pub(crate) fn new(r: &Renderer) -> Self {
         let entries = entries();
         let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("OIDN preparation"),entries:&entries});
         let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("OIDN preparation"), bind_group_layouts:&[Some(&layout)], immediate_size:0});
         let pipeline = |compiled: &crate::native::Compiled| {
             let module=crate::native::shader_module(&r.device, compiled);
             r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(compiled.name),layout:Some(&pipeline_layout),module:&module,
-                entry_point:Some(compiled.entry),compilation_options:Default::default(),cache:r.cache.as_ref()})
+                entry_point:Some(compiled.entry),compilation_options:Default::default(),cache:r.compiler.cache()})
         };
         let pack=pipeline(&crate::native::DENOISE_PACK);
         let unpack=pipeline(&crate::native::DENOISE_UNPACK);
@@ -500,8 +491,15 @@ impl Stage {
         if channel == 0 { encoder.clear_buffer(&workspace.bounds, 0, None); }
         dispatch(encoder,&self.pack);
         if channel == 0 { encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,16); }
+        let plane_bytes = u64::from(count) * 16;
+        // Later spectral passes retain the already filtered normal in OIDN.
+        let planes = if !stage.use_guides { 1 } else if channel == 0 { 3 } else { 2 };
+        let input_bytes = plane_bytes * planes;
+        if let Some(staging) = &workspace.shared.staging {
+            encoder.copy_buffer_to_buffer(&workspace.shared.buffer, 0, staging, 0, input_bytes);
+        }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
+        if workspace.shared.staging.is_none() {
             // wgpu's raw encoding mode cannot share an encoder with validated
             // compute passes. Keep the ownership transfer in its own ordered
             // segment, after the pack pass and its resource transitions.
@@ -515,33 +513,53 @@ impl Stage {
         if channel == 0 {
             workspace.readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
         }
+        let mapped = workspace.shared.staging.as_ref().map(|staging| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            staging.map_async(wgpu::MapMode::Read, ..input_bytes, move |result| { let _ = tx.send(result); });
+            rx
+        });
         r.wait(submission)?;
-        if channel == 0 {
-            rx.recv()??;
-            let bounds = {
-                let data = workspace.readback.get_mapped_range(..);
-                *bytemuck::from_bytes::<[u32;4]>(&data)
-            };
-            workspace.readback.unmap();
-            has_filtered_pixels = bounds[2] != 0;
-            if has_filtered_pixels { workspace.set_region(bounds)?; }
-        }
-        timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
-        let start=std::time::Instant::now();
-        for (index,filter) in workspace.filters.iter().enumerate() {
-            // Normal filtering is independent of tristimulus channel; retain
-            // its first result while albedo and beauty are repacked.
-            if !has_filtered_pixels { break; }
-            if channel>0 && stage.use_guides && index==1 {continue;}
-            unsafe { (engine.device.api.execute)(filter.handle); }
-            engine.device.check()?;
-        }
-        timing.filter_ms+=start.elapsed().as_secs_f64()*1000.;
+        let filtered = (|| -> Result<()> {
+            if channel == 0 {
+                rx.recv()??;
+                let bounds = {
+                    let data = workspace.readback.get_mapped_range(..);
+                    *bytemuck::from_bytes::<[u32;4]>(&data)
+                };
+                workspace.readback.unmap();
+                has_filtered_pixels = bounds[2] != 0;
+                if has_filtered_pixels { workspace.set_region(bounds)?; }
+            }
+            timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
+            if let (Some(mapped), Some(staging)) = (mapped, &workspace.shared.staging) {
+                mapped.recv()??;
+                let start = std::time::Instant::now();
+                if has_filtered_pixels {
+                    let data = staging.get_mapped_range(..input_bytes);
+                    unsafe { (engine.device.api.write)(workspace.shared.oidn.handle as Handle, 0,
+                        data.len(), data.as_ptr().cast()); }
+                }
+                staging.unmap();
+                engine.device.check()?;
+                timing.pack_ms += start.elapsed().as_secs_f64() * 1000.;
+            }
+            let start=std::time::Instant::now();
+            for (index,filter) in workspace.filters.iter().enumerate() {
+                // Normal filtering is independent of tristimulus channel; retain
+                // its first result while albedo and beauty are repacked.
+                if !has_filtered_pixels { break; }
+                if channel>0 && stage.use_guides && index==1 {continue;}
+                unsafe { (engine.device.api.execute)(filter.handle); }
+                engine.device.check()?;
+            }
+            timing.filter_ms+=start.elapsed().as_secs_f64()*1000.;
+            Ok(())
+        })();
         // Synchronous OIDN execution completes writes before Vulkan reacquires
         // ownership or Metal submits the tracked read on the renderer's queue.
         workspace.shared.ownership(r,encoder,false);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
+        if workspace.shared.staging.is_none() {
             // wgpu can prepend buffer-state barriers to a command buffer at
             // submission. Acquire in a separate, resource-free submission so
             // none of those barriers touch CUDA-owned memory before acquisition.
@@ -552,6 +570,17 @@ impl Stage {
             timing.finish_ms+=finish;
             r.wait(submission)?;
             timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
+        }
+        filtered?;
+        if workspace.shared.staging.is_some() && has_filtered_pixels {
+            let start = std::time::Instant::now();
+            let mut upload = r.queue.write_buffer_with(&workspace.shared.buffer, 0, plane_bytes.try_into()?)
+                .context("could not stage the OIDN output plane")?;
+            unsafe { (engine.device.api.read)(workspace.shared.oidn.handle as Handle, 0,
+                plane_bytes as usize, upload.slice(..).as_raw_element_ptr().as_ptr().cast()); }
+            engine.device.check()?;
+            drop(upload);
+            timing.upload_ms += start.elapsed().as_secs_f64() * 1000.;
         }
         dispatch(encoder,&self.unpack);
         }

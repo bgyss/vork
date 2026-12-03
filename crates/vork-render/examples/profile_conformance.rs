@@ -22,7 +22,7 @@ struct Request {
     linear_rgba_output: Option<PathBuf>,
     #[serde(default = "default_at")]
     at: f32,
-    reference_bounces: Option<u32>,
+    reference_profile: Option<Value>,
     profile: Option<String>,
     overrides: serde_json::Map<String, Value>,
     output: PathBuf,
@@ -62,7 +62,6 @@ fn render(
     store: &vork_render::disk_cache::Store,
     request: Request,
 ) -> Result<Value> {
-    renderer.reference_transport_bounces = request.reference_bounces;
     let start = Instant::now();
     let cache_path = request
         .reference_key
@@ -79,7 +78,22 @@ fn render(
         timing["reference_cache_hit"] = true.into();
         return Ok(timing);
     }
-    let profile = Profile::load(request.profile.as_deref().unwrap_or(DEFAULT_PROFILE))?;
+    let (result, warnings) = vork_render::capture_render_warnings(|| render_frame(renderer, &request, start));
+    let mut reference = result?;
+    reference.metadata["warnings"] = serde_json::to_value(warnings)?;
+    publish(&request, &reference)?;
+    if let Some(path) = cache_path {
+        vork_render::disk_cache::write(&path, &serde_json::to_vec(&reference)?)?;
+    }
+    Ok(reference.timing)
+}
+
+fn render_frame(renderer: &mut Renderer, request: &Request, start: Instant) -> Result<Reference> {
+    let profile = if let Some(file) = &request.reference_profile {
+        Profile::parse("path-energy.json", &serde_json::to_vec(file)?)?
+    } else {
+        Profile::load(request.profile.as_deref().unwrap_or(DEFAULT_PROFILE))?
+    };
     let mut scene = Scene::from_json(&vork_std::load_scene(&request.scene)?)?;
     if let Some(resolution) = request.resolution {
         scene.render.resolution = resolution;
@@ -92,7 +106,13 @@ fn render(
     let [width, height] = scene.render.resolution;
     let install_start = Instant::now();
     let base = request.scene.parent().context("scene directory")?;
-    let mut installed = if request.internal_media {
+    let reference = request.reference_profile.as_ref().map(|_| {
+        scene.render.settings.integrator.path().context("reference profile requires path transport")
+            .map(|p| p.quality.bounces)
+    }).transpose()?;
+    let mut installed = if request.internal_media && let Some(depth) = reference {
+        renderer.install_media_with_depth_for_test(scene, base, depth.volume)?
+    } else if request.internal_media {
         renderer.install_media_for_test(scene, base)?
     } else {
         renderer.install(scene, base)?
@@ -174,25 +194,20 @@ fn render(
         .write()
         .non_parallel()
         .to_file(&request.output)?;
-    let metadata = json!({"profile":{"name":profile.name,"version":profile.version},
+    let metadata = json!({"profile":{"name":profile.name,"base":profile.base,"version":profile.version},
         "settings":installed.render().settings,"camera":output.camera});
     let timing = json!({"device":renderer.adapter_info.name,
         "backend":format!("{:?}",renderer.adapter_info.backend),
         "driver":renderer.adapter_info.driver_info, "install_seconds":install_seconds,
-        "reference_bounces":request.reference_bounces, "at":request.at,
+        "reference_bounces":reference.map(|b| b.total), "at":request.at,
         "internal_media":request.internal_media,
         "wall_seconds":start.elapsed().as_secs_f64(), "retained_device":true,
         "cold_scene_seconds":cold_scene_seconds,"cold_frame_seconds":cold_frame_seconds,"warm_frame_seconds":warm_frame_seconds,"frame_redos":frame_redos.get(),"warm_linear_hash":warm_linear_hash,"warm_timing":warm_timing});
-    let reference = Reference {
+    Ok(Reference {
         exr: std::fs::read(&request.output)?,
         metadata,
-        timing: timing.clone(),
-    };
-    publish(&request, &reference)?;
-    if let Some(path) = cache_path {
-        vork_render::disk_cache::write(&path, &serde_json::to_vec(&reference)?)?;
-    }
-    Ok(timing)
+        timing,
+    })
 }
 
 fn main() -> Result<()> {

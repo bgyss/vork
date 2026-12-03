@@ -64,22 +64,8 @@
       "program": "hero"
     },
     "fog": {
-      "program": "authored_fog",
-      "inputs": {
-        "density": 0.065,
-        "scattering": [
-          0.8,
-          0.85,
-          0.95
-        ],
-        "absorption": [
-          0.19999999,
-          0.14999998,
-          0.050000012
-        ],
-        "anisotropy": 0.25,
-        "height_falloff": 0.12
-      }
+      "program": "std/height_fog",
+      "inputs": {"density":0.065,"color":[0.8,0.85,0.95],"absorption_color":[0.19999999,0.14999998,0.050000012],"anisotropy":0.25,"falloff":0.12}
     },
     "hair": {
       "program": "std/hair"

@@ -27,6 +27,10 @@ macro_rules! registry {
         }
     };
 }
+/// Checked world-space domain for interval evaluation of path material inputs.
+/// Its square fits f32 so ordinary squared distances can retain finite bounds.
+pub const SURFACE_PROOF_POSITION_LIMIT: f32 = (1u64 << 60) as f32;
+
 // Keep the conservative shadow domain covered by the precomputed permutation.
 pub const MAX_PRECOMPUTED_SHADOW_SAMPLES: usize = 4 * vork_limits::MAX_RENDER_SAMPLES as usize;
 
@@ -40,6 +44,14 @@ const _: () = {
 };
 
 registry! {
+    // Object material-table header: bounds, then one instance attribute pointer.
+    OBJECT_ATTRIBUTE_ROW_WORD: usize => u32, "REG_OBJECT_ATTRIBUTE_ROW_WORD" = 13;
+    OBJECT_HEADER_WORDS: usize => u32, "REG_OBJECT_HEADER_WORDS" = OBJECT_ATTRIBUTE_ROW_WORD + 1;
+    // Object.padding.x selects how to recover an authored primitive ID.
+    PRIMITIVE_ID_EXPLICIT: u32 => u32, "REG_PRIMITIVE_ID_EXPLICIT" = 0;
+    PRIMITIVE_ID_LOCAL: u32 => u32, "REG_PRIMITIVE_ID_LOCAL" = 1;
+    PRIMITIVE_ID_AFFINE: u32 => u32, "REG_PRIMITIVE_ID_AFFINE" = 2;
+    PRIMITIVE_ID_STRAND: u32 => u32, "REG_PRIMITIVE_ID_STRAND" = u32::MAX;
     // White-preserving XYZ basis for OIDN: inverse of vork_spectrum.slang's
     // calibrated spectral matching matrix, with rows normalized to unit white.
     // OIDN clamps negative HDR input; this basis preserves signed spectral RGB.
@@ -68,6 +80,7 @@ registry! {
     // dependency proofs, independent of selected-lobe storage.
     // Surface emission alone defines sampled source support. Lit is authored response.
     // Nonzero scattering weights, independent of opacity and emission.
+    EFFECT_SURFACE_METAL: u32 => u32, "REG_EFFECT_SURFACE_METAL" = 34;
     EFFECT_SURFACE_OPACITY: u32 => u32, "REG_EFFECT_SURFACE_OPACITY" = 33;
     EFFECT_SURFACE_SCATTERING: u32 => u32, "REG_EFFECT_SURFACE_SCATTERING" = 28u32;
     EFFECT_SURFACE_WEIGHTED_IOR: u32 => u32, "REG_EFFECT_SURFACE_WEIGHTED_IOR" = 26u32;
@@ -162,7 +175,8 @@ registry! {
     // Low/high word pairs for the path walk diagnostic on Vulkan and Metal.
     SUBSURFACE_WALKS_WORD: u32 => u32, "REG_SUBSURFACE_WALKS_WORD" = 44;
     SUBSURFACE_CAPPED_WORD: u32 => u32, "REG_SUBSURFACE_CAPPED_WORD" = 46;
-    SHADER_DIAGNOSTICS_WORDS: u32 => u32, "REG_SHADER_DIAGNOSTICS_WORDS" = 48;
+    MEDIUM_VIOLATION_WORD: u32 => u32, "REG_MEDIUM_VIOLATION_WORD" = 48;
+    SHADER_DIAGNOSTICS_WORDS: u32 => u32, "REG_SHADER_DIAGNOSTICS_WORDS" = 50;
     // Requested output stores in the frame projection's reserved mask component.
     OUTPUT_GPU_COLOR: u32 => u32, "REG_OUTPUT_GPU_COLOR" = 1;
     OUTPUT_COLOR_PLANE: u32 => u32, "REG_OUTPUT_COLOR_PLANE" = 2;
@@ -173,8 +187,9 @@ registry! {
     CLUSTER_LIST_HEADER: u32 => u32, "REG_CLUSTER_LIST_HEADER" = 1;
     // Contribution and caster links, ray permissions, volume slot and alignment.
     LIGHT_SHADOW_OFFSET_WORDS: usize => u32, "REG_LIGHT_SHADOW_OFFSET_WORDS" = 8;
-    // Packed volume visibility slot; remaining words preserve float4 alignment.
+    // Packed volume visibility slot and installed fibre map index.
     LIGHT_VOLUME_SLOT_WORD: usize => u32, "REG_LIGHT_VOLUME_SLOT_WORD" = 4;
+    LIGHT_FIBRE_SLOT_WORD: usize => u32, "REG_LIGHT_FIBRE_SLOT_WORD" = 5;
     // Enable unquantized pre-exposure colour and geometric control stores.
     OUTPUT_FLOAT_COLOR: u32 => u32, "REG_OUTPUT_FLOAT_COLOR" = 32;
     OUTPUT_FLOAT_DEPTH: u32 => u32, "REG_OUTPUT_FLOAT_DEPTH" = 64;
@@ -185,12 +200,19 @@ registry! {
     COMPOSITOR_MOTION: u32 => u32, "REG_COMPOSITOR_MOTION" = 1024;
     // Display stage also stores its 16-bit RGBA packing in the display staging planes.
     OUTPUT_COLOR_PLANE16: u32 => u32, "REG_OUTPUT_COLOR_PLANE16" = 2048;
+    // A compositor reads the visible surface's depth or view normal.
+    COMPOSITOR_SURFACE: u32 => u32, "REG_COMPOSITOR_SURFACE" = 4096;
     FLOAT_COLOR_PLANE: usize => u32, "REG_FLOAT_COLOR_PLANE" = 4;
     FLOAT_DEPTH_PLANE: usize => u32, "REG_FLOAT_DEPTH_PLANE" = 8;
     FLOAT_NORMAL_PLANE: usize => u32, "REG_FLOAT_NORMAL_PLANE" = 9;
     FLOAT_MOTION_PLANE: usize => u32, "REG_FLOAT_MOTION_PLANE" = 12;
     // Object ray visibility, matching the six v2 node visibility fields.
-    // Tap flags high bit marks a named vertex attribute, not an image; bits 8..15 index it.
+    // Attribute taps index the named source; product taps also carry its channel.
+    MATERIAL_ATTRIBUTE_SLOT_SHIFT: u32 => u32, "REG_MATERIAL_ATTRIBUTE_SLOT_SHIFT" = 8;
+    MATERIAL_ATTRIBUTE_SLOT_MASK: u32 => u32, "REG_MATERIAL_ATTRIBUTE_SLOT_MASK" = 0xff;
+    MATERIAL_PRODUCT_CHANNEL_SHIFT: u32 => u32, "REG_MATERIAL_PRODUCT_CHANNEL_SHIFT" = 16;
+    MATERIAL_PRODUCT_CHANNEL_MASK: u32 => u32, "REG_MATERIAL_PRODUCT_CHANNEL_MASK" = 0x7;
+    MATERIAL_PRODUCT_FLAG: u32 => u32, "REG_MATERIAL_PRODUCT_FLAG" = 1 << 30;
     MATERIAL_ATTRIBUTE_FLAG: u32 => u32, "REG_MATERIAL_ATTRIBUTE_FLAG" = 1 << 31;
     // High object visibility bits stay outside the TLAS's eight-bit ray mask.
     OBJECT_HOLDOUT: u32 => u32, "REG_OBJECT_HOLDOUT" = 256;
@@ -214,6 +236,8 @@ registry! {
     RAY_SLOT_WORDS: usize => u32, "REG_RAY_SLOT_WORDS" = 4;
     // Scalar coverage is stored in the material record and needs no corners.
     RAY_MATERIAL_ALPHA: u32 => u32, "REG_RAY_MATERIAL_ALPHA" = 0xfffffffe;
+    // Coverage corners are read from the frame slot’s evaluated hit geometry.
+    RAY_EVALUATED_ALPHA: u32 => u32, "REG_RAY_EVALUATED_ALPHA" = 0xfffffffd;
     // Fourth TLAS header word: optional absorbing-solid table, or NO_ALPHA.
     RAY_SHADOW_TABLE_WORD: usize => u32, "REG_RAY_SHADOW_TABLE_WORD" = 3;
     // A nontransmitting material group owned by a possible dielectric solid.
@@ -226,6 +250,30 @@ registry! {
     // Words per ray-hit record (rt::hit_record): position, index and attribute
     // buffers with their bases and strides, and the layout's field offsets.
     RAY_HIT_RECORD_WORDS: usize => u32, "REG_RAY_HIT_RECORD_WORDS" = 11;
+    MEDIUM_SPHERE_CARRIER: u32 => u32, "REG_MEDIUM_SPHERE_CARRIER" = 0xffffffff;
+    HIT_POINT_POSE: usize => u32, "REG_HIT_POINT_POSE" = 0;
+    HIT_POINT_BASE: usize => u32, "REG_HIT_POINT_BASE" = 1;
+    HIT_POINT_STRIDE: usize => u32, "REG_HIT_POINT_STRIDE" = 2;
+    HIT_POINT_OFFSETS: usize => u32, "REG_HIT_POINT_OFFSETS" = 3;
+    HIT_POINT_CHANNELS: usize => u32, "REG_HIT_POINT_CHANNELS" = 4;
+    HIT_POINT_ATTRIBUTES: usize => u32, "REG_HIT_POINT_ATTRIBUTES" = 5;
+    HIT_POINT_ATTRIBUTE_BASE: usize => u32, "REG_HIT_POINT_ATTRIBUTE_BASE" = 6;
+    HIT_POINT_ATTRIBUTE_STRIDE: usize => u32, "REG_HIT_POINT_ATTRIBUTE_STRIDE" = 7;
+    HIT_GEOMETRY_KIND: usize => u32, "REG_HIT_GEOMETRY_KIND" = 8;
+    HIT_POINT_REST: usize => u32, "REG_HIT_POINT_REST" = 9;
+    HIT_PRIMITIVE_START: usize => u32, "REG_HIT_PRIMITIVE_START" = 10;
+    HIT_CURVE_CONTROLS: usize => u32, "REG_HIT_CURVE_CONTROLS" = 0;
+    HIT_CURVE_SPANS: usize => u32, "REG_HIT_CURVE_SPANS" = 1;
+    HIT_CURVE_CONES: usize => u32, "REG_HIT_CURVE_CONES" = 2;
+    HIT_CURVE_ATTRIBUTES: usize => u32, "REG_HIT_CURVE_ATTRIBUTES" = 3;
+    HIT_CURVE_STRIDE: usize => u32, "REG_HIT_CURVE_STRIDE" = 4;
+    HIT_CURVE_HISTORY: usize => u32, "REG_HIT_CURVE_HISTORY" = 5;
+    HIT_CURVE_REST: usize => u32, "REG_HIT_CURVE_REST" = 6;
+    HIT_CURVE_COMPUTED: usize => u32, "REG_HIT_CURVE_COMPUTED" = 7;
+    HIT_KIND_MASK: u32 => u32, "REG_HIT_KIND_MASK" = 0x38000000;
+    HIT_KIND_GAUSSIAN: u32 => u32, "REG_HIT_KIND_GAUSSIAN" = 0x08000000;
+    HIT_KIND_SPHERE: u32 => u32, "REG_HIT_KIND_SPHERE" = 0x18000000;
+    HIT_KIND_CURVE: u32 => u32, "REG_HIT_KIND_CURVE" = 0x20000000;
     // Hit buffer array size: geometry pages, per-draw streams and deformed
     // ranges a scene's ray hits read (partially bound).
     RAY_HIT_BUFFERS: u32 => u32, "REG_RAY_HIT_BUFFERS" = 4096;
@@ -331,6 +379,26 @@ registry! {
     IMPLICIT_INVALID: u32 => u32, "REG_IMPLICIT_INVALID" = u32::MAX - 5;
     /// A stateless geometry prefix produced nonfinite positions or frames.
     GEOMETRY_NONFINITE: u32 => u32, "REG_GEOMETRY_NONFINITE" = u32::MAX - 9;
+    /// A bounded kernel loop reached its trip limit; LOOP_SITE_WORD names the loop.
+    LOOP_EXHAUSTED: u32 => u32, "REG_LOOP_EXHAUSTED" = u32::MAX - 11;
+    /// Diagnostics word holding the largest exhausted loop site; 0 is none.
+    LOOP_SITE_WORD: u32 => u32, "REG_LOOP_SITE_WORD" = 20;
+    /// Floor of the candidates one inline ray query may hand its walk. A traversal
+    /// delivers each non-opaque primitive the ray crosses, possibly more than once,
+    /// so the host raises the limit to the installed scene's instanced primitives
+    /// with repeat headroom (rt::Rays::candidate_allowance, frame.integrator.y):
+    /// a finite scene never exhausts it.
+    RAY_QUERY_CANDIDATE_ALLOWANCE: u32 => u32, "REG_RAY_QUERY_CANDIDATE_ALLOWANCE" = 65536;
+    // Camera refraction continuation work allowance, counting every interface
+    // event and every skipped (opacity-rejected) hit. Roulette has no maximum
+    // event count and a lossless trapped path keeps survival at one, so this
+    // is a named work limit, not a geometric one; real shots use tens.
+    REFRACTION_WALK_STEPS: u32 => u32, "REG_REFRACTION_WALK_STEPS" = 4096;
+    /// Bounded loop sites; names, limits and fixes are in LOOP_SITES.
+    LOOP_SITE_GI_CANDIDATES: u32 => u32, "REG_LOOP_SITE_GI_CANDIDATES" = 1;
+    LOOP_SITE_DIFFUSE_CANDIDATES: u32 => u32, "REG_LOOP_SITE_DIFFUSE_CANDIDATES" = 2;
+    LOOP_SITE_REFRACTION_WALK: u32 => u32, "REG_LOOP_SITE_REFRACTION_WALK" = 3;
+    LOOP_SITE_FIELD_MARCH: u32 => u32, "REG_LOOP_SITE_FIELD_MARCH" = 4;
     // GPU ABI: words per texture tap in the material word buffer (table word, flags, a 2x2
     // UV matrix and offset). Matches REG_MATERIAL_TAP_WORDS.
     MATERIAL_TAP_WORDS: usize => u32, "REG_MATERIAL_TAP_WORDS" = 9;
@@ -363,6 +431,9 @@ registry! {
     EMITTER_WEIGHT_GROUP: u32 => u32, "REG_EMITTER_WEIGHT_GROUP" = 64;
     INTEGRATOR_SUBSURFACE_THICKNESS: u32 => u32, "REG_INTEGRATOR_SUBSURFACE_THICKNESS" = 1;
     // Blocking uses deterministic central emitter quadrature, avoiding low-budget light noise.
+    INTEGRATOR_STUDIO_CLAY: u32 => u32, "REG_INTEGRATOR_STUDIO_CLAY" = 16;
+    INTEGRATOR_OBJECT_GREY: u32 => u32, "REG_INTEGRATOR_OBJECT_GREY" = 8;
+    INTEGRATOR_BASE_COLOR_EMISSION: u32 => u32, "REG_INTEGRATOR_BASE_COLOR_EMISSION" = 4;
     INTEGRATOR_PREVIS_CENTER: u32 => u32, "REG_INTEGRATOR_PREVIS_CENTER" = 2;
     // Reciprocal golden ratio seeds a coprime rank-one lattice with one sample per row/column.
     SAMPLE_LATTICE_RATIO: f32 => f32, "REG_SAMPLE_LATTICE_RATIO" = 0.618_034;
@@ -371,7 +442,13 @@ registry! {
     // Separate wildcard bit: explicit all 32 groups must still exclude ungrouped objects.
     LIGHT_LINK_ALL: u32 => u32, "REG_LIGHT_LINK_ALL" = 64;
     // Packed mesh-medium descriptor: object, BVH root/end, program/input base.
-    MEDIUM_BOUND_WORDS: usize => u32, "REG_MEDIUM_BOUND_WORDS" = 5;
+    MEDIUM_BOUND_WORDS: usize => u32, "REG_MEDIUM_BOUND_WORDS" = 6;
+    // Declared-ceiling flag in the table header.
+    MEDIUM_CEILING_FLAG: usize => u32, "REG_MEDIUM_CEILING_FLAG" = 18;
+    // Record offsets counted backwards from the first material input.
+    MEDIUM_CEILING_BINDING_BACK: usize => u32, "REG_MEDIUM_CEILING_BINDING_BACK" = 3;
+    MEDIUM_CEILING_VALUE_BACK: usize => u32, "REG_MEDIUM_CEILING_VALUE_BACK" = 2;
+    MEDIUM_TRACKING_BOUND_BACK: usize => u32, "REG_MEDIUM_TRACKING_BOUND_BACK" = 1;
     // Threaded boundary node: min.xyz/escape, max.xyz/leaf triangle count.
     MEDIUM_BVH_WORDS: usize => u32, "REG_MEDIUM_BVH_WORDS" = 8;
     // Per path solid: object-space bounds lo.xyz, hi.xyz, then the object row placing them.
@@ -380,6 +457,7 @@ registry! {
     PATH_SOLID_WORDS: usize => u32, "REG_PATH_SOLID_WORDS" = 7;
     // glTF COLOR_0 multiplies baseColor; authored OpenPBR does not consume vertex colour.
     // Null interface retained solely to bound participating coefficients.
+    FLAG_INTERIOR_MEDIUM: u32 => u32, "REG_FLAG_INTERIOR_MEDIUM" = 1 << 22;
     FLAG_MEDIUM_BOUNDARY: u32 => u32, "REG_FLAG_MEDIUM_BOUNDARY" = 32;
     // Imported unlit base colour becomes emission after texture and vertex decoding.
     // Stable descriptor layout for ordinary imports and setup; larger tables grow normally.
@@ -437,8 +515,67 @@ registry! {
     RNG_SAMPLE_MIX: u32 => u32, "REG_RNG_SAMPLE_MIX" = 0x85ebca6b;
 }
 
+/// A bounded kernel loop: what the host names when its site is reported.
+pub struct LoopSite { pub site: u32, pub name: &'static str, pub limit: LoopLimit, pub fix: &'static str }
+/// A loop's trip limit: one number, or one the kernel derives per call (a grid's size).
+pub enum LoopLimit { Fixed(u32), PerCall(&'static str) }
+impl std::fmt::Display for LoopLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { LoopLimit::Fixed(n) => write!(f, "{n} iterations"), LoopLimit::PerCall(text) => f.write_str(text) }
+    }
+}
+/// The scene-sized candidate limit (GI and diffuse walks): every primitive the installed
+/// scene's ray instances hold, times four for repeated delivery (rt::Rays::candidate_allowance).
+const SCENE_CANDIDATE_ALLOWANCE: &str = "the installed scene's candidate allowance (4 x its instanced ray primitives, at least 65536)";
+/// Every site a kernel reports through `loop_exhausted` (loop_bound.slang).
+pub const LOOP_SITES: &[LoopSite] = &[
+    LoopSite { site: LOOP_SITE_GI_CANDIDATES, name: "GI ray candidate walk (gi_ray.slang gi_pixel)",
+        limit: LoopLimit::PerCall(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
+    LoopSite { site: LOOP_SITE_DIFFUSE_CANDIDATES, name: "diffuse visibility candidate walk (ray_coverage.slang diffuse_ray_occluded)",
+        limit: LoopLimit::PerCall(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
+    // Interface events and opacity-skipped hits share one work allowance.
+    LoopSite { site: LOOP_SITE_REFRACTION_WALK, name: "camera refraction walk (refraction_transport.slang)",
+        limit: LoopLimit::Fixed(REFRACTION_WALK_STEPS), fix: "reduce stacked refracting or cutout surfaces seen through glass or water" },
+    // Each visit that does not return advances one axis one way through cells -1..dims-1.
+    LoopSite { site: LOOP_SITE_FIELD_MARCH, name: "implicit field grid march (implicit_grid.slang)",
+        limit: LoopLimit::PerCall("the grid's cells along x, y and z plus 2 visits"), fix: "report it with the scene: a valid field march cannot reach this limit" },
+];
+/// The refusal for an exhausted loop site read back from LOOP_SITE_WORD.
+pub fn loop_exhausted_message(site: u32) -> String {
+    match LOOP_SITES.iter().find(|s| s.site == site) {
+        Some(s) => format!("{} exceeded its limit of {}; frame refused; {}", s.name, s.limit, s.fix),
+        None => format!("bounded kernel loop with unknown site {site} exceeded its limit; frame refused"),
+    }
+}
+
 #[cfg(test)]
 mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn loop_sites_are_distinct_and_named() {
+        for (i, a) in LOOP_SITES.iter().enumerate() {
+            assert_ne!(a.site, 0, "site 0 means no loop was exhausted");
+            assert!(!matches!(a.limit, LoopLimit::Fixed(0)) && !a.name.is_empty() && !a.fix.is_empty());
+            for b in &LOOP_SITES[i + 1..] { assert_ne!(a.site, b.site, "{} and {} share a site", a.name, b.name); }
+            let message = loop_exhausted_message(a.site);
+            assert!(message.contains(a.name) && message.contains(&a.limit.to_string()), "{message}");
+        }
+        assert!(loop_exhausted_message(u32::MAX).contains("unknown site"));
+        // The site word sits inside the reserved diagnostics, clear of every other reserved word.
+        assert!(LOOP_SITE_WORD < SHADER_DIAGNOSTICS_WORDS);
+        // Words 0-3 carry the code, object and camera exhaustion; 16-19 the dielectric overflow detail.
+        assert!(!(0..4).contains(&LOOP_SITE_WORD) && !(16..20).contains(&LOOP_SITE_WORD));
+        for word in [CAMERA_VISIBILITY_OVERFLOW_WORD, CAMERA_FRAGMENT_OVERFLOW_WORD, TRACE_RAYS_WORD, TRACE_RAYS_WORD + 1,
+            DROPPED_LIGHT_SAMPLES_WORD, DROPPED_LIGHT_SAMPLES_WORD + 1, DROPPED_PATH_SAMPLES_WORD, DROPPED_PATH_SAMPLES_WORD + 1,
+            TERMINATED_MEDIUM_PATHS_WORD, TERMINATED_MEDIUM_PATHS_WORD + 1, DISCARDED_MEDIUM_RADIANCE_WORD, DISCARDED_MEDIUM_RADIANCE_WORD + 1,
+            SUBSURFACE_WALKS_WORD, SUBSURFACE_WALKS_WORD + 1, SUBSURFACE_CAPPED_WORD, SUBSURFACE_CAPPED_WORD + 1] {
+            assert_ne!(word, LOOP_SITE_WORD);
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_order_tests {
     use super::*;
     #[test]
     fn independent_failures_outrank_retryable_output_diagnostics() {
@@ -446,7 +583,7 @@ mod diagnostic_tests {
             PATH_MEDIUM_WORK, PATH_BOUNDARY_OVERFLOW, PATH_BOUNDARY_AMBIGUOUS,
             PATH_MEDIUM_MAJORANT, PATH_PROPAGATION_ERROR, CAMERA_RAY_INVALID,
             PATH_MEDIUM_DIVERGENT, CAMERA_COVERAGE_INVALID, IMPLICIT_INVALID,
-            GEOMETRY_NONFINITE, ENVIRONMENT_INVALID, VIEW_DESTINATION];
+            GEOMETRY_NONFINITE, ENVIRONMENT_INVALID, VIEW_DESTINATION, LOOP_EXHAUSTED];
         for code in independent {
             assert!(code > RADIANCE_NONFINITE && code > DISPLAY_NONFINITE,
                 "independent diagnostic {code} must survive concurrent nonfinite output");

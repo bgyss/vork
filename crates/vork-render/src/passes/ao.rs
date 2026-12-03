@@ -499,7 +499,7 @@ mod accumulation_tests {
         let module=crate::native::shader_module(d,&crate::native::GI_DEMAND_BUILD);
         let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label:Some("exact demand qualification"),layout:Some(&layout),module:&module,
-            entry_point:Some("build"),compilation_options:Default::default(),cache:r.cache.as_ref(),
+            entry_point:Some("build"),compilation_options:Default::default(),cache:r.compiler.cache(),
         });
         for (w,h) in [(1u32,1u32),(3,5),(131,129),(257,255),(1920,1080)] {
           for diffuse in [false,true] {
@@ -661,7 +661,7 @@ export float3 ray_eye() {return float3(0.);}
         let layout=slang_layout(d);
         let pipelines=[(&crate::native::AO_BLUR_HORIZONTAL,"horizontal"),(&crate::native::AO_BLUR_VERTICAL,"vertical")].map(|(shader,entry)| {
             let module=crate::native::shader_module(d,shader);
-            r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("conservative reconstruction"),layout:Some(&layout),module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:r.cache.as_ref()})
+            r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("conservative reconstruction"),layout:Some(&layout),module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:r.compiler.cache()})
         });
         let av=ao.each_ref().map(|t|t.create_view(&Default::default()));let iv=incident.each_ref().map(|t|t.create_view(&Default::default()));
         let rv=receivers.create_view(&Default::default());let mut encoder=d.create_command_encoder(&Default::default());let mut ping=0;

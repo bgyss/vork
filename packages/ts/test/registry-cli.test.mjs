@@ -11,11 +11,20 @@ test('registry launcher preserves Windows console shutdown and forwards Unix sig
     const child = new EventEmitter();
     const killed = [];
     child.kill = signal => killed.push(signal);
-    const require = Object.assign(() => ({spawn: (_binary, args, options) => {
-      assert.deepEqual(Array.from(args), ['render']);
-      assert.equal(options.env.VORK_NPM_CONTEXT, '1');
-      return child;
-    }}), {resolve: () => '/native/vork'});
+    const os = platform === 'win32' ? 'windows' : platform;
+    const native = `@voyager-so/vork-${os}-x64`;
+    const require = Object.assign((module) => {
+      if (module === './package.json') return {optionalDependencies: {[native]: '1.0.0'}};
+      assert.equal(module, 'node:child_process');
+      return {spawn: (_binary, args, options) => {
+        assert.deepEqual(Array.from(args), ['render']);
+        assert.equal(options.env.VORK_NPM_CONTEXT, '1');
+        return child;
+      }};
+    }, {resolve: (request) => {
+      assert.ok(request.startsWith(`${native}/runtime/`));
+      return '/native/vork';
+    }});
     vm.runInNewContext(source, {process, require, console});
     for (const signal of platform === 'win32' ? ['SIGINT', 'SIGBREAK'] : ['SIGINT', 'SIGTERM']) process.emit(signal);
     assert.deepEqual(killed, platform === 'win32' ? [] : ['SIGINT', 'SIGTERM']);

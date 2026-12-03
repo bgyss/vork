@@ -642,7 +642,18 @@ pub struct CoreBlas {
     error_sink: ErrorSink,
 }
 
+impl CoreDevice {
+    pub(crate) fn blas_storage_bytes(
+        &self,
+        desc: &crate::CreateBlasDescriptor<'_>,
+        sizes: &crate::BlasGeometrySizeDescriptors,
+    ) -> Result<u64, wgc::ray_tracing::CreateBlasError> {
+        self.context.0.blas_storage_bytes(self.id, &desc.map_label(|l| l.map(Borrowed)), sizes)
+    }
+}
+
 impl CoreBlas {
+    pub(crate) fn compact_bytes(&self) -> Option<u64> { self.context.0.blas_compact_bytes(self.id) }
     pub(crate) fn native_tlas_instance(&self, custom_data: u32, mask: u8) -> Option<(hal::TlasInstanceLayout, Vec<u8>)> {
         match self.context.0.blas_native_tlas_instance(self.id, custom_data, mask) {
             Ok(value) => Some(value),
@@ -2910,6 +2921,12 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
     ) {
         let blas = blas.map(|e: &crate::BlasBuildEntry<'_>| {
             let geometries = match e.geometry {
+                crate::BlasGeometries::Curves { controls, indices } => {
+                    wgc::ray_tracing::BlasGeometries::Curves {
+                        controls: controls.inner.as_core().id,
+                        indices: indices.inner.as_core().id,
+                    }
+                }
                 crate::BlasGeometries::AabbGeometries(ref geometries) => {
                     wgc::ray_tracing::BlasGeometries::AabbGeometries(Box::new(geometries.iter().map(|g| {
                         wgc::ray_tracing::BlasAabbGeometry {

@@ -8,7 +8,7 @@ fn clamp_sample_drops_nonfinite_and_keeps_finite_clamp() -> Result<()> {
     let inf = f32::INFINITY;
     let nan = f32::NAN;
     // [r, g, b, limit] -> expected rgb.
-    let cases: [([f32; 4], [f32; 3]); 12] = [
+    let cases: [([f32; 4], [f32; 3]); 13] = [
         // Non-finite input is dropped whatever the limit, including the unclamped direct limit 0.
         ([inf, 0., 0., 10.], [0.; 3]),
         ([-inf, 1., 1., 10.], [0.; 3]),
@@ -23,6 +23,7 @@ fn clamp_sample_drops_nonfinite_and_keeps_finite_clamp() -> Result<()> {
         ([-30., 0., 0., 5.], [-15., 0., 0.]),
         ([3e30, 0., 0., 10.], [30., 0., 0.]),
         ([0., 0., 0., 10.], [0.; 3]),
+        ([3e-28, 6e-28, 9e-28, 1e-28], [0.5e-28, 1e-28, 1.5e-28]),
     ];
     let inputs: Vec<[f32; 4]> = cases.iter().map(|c| c.0).collect();
     let source = format!(r#"
@@ -91,7 +92,7 @@ import sample_clamp;
     let results: &[[f32;4]] = bytemuck::cast_slice(&mapped);
     for (i, ((input, expected), actual)) in cases.iter().zip(results).enumerate() {
         for k in 0..3 {
-            assert!(actual[k].is_finite() && (actual[k]-expected[k]).abs() <= 1e-5*expected[k].abs().max(1.),
+            assert!(actual[k].is_finite() && (actual[k]-expected[k]).abs() <= 1e-5*expected[k].abs(),
                 "case {i} {input:?}: got {actual:?}, expected {expected:?}");
         }
     }

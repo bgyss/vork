@@ -164,8 +164,8 @@ mod tests {
                 "buffers":{"field":{"type":ty,"dims":[2,2,2]}},
                 "programs":{
                     "surface":{"source":format!("import vork;import std.grid;struct Inputs {{{grid} field;float gain=1.;}};Closure surface(ShadingContext c,Inputs i) {{return unlit(({sample})*i.gain);}}")},
-                    "write":{"source":format!("struct Inputs {{}};void compute(ComputeContext c,Inputs i) {{float q=c.dt==0?.75:2.;field_store(c.id.x,{store});}}"),"bindings":{"field":"field"},"dispatch":8,"schedule":"simulation"}},
-                "materials":{"m":{"program":"surface","inputs":{"field":{"grid":"field"}}}},
+                    "write":{"source":format!("struct Inputs {{}};void compute(ComputeContext c,Inputs i) {{float q=c.dt==0?.75:2.;field_store(c.id.x,{store});}}"),"dispatch":8,"schedule":"simulation"}},
+                "materials":{"write":{"program":"write","inputs":{"field":{"buffer":"field"}}},"m":{"program":"surface","inputs":{"field":{"grid":"field"}}}},
                 "geometry":{"quad":{"attributes":{"POSITION":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]]}},"indices":{"type":"u32","data":[0,1,2,0,2,3]}}},
                 "nodes":[{"type":"mesh","name":"screen","geometry":"quad","materials":["m"]},{"type":"camera","name":"camera","translation":[0,0,3],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2.2}}}],
                 "composition":{"space":"3d","view":{"program":"std/standard"}},"render":{"resolution":[32,32],"duration":2},
@@ -175,7 +175,7 @@ mod tests {
             value["buffers"]["field"]["data"]=if vector {serde_json::json!([[0,0,0],[1,1,1],[0,0,0],[1,1,1],[0,0,0],[1,1,1],[0,0,0],[1,1,1]])} else {serde_json::json!([0,1,0,1,0,1,0,1])};
             // Different mutable grids with identical initial bytes must not alias.
             value["buffers"]["other"]=value["buffers"]["field"].clone();
-            value["programs"]["write"]["bindings"]["other"]=serde_json::json!("other");
+            value["materials"]["write"]["inputs"]["other"]=serde_json::json!({"buffer":"other"});
             let write=value["programs"]["write"]["source"].as_str().unwrap().replace(";}",&format!(";q*=.25;other_store(c.id.x,{store});}}"));
             value["programs"]["write"]["source"]=serde_json::json!(write);
             value["materials"]["other"]=value["materials"]["m"].clone();
@@ -196,6 +196,7 @@ mod tests {
                 let mut reference=value.clone();
                 reference.as_object_mut().unwrap().remove("simulation");
                 reference["programs"].as_object_mut().unwrap().remove("write");
+                reference["materials"].as_object_mut().unwrap().remove("write");
                 reference["buffers"]["field"]["data"]=if vector {serde_json::json!(vec![[q,q*0.5,q*0.25];8])} else {serde_json::json!(vec![q;8])};
                 let q=q*0.25;
                 reference["buffers"]["other"]["data"]=if vector {serde_json::json!(vec![[q,q*0.5,q*0.25];8])} else {serde_json::json!(vec![q;8])};
@@ -215,10 +216,10 @@ mod tests {
             "buffers":{"d":{"type":"f32","dims":[2,2,2]},"v":{"type":"vec3","dims":[2,2,2]}},
             "geometry":{"box":{"topology":"volume","attributes":{"density":"d","colour":"v"}}},
             "programs":{
-                "init":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {float q=.1+float(c.id.x)*.01;d_store(c.id.x,q);v_store(c.id.x,float3(q,-q*2.,q*3.));}","bindings":{"d":"d","v":"v"},"schedule":"simulation","dispatch":8},
-                "step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {d_store(c.id.x,d_load(c.id.x)+c.dt);v_store(c.id.x,v_load(c.id.x)+float3(c.dt,-2.*c.dt,3.*c.dt));}","bindings":{"d":"d","v":"v"},"schedule":"simulation","dispatch":8},
+                "init":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {float q=.1+float(c.id.x)*.01;d_store(c.id.x,q);v_store(c.id.x,float3(q,-q*2.,q*3.));}","schedule":"simulation","dispatch":8},
+                "step":{"source":"struct Inputs {}; void compute(ComputeContext c,Inputs i) {d_store(c.id.x,d_load(c.id.x)+c.dt);v_store(c.id.x,v_load(c.id.x)+float3(c.dt,-2.*c.dt,3.*c.dt));}","schedule":"simulation","dispatch":8},
                 "medium":{"source":"import std.grid;struct Inputs {FloatGrid d;VectorGrid v;}; MediumCoefficients medium(MediumContext c,Inputs i) {MediumCoefficients m;float d=sample_grid(i.d,c.position);m.absorption=float3(d*(1.-d));m.emission=abs(sample_grid(i.v,c.position));return m;}"}},
-            "materials":{"m":{"program":"medium","inputs":{"d":{"grid":"d"},"v":{"grid":"v"}}}},
+            "materials":{"init":{"program":"init","inputs":{"d":{"buffer":"d"},"v":{"buffer":"v"}}},"step":{"program":"step","inputs":{"d":{"buffer":"d"},"v":{"buffer":"v"}}},"m":{"program":"medium","inputs":{"d":{"grid":"d"},"v":{"grid":"v"}}}},
             "simulation":{"t0":0,"dt":0.125,"seed":7,"state":["d","v"],"init":["init"],"steps":["step"]},
             "nodes":[{"type":"camera","name":"camera","translation":[0,0,4],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2.5,"clip_end":10}}},{"type":"mesh","name":"volume","geometry":"box","materials":["m"],"scale":[1.2,0.8,0.5]}]});
         // A dense-grid medium installs under either requested camera owner:

@@ -40,6 +40,13 @@ pub struct BlasAabbGeometrySizeDescriptor {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 /// Descriptor for all size defining attributes of all geometries inside a bottom level acceleration structure.
 pub enum BlasGeometrySizeDescriptors {
+    /// One geometry of indexed round cubic Bézier spans (Metal).
+    Curves {
+        /// Number of packed float4 centre/radius control points.
+        control_count: u32,
+        /// Number of u32 indices naming four consecutive controls each.
+        segment_count: u32,
+    },
     /// Procedural geometry bounded by six float32 values per box (min, max).
     Aabbs {
         /// Descriptor for each AABB geometry.

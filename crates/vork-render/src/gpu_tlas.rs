@@ -46,7 +46,7 @@ impl SoftwareMasked {
         references.push(blas);
         let mut templates = bytes.to_vec();
         templates.extend(sentinel);
-        let templates = init(d, "software TLAS templates", &templates, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let templates = init(d, "software TLAS templates", &templates, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let words = layout.stride / 4;
         // Like `source`, the text holds no scene size: the slot count is the descriptor
         // buffer's length, the sentinel is the last template and the row width follows
@@ -97,7 +97,7 @@ fn source(
     var rows=object.model;
     let a=rows[0].xyz; let b=rows[1].xyz; let c=rows[2].xyz;
     let determinant=dot(a,cross(b,c));
-    var mask=select(0u,object.metadata.y,mapping[i].z!=0u);
+    var mask=object.metadata.y & (mapping[i].z & 255u);
     // A masked descriptor must still carry a finite nonsingular placeholder.
     if(mask==0u || determinant==0. || !finite_f32(determinant) ||
        !finite4(rows[0]) ||
@@ -107,6 +107,9 @@ fn source(
     }}
     if(mapping[i].y!=0u && (mask & {diffuse}u)!=0u) {{ mask=mask | {occluder}u; }}
     if(mapping[i].w!=0u && (mask & {shadow}u)!=0u) {{mask=mask | {solid}u;}}
+    // Private walk hierarchies replace the surviving visibility bits with an owner mask.
+    let owner_mask=mapping[i].z >> 8u;
+    if(mask!=0u && owner_mask!=0u) {{mask=owner_mask;}}
     let base=i*{words}u;
 "#,
         object_abi = crate::object_abi::wgsl("Object"),
@@ -131,32 +134,59 @@ fn source(
     code
 }
 
+/// Hardware overrides travel with each placed instance of a shared BLAS.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstanceOptions {
+    pub disable_culling: bool,
+    pub force_non_opaque: bool,
+}
+
 impl Placement {
+    pub(crate) fn set_instance(bytes: &mut [u8], layout: &wgpu::hal::TlasInstanceLayout,
+        object: u32, flags_for_instance: &InstanceOptions) {
+        let custom_index = layout.custom_index as usize * 4;
+        let flags = layout.triangle_flags as usize * 4;
+        let mut options = u32::from_ne_bytes(bytes[flags..flags+4].try_into().unwrap());
+        options &= !(layout.disable_triangle_culling | layout.force_non_opaque);
+        if flags_for_instance.disable_culling { options |= layout.disable_triangle_culling; }
+        // Path transport accepts solid exits; diffuse/reflection queries must
+        // still reject a single-sided rear surface through their candidate rule.
+        if flags_for_instance.force_non_opaque { options |= layout.force_non_opaque; }
+        bytes[flags..flags+4].copy_from_slice(&options.to_ne_bytes());
+        // The backend owns this field's location. Its template has mask zero;
+        // the installed object index is already admitted to the portable 24 bits.
+        bytes[custom_index..custom_index + 4].copy_from_slice(&object.to_ne_bytes());
+    }
+
+    pub(crate) fn replace_instance(&mut self, uploads: &crate::upload::Uploads, slot: usize, bytes: &[u8]) {
+        let destination = self.software_masked.as_ref().map_or(&self.buffer, |m| &m.templates);
+        uploads.write_buffer(destination, (slot * bytes.len()) as u64, bytes);
+    }
     #[cfg(test)]
     pub(crate) fn new(
         r: &Renderer,
         objects: &wgpu::Buffer,
-        instances: &[(u32, bool, bool, bool, wgpu::Blas)],
+        instances: &[(u32, bool, u32, bool, wgpu::Blas)],
         retained: &Pipelines,
     ) -> Result<Self> {
-        Self::with_points(r,objects,instances,retained,&vec![None;instances.len()],&vec![(false,false);instances.len()])
+        Self::with_points(r,objects,instances,retained,&vec![None;instances.len()],&vec![InstanceOptions::default();instances.len()])
     }
     pub(crate) fn with_points(
         r: &Renderer,
         objects: &wgpu::Buffer,
-        instances: &[(u32,bool,bool,bool,wgpu::Blas)],
+        instances: &[(u32,bool,u32,bool,wgpu::Blas)],
         retained: &Pipelines,
         point_poses: &[Option<(wgpu::Buffer,u32)>],
-        triangle_sides: &[(bool,bool)],
+        instance_options: &[InstanceOptions],
     ) -> Result<Self> {
-        ensure!(triangle_sides.len()==instances.len(),"triangle sidedness mapping length differs from TLAS");
+        ensure!(instance_options.len()==instances.len(),"triangle sidedness mapping length differs from TLAS");
         ensure!(point_poses.len()==instances.len(),"point placement mapping length differs from TLAS");
         let mut bytes = Vec::new();
         let mut mapping = Vec::new();
         let mut references = Vec::new();
         let mut abi = None;
         let mut templates = std::collections::HashMap::new();
-        for ((object, opaque, hardware_visible, shadow_solid, blas), &(double_sided, solid_exit)) in instances.iter().zip(triangle_sides) {
+        for ((object, opaque, visibility_mask, shadow_solid, blas), flags_for_instance) in instances.iter().zip(instance_options) {
             let (layout, template) = match templates.entry(blas.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -172,21 +202,11 @@ impl Placement {
             } else {
                 abi = Some(*layout);
             }
-            let custom_index = bytes.len() + layout.custom_index as usize * 4;
-            let flags = bytes.len() + layout.triangle_flags as usize * 4;
+            let start = bytes.len();
             bytes.extend_from_slice(template);
-            let mut options = u32::from_ne_bytes(bytes[flags..flags+4].try_into().unwrap());
-            options &= !(layout.disable_triangle_culling | layout.force_non_opaque);
-            if double_sided || solid_exit { options |= layout.disable_triangle_culling; }
-            // Path transport accepts solid exits; diffuse/reflection queries must
-            // still reject a single-sided rear surface through their candidate rule.
-            if solid_exit && !double_sided { options |= layout.force_non_opaque; }
-            bytes[flags..flags+4].copy_from_slice(&options.to_ne_bytes());
-            // The backend owns this field's location. Its template has mask zero;
-            // the installed object index is already admitted to the portable 24 bits.
-            bytes[custom_index..custom_index + 4].copy_from_slice(&object.to_ne_bytes());
+            Self::set_instance(&mut bytes[start..], layout, *object, flags_for_instance);
             // Software field bounds keep an identity but never become triangle hits.
-            mapping.push([*object, u32::from(*opaque), u32::from(*hardware_visible), u32::from(*shadow_solid)]);
+            mapping.push([*object, u32::from(*opaque), *visibility_mask, u32::from(*shadow_solid)]);
         }
         let layout = abi.context("empty native TLAS placement")?;
         let buffer = init(
@@ -340,7 +360,7 @@ mod tests {
         let mapping = init(
             &r.device,
             "packing map",
-            bytemuck::cast_slice(&[[0u32, 1, 1, 0], [1, 1, 1, 0], [2, 1, 1, 0], [0, 1, 0, 0]]),
+            bytemuck::cast_slice(&[[0u32, 1, 255, 0], [1, 1, 0x8001, 0], [2, 1, 1, 0], [0, 1, 0, 0], [0, 0, 0x8001, 0]]),
             wgpu::BufferUsages::STORAGE,
         );
         // Exercise both native ABIs even on a device without ray-query support.
@@ -349,7 +369,7 @@ mod tests {
             (72, [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11], 13, 0),
         ] {
             let words = stride / 4;
-            let initial: Vec<u32> = (0..4 * words).map(|i| 0x12345600 + i).collect();
+            let initial: Vec<u32> = (0..5 * words).map(|i| 0x12345600 + i).collect();
             let output = init(
                 &r.device,
                 "packing descriptors",
@@ -396,8 +416,8 @@ mod tests {
             let bytes = readback.get_mapped_range(..);
             let actual: &[u32] = bytemuck::cast_slice(&bytes);
             let mut expected = initial;
-            for i in 0..4usize {
-                let rows = if i == 0 {
+            for i in 0..5usize {
+                let rows = if i == 0 || i == 4 {
                     visible.gpu().model
                 } else {
                     Object::new(Mat4::IDENTITY).gpu().model
@@ -409,6 +429,8 @@ mod tests {
                 let index = i * words as usize + mask as usize;
                 let visibility = if i == 0 {
                     visible.metadata[1] | constants::RAY_GI_OCCLUDER
+                } else if i == 4 {
+                    0x80
                 } else {
                     0
                 };

@@ -23,7 +23,7 @@ pub(crate) fn finish(s:&InstalledScene,r:&Renderer,uniform:&wgpu::Buffer,targets
     let entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Uniform),pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:true}),pipelines::buffer_entry(2,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:true}),pipelines::buffer_entry(3,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
     let group=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("catcher film composition"),entries:&entries});
     let layout=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("catcher film composition"),bind_group_layouts:&[Some(&group)],immediate_size:0});
-    let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("catcher film composition"),layout:Some(&layout),module:&shader,entry_point:Some("main"),compilation_options:Default::default(),cache:r.cache.as_ref()});
+    let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("catcher film composition"),layout:Some(&layout),module:&shader,entry_point:Some("main"),compilation_options:Default::default(),cache:r.compiler.cache()});
     let output=s.transients.buffer(&r.device,"catcher film colour",u64::from(w)*u64::from(h)*16,wgpu::BufferUsages::STORAGE);
     let entries=[entry(0,uniform.as_entire_binding()),entry(1,source.as_entire_binding()),entry(2,targets.catcher.as_entire_binding()),entry(3,output.as_entire_binding())];
     let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("catcher film composition"),layout:&group,entries:&entries});
@@ -147,8 +147,8 @@ mod tests {
         let mut input=scene();
         input["buffers"]["field"]=json!({"type":"f32","dims":[24,24,24]});
         input["geometry"]["sphere"]=json!({"topology":"implicit","attributes":{"phi":"field"}});
-        input["programs"]=json!({"seed":{"schedule":"install","dispatch":13824,"bindings":{"field":"field"},
-            "source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { uint n=ctx.id.x; uint3 c=uint3(n%24,(n/24)%24,n/576); float3 p=(float3(c)+.5)/12.-1.; field_store(n,length(p)-.65); }"}});
+        input["programs"]=json!({"seed":{"schedule":"install","dispatch":13824,"source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { uint n=ctx.id.x; uint3 c=uint3(n%24,(n/24)%24,n/576); float3 p=(float3(c)+.5)/12.-1.; field_store(n,length(p)-.65); }"}});
+        input["materials"]["seed"] = serde_json::json!({"program":"seed","inputs":{"field":{"buffer":"field"}}});
         input["materials"]["black"]=json!({"inputs":{"base_color":[0,0,0],"specular_weight":0}});
         input["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","geometry":"sphere","materials":["black"],"translation":[0,0,1],"scale":[0.4,0.4,0.4],"visible_camera":false}));
         let output=render(&r,input,true)?;

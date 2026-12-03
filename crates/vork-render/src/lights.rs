@@ -4,6 +4,12 @@ pub(crate) mod tree;
 use super::*;
 pub(crate) mod links;
 
+pub(crate) fn sun_powered(energy: Option<f32>, color: Option<[f32; 3]>) -> bool {
+    let sun = vork_scene::LightShape::Sun;
+    energy.unwrap_or(sun.default_energy()) > 0.
+        && color.unwrap_or(sun.default_color(false)).iter().any(|&v| v > 0.)
+}
+
 pub(crate) fn needs_receiver_masks(lights: &[Light]) -> bool {
     let unrestricted = constants::RAY_DIFFUSE | constants::RAY_SPECULAR | constants::LIGHT_LINK_ALL;
     lights.iter().any(|light| {
@@ -18,6 +24,72 @@ pub(crate) fn has_camera_emitters(lights: &[Light]) -> u32 {
             && light.radiance[..3].iter().any(|&value| value > 0.)
     }))
 }
+impl InstalledScene {
+    /// Diagnose the pose at this request. Planar area emitters have no interior.
+    pub(crate) fn warn_enclosing_lights(&self, request: &vork_time::Request) {
+        use vork_scene::LightShape;
+        let spherical = |shape: &LightShape| matches!(shape, LightShape::Point | LightShape::Spot);
+        if !self.light_plan.nodes.iter().any(|&id| {
+            let node = &self.nodes[id];
+            matches!(&node.node.kind, NodeKind::Light { shape, radius, .. }
+                if spherical(shape) && (*radius > 0. || node.dynamic))
+        }) {
+            return;
+        }
+        let Ok(camera) = self.animation.camera_at_request(request, self.camera) else { return };
+        let mut samples = self.animation.samples();
+        let mut values = values::sample_storage(&self.nodes);
+        let mut worlds: Vec<_> = self.nodes.iter().map(|node| node.world).collect();
+        if values::sample_pose_inputs(&self.nodes, &self.assets, &self.animation, &self.targets,
+            request.clone(), &mut samples, &mut values, &mut worlds).is_err() {
+            return;
+        }
+        let camera_position = worlds[camera].transform_point3(Vec3::ZERO);
+        let emitters = self.light_plan.nodes.iter().filter_map(|&id| {
+            let node = &values[id].as_ref().unwrap_or(&self.nodes[id]).node;
+            let NodeKind::Light { shape, radius, energy, color, .. } = &node.kind else { return None };
+            (spherical(shape) && *radius > 0. && energy.unwrap_or(shape.default_energy()) > 0.
+                && color.is_none_or(|rgb| rgb.iter().any(|&value| value > 0.)))
+                .then(|| (&node.name, *radius, worlds[id].transform_point3(Vec3::ZERO)))
+        }).collect::<Vec<_>>();
+        if emitters.is_empty() { return; }
+        let bounds = self.draws.iter().flat_map(|draw| draw.instances.clone().map(move |id| (draw, id)))
+            .filter_map(|(draw, id)| {
+                let world = self.roots[id as usize].world(&worlds);
+                let (lo, hi) = crate::shadow_envelope::transformed(world, draw.bounds);
+                (lo.is_finite() && hi.is_finite() && lo.cmple(hi).all()).then_some((lo, hi))
+            }).reduce(|(lo, hi), (other_lo, other_hi)| (lo.min(other_lo), hi.max(other_hi)));
+        for (name, radius, position) in emitters {
+            let camera_distance = position.distance(camera_position);
+            let enclosed = if camera_distance < radius {
+                Some((format!("camera {:?}", self.nodes[camera].node.name), camera_distance))
+            } else {
+                bounds.and_then(|(lo, hi)| {
+                    let center = (lo + hi) * 0.5;
+                    // Estimate how much of the bounds is inside using the centers of
+                    // 27 equal cells. This also works for planar or degenerate bounds.
+                    let step = (hi - lo) / 3.;
+                    let mut inside = 0;
+                    for x in [-1., 0., 1.] {
+                        for y in [-1., 0., 1.] {
+                            for z in [-1., 0., 1.] {
+                                let point = center + step * Vec3::new(x, y, z);
+                                inside += usize::from(position.distance_squared(point) < radius * radius);
+                            }
+                        }
+                    }
+                    (inside >= 14).then(|| ("a large share of the scene bounds".into(), position.distance(center)))
+                })
+            };
+            if let Some((subject, distance)) = enclosed {
+                crate::warnings::dropped_once("light_encloses_scene",
+                    serde_json::json!({"light": name, "radius_m": radius, "subject": subject, "distance_m": distance}),
+                    format!("light {name:?} has radius {radius} m and encloses {subject} (center distance {distance:.3} m); this is usually a unit error"));
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Light {
@@ -34,11 +106,13 @@ pub(super) struct Light {
 #[derive(Clone)]
 pub(super) struct LightPlan {
     pub nodes: Vec<usize>,
+    pub limit: Option<u32>,
+    volume: bool,
     pub camera_spheres: bool,
     pub blackbody: Option<crate::light_temperature::Table>,
 }
 impl LightPlan {
-    pub fn logical(nodes: &[EvalNode], limits: &wgpu::Limits, volume: bool) -> Result<Self> {
+    pub fn logical(nodes: &[EvalNode], limits: &wgpu::Limits, volume: bool, animated_radii: &std::collections::HashSet<usize>, limit: Option<u32>) -> Result<Self> {
         let mut camera_spheres = false;
         let nodes: Vec<_> = nodes.iter().enumerate().filter_map(|(id, node)| {
             if !matches!(&node.node.kind, NodeKind::Light { shape, .. }
@@ -53,7 +127,7 @@ impl LightPlan {
             }
             let mask = buffers::node_visibility_mask(nodes, id);
             let sphere = matches!(&node.node.kind,
-                NodeKind::Light { shape: vork_scene::LightShape::Point | vork_scene::LightShape::Spot, radius, .. } if *radius > 0. || node.dynamic
+                NodeKind::Light { shape: vork_scene::LightShape::Point | vork_scene::LightShape::Spot, radius, .. } if *radius > 0. || animated_radii.contains(&id)
             );
             camera_spheres |= sphere && (dynamic || mask & constants::RAY_CAMERA != 0);
             let camera_body = sphere || matches!(&node.node.kind,
@@ -64,9 +138,43 @@ impl LightPlan {
                 | if volume { constants::RAY_VOLUME } else { 0 };
             (dynamic || mask & consumers != 0).then_some(id)
         }).collect();
-        ensure!(nodes.len() <= limits.max_storage_buffer_binding_size as usize / std::mem::size_of::<Light>(),
-            crate::gpu_memory::device_limit("light buffer", format_args!("{} bytes",nodes.len()*std::mem::size_of::<Light>()), format_args!("max_storage_buffer_binding_size={} bytes",limits.max_storage_buffer_binding_size), "reduce light count"));
-        Ok(Self { nodes, camera_spheres, blackbody: None })
+        let plan = Self { nodes, limit, volume, camera_spheres, blackbody: None };
+        let capacity = plan.capacity();
+        let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let bytes = capacity.max(1) as u64 * std::mem::size_of::<Light>() as u64;
+        ensure!(bytes <= storage,
+            crate::gpu_memory::device_limit("light buffer", format_args!("{bytes} bytes"),
+                format_args!("storage buffer limit={storage} bytes"), "reduce light count"));
+        Ok(plan)
+    }
+    pub fn capacity(&self) -> usize {
+        self.limit.map_or(self.nodes.len(), |limit| self.nodes.len().min(limit as usize))
+    }
+
+    pub fn for_view(&self, evaluated: &[Light], included: Option<&[bool]>) -> Vec<Light> {
+        let included = |index| included.is_none_or(|nodes| nodes[index]);
+        let Some(limit) = self.limit else {
+            return evaluated.iter().copied().enumerate().map(|(index, mut light)| {
+                if !included(index) { light.radiance[..3].fill(0.); }
+                light
+            }).collect();
+        };
+        let mut lights: Vec<_> = evaluated.iter().copied().enumerate()
+            .filter(|(index, light)| included(*index) && self.contributes(light))
+            .take(limit as usize)
+            .map(|(_, light)| light)
+            .collect();
+        publish_volume_slots(&mut lights);
+        lights
+    }
+
+    fn contributes(&self, light: &Light) -> bool {
+        let mask = light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD];
+        let surface = mask & (constants::RAY_DIFFUSE | constants::RAY_SPECULAR) != 0
+            && (mask & constants::LIGHT_LINK_ALL != 0 || light.shadow_offsets[constants::LIGHT_LINK_WORD] != 0);
+        let camera_body = mask & constants::RAY_CAMERA != 0 && light.params[1] > 0. && light.position[3] != 3.;
+        let volume = self.volume && mask & constants::RAY_VOLUME != 0;
+        (surface || camera_body || volume) && light.radiance[..3].iter().any(|&value| value > 0.)
     }
     pub fn evaluate(
         &self,
@@ -76,8 +184,8 @@ impl LightPlan {
     ) -> Result<Vec<Light>> {
 
         self.nodes
-            .iter()
-            .map(|&id| {
+            .iter().enumerate()
+            .map(|(slot, &id)| {
                 use vork_scene::LightShape;
                 let NodeKind::Light {
                     shape,
@@ -173,6 +281,7 @@ impl LightPlan {
                 if kind == 3. && Vec3::from_slice(&emitter_u[..3]).cross(Vec3::from_slice(&emitter_v[..3])).length_squared() == 0. {
                     light.radiance[..3].fill(0.);
                 }
+                light.shadow_offsets[vork_slang::registry::LIGHT_FIBRE_SLOT_WORD] = slot as u32;
                 light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] =
                     buffers::node_visibility_mask(nodes, id);
                 let selection = links.illuminates(id);
@@ -241,6 +350,43 @@ pub(crate) fn visibility_from_mask(mask: u32) -> ::vork_scene::v2::Visibility {
     }
 }
 
+pub(super) fn imported_camera_inputs(camera: &gltf::Camera<'_>, name: &str) -> serde_json::Value {
+    match camera.projection() {
+        gltf::camera::Projection::Perspective(p) => {
+            let far = p.zfar();
+            if far.is_none() {
+                crate::warnings::dropped(
+                    "camera_far_clip",
+                    serde_json::json!({"camera":name,"clip_end":"infinite"}),
+                    format!(
+                        "warning: camera {name}: ignored infinite far clip; using the camera default"
+                    ),
+                );
+            }
+            let mut inputs = serde_json::json!({"lens":24. / (2. * (p.yfov() * 0.5).tan()),"fit":"vertical","clip_start":p.znear()});
+            if let Some(far) = far {
+                inputs["clip_end"] = far.into();
+            }
+            inputs
+        }
+        gltf::camera::Projection::Orthographic(o) => {
+            let mut inputs = serde_json::json!({"projection":"ortho", "fit":"vertical", "ortho_scale":2. * o.ymag(),"clip_end":o.zfar()});
+            if o.znear() > 0. {
+                inputs["clip_start"] = o.znear().into();
+            } else {
+                crate::warnings::dropped(
+                    "camera_near_clip",
+                    serde_json::json!({"camera":name,"clip_start":0}),
+                    format!(
+                        "warning: camera {name}: ignored zero near clip; using the camera default"
+                    ),
+                );
+            }
+            inputs
+        }
+    }
+}
+
 /// glTF photometric units: lux for suns, candela for local lights. The
 /// renderer uses radiometric irradiance / isotropic power (Blender convention).
 /// LUMENS_PER_WATT is the photometric conversion used for punctual-light import.
@@ -249,19 +395,22 @@ pub(super) fn import(
     root: usize,
     asset: usize,
     world: Mat4,
-    prefix: &str,
+    names: &[String],
+    targets: &std::collections::HashSet<&str>,
     overrides: &::vork_scene::v2::Table<::vork_scene::v2::AssetNodeOverrides>,
     out: &mut Vec<EvalNode>,
     camera_materials: &mut vork_scene::v2::Table<vork_scene::v2::Material>,
 ) -> Result<()> {
-    let prefix = if prefix.is_empty() { format!("#{root}") } else { prefix.to_owned() };
+    let joints: std::collections::HashSet<_> = doc.skins().flat_map(|s| s.joints().map(|n| n.index())).collect();
     fn visit(
         node: gltf::Node<'_>,
         parent: Mat4,
         root: usize,
         asset: usize,
         world: Mat4,
-        prefix: &str,
+        names: &[String],
+        targets: &std::collections::HashSet<&str>,
+        joints: &std::collections::HashSet<usize>,
         animated: bool,
         overrides: &::vork_scene::v2::Table<::vork_scene::v2::AssetNodeOverrides>,
         path: &mut Vec<(usize, String)>,
@@ -270,23 +419,16 @@ pub(super) fn import(
     ) -> Result<()> {
         let local = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         path.push((node.index(), node.name().unwrap_or("").to_owned()));
-        let name = format!("{prefix}/{}", node.name().map(str::to_owned).unwrap_or_else(|| format!("#{}", node.index())));
+        let name = &names[node.index()];
+        if node.camera().is_none() && node.light().is_none() && targets.contains(name.as_str()) && !joints.contains(&node.index()) {
+            out.push(EvalNode {
+                node: serde_json::from_value(serde_json::json!({"name":name}))?,
+                parent: Some(root), world: world * local, dynamic: animated, camera: None,
+                embedded: Some((asset, node.index(), root, None)),
+            });
+        }
         if let Some(camera) = node.camera() {
-            let lens = match camera.projection() {
-                gltf::camera::Projection::Perspective(p) => {
-                    let far = p.zfar();
-                    if far.is_none() {crate::warnings::dropped("camera_far_clip", serde_json::json!({"camera":name,"clip_end":"infinite"}), format!("warning: camera {name}: ignored infinite far clip; using the camera default"));}
-                    let mut inputs=serde_json::json!({"lens":24. / (2. * (p.yfov() * 0.5).tan()),"fit":"vertical","clip_start":p.znear()});
-                    if let Some(far)=far {inputs["clip_end"]=far.into();}
-                    inputs
-                }
-                gltf::camera::Projection::Orthographic(o) => {
-                    let mut inputs=serde_json::json!({"projection":"ortho", "fit":"vertical", "ortho_scale":2. * o.ymag(),"clip_end":o.zfar()});
-                    if o.znear()>0. {inputs["clip_start"]=o.znear().into();}
-                    else {crate::warnings::dropped("camera_near_clip", serde_json::json!({"camera":name,"clip_start":0}), format!("warning: camera {name}: ignored zero near clip; using the camera default"));}
-                    inputs
-                }
-            };
+            let lens = imported_camera_inputs(&camera, &name);
             let mut value = serde_json::json!({"type":"camera", "name":name});
             let material=format!("{name}/camera");
             camera_materials.insert(material.clone(),serde_json::from_value(serde_json::json!({"program":"std/camera","inputs":lens}))?);
@@ -348,7 +490,7 @@ pub(super) fn import(
         }
         for child in node.children() {
             visit(
-                child, local, root, asset, world, prefix, animated, overrides, path, out, camera_materials,
+                child, local, root, asset, world, names, targets, joints, animated, overrides, path, out, camera_materials,
             )?;
         }
         path.pop();
@@ -365,7 +507,7 @@ pub(super) fn import(
             root,
             asset,
             world,
-            &prefix,
+            names, targets, &joints,
             doc.animations().next().is_some(),
             overrides,
             &mut Vec::new(),
@@ -445,7 +587,7 @@ mod tests {
                     let NodeKind::Light { size, .. } = &mut nodes[0].node.kind else { unreachable!() };
                     *size = width;
                     let links = links::Links::new(&nodes).unwrap();
-                    let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false).unwrap();
+                    let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false, &Default::default(), None).unwrap();
                     let lights = plan.evaluate(
                         &nodes, &[Mat4::IDENTITY], &links).unwrap();
                     assert_eq!(Vec3::from_slice(&lights[0].emitter_u).length(), width);
@@ -475,12 +617,13 @@ mod tests {
         .unwrap()
         .document;
         let mut nodes = Vec::new();
+        let names = crate::import::identity::scene_names(&doc, false, "rig").unwrap();
         import(
             &doc,
             0,
             0,
             Mat4::from_translation(Vec3::X),
-            "rig",
+            &names, &Default::default(),
             &Default::default(),
             &mut nodes, &mut Default::default(),
         )
@@ -494,7 +637,7 @@ mod tests {
         assert_eq!(nodes[1].embedded.unwrap().3, Some(7.));
         let overrides = vork_scene::v2::from_test_value(serde_json::json!({"#0":{"visible_diffuse":false},"#2":{"visible_glossy":false}})).unwrap();
         let mut masked = Vec::new();
-        import(&doc, 0, 0, Mat4::IDENTITY, "rig", &overrides, &mut masked, &mut Default::default()).unwrap();
+        import(&doc, 0, 0, Mat4::IDENTITY, &names, &Default::default(), &overrides, &mut masked, &mut Default::default()).unwrap();
         assert!(!masked[1].node.visibility.diffuse && !masked[1].node.visibility.glossy);
         assert!(!masked[0].node.visibility.diffuse && masked[0].node.visibility.glossy);
         use vork_scene::LightShape;
@@ -535,7 +678,7 @@ pub(crate) fn visibility_warnings(nodes: &[::vork_scene::v2::Node]) -> Vec<crate
                 warnings.push(crate::warnings::RenderWarning {
                     code: "light_visibility",
                     requested: serde_json::json!({"node":node,"inherited_transmission":inherited}),
-                    dropped: format!("warning: light {:?}: ignored visible_shadow/visible_transmission contribution masks; use shadowed_by or supported light visibility fields", node.name),
+                    dropped: format!("warning: light {:?}: visible_shadow and visible_transmission are reserved on lights; use shadowed_by for shadows and keep visible_transmission true for consistent results across profiles", node.name),
                 });
             }
             visit(&node.children, transmission, warnings);
@@ -558,7 +701,7 @@ pub(crate) fn validate_visibility(scene: &::vork_scene::v2::Scene) -> Result<()>
         for target in scene.track_targets()?.into_iter().flatten() {
             if let ::vork_scene::TrackTarget::Node {node,property: ::vork_scene::NodeProperty::Visibility(::vork_scene::Ray::Shadow|::vork_scene::Ray::Transmission)}=target {
                 fn light(nodes:&[::vork_scene::v2::Node],name:&str)->bool {nodes.iter().any(|n|n.name==name && matches!(n.kind,NodeKind::Light {..}) || light(&n.children,name))}
-                if light(&scene.nodes,&node) {crate::warnings::dropped("light_visibility_track", serde_json::json!({"node":node,"tracks":scene.animation}), format!("warning: light {node:?}: ignored shadow/transmission visibility track"));}
+                if light(&scene.nodes,&node) {crate::warnings::dropped("light_visibility_track", serde_json::json!({"node":node,"tracks":scene.animation}), format!("warning: light {node:?}: shadow/transmission visibility tracks are unsupported on lights"));}
             }
         }
         return Ok(());
@@ -755,7 +898,7 @@ mod visibility_tests {
                 embedded: None,
             },
         ];
-        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false)?;
+        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false, &Default::default(), None)?;
         let lights = plan.evaluate(
             &nodes,
             &[Mat4::IDENTITY; 2],
@@ -763,11 +906,36 @@ mod visibility_tests {
         assert_eq!(
             lights[0].shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD]
                 & constants::RAY_VISIBILITY_ALL,
-            constants::RAY_VISIBILITY_ALL & !constants::RAY_SPECULAR
+            constants::RAY_VISIBILITY_ALL & !constants::RAY_SPECULAR & !constants::RAY_CAMERA
         );
         nodes[0].node.visibility.diffuse = false;
-        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false)?;
+        let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false, &Default::default(), None)?;
         assert!(plan.nodes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn capped_views_admit_only_the_reserved_light_table() -> Result<()> {
+        let scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({"version":2,
+            "nodes":[{"type":"light","shape":"sun","name":"dark","energy":0},{"type":"light","shape":"sun","name":"bright","energy":1}]
+        }))?;
+        let nodes: Vec<_> = scene.nodes.iter().cloned().map(|node| EvalNode {
+            node, parent: None, world: Mat4::IDENTITY, dynamic: false, camera: None, embedded: None,
+        }).collect();
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: std::mem::size_of::<Light>() as u64,
+            ..Default::default()
+        };
+        let plan = LightPlan::logical(&nodes, &limits, false, &Default::default(), Some(1))?;
+        assert_eq!(plan.capacity(), 1);
+        assert_eq!(plan.nodes.len(), 2);
+        let mut evaluated = [Light::zeroed(); 2];
+        for light in &mut evaluated {
+            light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] = constants::RAY_DIFFUSE | constants::LIGHT_LINK_ALL;
+        }
+        evaluated[1].radiance[0] = 1.;
+        assert_eq!(plan.for_view(&evaluated, None)[0].radiance[0], 1.);
+        assert!(plan.for_view(&evaluated, Some(&[true, false])).is_empty());
         Ok(())
     }
 
@@ -808,7 +976,8 @@ mod imported_camera_tests {
         let document = gltf::Gltf::from_slice(include_bytes!("../tests/fixtures/imported-camera.gltf"))?.document;
         let mut nodes = Vec::new();
         let mut materials=Default::default();
-        import(&document, 0, 0, Mat4::from_translation(Vec3::X), "rig", &Default::default(), &mut nodes, &mut materials)?;
+        let names = crate::import::identity::scene_names(&document, false, "rig")?;
+        import(&document, 0, 0, Mat4::from_translation(Vec3::X), &names, &Default::default(), &Default::default(), &mut nodes, &mut materials)?;
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].node.name, "rig/shot");
         assert_eq!(nodes[1].node.name, "rig/#2");

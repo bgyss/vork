@@ -120,6 +120,14 @@ static_assertions::assert_impl_all!(BlasTriangleGeometry<'_>: WasmNotSendSync);
 
 /// Contains the sets of geometry that go into a [Blas].
 pub enum BlasGeometries<'a> {
+    /// Packed float4 control points and u32 segment-start indices. Both
+    /// buffers require BLAS_INPUT usage. Each index must address four controls.
+    Curves {
+        /// Cubic Bézier controls, with radius in w.
+        controls: &'a Buffer,
+        /// First control of each segment.
+        indices: &'a Buffer,
+    },
     /// Procedural primitives bounded by axis-aligned boxes.
     AabbGeometries(Vec<BlasAabbGeometry<'a>>),
     /// Triangle geometry variant.
@@ -166,7 +174,52 @@ static_assertions::assert_impl_all!(Blas: WasmNotSendSync);
 
 crate::cmp::impl_eq_ord_hash_proxy!(Blas => .inner);
 
+/// Failure to query a BLAS size without allocating it.
+#[cfg(wgpu_core)]
+#[derive(Clone, Debug)]
+pub enum BlasSizeError {
+    /// The device does not expose native BLAS size queries.
+    UnsupportedBackend,
+    /// The native device rejected this BLAS descriptor.
+    Native(wgc::ray_tracing::CreateBlasError),
+}
+#[cfg(wgpu_core)]
+impl core::fmt::Display for BlasSizeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedBackend => f.write_str("BLAS size queries require a native backend"),
+            Self::Native(error) => error.fmt(f),
+        }
+    }
+}
+#[cfg(wgpu_core)]
+impl core::error::Error for BlasSizeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedBackend => None,
+            Self::Native(error) => core::error::Error::source(error),
+        }
+    }
+}
+
+#[cfg(wgpu_core)]
+impl crate::Device {
+    /// Query native BLAS storage requirements without allocating a structure.
+    pub fn blas_storage_bytes(
+        &self,
+        desc: &CreateBlasDescriptor<'_>,
+        sizes: &BlasGeometrySizeDescriptors,
+    ) -> Result<u64, BlasSizeError> {
+        self.inner.as_core_opt().ok_or(BlasSizeError::UnsupportedBackend)?
+            .blas_storage_bytes(desc, sizes).map_err(BlasSizeError::Native)
+    }
+}
+
 impl Blas {
+    /// Destination storage required after completing a compact-size query.
+    #[cfg(wgpu_core)]
+    pub fn compact_bytes(&self) -> Option<u64> { self.inner.as_core_opt()?.compact_bytes() }
+
     /// Native reference template and descriptor layout for tracked GPU TLAS builds.
     /// The template has an identity transform and a backend-owned BLAS reference.
     /// Keep this BLAS alive and declare it in `CommandEncoder::build_tlas_from_buffer`.

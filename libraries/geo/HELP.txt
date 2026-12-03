@@ -1,0 +1,3 @@
+geo builds geometry and fields from scene inputs.
+terrain(scene, name, height, spacing, origin=(0, 0), noise=None, erode=None, strata=None, height_mask=None, slope_mask=None)
+scatter(scene, name, geometry, instance, density, distance_min=0, seed=0, density_mask=None)

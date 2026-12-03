@@ -85,6 +85,7 @@ const MISSING_FONT_ADVANCE_RATIO: f64 = 0.5;
 /// dump's `VendorGapError` — never a silent fallback); a TTF that fails to
 /// parse mirrors `VectorFontCache.failed` (font unavailable → fallback).
 pub struct VectorFontStore {
+    pub(crate) authored_fonts: Option<Arc<crate::authored_fonts::AuthoredFonts>>,
     pub(crate) vfs_lease: Option<Arc<crate::host::VfsLease>>,
     fonts_root: PathBuf,
     /// ttf url → vendored relative path (MANIFEST.files).
@@ -388,6 +389,7 @@ impl VectorFontStore {
         lenient_vendor_gaps: bool,
     ) -> VectorFontStore {
         VectorFontStore {
+            authored_fonts: None,
             vfs_lease: None,
             fonts_root: fonts_root.to_path_buf(),
             files,

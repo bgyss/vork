@@ -3,6 +3,7 @@
 A bundle holds each entry as one XZ stream, `<entry name>.xz` (disk_cache.rs
 reads it): a render expands only the few entries it needs.
 """
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
@@ -12,15 +13,90 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 
-ENTRY = re.compile(r'[0-9a-f]{64}\.(?:path-engine-v1|slang-variant-v1|slang-program-v2|slang-resolve-v2|aov-resolve-v1|slang-closed-input-v1)\.entry')
+ENTRY = re.compile(r'[0-9a-f]{64}\.(?:path-engine-v1|path-stage-v[12]|slang-variant-v1|slang-program-v2|slang-resolve-v2|aov-resolve-v1|slang-closed-input-v1)\.entry')
 PACKED = re.compile(ENTRY.pattern + r'\.xz')
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def cache_entry_prefix(name):
+    """The filename binding that precedes the payload in the cache digest."""
+    return b'vork-cache-entry-v2\0' + name.encode() + b'\0'
+
+
+def _encoder_count(entry_count, resident_bytes, *, proc_self=Path('/proc/self')):
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    try:
+        pages = os.sysconf('SC_AVPHYS_PAGES')
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        if pages <= 0 or page_size <= 0:
+            return 1
+        available = pages * page_size
+        if sys.platform == 'linux':
+            memberships = (proc_self / 'cgroup').read_text().splitlines()
+            mounts = [line.split(' - ', 1) for line in (proc_self / 'mountinfo').read_text().splitlines()]
+            for membership in memberships:
+                _, controllers, member = membership.split(':', 2)
+                if not controllers:
+                    kind, limit_file, usage_file = 'cgroup2', 'memory.max', 'memory.current'
+                elif 'memory' in controllers.split(','):
+                    kind, limit_file, usage_file = 'cgroup', 'memory.limit_in_bytes', 'memory.usage_in_bytes'
+                else:
+                    continue
+                found_mount = False
+                for fields, filesystem in mounts:
+                    fs_type, _, options = filesystem.split()
+                    if fs_type != kind or (kind == 'cgroup' and 'memory' not in options.split(',')):
+                        continue
+                    found_mount = True
+                    root, mount = (
+                        Path(re.sub(r'\\(040|011|012|134)', lambda match: chr(int(match[1], 8)), field))
+                        for field in fields.split()[3:5]
+                    )
+                    # Match host_memory.rs: membership can be relative to the
+                    # namespace root. Keep parent traversals inside the mount.
+                    relative = Path(member)
+                    if relative.is_relative_to(root):
+                        relative = relative.relative_to(root)
+                    elif relative.is_absolute():
+                        relative = relative.relative_to('/')
+                    group = mount if '..' in relative.parts else mount / relative
+                    for directory in (group, *group.parents):
+                        if not directory.is_relative_to(mount):
+                            break
+                        try:
+                            limit = (directory / limit_file).read_text().strip()
+                        except FileNotFoundError:
+                            # The controller files can be absent at the root.
+                            continue
+                        if limit == 'max':
+                            continue
+                        limit = int(limit)
+                        if not 0 <= limit < 2**64:
+                            return 1
+                        if limit >= 2**62:
+                            # v1 represents unlimited as LONG_MAX rounded to a page.
+                            continue
+                        used = int((directory / usage_file).read_text())
+                        if not 0 <= used < 2**64:
+                            return 1
+                        available = min(available, max(0, limit - used))
+                if not found_mount:
+                    return 1
+    except (AttributeError, OSError, ValueError):
+        # Always allow one encoder to make progress if headroom is unknown.
+        return 1
+
+    # Reserve the uncompressed entries and spend at most half the rest on
+    # preset-6 encoders, which each use roughly 94 MiB.
+    encoders = max(1, (available - resident_bytes) // (2 * 94 * 1024**2))
+    return min(cpus, encoders, entry_count)
 
 
 def export(binary, caches, output):
@@ -45,7 +121,9 @@ def export(binary, caches, output):
                     data = lzma.decompress(data, format=lzma.FORMAT_XZ)
                 except lzma.LZMAError:
                     data = b''
-            if len(data) <= 32 or data[:32] != blake3(b'vork-cache-entry-v2\0' + name.encode() + b'\0' + data[32:]).digest():
+            checked = blake3(cache_entry_prefix(name))
+            checked.update(memoryview(data)[32:])
+            if len(data) <= 32 or data[:32] != checked.digest():
                 corrupt.setdefault(name, entry)
                 continue
             entries[name] = data
@@ -58,12 +136,17 @@ def export(binary, caches, output):
         raise ValueError('setup produced no portable shader artifacts')
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
-    files = {}
-    for name, data in entries.items():
+    def pack_entry(item):
+        name, data = item
         # CRC64 and LZMA2 alone: what the renderer's decoder reads.
         packed = lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=6)
         (output / (name + '.xz')).write_bytes(packed)
-        files[name + '.xz'] = hashlib.sha256(packed).hexdigest()
+        return name + '.xz', hashlib.sha256(packed).hexdigest()
+
+    encoders = _encoder_count(len(entries), sum(map(len, entries.values())))
+    # Consume results in input order to preserve the serial manifest bytes.
+    with ThreadPoolExecutor(max_workers=encoders) as workers:
+        files = dict(workers.map(pack_entry, entries.items()))
     (output / 'manifest.json').write_text(json.dumps({
         'version': 2, 'binary_sha256': digest(binary), 'files': files,
     }, indent=2) + '\n')
@@ -92,7 +175,7 @@ def package(binary, source, output):
 NATIVE = re.compile(r'([0-9a-f]{64}(?:\.queued-path)?)\.pipeline-v3\.vorkseed')
 
 
-def validate_seed(stream, name, binary_sha256):
+def validate_seed(stream, name, binary_sha256, *, require_keys=False):
     """Read the checked inventory and every entry from the same open file."""
     from blake3 import blake3
 
@@ -112,8 +195,7 @@ def validate_seed(stream, name, binary_sha256):
         raise ValueError('pipeline seed must be prepared with the packaged binary')
     inventory = header['entries']
     names = [item[0] for item in inventory]
-    min_entries = 2 if match[1].endswith('.queued-path') else 3
-    if (len(names) < min_entries or len(set(names)) != len(names) or names[-2:] != [ledger, blob]
+    if (len(names) < 2 or len(set(names)) != len(names) or names[-2:] != [ledger, blob]
             or any(not ENTRY.fullmatch(n) for n in names[:-2])):
         raise ValueError(f'pipeline seed name and inventory disagree: {name}')
     outer = hashlib.sha256(length + header_bytes)
@@ -121,13 +203,15 @@ def validate_seed(stream, name, binary_sha256):
         if type(count) is not int or count <= 32:
             raise ValueError(f'invalid pipeline seed entry size: {entry}')
         # Bound reads by the actual file, including for a damaged size field.
-        checked = blake3(b'vork-cache-entry-v2\0' + entry.encode() + b'\0')
+        checked = blake3(cache_entry_prefix(entry))
         envelope = stream.read(32)
         outer.update(envelope)
         remaining = count - 32
         if entry == ledger:
             if remaining < 32 or remaining % 32:
-                raise ValueError('invalid pipeline key ledger')
+                raise ValueError(f'invalid pipeline key ledger: {entry}')
+            if require_keys and remaining == 32:
+                raise ValueError(f'empty pipeline key ledger: {entry}')
             binding = stream.read(32)
             outer.update(binding)
             checked.update(binding)
@@ -147,22 +231,34 @@ def validate_seed(stream, name, binary_sha256):
         raise ValueError(f'damaged pipeline seed: {name}')
 
 
-def write_pipeline_seeds(binary, cache, directory):
+def require_seed_pairs(names):
+    general = {name.removesuffix('.pipeline-v3.vorkseed') for name in names if '.queued-path.' not in name}
+    queued = {name.removesuffix('.queued-path.pipeline-v3.vorkseed') for name in names if '.queued-path.' in name}
+    for missing, family in ((general - queued, 'queued-path'), (queued - general, 'general')):
+        if missing:
+            raise ValueError(f'Linux pipeline seed missing {family} for identity {", ".join(sorted(missing))}')
+
+
+def write_pipeline_seeds(binary, cache, directory, *, include_portable=True, require_pair=False):
     path_blobs = sorted(cache.glob('*.queued-path.pipeline-v3.entry'))
+    if len(path_blobs) > 1:
+        raise ValueError('expected at most one queued-path native cache from the GPU workload')
     general_blobs = sorted(set(cache.glob('*.pipeline-v3.entry')) - set(path_blobs))
     if len(general_blobs) != 1:
         raise ValueError(f'expected one general native cache from the GPU workload, found {len(general_blobs)}')
     general_blob, = general_blobs
-    portable = sorted(p for p in cache.glob('*.entry') if ENTRY.fullmatch(p.name))
+    if require_pair:
+        require_seed_pairs([blob.with_suffix('.vorkseed').name for blob in [general_blob, *path_blobs]])
+    portable = sorted(p for p in cache.glob('*.entry') if ENTRY.fullmatch(p.name)) if include_portable else []
     binary_sha256 = digest(binary)
-    seeds = [_write_pipeline_seed(binary_sha256, general_blob, directory, portable)]
+    seeds = [_write_pipeline_seed(binary_sha256, general_blob, directory, portable, require_pair)]
     # The general seed already carries portable artifacts. The queued Vulkan
     # path seed carries only its own native blob and ledger.
-    seeds.extend(_write_pipeline_seed(binary_sha256, blob, directory, []) for blob in path_blobs)
+    seeds.extend(_write_pipeline_seed(binary_sha256, blob, directory, [], require_pair) for blob in path_blobs)
     return seeds
 
 
-def _write_pipeline_seed(binary_sha256, blob, directory, portable):
+def _write_pipeline_seed(binary_sha256, blob, directory, portable, require_keys):
     ledger = blob.with_name(blob.name.replace('.pipeline-v3.', '.pipeline-keys-v3.'))
     entries = [*portable, ledger, blob]
     manifest = json.dumps({
@@ -186,7 +282,7 @@ def _write_pipeline_seed(binary_sha256, blob, directory, portable):
             stream.seek(0)
             stream.write(checksum)
             stream.seek(0)
-            validate_seed(stream, target.name, binary_sha256)
+            validate_seed(stream, target.name, binary_sha256, require_keys=require_keys)
         temporary.chmod(0o644)
         temporary.replace(target)
         return target
@@ -226,7 +322,7 @@ def verify_archive_seeds(archive, expected):
         raise ValueError(f'missing expected pipeline seed in {archive.name}')
 
 
-def dist_native_inventory(package):
+def dist_native_inventory(package, *, require_pairs=False):
     """Return digests of verified seeds bound to the one packaged executable."""
     prefix = 'shaders/pipeline-seeds/'
     members = package.getmembers()
@@ -236,13 +332,15 @@ def dist_native_inventory(package):
         raise ValueError('expected one regular vork executable in dist archive')
     with package.extractfile(binaries[0]) as binary:
         binary_hash = hashlib.file_digest(binary, 'sha256').hexdigest()
+    if require_pairs:
+        require_seed_pairs([m.name[len(prefix):] for m in seeds])
     inventory = {}
     for member in seeds:
         name = member.name[len(prefix):]
         if not member.isfile() or name in inventory:
             raise ValueError(f'invalid or duplicate seed member {member.name}')
         with package.extractfile(member) as src:
-            validate_seed(src, name, binary_hash)
+            validate_seed(src, name, binary_hash, require_keys=require_pairs)
             src.seek(0)
             inventory[name] = hashlib.file_digest(src, 'sha256').hexdigest()
     return binary_hash, inventory
@@ -313,25 +411,27 @@ def notarised_inventory(receipt, original, final):
     return binary_hash, inventory
 
 
-def append_dist_seed(raw, donor):
-    """Append one regular seed member to the dist workflow's original tar stream."""
-    with tarfile.open(raw, 'a:') as tar, donor.open('rb') as src:
+def append_dist_seeds(raw, donors, *, require_pairs=False):
+    """Append the regular seed members to the dist workflow's original tar stream."""
+    with tarfile.open(raw, 'a:') as tar:
         if any(m.name == 'shaders/pipeline-seeds' or m.name.startswith('shaders/pipeline-seeds/')
                for m in tar.getmembers()):
             raise ValueError('dist input already contains a native seed directory')
-        tar.addfile(seed_member(donor.name, os.fstat(src.fileno()).st_size), src)
+        for donor in donors:
+            with donor.open('rb') as src:
+                tar.addfile(seed_member(donor.name, os.fstat(src.fileno()).st_size), src)
     # Validate the bytes sealed into this private tar even if the supplied
     # sidecar was replaced or edited while the operator was staging it.
     with tarfile.open(raw, 'r:') as tar:
-        _, inventory = dist_native_inventory(tar)
+        _, inventory = dist_native_inventory(tar, require_pairs=require_pairs)
         return inventory
 
 
-def seal_dist_gzip(archive, donor, raw, gz):
-    """Reconstruct the final gzip from the hosted archive and one verified donor."""
+def seal_dist_gzip(archive, donors, raw, gz):
+    """Reconstruct the final gzip from the hosted archive and verified donor seeds."""
     with gzip.open(archive, 'rb') as src, raw.open('wb') as dst:
         shutil.copyfileobj(src, dst, 1024 * 1024)
-    expected = append_dist_seed(raw, donor)
+    expected = append_dist_seeds(raw, donors, require_pairs=archive.name.endswith('-linux-x64.tar.gz'))
     with raw.open('rb') as src, gz.open('wb') as dst:
         with gzip.GzipFile(filename='', fileobj=dst, mode='wb', compresslevel=9, mtime=0) as compressed:
             shutil.copyfileobj(src, compressed, 1024 * 1024)
@@ -342,16 +442,22 @@ def seal_dist_archive(archive, seeds, output):
     """Append a validated operator donor to the hosted tar, preserving its members.
     Fixed seed metadata and gzip header allow prepare to reproduce the tested bytes.
     """
-    donors = list(seeds.iterdir())
-    if len(donors) != 1 or not donors[0].is_file():
-        raise ValueError(f'expected one release seed under {seeds}')
-    donor, = donors
+    donors = sorted(seeds.iterdir())
+    if any(p.is_symlink() or not p.is_file() or not NATIVE.fullmatch(p.name) for p in donors):
+        raise ValueError(f'invalid release seed under {seeds}')
+    general = [p for p in donors if '.queued-path.' not in p.name]
+    if not general:
+        raise ValueError(f'expected at least one general seed under {seeds}')
+    if archive.name.endswith('-linux-x64.tar.gz'):
+        require_seed_pairs([donor.name for donor in donors])
+    if archive.name.endswith('-darwin-arm64.tar.gz') and len(donors) != 1:
+        raise ValueError(f'expected exactly one Mac seed under {seeds}')
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
         raw = stage / 'dist.tar'
         gz = stage / archive.name
         xz = gz.with_suffix('.xz')
-        expected = seal_dist_gzip(archive, donor, raw, gz)
+        expected = seal_dist_gzip(archive, donors, raw, gz)
         with raw.open('rb') as src, lzma.open(xz, 'wb', preset=9) as dst:
             shutil.copyfileobj(src, dst, 1024 * 1024)
         for path in (gz, xz):

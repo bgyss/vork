@@ -42,7 +42,9 @@ float3 illuminant(float temperature, float tint) {
     };
     float mired = 1e6 / temperature;
     int upper = 1;
-    while (upper < 30 && PLANCK_LOCUS[upper].x < mired) upper++;
+    for (; upper < 30; upper++) {
+        if (!(PLANCK_LOCUS[upper].x < mired)) break;
+    }
     float4 lo = PLANCK_LOCUS[upper - 1], hi = PLANCK_LOCUS[upper];
     float weight = (mired - lo.x) / (hi.x - lo.x);
     float2 direction = normalize(lerp(normalize(float2(1., lo.w)), normalize(float2(1., hi.w)), weight));

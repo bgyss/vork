@@ -271,9 +271,6 @@ pub(crate) const PROGRAM_WORKGROUP: u32 = 64;
 /// table, and for every compositor pass.
 pub(crate) const IMAGE_WORKGROUP_SIZE: u32 = 8;
 
-/// Blender 5.2.1 Cycles defaults: reflective and refractive caustics after
-/// diffuse scattering are on; adaptive noise is controlled by the path settings.
-pub(crate) const PATH_CAUSTICS: u32 = 0b11;
 /// Blender 5.2.1 LightProbeVolume defaults: capture distance (metres), normal
 /// and view bias (smallest cell sides), facing bias and validity threshold.
 pub(crate) const PROBE_CAPTURE_DISTANCE: f32 = 20.;
@@ -331,19 +328,6 @@ pub(crate) const EVALUATION_MEMORY_SHARE: u64 = 8;
 pub(crate) const DENSE_REDUCTION_GROUP: u32 = 64;
 /// Two adjacent displayed frames cover the usual shuffled shutter interval without reopening the decoder.
 pub(crate) const FOOTAGE_DECODE_FRAMES: usize = 2;
-// Fixed reference transport policy, following Cycles 5.2.1 defaults.
-pub const PATH_MAX_BOUNCES: u32 = 12;
-pub const PATH_DIFFUSE_BOUNCES: u32 = 4;
-pub const PATH_GLOSSY_BOUNCES: u32 = 4;
-pub const PATH_TRANSMISSION_BOUNCES: u32 = 12;
-pub const PATH_TRANSPARENT_MAX_BOUNCES: u32 = 8;
-pub const PATH_SAMPLE_CLAMP_DIRECT: f32 = 0.;
-pub const PATH_SAMPLE_CLAMP_INDIRECT: f32 = 10.;
-pub const PATH_LIGHT_SAMPLING_THRESHOLD: f32 = 0.01;
-pub const PATH_USE_ADAPTIVE_SAMPLING: bool = true;
-pub const PATH_ADAPTIVE_THRESHOLD: f32 = 0.01;
-pub const PATH_USE_ANIMATED_SEED: bool = false;
-
 // Raster transport policy.
 /// Resolution of the retained physical-fibre capture field.
 pub const FIBRE_CAPTURE_RESOLUTION: u32 = 2048;

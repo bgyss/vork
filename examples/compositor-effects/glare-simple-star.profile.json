@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "level": 0,
+  "base": "std/final",
   "settings": {
     "seed": 0,
     "denoise": false

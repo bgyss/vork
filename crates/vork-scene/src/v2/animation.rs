@@ -2,6 +2,8 @@ use super::*;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
+    #[serde(skip)]
+    pub partition_span: PartitionSpan,
     /// Retained source span after install-time constant folding; never authored.
     #[serde(skip)]
     pub source_span: Option<(f32, f32)>,
@@ -29,6 +31,23 @@ pub struct Layer {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.layer.loop", "x-help" = "bool"))]
     pub looping: bool,
 }
+/// Timing inputs shared by projections of a looping layer. External and computed
+/// time buffers are resolved by the animation compiler against its open workspace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartitionSpan {
+    pub endpoints: Vec<vork_time::Clock>,
+    pub buffers: std::collections::BTreeSet<String>,
+}
+
+impl Layer {
+    /// Common playback settings. The compiler already borrows the owner's tracks.
+    pub fn from_node(layer: &NodeLayer) -> Self {
+        Self { partition_span: layer.partition_span.clone(), source_span: None, source_clock_span: vec![],
+            name: layer.name.clone(), tracks: None, clip: layer.clip.clone(),
+            weight: layer.weight, blend: layer.blend, offset: layer.offset, speed: layer.speed, looping: layer.looping }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Blend {
@@ -50,7 +69,7 @@ pub struct Clip {
     pub index: Option<u32>,
 }
 /// A keyed property.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "AuthoredTrack")]
 #[schemars(with = "AuthoredTrack")]
 pub struct Track {
@@ -62,6 +81,27 @@ pub struct Track {
     #[serde(skip)]
     pub values: Values,
 }
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static CLONED_INLINE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Clone for Track {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        if let Keys::Inline(keys) = &self.keys {
+            CLONED_INLINE_KEYS.set(CLONED_INLINE_KEYS.get() + keys.len());
+        }
+        Self {
+            path: self.path.clone(),
+            keys: self.keys.clone(),
+            interpolation: self.interpolation.clone(),
+            times: self.times.clone(),
+            values: self.values.clone(),
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Track")]

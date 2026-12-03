@@ -43,32 +43,36 @@
         let limits = wgpu::Limits {max_buffer_size: 256 << 20,
             max_storage_buffer_binding_size: 128 << 20, ..Default::default()};
         let limit = u64::from(limits.max_storage_buffer_binding_size);
-        assert_eq!(super::admit_geometry_streams(&limits, [limit; 3]).unwrap(), limit);
+        let node = "spray";
+        assert_eq!(super::admit_geometry_streams(&limits, node, [limit; 3]).unwrap(), limit);
         // The random-scene regression fits a device allocation but cannot be
         // bound for hit reconstruction. Refuse before creating GPU resources.
         for stream in 0..3 {
             let mut bytes = [16; 3]; bytes[stream] = 181_678_560;
-            let error = super::admit_geometry_streams(&limits, bytes).unwrap_err().to_string();
-            assert!(error.contains(["vertices", "attributes", "indices"][stream])
+            let error = super::admit_geometry_streams(&limits, node, bytes).unwrap_err();
+            assert_eq!(crate::failure::exit_code(&error), 4);
+            let error = format!("{error:#}");
+            assert!(error.contains("node \"spray\", geometry upload")
+                && error.contains(["vertices", "attributes", "indices"][stream])
                 && error.contains("181678560") && error.contains("134217728"), "{error}");
         }
         let generous = wgpu::Limits {max_storage_buffer_binding_size: 256 << 20, ..limits.clone()};
-        super::admit_geometry_streams(&generous, [181_678_560; 3]).unwrap();
+        super::admit_geometry_streams(&generous, node, [181_678_560; 3]).unwrap();
         let small = wgpu::Limits {max_buffer_size: 64 << 20, ..limits};
-        assert_eq!(super::admit_geometry_streams(&small, [16; 3]).unwrap(), 64 << 20);
+        assert_eq!(super::admit_geometry_streams(&small, node, [16; 3]).unwrap(), 64 << 20);
     }
     use super::*;
 
     #[test]
     fn unsupported_asset_formats_report_the_format_before_parsing() {
-        for path in ["character.fbx", "character.FBX", "mesh.obj", "external.usdz"] {
+        for path in ["mesh.obj", "external.usdz"] {
             let error = format!("{:#}", open(Path::new(path)).unwrap_err());
             assert!(error.contains("unsupported asset format"), "{error}");
-            assert!(error.contains("glTF/GLB, SPZ and Gaussian PLY"), "{error}");
+            assert!(error.contains("glTF/GLB, FBX, SPZ and Gaussian PLY"), "{error}");
         }
         for bytes in [b"Kaydara FBX Binary  \0\x1a\0".as_slice(), b"  ; FBX 7.4.0 project file"] {
             let error = format!("{:#}", from_slice(bytes).unwrap_err());
-            assert!(error.contains("unsupported asset format FBX"), "{error}");
+            assert!(error.contains("Use the .fbx file extension"), "{error}");
         }
         assert!(format!("{:#}", from_slice(b"{bad gltf json").unwrap_err()).contains("key must be a string"));
     }

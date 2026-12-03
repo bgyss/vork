@@ -1,5 +1,5 @@
 #ifdef VORK_PATH_SAMPLING_CONTEXT
-// Separable 1.5 px Blackman–Harris inverse CDF, prepared once on the host.
+// Separable Blackman–Harris inverse CDF, prepared once on the host.
 float path_filter_offset(float u) {
     let t=clamp(u,0.,1.)*float(REG_PATH_FILTER_INTERVALS);
     let i=min(uint(t),REG_PATH_FILTER_INTERVALS-1u);
@@ -35,7 +35,8 @@ bool medium_film_centre(uint i,uint2 pixel,float2 size,float3 eye,float2 focus,o
     if(clip.w<=0.) return false;
     let ndc=clip.xy/clip.w-frame.camera_sample.xy+focus;
     let delta=(ndc*float2(.5,-.5)+.5)*size-(float2(pixel)+.5);
-    if(any(abs(delta)>=float2(1.5))) return false;
+    let radius=asfloat(path_words[path_settings.limits.y+REG_PATH_FILTER_INTERVALS]);
+    if(any(abs(delta)>=float2(radius))) return false;
     centre=float2(path_filter_quantile(delta.x),path_filter_quantile(delta.y));
     return all(centre>float2(0.)) && all(centre<float2(1.));
 }
@@ -82,7 +83,7 @@ void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2
     }
 }
 #endif
-// Both passes draw the identical film/lens sample; sample identity is pixel-local.
+// Calibrated nominal controls describe the surface at the pixel centre.
 struct PathCameraSampleRay {float3 origin;float3 direction;float3 observer;float minimum;float maximum;float3 weight;float film_measure;uint guide_light;};
 bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay result,bool fog_guide=false) {
     result={};
@@ -92,7 +93,8 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
     // that camera to the drawn one: clip shifts are NDC offsets, the lens offset
     // translates the eye along the camera axes. lens.x is the sampled aperture radius.
     var weight=float3(1.);
-    let camera_sample=path_camera_sample(sampler);
+    let centre_control=frame.integrator.x!=0u && (frame.camera_program.z&2u)==0u;
+    let camera_sample=centre_control ? float4(.5,.5,0.,0.) : path_camera_sample(sampler);
     let shared=frame.camera_sample;
     var lens=float2(0.);var focus=float2(0.);
     if (frame.lens.x>0.) {
@@ -106,10 +108,12 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
 #ifdef VORK_MEDIUM_FILM_GUIDE
     fog_guide=true;
 #endif
-    if(fog_guide && path_settings.clamp.x<=0. && (frame.camera_program.z&2u)==0u && !catcher_enabled)
+    if(!centre_control && fog_guide && path_settings.clamp.x<=0. && (frame.camera_program.z&2u)==0u && !catcher_enabled)
         medium_film_sample(pixel,float2(width,height),film,eye,focus,sampler,film_measure,guide_light);
 #endif
-    let ndc=(float2(pixel)+.5+float2(path_filter_offset(film.x),path_filter_offset(film.y)))/float2(width,height)*float2(2.,-2.)+float2(-1.,1.)+shared.xy-focus;
+    let film_offset=centre_control ? float2(0.) : float2(path_filter_offset(film.x),path_filter_offset(film.y));
+    let film_pixel=float2(pixel)+.5+film_offset;
+    let ndc=film_pixel/float2(width,height)*float2(2.,-2.)+float2(-1.,1.)+shared.xy-focus;
     // Environment programs observe the actual aperture/view-plane origin.
     // Near clipping bounds scene visibility, not the observer's position.
     float3 camera_origin;float3 camera_direction;
@@ -120,7 +124,7 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
     var camera_min=near_distance;var camera_max=frame.params.y/dot(direction,forward);
     var origin=camera_origin+direction*near_distance;
 #ifdef VORK_LIGHT_PATHS
-    PathCameraContext ctx;ctx.film_size=float2(width,height);ctx.uv=(float2(pixel)+.5+float2(path_filter_offset(film.x),path_filter_offset(film.y)))/ctx.film_size;ctx.lens_sample=camera_sample.zw;ctx.time=frame.scene.x;
+    PathCameraContext ctx;ctx.film_size=float2(width,height);ctx.uv=film_pixel/ctx.film_size;ctx.lens_sample=camera_sample.zw;ctx.time=frame.scene.x;
     ctx.focus_distance=asfloat(frame.camera_program.w);
     ctx.right=float3(frame.view[0].x,frame.view[1].x,frame.view[2].x);
     ctx.up=float3(frame.view[0].y,frame.view[1].y,frame.view[2].y);
@@ -157,7 +161,7 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
         weight=ray.weight;
     }
     path_sensor_context.uv=ctx.uv;path_sensor_context.time=ctx.time;
-    path_sensor_context.wavelength=((frame.camera_program.z&1u)!=0u ? REG_SPECTRAL_MIN_NM+REG_SPECTRAL_SPAN_NM*path_wavelength_sample(sampler) : 0.);
+    path_sensor_context.wavelength=((frame.camera_program.z&33u)==1u ? REG_SPECTRAL_MIN_NM+REG_SPECTRAL_SPAN_NM*path_wavelength_sample(sampler) : 0.);
     vork_path_wavelength=path_sensor_context.wavelength*path_wavelength_scale;
 #endif
 #ifdef VORK_PROPAGATION
