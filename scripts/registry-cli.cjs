@@ -9,8 +9,9 @@ if (!Object.hasOwn(require('./package.json').optionalDependencies, native)) {
 }
 let binary;
 try {
-  binary = require.resolve(`${native}/runtime/${process.platform === 'win32' ? 'vork.exe' : 'vork'}`);
-} catch {
+  binary = require(`${native}/install.cjs`)();
+} catch (error) {
+  console.error(error.message);
   console.error('vork: native package missing. Reinstall @voyager-so/vork with optional dependencies enabled (--include=optional).');
   process.exit(1);
 }

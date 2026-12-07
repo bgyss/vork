@@ -25,13 +25,13 @@ import time
 from urllib.parse import quote
 import zipfile
 
-from release_platforms import NPM_MAIN, NPM_NATIVE
+from release_platforms import MAX_NPM_BYTES, NPM_MAIN, NPM_NATIVE
 
 NPM_REGISTRY = 'https://registry.npmjs.org'
 PYPI_REGISTRY = 'https://upload.pypi.org/legacy/'
 NPM_VISIBILITY_TIMEOUT = 2700
 REGISTRY_REQUEST_TIMEOUT = 60
-NPM_PACKAGES = (*NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
+NPM_PACKAGES = (*(p + '-engine' for p in NPM_NATIVE.values()), *NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
 PYPI_PROJECTS = ('vork',)
 PACKAGES = NPM_PACKAGES + PYPI_PROJECTS
 NPM_WORKFLOW_REF = 'voyager-so/vork/.github/workflows/registry-publish.yml@'
@@ -145,6 +145,8 @@ def plan(directory, manifest, version):
         row = dict(package=package, version=version, file=name, sha256=expected,
                    registry=NPM_REGISTRY if registry == 'npm' else PYPI_REGISTRY)
         try:
+            if registry == 'npm' and (directory / name).stat().st_size > MAX_NPM_BYTES:
+                raise Mismatch(f'{name}: exceeds 180 MB compressed')
             check_sha256(directory / name, expected)
             check_destination(directory / name, row)
         except Mismatch as error:

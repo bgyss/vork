@@ -24,12 +24,18 @@ try:
 except (ValueError, OSError) as error:
     p.error(str(error))
 expected = {name: hashlib.sha256(f.read_bytes()).hexdigest() for name, f in runtime.items()}
-with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-*.tgz'))) as t:
+with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-[0-9]*.tgz'))) as t:
     actual = {f.name.removeprefix('package/runtime/'): hashlib.sha256(t.extractfile(f).read()).hexdigest()
               for f in t if f.isfile() and f.name.startswith('package/runtime/')}
     if a.platform != 'windows-x64':
-        for name in ['vork', 'vork-slang-filesystem', 'vork-take-io', 'slang/bin/slangc']:
+        for name in ['vork-slang-filesystem', 'vork-take-io', 'slang/bin/slangc']:
             assert t.getmember('package/runtime/' + name).mode & 0o111, name
+binary = 'vork.exe' if a.platform == 'windows-x64' else 'vork'
+with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-engine-*.tgz'))) as t:
+    member = t.getmember('package/' + binary)
+    assert binary not in actual and member.isfile()
+    assert a.platform == 'windows-x64' or member.mode & 0o111
+    actual[binary] = hashlib.file_digest(t.extractfile(member), 'sha256').hexdigest()
 assert actual == expected, 'npm changed runtime bytes or file set'
 with zipfile.ZipFile(next(a.dist.glob(f'vork_native_{a.platform.replace("-", "_")}-*.whl'))) as z:
     actual = {n.split('/runtime/', 1)[1]: hashlib.sha256(z.read(n)).hexdigest()
