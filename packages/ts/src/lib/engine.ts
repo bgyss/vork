@@ -10,7 +10,7 @@ export function engine(): string {
   }
   const name = target.replace('win32', 'windows');
   try {
-    return createRequire(import.meta.url).resolve(`@voyager-so/vork-${name}/runtime/${process.platform === 'win32' ? 'vork.exe' : 'vork'}`);
+    return createRequire(import.meta.url)(`@voyager-so/vork-${name}/install.cjs`)();
   } catch {
     // Registry dist/lib and archive lib have different depths.
     for (const path of ['../package.json', '../../package.json']) {

@@ -15,6 +15,7 @@ test('registry launcher preserves Windows console shutdown and forwards Unix sig
     const native = `@voyager-so/vork-${os}-x64`;
     const require = Object.assign((module) => {
       if (module === './package.json') return {optionalDependencies: {[native]: '1.0.0'}};
+      if (module === `${native}/install.cjs`) return () => '/native/vork';
       assert.equal(module, 'node:child_process');
       return {spawn: (_binary, args, options) => {
         assert.deepEqual(Array.from(args), ['render']);

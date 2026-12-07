@@ -12,6 +12,7 @@ TARGETS = {
 WINDOWS = 'windows-x64'
 # Archive manifests historically list Darwin last.
 PLATFORMS = tuple(sorted(TARGETS, key=lambda platform: TARGETS[platform][0] == 'darwin'))
+MAX_NPM_BYTES = 180_000_000
 NPM_MAIN = '@voyager-so/vork'
 NPM_NATIVE = {platform: f'{NPM_MAIN}-{platform}' for platform in TARGETS}
 

@@ -57,7 +57,7 @@ project.mkdir()
 (project / 'package.json').write_text('{"name":"registry-install-test","version":"1.0.0","private":true}')
 run([shutil.which('npm'), 'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
      next(dist.glob('voyager-so-vork-[0-9]*.tgz')),
-     next(dist.glob(f'voyager-so-vork-{a.platform}-*.tgz'))], project)
+     *sorted(dist.glob(f'voyager-so-vork-{a.platform}-*.tgz'))], project)
 run([sys.executable, '-m', 'venv', project / '.venv'])
 python = project / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
 run([python, '-m', 'pip', 'install', '--no-index', '--find-links', dist, 'vork', 'vork-native-' + a.platform], project)

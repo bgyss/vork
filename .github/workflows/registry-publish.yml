@@ -22,6 +22,9 @@ on:
         description: Tested manifest SHA-256 retained in the approved release record
         type: string
         required: true
+      source_manifest_sha256:
+        description: Original release receipt when repacking monolithic npm assets (npm only)
+        type: string
       registry:
         description: Registry to publish (select one to finish after a partial failure)
         type: choice
@@ -68,6 +71,21 @@ jobs:
           gh release download "$TAG" --repo "$REPO" --dir registry-dist \
             --pattern '*.tgz' --pattern '*.whl' --pattern tested-manifest.json
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: inputs.source_manifest_sha256
+        with:
+          node-version: '24.22.0'
+      - name: Split approved monolithic npm assets
+        if: inputs.source_manifest_sha256
+        env:
+          ORIGINAL: ${{ inputs.source_manifest_sha256 }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          set -euo pipefail
+          test "$REGISTRY" = npm
+          npm install --global npm@11.19.1
+          mv registry-dist release-input
+          python3 scripts/split-release-npm --dist release-input --output registry-dist --manifest-sha256 "$ORIGINAL"
       - name: Verify the complete set of tested registry files
         env:
           VERSION: ${{ steps.release.outputs.version }}
