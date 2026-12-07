@@ -18,7 +18,7 @@ pub enum MediaBinding {
 }
 
 impl MediaBinding {
-    fn from_file(file: &File, metadata: &std::fs::Metadata) -> Self {
+    pub fn from_file(file: &File, metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -159,6 +159,7 @@ struct Inspection {
 pub struct MediaRevision {
     binding: MediaBinding,
     original: PathBuf,
+    private: Option<Arc<vork_inputs::PrivateInput>>,
     file: Arc<File>,
     signal: Option<vork_inputs::FileSignal>,
     inspection: Mutex<Inspection>,
@@ -212,6 +213,13 @@ impl MediaRevision {
     /// Private revision files can supply the descriptor, but only the live
     /// author-visible binding may reach a decoder, a verifier or a diagnostic.
     pub fn open_named(backing: &Path, path: &Path) -> Result<Arc<Self>> {
+        if let Some(snapshot) = vork_inputs::ExportBytes::current() {
+            return Self::from_snapshot(path, snapshot.private_file(path)?);
+        }
+        Self::from_backing(backing, path)
+    }
+
+    fn from_backing(backing: &Path, path: &Path) -> Result<Arc<Self>> {
         let mut options = File::options();
         options.read(true);
         #[cfg(windows)]
@@ -245,6 +253,7 @@ impl MediaRevision {
         let revision = Self {
             binding,
             original: path.into(),
+            private: None,
             inspection: Mutex::default(),
             signal: vork_inputs::FileSignal::held(path, file.clone()),
             file,
@@ -255,6 +264,15 @@ impl MediaRevision {
             revision.check_format("hls")?;
         }
         Ok(Arc::new(revision))
+    }
+
+    /// Supply seekable decoder input without giving it the authored path.
+    pub fn from_snapshot(path: &Path, backing: Arc<vork_inputs::PrivateInput>) -> Result<Arc<Self>> {
+        let mut revision = Self::from_backing(&backing.path, path)?;
+        let held = Arc::get_mut(&mut revision).expect("new revision has one owner");
+        held.signal = None;
+        held.private = Some(backing);
+        Ok(revision)
     }
 
     /// A scene pins one regular file for all consumers of a media revision.
@@ -304,7 +322,7 @@ impl MediaRevision {
             #[cfg(target_os = "macos")]
             let by_id = PathBuf::from(format!("/.vol/{}/{}", pin.dev(), pin.ino()));
             let names = [
-                self.original.as_path(),
+                self.private.as_ref().map_or(self.original.as_path(), |copy| copy.path.as_path()),
                 #[cfg(target_os = "macos")]
                 &by_id,
             ];

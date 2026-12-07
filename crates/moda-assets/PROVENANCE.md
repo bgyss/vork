@@ -21,3 +21,5 @@ Changes:
   that key with `prepare_raster_natural` (no sizing policy, no 8-bit association), and the entry says its colour is straight (`PreparedImage::straight`,
   `ResolvedAsset::straight`; `PreparedImage::from_straight` for a host's own frames). `prepare_raster` and the
   plain key are unchanged.
+
+- `src/report.rs`: removed the unused runtime event summary and emoji-miss classification hook.

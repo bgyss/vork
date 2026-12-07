@@ -39,7 +39,7 @@ use crate::positioning::{
 use crate::runs::{convert_msdf_runs_to_paragraphs, extract_msdf_runs_by_paragraph};
 use crate::vector::cjk::{js_whitespace, segment_text_for_wrap_with};
 use crate::vector::measure::{
-    place_glyphs, style_font_key, style_to_variant, VectorFontStore, VectorMeasurer,
+    place_glyphs, style_font_key, style_to_variant, VectorFontMiss, VectorFontStore, VectorMeasurer,
 };
 use crate::vector::node_layout::{
     bullet_x_height_px, resolve_vector_runs_with, select_text_engine_with, Canvas2dFontMetricsProvider,
@@ -1278,6 +1278,8 @@ pub struct VectorDecline {
     pub reason: String,
     /// A LOW-CARDINALITY class for the decline ([`VectorEngineDecision::Fallback`]).
     pub cause: String,
+    /// A font load failure encountered while resolving runs on the vector lane.
+    pub font_miss: Option<Box<VectorFontMiss>>,
     /// The font families implicated in this decline.
     pub families: Vec<String>,
     /// The text laid out and a glyph's outline could not be read.
@@ -1309,6 +1311,7 @@ pub fn accept_vector_layout(
     let routed = |reason: String, cause: String, families: Vec<String>| VectorDecline {
         reason,
         cause,
+        font_miss: None,
         families,
         outlines: false,
     };
@@ -1364,17 +1367,24 @@ pub fn accept_vector_layout(
             // resource report prefix-matches it); this appends the variant +
             // differentiated miss class in parentheses so a log line no longer
             // needs a canvas join to say WHICH weight/style missed and WHY.
+            let cause = diag.font_miss.as_ref().map_or_else(
+                || reason.to_string(),
+                |miss| format!("{reason}:{}", miss.class()),
+            );
             let mut reason = match &family {
                 Some(f) => format!("{reason}:{f}"),
                 None => reason.to_string(),
             };
-            if let Some(d) = &diag.detail {
-                reason.push_str(&format!(" ({d})"));
+            if let Some(detail) = &diag.detail {
+                reason.push_str(&format!(" ({detail})"));
             }
-            // Families from `diag`, NOT from `family`: the latter is the oracle dump's
-            // contract and is `None` for `coverage`, which is how coverage
-            // declines kept reporting `families: []`.
-            return Err(routed(reason, diag.cause, diag.families));
+            return Err(VectorDecline {
+                reason,
+                cause,
+                font_miss: diag.font_miss.map(Box::new),
+                families: diag.families,
+                outlines: false,
+            });
         }
     };
     // Run-color quantization — the shared extract→convert pipeline's color
@@ -1395,6 +1405,7 @@ pub fn accept_vector_layout(
     let thrown = |e: ShapeError, outlines: bool| VectorDecline {
         reason: format!("vector-error: {}", e.message()),
         cause: "vector-error".to_string(),
+        font_miss: None,
         families: Vec::new(),
         outlines,
     };

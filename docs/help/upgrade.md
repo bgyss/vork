@@ -4,6 +4,17 @@ For breaking changes by version and how to rewrite older scenes, use vork help u
 <!-- all -->
 Breaking changes, newest first.
 
+Next release (from 0.8.0)
+- Move profile settings.samples and settings.seed into sampling. Replace settings.denoise
+  with reconstruct (oidn for required denoising, auto for a preferred denoiser,
+  film for native raster, or none for raw samples).
+  Use primary, shading and secondary for transport choices. For studio lighting select
+  fragment=std/studio. Derived files inherit explicit delivery references.
+  Read resolved blocks from render_settings.profile.blocks in picture receipts.
+- Keep std/final for motion blur and set render.motion_blur in the scene.
+  Final uses a pinhole for open apertures. Use std/path for lens blur.
+- Use sim/smoke. Port smoke_source injection to source, a full smoke update to modifier, and smoke_force to force.
+
 0.8.0 (from 0.7.0)
 - The instance attribute name id is now reserved. Rename a custom id column and its material bindings.
   For stable instance identity, use instances.ids with a u32 buffer.
@@ -12,23 +23,31 @@ Breaking changes, newest first.
   identify a render of the previous scene.
 - Set render.resolution and render.fps in the scene. Previs supplies 1280x720 and 24 fps for omitted fields.
   Call overrides take precedence, e.g. --set resolution=1080x1920 --set fps=30.
-- On image × attribute inputs, channel selects the image component. Supply the desired attribute component as a scalar column.
+- On image × attribute inputs, channel selects the image component. With channel omitted, a scalar input uses
+  the image's red channel and base_color uses its RGB. A scalar input reads the attribute's first component;
+  base_color reads its first three, so repeat one value across them to scale all three channels by it.
 - Remove time.pitch from scene nodes. Audio pitch follows clock speed.
 - Move each program.bindings.NAME to material.inputs.NAME = {"buffer":"..."} on each compute instance.
 - Curves now default to centripetal Catmull–Rom interpolation. Set
   "basis": "linear" on curve geometry to keep straight polyline spans.
 - composition.space defaults to "3d" on scenes and nodes. Write "space":"2d" for canvases.
 - std/previs now draws matte grey clay with material cut-outs. Use std/final for textured previs.
-- A custom profile based on std/previs now inherits clay; set clay to null to keep your lit materials.
+- A custom profile based on std/previs inherits clay shading and studio lighting.
+  To keep materials lit by the scene, use
+<!-- help-example previs-profile -->
+  {"version":1,"base":"std/previs","shading":"material","fragment":null}.
+<!-- /help-example -->
 - In custom profile files, replace "level": 0 or "level": 1 with "base": "std/final".
-  For level 0, add settings.samples = 4 if samples was omitted to keep the old
+  For level 0, add sampling.samples = 4 if samples was omitted to keep the old
   budget. The Final raster recipe can still change the look. Level 1 keeps its
   eight-sample default. Keep any explicit samples value.
   Replace "level": 2 with "base": "std/path" and "level": 3 with "base": "std/previs".
-  Keep version, description and settings. Omitted fields inherit the bundled base, including denoise and previs clay.
+  Keep version and description. Move explicit samples and seed into sampling. Omitted fields inherit the bundled base, including denoise and previs clay.
   If your old profile omitted denoise and should keep it off, write
-  settings.denoise:false explicitly. For example, replace {"version":1,"level":1} with
-  {"version":1,"base":"std/final","settings":{"denoise":false}} to keep eight samples
+  "reconstruct":"film" for raster or "reconstruct":"none" for path. For explicit denoising use "reconstruct":"oidn". For example, replace {"version":1,"level":1} with
+<!-- help-example film-profile -->
+  {"version":1,"base":"std/final","sampling":{"samples":8},"reconstruct":"film"} to keep eight samples
+<!-- /help-example -->
   with denoise off.
 - --profile std/draft selects std/final. Use std/final as the profile file base.
 - For picture sidecars, replace meta["settings"] reads with meta["render_settings"].
@@ -41,7 +60,9 @@ Breaking changes, newest first.
 - Replace authored exponential world fog with std/height_fog. For example,
   scattering = albedo * d and absorption = (1 - albedo) * d, with
   d = 0.01 * exp(-0.04 * world_position.y), becomes
+<!-- help-example world-fog -->
   {"program":"std/height_fog","inputs":{"density":0.01,"falloff":0.04,"color":[0.92,0.93,0.96],"absorption_color":[0.08,0.07,0.04],"anisotropy":0.3}}
+<!-- /help-example -->
   for that albedo and phase. Other spatial programs require a closed carrier.
 
 0.7.0 (from 0.6.3)
@@ -109,8 +130,10 @@ Scene fields that moved (refused; rewrite as shown, the picture is unchanged)
 - render.compositor is composition.compositor; a rendered image's graph moves beside its render.
   before: {"render": {"compositor": ["bloom", "grade"]},
            "images": {"cap": {"render": {"camera": "c", "compositor": ["blur"]}}}}
+<!-- help-example nested-compositor -->
   after:  {"composition": {"space": "3d", "compositor": ["bloom", "grade"]},
            "images": {"cap": {"composition": {"compositor": ["blur"]}, "render": {"camera": "c"}}}}
+<!-- /help-example -->
   An image's composition takes no space.
 - Compositor graph bindings name a step, not a node.
   before: "inputs": {"source": {"node": "glow"}}
@@ -248,10 +271,12 @@ Scene and script changes
   Custom surfaces retain their program and animation. Remove compensating bindings.
 - SDK render at and environmentImage/environment_image fps take numbers.
   Scene clocks, CLI --at and render --set fps still accept rational strings.
-- SDK writers preserve explicit $schema but no longer insert it. Completion
-  metadata requires warnings; upgrade SDK and executable together.
-- Writers retire obsolete generated buffers referenced by the destination's old
-  JSON. Copy JSON and buffers for snapshots; serialize saves and reads. New files
+<!-- member scene.$schema -->
+- SDK writers preserve explicit $schema but no longer insert it.
+<!-- /member -->
+- Completion metadata requires warnings; upgrade SDK and executable together.
+- Writers never delete buffer sidecars from earlier saves; remove unused ones
+  yourself. Copy JSON and buffers for snapshots; serialize saves. New files
   use 0666 subject to umask; replacement JSON retains permissions.
 - Transforms, weights, speeds and shutter width stay numeric. Exact clock
   arithmetic covers frames, media, simulation ticks and discrete decisions.

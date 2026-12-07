@@ -29,8 +29,11 @@ impl Source {
             .size()
             .checked_mul(3)
             .context("deformation input size overflow")?;
-        let limit = u64::from(r.device.limits().max_storage_buffer_binding_size)
-            .min(r.device.limits().max_buffer_size);
+        let limits = r.device.limits();
+        let limit = vork_limits::storage_binding_bytes(
+            limits.max_buffer_size,
+            limits.max_storage_buffer_binding_size,
+        );
         ensure!(
             size <= limit,
             crate::gpu_memory::device_limit("deformation input", format_args!("{size} bytes"), format_args!("{limit} bytes"), "split the mesh into smaller objects")
@@ -127,8 +130,11 @@ impl AttributeRows {
     ) -> Result<Self> {
         let rows = u64::from(layout.custom) + 1;
         let size = u64::from(count) * rows * 16 * 3;
-        let limit = u64::from(r.device.limits().max_storage_buffer_binding_size)
-            .min(r.device.limits().max_buffer_size);
+        let limits = r.device.limits();
+        let limit = vork_limits::storage_binding_bytes(
+            limits.max_buffer_size,
+            limits.max_storage_buffer_binding_size,
+        );
         ensure!(
             size <= limit,
             crate::gpu_memory::device_limit("geometry stage attribute inputs", format_args!("{size} bytes"), format_args!("{limit} bytes"), "split geometry into smaller objects")

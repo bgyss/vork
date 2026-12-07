@@ -6,6 +6,8 @@ pub use image_plan::{CompositeReads, sampled_compositor_images, trace_compositor
 pub use output::{ColorConversion, OutputDestination, OutputDisplay, WorkingColorSpace};
 pub use vork_time::Time;
 pub mod animation;
+mod buffer_words;
+pub use buffer_words::{FileSpans, RowNumber};
 pub mod canvas;
 mod compose;
 mod constants;
@@ -13,6 +15,7 @@ pub mod diagnostics;
 pub mod geometry;
 mod inline;
 mod resources;
+pub use resources::ResourceRead;
 mod image_plan;
 pub mod light;
 pub mod material;
@@ -22,15 +25,19 @@ use node_index::NodeIndex;
 pub mod profile;
 pub mod render;
 mod schema;
+pub mod experimental;
 pub mod targets;
 pub mod text;
 pub mod time;
 mod validate;
+mod writers;
+pub use writers::document_writes;
 pub use animation::*;
 pub use canvas::{AspectRatio, Composition, DashArray, FillRule, Fit, ImagePaint, MaterialPaint, LineCap, LineJoin, NoDash, NoPaint, Paint, PaintLayer, PaintOrder, Space};
-pub use text::{Content, Direction, FontFiles, FontStyle, FontWeight, FontWeightKeyword, LineBreak, LineHeight, LineHeightNormal, Run, TextAlign, TextUnit, UnitProperty, WhiteSpace, WordBreak, laid_out_runs, laid_out_text, transform_origin, unit_ranges};
+pub use text::{Content, Direction, FontFiles, FontStyle, FontWeight, FontWeightKeyword, LineBreak, LineHeight, LineHeightNormal, Run, TabSize, TextAlign, TextUnit, UnitProperty, WhiteSpace, WordBreak, laid_out_runs, laid_out_text, transform_origin, unit_ranges};
 use anyhow::{Context, Result, bail, ensure};
 pub use constants::{OPENPBR, OPENPBR_TABLE};
+pub use inline::{definitions, named_references};
 pub use geometry::*;
 pub use light::*;
 pub use material::*;
@@ -38,7 +45,7 @@ pub use node::*;
 pub use profile::*;
 pub use render::*;
 pub use time::*;
-pub use schema::{api_field, documents, lookup_only_field, schema};
+pub use schema::{api_field, documents, full_help_reference, lookup_only_field, schema};
 pub use validate::{validate_openpbr_input, CanvasRead, MediaReaders};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -74,12 +81,16 @@ pub enum NameOr<T> {
 }
 // Paint reads belong to these exact nodes and resolved tracks. Any edit starts
 // a new revision. A cloned scene owns new node addresses and builds its own index.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct Scene {
     fields: SceneFields,
     #[serde(skip)]
     omitted_delivery: DeliveryOmissions,
+    /// Immutable file inputs shared by export identity and installation.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub export_snapshot: Option<std::sync::Arc<ExportSnapshot>>,
     #[serde(skip)]
     paint_reads: std::sync::OnceLock<PaintReads>,
     #[serde(skip)]
@@ -89,6 +100,30 @@ pub struct Scene {
 impl Clone for Scene {
     fn clone(&self) -> Self {
         self.clone_with(self.nodes.clone(), self.animation.clone())
+    }
+}
+
+/// A scene serializes as a document that loads back to the same content:
+/// generated columns as their rows and deferred geometry as its definition.
+/// Node extras are tool data, not content, and are left out ([`Node::extras`]).
+/// [`SceneFields`] serializes as stored, naming generated columns by their
+/// descriptors; that is the form identity hashes.
+impl Serialize for Scene {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.generated_buffer_words.is_empty() && self.deferred_geometry.is_empty() {
+            return self.fields.serialize(serializer);
+        }
+        let mut value = serde_json::to_value(&self.fields).map_err(serde::ser::Error::custom)?;
+        for (name, words) in &self.generated_buffer_words {
+            let (Some(buffer), Some(descriptor)) = (value["buffers"].get_mut(name).and_then(serde_json::Value::as_object_mut),
+                self.buffers.get(name)) else { continue };
+            buffer.remove("count");
+            buffer.insert("data".into(), descriptor.element_type.rows(words).into());
+        }
+        for (name, definition) in &self.deferred_geometry {
+            value["geometry"][name] = (**definition).clone();
+        }
+        value.serialize(serializer)
     }
 }
 
@@ -102,19 +137,147 @@ impl std::ops::DerefMut for Scene {
 }
 
 impl Scene {
+    pub fn instance_takes(&self) -> impl Iterator<Item = (&str, &Instances)> {
+        let mut pending = self.nodes.iter().rev().collect::<Vec<_>>();
+        std::iter::from_fn(move || {
+            while let Some(node) = pending.pop() {
+                pending.extend(node.children.iter().rev());
+                if let NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {
+                    if instances.take.is_some() {
+                        return Some((node.name.as_str(), instances));
+                    }
+                }
+            }
+            None
+        })
+    }
+
     /// Recorded buffers are inputs shared by all solver scopes. Cache the
     /// ownership lookup for the many geometry and material consumers at install.
     pub fn take_destinations(&self) -> &std::collections::BTreeSet<String> {
-        self.take_destinations.get_or_init(|| self.geometry.values().filter(|g| g.take.is_some())
-            .flat_map(|g| g.take_columns().map(|(_, name)| name).chain(g.count.iter()))
+        self.take_destinations.get_or_init(|| self.geometry.values().flat_map(Geometry::take_destinations)
+            .chain(self.instance_takes().flat_map(|(_, inst)| inst.take_destinations()))
             .cloned().collect())
+    }
+
+    /// Whether anything in the scene writes `buffer`: a take playing into it,
+    /// or a compute material binding it writable. [`document_writes`] applies
+    /// the same rule to a document that has not loaded.
+    pub fn writes_buffer(&self, buffer: &str) -> bool {
+        self.take_destinations().contains(buffer) || self.compute_writes_buffer(buffer, |_| true)
+    }
+
+    /// Whether a compute material selected by the consumer writes this buffer.
+    pub fn compute_writes_buffer(&self, buffer: &str, relevant: impl Fn(&Program) -> bool) -> bool {
+        self.compute_materials().any(|(_, material, program)|
+            relevant(program) && (program.sim_callback.is_some() || !self.solver_ownership.reads(&material.program, buffer))
+                && material.buffer_inputs().any(|(alias, bound)|
+                bound == buffer && program.binding_writes(alias, self.is_simulation_state(buffer))))
+    }
+
+    /// Rigid solver columns that hold no state between ticks: the recorded
+    /// solver initializes them before first use on every attempt, so they are
+    /// left out of checkpoints. A column some other consumer observes (a
+    /// material outside the rigid units, a geometry or instance column, a take)
+    /// is kept. Install's checkpoint columns and ask's admission both use this.
+    pub fn rigid_attempt_scratch(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut scratch = BTreeMap::new();
+        for (occurrence, material, program) in self.compute_materials() {
+            let Some(owner) = self.solver_ownership.rigid_materials.get(occurrence) else { continue; };
+            let Some(unit) = program.bundled_compute.as_deref() else { continue; };
+            for &alias in crate::libraries::rigid_attempt_scratch(unit) {
+                let Some(Input::Buffer(binding)) = material.inputs.get(alias) else {
+                    bail!("rigid program {unit}: attempt scratch {alias} requires a buffer binding");
+                };
+                scratch.insert(binding.buffer.clone(), owner);
+            }
+        }
+        if scratch.is_empty() {
+            return Ok(Default::default());
+        }
+        for name in self.take_destinations() { scratch.remove(name); }
+        for (occurrence, material) in &self.materials {
+            let owner = self.solver_ownership.rigid_materials.get(occurrence);
+            for input in material.inputs.values() {
+                let name = match input {
+                    Input::Buffer(binding) => &binding.buffer,
+                    Input::Grid(binding) => &binding.grid,
+                    _ => continue,
+                };
+                if scratch.get(name).copied() != owner {
+                    scratch.remove(name);
+                }
+            }
+        }
+        for geometry in self.geometry.values() {
+            for name in geometry.buffer_dependencies() {
+                scratch.remove(name);
+            }
+        }
+        self.visit_space_nodes(|node, _| {
+            if let NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {
+                for name in instances.attributes.values().chain(&instances.ids).chain(&instances.count) {
+                    scratch.remove(name);
+                }
+            }
+        });
+        Ok(scratch.into_keys().collect())
+    }
+
+    /// Whether a compute program writes any of `columns` of the node's instances.
+    pub fn writes_instance_attributes(&self, node: &Node, columns: &[&str]) -> bool {
+        matches!(&node.kind, NodeKind::Mesh { instances: Some(inst), .. } if inst.attributes.iter()
+            .any(|(key, name)| columns.contains(&key.as_str()) && self.writes_buffer(name)))
+    }
+
+    /// A mesh whose instances a compute program places: it writes their
+    /// transforms or count on the GPU.
+    pub fn places_instances(&self, node: &Node) -> bool {
+        matches!(&node.kind, NodeKind::Mesh { instances: Some(inst), .. }
+            if inst.count.is_some() || inst.ids.as_ref().is_some_and(|ids| self.writes_buffer(ids)))
+            || self.writes_instance_attributes(node, &["TRANSLATION", "ROTATION", "SCALE"])
+    }
+
+    /// Geometry whose rows are produced while the scene runs: a take, a
+    /// solver receipt, a counted row set or any column a program writes.
+    pub fn computed_geometry(&self, g: &Geometry) -> bool {
+        if matches!(g.topology, Topology::Volume | Topology::Implicit) {
+            return false;
+        }
+        g.take.is_some() || g.status.is_some() || g.count.is_some()
+            || g.attributes.values().chain(g.widths.iter()).chain(g.ids.iter()).any(|name| self.writes_buffer(name))
+    }
+
+    /// What a geometry reference (a mesh a compute program samples, such as a
+    /// collider) must be. Solver builders and installation share this rule,
+    /// so a builder refuses what publication would refuse, with the same reason.
+    pub fn admit_geometry_reference(&self, node: &Node) -> Result<()> {
+        let name = &node.name;
+        let NodeKind::Mesh { geometry, .. } = &node.kind else {
+            bail!("geometry reference {name:?}: use a native mesh node with named geometry");
+        };
+        ensure!(!self.places_instances(node),
+            "geometry reference {name:?}: GPU instance placement/counts require canonical placement sampling; use node animation tracks on a separately named native mesh collider");
+        let shape = self.geometry.get(geometry)
+            .with_context(|| format!("geometry reference {name:?}: geometry {geometry:?} does not exist"))?;
+        ensure!(
+            matches!(shape.topology, Topology::Triangles) && shape.subdivision.is_none() && shape.face_vertex_counts.is_none(),
+            "geometry reference {name:?}: use fixed triangles or a triangle collision proxy"
+        );
+        ensure!(!self.computed_geometry(shape),
+            "geometry reference {name:?}: computed collider dependencies need an ordered state snapshot; use an animated mesh collision proxy");
+        ensure!(shape.attributes.contains_key("NORMAL"),
+            "geometry reference {name:?}: source-row NORMAL is required; author NORMAL (split triangle vertices for face normals) before binding this collider");
+        Ok(())
     }
 
     fn clone_with(&self, nodes: Vec<Node>, animation: Vec<Layer>) -> Self {
         Self {
             fields: SceneFields {
                 composite_reads: self.composite_reads.clone(),
+                solver_ownership: self.solver_ownership.clone(),
                 generated_buffer_words: self.generated_buffer_words.clone(),
+                deferred_geometry: self.deferred_geometry.clone(),
                 gaussian_proxy_geometry: self.gaussian_proxy_geometry.clone(),
                 origins: self.origins.clone(),
                 expansion_files: self.expansion_files.clone(),
@@ -138,6 +301,7 @@ impl Scene {
             paint_reads: Default::default(),
             take_destinations: Default::default(),
             omitted_delivery: self.omitted_delivery,
+            export_snapshot: self.export_snapshot.clone(),
         }
     }
 
@@ -153,14 +317,34 @@ impl Scene {
         self.simulation.as_ref().is_some_and(|sim| sim.state.iter().any(|name| name == buffer))
     }
 
-    /// Frame bindings to simulation-owned buffers expose only reads.
-    pub fn compute_binding_writable(&self, program: &Program, buffer: &str) -> bool {
-        program.schedule != Some(ComputeSchedule::Frame) || !self.is_simulation_state(buffer)
+    /// Frame bindings to simulation-owned buffers expose only reads, and so
+    /// does every binding of a recorded solver's buffer outside the solver
+    /// (the [`Self::solver_ownership`] admission found).
+    pub fn compute_binding_writable(&self, program_name: &str, buffer: &str) -> bool {
+        self.compute_binding_writable_under(&self.solver_ownership, program_name, buffer)
+    }
+
+    /// [`Self::compute_binding_writable`] with the ownership admission is
+    /// establishing for this scene.
+    pub fn compute_binding_writable_under(&self, owned: &SolverOwnership, program_name: &str, buffer: &str) -> bool {
+        let program = &self.programs[program_name];
+        let state = self.is_simulation_state(buffer);
+        if program.sim_callback.is_none() {
+            return !owned.reads(program_name, buffer) && program.binding_writes("", state);
+        }
+        // A callback writes the buffer when any of its instances binds it to
+        // a slot of its role.
+        self.materials.values().any(|material| {
+            material.program == program_name && material.buffer_inputs().any(|(alias, bound)| {
+                bound == buffer && program.binding_writes(alias, state)
+            })
+        })
     }
 
     pub fn frame_reads_simulation(&self) -> bool {
         self.compute_materials().any(|(_, material, program)|
-            material.buffer_inputs().any(|(_, name)| !self.compute_binding_writable(program, name)))
+            program.schedule == Some(ComputeSchedule::Frame) &&
+                material.buffer_inputs().any(|(_, name)| self.is_simulation_state(name)))
     }
 
     pub fn compute_materials(&self) -> impl Iterator<Item = (&String, &Material, &Program)> {
@@ -178,12 +362,75 @@ impl Scene {
     }
 }
 
+/// The buffers and passes of the scene's recorded solvers. Outside its record
+/// a solver is only read: a pass that is not one of its own binds its buffers
+/// read-only, with loads and no stores or atomics. A simulation callback's
+/// role slots are writes by contract and stay writable, so admission refuses
+/// a foreign callback that binds a solver buffer to one. Empty until
+/// admission fills it, which every load and installation runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SolverOwnership {
+    pub buffers: std::collections::BTreeSet<String>,
+    pub programs: std::collections::BTreeSet<String>,
+    /// Material occurrence to rigid solver name, from admitted expansions.
+    pub rigid_materials: BTreeMap<String, String>,
+    /// Smoke tick-control buffer to the admitted candidate visits per column.
+    pub smoke_column_candidates: BTreeMap<String, u32>,
+}
+
+impl SolverOwnership {
+    /// Whether the binding is outside the solver that supplies the buffer.
+    fn reads(&self, program_name: &str, buffer: &str) -> bool {
+        self.buffers.contains(buffer) && !self.programs.contains(program_name)
+    }
+}
+
+impl SimCallback {
+    fn writes_binding(self, alias: &str) -> bool {
+        let Some(slot) = alias.strip_prefix("__vork_sim_") else {
+            return false;
+        };
+        slot == "status" || match self {
+            Self::SmokeSource => slot == "rates",
+            Self::SmokeModifier => matches!(slot, "density" | "temperature" | "out_fuel"),
+            Self::SmokeForce => matches!(slot, "v2" | "high2"),
+            Self::RigidForce => slot == "acceleration",
+        }
+    }
+}
+
 /// File bytes consumed during native geometry expansion and their authored origin.
 #[derive(Clone, Debug)]
 pub struct ExpansionFile {
     pub digest: [u8; 32],
     pub owner: String,
     pub authored: String,
+}
+
+/// File revisions and decoded numeric views retained by an identified export.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct ExportSnapshot {
+    pub inputs: vork_inputs::ExportBytes,
+    pub numeric: BTreeMap<String, std::sync::Arc<Vec<u32>>>,
+    pub files: BTreeMap<std::path::PathBuf, ExportFile>,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ExportFile {
+    pub whole_asset: bool,
+    pub digest: [u8; 32],
+    pub grids: BTreeMap<(String, u32), CapturedGrid>,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CapturedGrid {
+    pub digest: [u8; 32],
+    pub words: std::sync::Arc<Vec<u32>>,
+    pub bounds: (glam::Vec3, glam::Vec3),
+    pub range: (f32, f32),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -193,9 +440,17 @@ pub struct SceneFields {
     /// Compiler-observed pixel reads for media-clock admission.
     #[serde(skip)]
     pub composite_reads: Table<CompositeReads>,
+    /// The resources recorded solvers build, as admission found them.
+    #[serde(skip)]
+    pub solver_ownership: SolverOwnership,
     /// Installation-generated numeric columns, keyed by their buffer descriptors.
     #[serde(skip)]
     pub generated_buffer_words: Table<std::sync::Arc<Vec<u32>>>,
+    /// Named generator geometry this load left unbuilt because nothing drew
+    /// it, as authored. It is absent from `geometry` until a reader or an edit
+    /// builds it; serializing the scene writes the definition back.
+    #[serde(skip)]
+    pub deferred_geometry: Table<std::sync::Arc<serde_json::Value>>,
     /// Geometry whose material POSITION comes from the instance translation.
     #[serde(skip)]
     pub gaussian_proxy_geometry: Option<String>,
@@ -320,7 +575,7 @@ impl Scene {
         let bytes = diagnostics::without_bom(bytes);
         if let Some(refusal) = diagnostics::too_deep(bytes, MAX_JSON_DEPTH, "scene") { return Err(refusal); }
         let value = diagnostics::read_value(bytes).map_err(|error| diagnostics::decode_error(bytes, error))?;
-        Self::parse_value(value, authored, file, |error| diagnostics::decode_error(bytes, error))
+        Self::parse_value(value, &Table::new(), authored, file, |error| diagnostics::decode_error(bytes, error))
     }
     /// Admit an expanded document without encoding and parsing it again. The document is consumed. When a
     /// field fails to decode, `pre_lowering` makes the same document once more, for the diagnostics byte
@@ -328,6 +583,16 @@ impl Scene {
     #[doc(hidden)]
     pub fn parse_value_with_source(value: serde_json::Value, authored: &[u8], file: Option<&Path>,
         pre_lowering: impl FnOnce() -> Result<serde_json::Value>) -> Result<Self> {
+        Self::parse_loaded(value, Table::new(), authored, file, pre_lowering)
+    }
+    /// [`Self::parse_value_with_source`] for a load that left named geometry
+    /// unbuilt (`deferred`, by authored key). Each key stays reserved while
+    /// inline resources are named, exactly as a built entry's would, so no
+    /// inline geometry can take it; the scene keeps the definitions in
+    /// [`SceneFields::deferred_geometry`].
+    #[doc(hidden)]
+    pub fn parse_loaded(value: serde_json::Value, deferred: Table<std::sync::Arc<serde_json::Value>>, authored: &[u8],
+        file: Option<&Path>, pre_lowering: impl FnOnce() -> Result<serde_json::Value>) -> Result<Self> {
         // Expansion can add nesting to input that was admitted as bytes: the expanded document keeps the same
         // limit, with the refusal byte admission gives. The walk stops at the limit.
         fn reaches_input_limit(value: &serde_json::Value, remaining: usize) -> bool {
@@ -342,17 +607,20 @@ impl Scene {
         if reaches_input_limit(&value, MAX_JSON_DEPTH + 1) {
             return Err(diagnostics::nesting_refusal(MAX_JSON_DEPTH, "scene"));
         }
-        Self::parse_value(value, authored, file, |error| {
-            match pre_lowering().and_then(|value| Ok(serde_json::to_vec(&value)?)) {
+        let mut scene = Self::parse_value(value, &deferred, authored, file, |error| {
+            match pre_lowering().and_then(|value| Ok(serde_json::value_to_vec(&value)?)) {
                 Ok(bytes) => diagnostics::decode_error(&bytes, error),
                 Err(_) => error.into(),
             }
-        })
+        })?;
+        scene.deferred_geometry = deferred;
+        Ok(scene)
     }
-    fn parse_value(mut value: serde_json::Value, authored: &[u8], file: Option<&Path>,
+    fn parse_value(mut value: serde_json::Value, deferred: &Table<std::sync::Arc<serde_json::Value>>, authored: &[u8], file: Option<&Path>,
         decode_error: impl FnOnce(serde_json::Error) -> anyhow::Error) -> Result<Self> {
         // Inline resource names and admission diagnostics must not depend on map storage.
         value.sort_all_objects();
+        experimental::admit(&value, file)?;
         ensure!(value.pointer("/render/settings").is_none(),
             "render.settings: render settings are not scene content; choose them with --profile (vork help profiles)");
         // Tests switch final dither off on a parsed document (Render::dither); authored scenes cannot.
@@ -381,7 +649,8 @@ impl Scene {
         // before inline resources are hoisted, so each path is the one the author wrote: an image may be inline
         // in any material input. A scene's own composition must also say its space, which an old scene never
         // wrote: a scene without a composition is a world.
-        fn moved_fields(value: &serde_json::Value, path: &str, moved: &mut Vec<String>) {
+        // `node` marks a node object, or a list of them.
+        fn moved_fields(value: &serde_json::Value, path: &str, node: bool, moved: &mut Vec<String>) {
             match value {
                 serde_json::Value::Object(fields) => {
                     if let Some(render) = fields.get("render").filter(|render| render.is_object()) {
@@ -394,17 +663,26 @@ impl Scene {
                             moved.push(crate::migration::message("render.compositor", &[("old", &field("render")), ("new", &field("composition"))]));
                         }
                     }
-                    for (name, field) in fields { moved_fields(field, &diagnostics::member(path, name), moved); }
+                    for (name, field) in fields {
+                        // A node's extras belong to tools, not to the scene format.
+                        if node && name == "extras" { continue; }
+                        let nodes = field.is_array() && ((path.is_empty() && name == "nodes") || (node && name == "children"));
+                        moved_fields(field, &diagnostics::member(path, name), nodes, moved);
+                    }
                 }
                 serde_json::Value::Array(items) => {
-                    for (index, item) in items.iter().enumerate() { moved_fields(item, &format!("{path}[{index}]"), moved); }
+                    for (index, item) in items.iter().enumerate() {
+                        if item.is_object() || item.is_array() {
+                            moved_fields(item, &format!("{path}[{index}]"), node, moved);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         fn refuse_moved_fields(value: &serde_json::Value) -> Result<()> {
             let mut moved = Vec::new();
-            moved_fields(value, "", &mut moved);
+            moved_fields(value, "", false, &mut moved);
             if moved.is_empty() { return Ok(()); }
             anyhow::bail!("{}", crate::migration::message("moved fields", &[("moved", &moved.join("; "))]))
         }
@@ -412,7 +690,20 @@ impl Scene {
             "outputs are render-call destinations; use --out with a path or output descriptor");
         refuse_moved_fields(&value)?;
         canvas::refuse_unbuilt(&value)?;
+        // Deferred geometry holds its key while inline resources are named, as
+        // a built entry would: a different definition takes a suffixed name.
+        if !deferred.is_empty() {
+            let table = value.as_object_mut().context("supply a scene object")?
+                .entry("geometry").or_insert_with(|| serde_json::Value::Object(Default::default()));
+            let table = table.as_object_mut().context("geometry must be a table")?;
+            for name in deferred.keys() {
+                ensure!(table.insert(name.clone(), serde_json::Value::Null).is_none(), "geometry {name:?}: deferred and built");
+            }
+        }
         let mut origins = inline::lower(&mut value);
+        if let Some(table) = value.get_mut("geometry").and_then(serde_json::Value::as_object_mut).filter(|_| !deferred.is_empty()) {
+            table.retain(|name, _| !deferred.contains_key(name));
+        }
         if let Some(programs) = value.get("programs").and_then(serde_json::Value::as_object) {
             for (name, program) in programs {
                 ensure!(program.get("bindings").is_none(),
@@ -428,13 +719,52 @@ impl Scene {
             resolution: value.pointer("/render/resolution").is_none(),
             fps: value.pointer("/render/fps").is_none(),
         };
+        // Admission already owns these JSON rows. Move them into the typed
+        // buffers instead of deserializing every Value into another Value.
+        let rows = value.get_mut("buffers").and_then(serde_json::Value::as_object_mut)
+            .into_iter().flatten().filter_map(|(name, buffer)| {
+                let data = buffer.get_mut("data").filter(|data| data.is_array())?;
+                let serde_json::Value::Array(rows) = data.take() else { unreachable!() };
+                Some((name.clone(), rows))
+            }).collect::<Vec<_>>();
         let mut scene: Self = serde_json::from_value(value)
             .map_err(decode_error)?;
+        for (name, rows) in rows {
+            scene.buffers.get_mut(&name).expect("buffer descriptor was decoded").data = Some(rows);
+        }
         ensure!(!scene.materials.keys().any(|name| name.starts_with("__vork_")),
             "material names starting with __vork_ are reserved for the renderer");
         for material in scene.materials.values() {
             ensure!(!matches!(material.program.as_str(), "std/agx" | "std/standard" | "blender/filmic") || !material.inputs.contains_key("dither_intensity"),
                 "{}", crate::migration::message("view.inputs.dither_intensity", &[("name", &material.program)]));
+        }
+        // Resolve only instances. Keep a slot's authored source in one place in the scene;
+        // two instances can bind the same program to independent grids.
+        let mut resolved = Vec::new();
+        for (name, entry) in &scene.programs {
+            let Some(target) = &entry.program else { continue };
+            ensure!(entry.source.is_none() && entry.file.is_none() && entry.source_origin.is_none(),
+                "program {name}: use exactly one named program, source or file");
+            if let Some(message) = crate::libraries::removed_module(target) { bail!("{message}"); }
+            let location = if let Some(source) = crate::libraries::compute_program(target) {
+                (Some(source.to_owned()), None, None)
+            } else {
+                let template = scene.programs.get(target)
+                    .with_context(|| format!("program {name}: supply a bundled compute name or a program defined in scene.programs; unknown {target}"))?;
+                ensure!(template.program.is_none() && (template.source.is_some() ^ template.file.is_some()),
+                    "program {name}: give source program {target} one file or source");
+                (template.source.clone(), template.file.clone(), template.source_origin.clone())
+            };
+            resolved.push((name.clone(), location));
+        }
+        for (name, (source, file, origin)) in resolved {
+            let entry = scene.programs.get_mut(&name).unwrap();
+            if entry.sim_callback.is_some() { entry.callback_origin = entry.program.clone(); }
+            entry.bundled_compute = entry.program.as_ref().filter(|name|crate::libraries::compute_program(name).is_some()).cloned();
+            entry.program = None;
+            entry.source = source;
+            entry.file = file;
+            entry.source_origin = origin;
         }
         scene.origins = origins;
         scene.omitted_delivery = omitted_delivery;
@@ -452,8 +782,16 @@ impl Scene {
     pub fn validate(&self) -> Result<()> { self.validate_content(true) }
     /// Validate graph content; sample-only consumers do not require a camera.
     pub fn validate_content(&self,require_camera:bool)->Result<()> {
+        self.validate_with_camera(require_camera, require_camera)
+    }
+    /// A kept document can be opened before a render call selects its main camera.
+    #[doc(hidden)]
+    pub fn validate_for_session_open(&self) -> Result<()> {
+        self.validate_content(false)
+    }
+    fn validate_with_camera(&self, require_camera: bool, require_selection: bool) -> Result<()> {
         self.validate_compositions()?;
-        if self.has_composition_parts() { return self.validate_parts(require_camera); }
+        if self.has_composition_parts() { return self.validate_parts(require_camera, require_selection); }
         if let Some(p) = &self.propagation {
             ensure!(self.programs.contains_key(&p.program), "unknown propagation program {}", p.program);
             ensure!(p.bounds.iter().flatten().all(|v|v.is_finite()) && (0..3).all(|i|p.bounds[0][i]<p.bounds[1][i]), "propagation.bounds must have finite ordered endpoints");
@@ -481,15 +819,16 @@ impl Scene {
         let mut has_assets = false;
         fn visit<'a>(
             nodes: &'a [Node],
+            canvas: bool,
             names: &mut NodeIndex<'a>,
             groups: &mut std::collections::HashSet<&'a str>,
             cameras: &mut usize,
             has_assets: &mut bool,
         ) -> Result<()> {
             for n in nodes {
-                let (id, unique) = names.push(n);
+                let (id, unique) = names.push(n, canvas);
                 if !n.name.is_empty() {
-                    validate_name(&n.name)?;
+                    if !n.is_session_view() { validate_name(&n.name)?; }
                     ensure!(
                         unique,
                         "duplicate node name {:?}; node names must be unique",
@@ -518,12 +857,12 @@ impl Scene {
                 if matches!(n.kind, NodeKind::Camera { .. }) {
                     *cameras += 1;
                 }
-                visit(&n.children, names, groups, cameras, has_assets)?;
+                visit(&n.children, n.composition.as_ref().map_or(canvas, |c| c.space == Space::Canvas), names, groups, cameras, has_assets)?;
                 names.end[id] = names.nodes.len();
             }
             Ok(())
         }
-        visit(&self.nodes, &mut names, &mut groups, &mut cameras, &mut has_assets)?;
+        visit(&self.nodes, self.is_canvas(), &mut names, &mut groups, &mut cameras, &mut has_assets)?;
         let drawing = self.media_readers();
         self.validate_canvas(&names, &drawing)?;
         ensure!(!require_camera || cameras > 0 || has_assets || self.is_canvas(), "scene requires at least one camera");
@@ -550,12 +889,18 @@ impl Scene {
         validate_links(&self.nodes, &groups)?;
         let mut errors = Vec::new();
         errors.extend(self.buffers.iter().map(|(name, b)| -> Result<()> {
-            ensure!(
-                b.dims.is_some() || b.data.is_some() != b.file.is_some()
-                    || self.generated_buffer_words.contains_key(name),
-                "buffer requires dims or exactly one of data or file"
-            );
-            Ok(())
+            if b.dims.is_some() || b.data.is_some() != b.file.is_some()
+                || self.generated_buffer_words.contains_key(name) {
+                return Ok(());
+            }
+            // A buffer a program fills needs only its size; count belongs to files.
+            match (b.count, b.data.is_some()) {
+                (Some(count), false) => bail!(
+                    "buffers.{name}: count is for file buffers only; for {count} zero-filled elements use \"dims\": [{count}, 1, 1]"),
+                (_, false) => bail!(
+                    "buffers.{name}: supply dims for a zero-filled array (for N elements in one dimension, \"dims\": [N, 1, 1]), or exactly one of data or file"),
+                _ => bail!("buffers.{name}: supply exactly one of data or file"),
+            }
         }).filter_map(Result::err));
         errors.extend(self.programs.values().map(|p| -> Result<()> {
             ensure!(
@@ -587,7 +932,7 @@ impl Scene {
         }).filter_map(Result::err));
         if let Err(error) = self.validate_image_sources(&names) {errors.push(error);}
         if let Err(error) = self.validate_media_clocks(&drawing) {errors.push(error);}
-        if let Err(error) = self.validate_resources(&names, require_camera, &drawing) {errors.push(error);}
+        if let Err(error) = self.validate_resources(&names, require_selection, &drawing) {errors.push(error);}
         diagnostics::joined(errors)
     }
 }
@@ -602,6 +947,39 @@ pub(super) fn validate_name(s: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expanded_buffer_rows_keep_their_exact_numbers_and_shape() -> Result<()> {
+        let authored = br#"{"version":2,"nodes":[],"buffers":{"position":{
+            "type":"vec3","data":[[0.84551240822557006,-0.0,1e-1000]]
+        }}}"#;
+        let scene = Scene::parse_value_with_source(diagnostics::read_document(authored)?, authored,
+            None, || diagnostics::read_document(authored))?;
+        let rows = scene.buffers["position"].data.as_ref().unwrap();
+        let row = rows[0].as_array().unwrap();
+        assert_eq!(row.len(), 3);
+        assert_eq!(row[0].as_number().unwrap().as_str(), "0.84551240822557006");
+        assert!(row[1].as_f64().unwrap().is_sign_negative());
+        assert_eq!(row[2].as_number().unwrap().as_str(), "1e-1000");
+        Ok(())
+    }
+
+    /// Admission does not read program source for fluid forms: the compiler's
+    /// parse decides whether a program defines compute after a fluid module
+    /// (vork-slang `compute_redefined_after_fluid_module`). Text that only
+    /// mentions the retired form, in a comment or an inactive block, loads.
+    #[test]
+    fn program_quoting_the_retired_fluid_wrapper_loads() {
+        let retired = "#include \"fluid/solver.slang\"\nvoid compute(ComputeContext ctx, Inputs inputs) { fluid_init(ctx); }\n";
+        for source in [
+            format!("struct Inputs {{}};\n/* Retired form:\n{retired}*/\n#define FLUID_PASS fluid_init\n#include \"fluid/solver.slang\"\n"),
+            format!("struct Inputs {{}};\n#if 0\n{retired}#endif\n#define FLUID_PASS fluid_init\n#include \"fluid/solver.slang\"\n"),
+        ] {
+            let document = serde_json::json!({"version": 2, "nodes": [], "programs": {"init": {"source": source, "schedule": "simulation", "dispatch": 1}}});
+            let bytes = serde_json::to_vec(&document).unwrap();
+            Scene::parse_json_with_source(&bytes, &bytes, None).unwrap();
+        }
+    }
+
     #[test]
     fn expanded_value_admission_preserves_numbers_names_and_locations() {
         let authored = br#"{
@@ -776,13 +1154,30 @@ mod tests {
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":[{"content":"a","fill":{"program":"p"}}],"font":"a.ttf"}]}), "scene.nodes[0].content[0].fill: put the program in a material: {\"material\": {\"program\": name}}"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"background":[0,0,0]},"nodes":[text]}), "render.background: a 2D canvas's background is \"transparent\" or a CSS colour"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"camera":"c"},"nodes":[text]}), "render.camera: a canvas has no camera; set composition.camera on the world placed in the canvas"),
-            (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":"a","font":"a.ttf","white-space":"pre"}]}), "node \"\": white-space \"pre\" is not built yet; normal, nowrap and pre-line are"),
+            (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":"a","font":"a.ttf","white-space":"break-spaces"}]}), "node \"\": white-space \"break-spaces\" is not built yet; normal, nowrap, pre-line, pre and pre-wrap are"),
         ] {
             let error = Scene::from_json(&serde_json::to_vec(&document).unwrap()).unwrap_err().to_string();
             assert_eq!(error, line);
         }
         let canvas = Scene::from_json(&serde_json::to_vec(&serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"name":"group","children":[text]}]})).unwrap()).unwrap();
         assert!(canvas.is_canvas());
+    }
+    #[test]
+    fn node_extras_are_any_object_and_outside_serialized_content() {
+        // Words other fields reserve, such as a moved render compositor, mean nothing inside extras.
+        let extras = serde_json::json!({"vp_id":"obj_a","n":0.84551240822557006,"render":{"compositor":["x"]},"children":[{"extras":1}]});
+        let document = serde_json::json!({"version":2,"nodes":[{"type":"camera","name":"cam","extras":{}},
+            {"name":"group","children":[{"name":"leaf","extras":extras}]}]});
+        let scene = Scene::from_json(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(scene.nodes[0].extras, Some(Default::default()));
+        assert_eq!(serde_json::Value::Object(scene.nodes[1].children[0].extras.clone().unwrap()), extras);
+        let written = serde_json::to_string(&scene).unwrap();
+        assert!(!written.contains("extras") && !written.contains("obj_a"), "{written}");
+        for value in ["1", "[1]", "\"obj_a\"", "true"] {
+            let document = format!(r#"{{"version":2,"nodes":[{{"type":"camera","name":"cam","extras":{value}}}]}}"#);
+            let error = format!("{:#}", Scene::from_json(document.as_bytes()).unwrap_err());
+            assert!(error.contains("extras"), "{value}: {error}");
+        }
     }
     #[test]
     fn an_ordinary_node_serializes_without_node_time() {
@@ -899,7 +1294,7 @@ mod tests {
 
     #[test]
     fn profile_reports_misspelled_setting() {
-        let error = Profile::parse("test", br#"{"version":1,"base":"std/final","settings":{"sampls":8}}"#)
+        let error = Profile::parse("test", br#"{"version":1,"base":"std/final","sampling":{"sampls":8}}"#)
             .unwrap_err().to_string();
         assert!(error.contains("sampls") && error.contains("unknown field"), "{error}");
     }
@@ -1161,15 +1556,105 @@ mod light_link_tests {
 #[cfg(test)]
 mod launch_api_tests {
     #[test]
+    fn one_dimensional_buffers_name_the_three_sizes_they_need() {
+        use serde_json::json;
+        let error = |buffer: serde_json::Value| {
+            let scene = json!({"version": 2, "nodes": [{"type": "camera"}], "buffers": {"stats": buffer}});
+            format!("{:#}", super::Scene::from_json(&serde_json::to_vec(&scene).unwrap()).unwrap_err())
+        };
+        let cases = [
+            (json!({"type": "f32", "count": 12}), "buffers.stats: count is for file buffers only; for 12 zero-filled elements use \"dims\": [12, 1, 1]"),
+            (json!({"type": "f32"}), "buffers.stats: supply dims for a zero-filled array"),
+            (json!({"type": "f32", "dims": [12]}), "scene.buffers.stats.dims: dims takes three sizes [x, y, z], x contiguous; use [12, 1, 1]"),
+            (json!({"type": "f32", "dims": [12, 5]}), "use [12, 5, 1]"),
+            (json!({"type": "u32", "dims": 3}), "use [3, 1, 1]"),
+        ];
+        for (buffer, needle) in cases {
+            let message = error(buffer.clone());
+            assert!(message.contains(needle), "{buffer}: {message}");
+        }
+        let scene = json!({"version": 2, "nodes": [{"type": "camera"}], "buffers": {"stats": {"type": "f32", "dims": [12, 1, 1]}}});
+        super::Scene::from_json(&serde_json::to_vec(&scene).unwrap()).unwrap();
+    }
+    #[test]
+    fn volume_carriers_require_named_grid_attributes() {
+        use serde_json::json;
+
+        let mut scene = json!({
+            "version": 2,
+            "buffers": {"d": {"type": "f32", "dims": [4, 4, 4]}},
+            "geometry": {"smoke": {"topology": "volume"}},
+            "nodes": [{"type": "camera"}]
+        });
+        let parse = |scene: &serde_json::Value| super::Scene::from_json(&serde_json::to_vec(scene).unwrap());
+        let error = parse(&scene).unwrap_err().to_string();
+        assert!(error.contains("scene.geometry.smoke.attributes"), "{error}");
+
+        scene["geometry"]["smoke"]["attributes"] = json!({});
+        let error = format!("{:#}", parse(&scene).unwrap_err());
+        assert!(error.contains("geometry \"smoke\": attributes must map at least one field name"), "{error}");
+
+        scene["geometry"]["smoke"]["attributes"] = json!({"density": "d"});
+        parse(&scene).unwrap();
+
+        let schema = super::schema().to_value();
+        let carrier = &schema["$defs"]["Geometry"]["anyOf"][0];
+        assert!(carrier["required"].as_array().unwrap().contains(&json!("attributes")));
+        assert_eq!(carrier["if"]["properties"]["topology"]["const"], "volume");
+        assert_eq!(carrier["then"]["properties"]["attributes"]["minProperties"], 1);
+    }
+
+    #[test]
+    fn volume_carriers_accept_named_vdb_grids() {
+        use serde_json::json;
+
+        let mut scene = json!({
+            "version": 2,
+            "buffers": {
+                "d": {"type": "f32", "file": "density.nvdb", "grid": "density"},
+                "c": {"type": "vec3", "file": "color.nvdb", "grid": "color"}
+            },
+            "geometry": {
+                "smoke": {"topology": "volume", "attributes": {"density": "d", "COLOR_0": "c"}}
+            },
+            "nodes": [{"type": "camera"}]
+        });
+        let parse = |scene: &serde_json::Value| {
+            super::Scene::from_json(&serde_json::to_vec(scene).unwrap())
+        };
+        parse(&scene).unwrap();
+
+        scene["geometry"]["smoke"]["attributes"]["density"] = json!("missing");
+        let error = format!("{:#}", parse(&scene).unwrap_err());
+        assert!(
+            error.contains("geometry \"smoke\": attributes[\"density\"] references undefined buffer \"missing\""),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn world_medium_is_a_public_inline_material_field() {
         let scene=super::Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"},{"type":"light","shape":"environment","medium":{"program":{"source":"struct Inputs {}; MediumCoefficients medium(MediumContext c, Inputs i) { return MediumCoefficients(); }"}}}]}"#).unwrap();
         assert!(matches!(&scene.nodes[1].kind,super::NodeKind::Light {medium:Some(_),..}));
         let schema=super::schema().to_value().to_string();
         assert!(schema.contains("light.medium"));
         assert!(schema.contains("\"medium\":"));
+        // The former scene-level `volume` field must not come back as a property anywhere.
+        // `volume` stays legal as a value: `geometry.topology: "volume"` is the medium-carrier
+        // topology, and path bounce counts have a `volume` entry.
         let mut contract = super::schema().to_value();
         contract["$defs"].as_object_mut().unwrap().remove("PathBounces");
-        assert!(!contract.to_string().contains("\"volume\""));
+        fn property_named(value: &serde_json::Value, name: &str) -> bool {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.get("properties").and_then(|p| p.as_object()).is_some_and(|p| p.contains_key(name))
+                        || map.values().any(|v| property_named(v, name))
+                }
+                serde_json::Value::Array(items) => items.iter().any(|v| property_named(v, name)),
+                _ => false,
+            }
+        }
+        assert!(!property_named(&contract, "volume"), "a schema object declares a `volume` property");
     }
 }
 

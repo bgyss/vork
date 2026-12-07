@@ -19,6 +19,7 @@ pub(crate) struct Source {
 pub(crate) struct Primary {
     pub spatial: bool,
     pub uses_time: bool,
+    pub builtin_image: bool,
     pub modules: Vec<(String,String)>,
     pub include: Vec<PathBuf>,
     pub words: Vec<u32>,
@@ -51,20 +52,10 @@ struct Resources {
 impl Primary {
     /// The program as a native module that compose and path kernels link for camera rays.
     fn new(abi: &vork_slang::Abi, program: &EnvironmentProgram, material: &str, words: Vec<u32>, spatial: bool) -> Result<Self> {
-        let decode = program.inputs.slang_decode();
         let mut modules = abi.native_modules();
-        let mut text = program.slang.clone();
-        for dependency in &program.dependencies {
-            use std::fmt::Write;
-            writeln!(text,"// dependency {}",blake3::hash(&vork_slang::RevisionFiles::read(dependency)?))?;
-        }
-        let origin = if spatial { "origin" } else { "float3(0.)" };
         // The input word base is a frame value: kernels stay shared across scenes.
-        // Check the authored source before node tint or spectral/RGB conversion.
-        // Every direct camera consumer (including bent escapes) links this wrapper.
-        text.push_str(&format!("\nimport material_bindings;\nimport vork_constants;\npublic float3 primary_environment(uint base,float3 origin,float3 direction,float time) {{{decode}let source=environment(EnvironmentContext({origin},direction,time,true),inputs);if(!all(isfinite(source)) || any(source<float3(0.))) {{InterlockedMax(shader_errors[0],REG_ENVIRONMENT_INVALID);return float3(0.);}}return source;}}"));
-        modules.push(("camera_environment".into(),text));
-        Ok(Self {spatial,uses_time:program.animated,modules,include:program.include.clone(),words,layout:program.inputs.clone(),material:material.into(),image_data:None,constant_camera:None})
+        modules.push(("camera_environment".into(), program.camera_slang(spatial)?));
+        Ok(Self {spatial,uses_time:program.animated,builtin_image:false,modules,include:program.include.clone(),words,layout:program.inputs.clone(),material:material.into(),image_data:None,constant_camera:None})
     }
 }
 
@@ -107,10 +98,13 @@ pub(crate) fn install_source_in(
         .iter()
         .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let installed = bake_animated(
+    let (mut installed, bake) = bake_animated(
         r, &source, &origin, bundled_source.is_none(), &values, Some((scene, base, name)), opened,
     )?;
-    Ok(installed)
+    if let Some(primary) = &mut installed.primary {
+        primary.builtin_image = bundled_source.is_some() && material.program == "std/environment_image";
+    }
+    Ok((installed, bake))
 }
 
 /// The Slang compile cache key of an environment program.
@@ -574,9 +568,10 @@ mod tests {
     }
     #[test]
     #[ignore = "requires pinned Slang and Vulkan"]
+    #[cfg(vork_private_tests)]
     fn schwarzschild_shader_matches_analytic_deflection_and_photon_sphere() -> Result<()> {
         // Execute the example's actual authored segment program.
-        let mut source=include_str!("../../../examples/black-hole/propagation.slang").to_owned();
+        let mut source=include_str!("../../../examples/black-hole/propagation.slang").to_owned(); // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
         source.push_str(r#"
 float3 environment(EnvironmentContext ctx,Inputs inputs) {
     uint id=uint(ctx.origin.x);

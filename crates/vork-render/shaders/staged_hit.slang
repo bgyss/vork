@@ -1,3 +1,4 @@
+import loop_bound;
 #ifdef VORK_PATH_CONTEXT
 // The installed geometry capability removes the entire latent field graph,
 // including auxiliary camera queries and emitter/containment consumers.
@@ -16,6 +17,114 @@ RayDesc path_ray(float3 origin,float3 direction,float distance) {
     return ray;
 }
 
+// Ray-query candidate handling shared by the closest, emission, blocker and
+// shadow walks. Each walk keeps its own query flags, candidate filters and
+// single material evaluation; these decode and commit candidates only.
+#ifdef VORK_METAL_CURVES
+typealias CandidateQuery<let flags:uint> = MetalCurveQuery;
+#else
+typealias CandidateQuery<let flags:uint> = RayQuery<flags>;
+#endif
+// Procedural crossings in flight: a sphere's pending exit, the software curve
+// span cursor, and the curve span and parameter of the last procedural commit.
+struct ProceduralCrossings { float pending; uint span; float far_parameter; uint accepted_span; float accepted_parameter; };
+ProceduralCrossings procedural_crossings() {
+    ProceduralCrossings crossings={-1.,0u,0.,0u,0.};
+    return crossings;
+}
+// A point candidate's stochastic capture identity, read only for points.
+// Conforming structs need constructors: -zero-initialize drops their
+// memberwise initializer lists.
+interface IPointSeed { uint seed(out uint2 source); }
+struct FixedPointSeed : IPointSeed {
+    uint value; uint2 source;
+    __init(uint value,uint2 source) {this.value=value;this.source=source;}
+    uint seed(out uint2 launch) {launch=source;return value;}
+};
+// A native curve span or a sphere or Gaussian point inside `clipped`. The
+// caller fills instance, object and primitive; this sets t, the curve span,
+// barycentrics (-2,parameter) or (-1,0) and gaussian_point. False skips it.
+bool procedural_candidate<let flags:uint=0u,S:IPointSeed>(inout CandidateQuery<flags> query,PathGeometry g,RayDesc clipped,
+    float3 origin,float3 direction,S seeds,inout ProceduralCrossings crossings,inout DielectricHit c) {
+#ifdef VORK_NATIVE_CURVES
+    uint record;
+    if(curve_geometry_record<PathGeometry>(g,c.instance,record)) {
+#ifdef VORK_METAL_CURVES
+        let parameter=query.candidate_parameter();
+        c.t=ribbon_distance(g,record,query,parameter,clipped);
+#else
+        let shape=next_curve_hit<PathGeometry>(g,record,c.primitive,query.CandidateObjectRayOrigin(),
+            query.CandidateObjectRayDirection(),clipped.TMin,clipped.TMax,crossings.pending,crossings.far_parameter,crossings.span);
+        let parameter=shape.parameter;
+        c.t=shape.distance;
+        c.primitive=crossings.span;
+#endif
+        if(c.t>=clipped.TMax) return false;
+        c.barycentrics=float2(-2.,parameter);
+    } else
+#endif
+    {
+#ifdef VORK_NO_PROCEDURAL_HITS
+        return false;
+#else
+        uint2 source;
+        let seed=seeds.seed(source);
+        if(!next_point_hit(g,c.instance,c.primitive,c.object,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
+            clipped.TMin,clipped.TMax,origin,direction,seed,source,crossings.pending,c.t)) return false;
+        c.barycentrics=float2(-1.,0.);
+#endif
+    }
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+    c.gaussian_point=origin+direction*c.t;
+    return true;
+#endif
+}
+// Commit the current candidate. A procedural commit consumes the pending
+// crossing and keeps the curve span and parameter for committed_hit.
+void commit_candidate<let flags:uint=0u>(inout CandidateQuery<flags> query,bool triangle,DielectricHit c,inout ProceduralCrossings crossings) {
+    if(triangle) query.CommitNonOpaqueTriangleHit();
+    else {
+#ifdef VORK_METAL_CURVES
+        if(query.candidate_curve()) query.commit_curve(); else
+#endif
+        query.CommitProceduralPrimitiveHit(c.t);
+        crossings.pending=-1.;
+        crossings.accepted_span=c.primitive;
+        crossings.accepted_parameter=c.barycentrics.y;
+    }
+}
+// Write the committed hit into `hit` after traversal ends; t is -1 when nothing
+// was committed. In place: returning a fresh struct kept routing that the
+// caller's facts about `hit` otherwise remove (closest-hit stage +2.5%).
+void committed_hit<let flags:uint=0u>(inout CandidateQuery<flags> query,PathGeometry g,float3 origin,float3 direction,ProceduralCrossings crossings,inout DielectricHit hit) {
+    hit.t=-1.;
+    if(query.CommittedStatus()!=COMMITTED_NOTHING) {
+        hit.t=query.CommittedRayT();
+        hit.instance=query.CommittedInstanceIndex();
+        hit.object=query.CommittedInstanceID();
+        hit.primitive=query.CommittedPrimitiveIndex();
+        hit.world_to_object=query.CommittedWorldToObject3x4();
+        if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) hit.barycentrics=query.CommittedTriangleBarycentrics();
+        else {
+            hit.barycentrics=float2(-1.,0.);
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+            hit.gaussian_point=origin+direction*hit.t;
+#endif
+#ifdef VORK_NATIVE_CURVES
+            uint record;
+            if(curve_geometry_record<PathGeometry>(g,hit.instance,record)) {
+#ifdef VORK_METAL_CURVES
+                hit.barycentrics=float2(-2.,query.parameter());
+#else
+                hit.primitive=crossings.accepted_span;
+                hit.barycentrics=float2(-2.,crossings.accepted_parameter);
+#endif
+            }
+#endif
+        }
+    }
+}
+
 // RGB straight-segment transmittance through the common candidate evaluator.
 // Evaluated alpha zero transmits the connection.
 // Path retains its incident IOR, mixed-closure sampling and transparent budget.
@@ -25,27 +134,24 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
     // Thin sheets can carry a discrete null component even in opaque BLASes.
     // Visit their material before deciding whether the connection is blocked.
     var transmittance=float3(1.);
-#ifdef VORK_METAL_CURVES
-    MetalCurveQuery query;
-#else
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-#endif
+    CandidateQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(path_scene,select(all_casters && !V.has_transmission && !catcher_enabled,RAY_FLAG_NONE,RAY_FLAG_FORCE_NON_OPAQUE),REG_RAY_SHADOW,ray);
     let g=PathGeometry(path_words,path_hit_buffers);
     let fields=path_fields<V>();
     uint field=0u;
     float minimum=0.;
-    float pending=-1.;
-    uint span=0u;float far_parameter=0.;
+    var crossings=procedural_crossings();
     bool querying=true;
-    for(;;) {
+    let visit_limit=REG_RAY_QUERY_CROSSING_ALLOWANCE+2u+field_visit_limit(g,fields.xy);
+    for(uint trips=0u;;trips++) {
+        if(loop_exhausted(trips,visit_limit,REG_LOOP_SITE_STRAIGHT_SHADOW)) return float3(0.);
         DielectricHit hit={};
         Lobe lobe=Lobe(0u,0.);
         float2 pixel=float2(0.);
         float opacity=1.;
         bool triangle=false,gaussian=false;
         if(querying) {
-            if(pending<0. && !query.Proceed()) {
+            if(crossings.pending<0. && !query.Proceed()) {
                 if(query.CommittedStatus()!=COMMITTED_NOTHING) return float3(0.);
                 querying=false;
                 continue;
@@ -60,31 +166,9 @@ float3 straight_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin, float
             hit.world_to_object=query.CandidateWorldToObject3x4();
 #ifndef VORK_NO_PROCEDURAL_HITS
             gaussian=query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE;
+            let seeds=FixedPointSeed(gaussian_sample_identity,launch_point);
             if(gaussian) {
-#ifdef VORK_NATIVE_CURVES
-                uint curve_record;
-                if(curve_geometry_record<PathGeometry>(g,hit.instance,curve_record)) {
-#ifdef VORK_METAL_CURVES
-                    let parameter=query.candidate_parameter();
-                    hit.t=ribbon_distance(g,curve_record,query,parameter,ray);
-#else
-                    let shape=next_curve_hit<PathGeometry>(g,curve_record,hit.primitive,query.CandidateObjectRayOrigin(),
-                        query.CandidateObjectRayDirection(),ray.TMin,ray.TMax,pending,far_parameter,span);
-                    let parameter=shape.parameter;
-                    hit.primitive=span;
-                    hit.t=shape.distance;
-#endif
-                    if(hit.t>=ray.TMax) continue;
-                    hit.barycentrics=float2(-2.,parameter);
-                    hit.gaussian_point=origin+direction*hit.t;
-                } else
-#endif
-                {
-                if(!next_point_hit(g,hit.instance,hit.primitive,hit.object,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
-                    ray.TMin,ray.TMax,origin,direction,gaussian_sample_identity,launch_point,pending,hit.t)) continue;
-                hit.gaussian_point=origin+direction*hit.t;
-                hit.barycentrics=float2(-1.,0.);
-                }
+                if(!procedural_candidate(query,g,ray,origin,direction,seeds,crossings,hit)) continue;
             } else
 #endif
             {
@@ -140,7 +224,8 @@ float3 path_shadow_transmittance<V:IVariant,P:IProgram>(float3 origin,float3 dir
 #else
     let launch_direction=direction;let endpoint=origin+direction*distance;var remaining=distance;var escaped=false;var previous_distance=0.;var result=float3(1.);
     PropagationCycle cycle={};
-    for(;;) {
+    for(uint steps=0u;;steps++) {
+        if(loop_exhausted(steps,REG_FLIGHT_DISPATCH_STEPS,REG_LOOP_SITE_SHADOW_FLIGHT)) return float3(0.);
         if(!escaped && flight_repeats(cycle,origin,direction,previous_distance,remaining,result,0u)) return float3(0.);
         float limit;float3 transfer;
         if(!propagation_segment(origin,direction,escaped,previous_distance,limit,transfer)) return float3(0.);
@@ -188,10 +273,22 @@ HitSurface evaluate_path_hit<V:IVariant,P:IProgram,let shared_material:bool=fals
 }
 void first_hit_guides<V:IVariant,P:IProgram>(HitSurface shading,float3 direction,float weight,out float4 guide_albedo,out float4 guide_normal) {
     // Guides describe the RGB material, not the sampled wavelength.
-    let guide_layers=layers<V>(shading.s.closure,-direction);float3 guide_scattering;
-    let guide_specular=specular_response<V>(guide_layers.base,-direction);
-    let guide_uv=material_uv(shading.v,shading.k.uv_dx,shading.k.uv_dy,shading.k.uv1_dx,shading.k.uv1_dy,shading.k.material_filter);
-    let response=surface_terms_at<V,PathShadows<V,P>>(shading.v,shading.s,guide_layers,guide_specular,guide_uv,guide_scattering);
+    let view=-direction;
+    let c=shading.s.closure;
+    let guide_layers=layers<V>(c,view);
+    let guide_specular=specular_response<V>(guide_layers.base,view);
+    float3 reflected_diffuse=0.;
+    let color_view=base_color_lighting() || (frame.integrator.w&REG_INTEGRATOR_STUDIO_CLAY)!=0u;
+    if(!color_view && !shading.s.is_hair) {
+        let diffuse_albedo=diffuse_quadrature(guide_layers.base) ? guide_specular.directional_albedo : float3(-1.);
+        let lighting_view=shading.s.view;
+        let base_response=base_albedo<V>(c,guide_layers,lighting_view,guide_specular,diffuse_albedo,1.);
+        let layer=material_layers<V>(c,guide_layers,lighting_view,true,frame.projection.z!=REG_REFLECTIONS_OFF);
+        let uv=material_uv(shading.v,shading.k.uv_dx,shading.k.uv_dy,shading.k.uv1_dx,shading.k.uv1_dy,shading.k.material_filter);
+        let visibility=material_occlusion<V>(shading.v,uv);
+        let response=visible_albedo(layer.apply(base_response),visibility);
+        reflected_diffuse=response.diffuse+response.reflected;
+    }
     // Hair has no diffuse/reflected surface-response lobes. Its
     // first-hit albedo is the integral of the Chiang scattering
     // orders, already provided by the uniform-world evaluator.
@@ -204,9 +301,9 @@ void first_hit_guides<V:IVariant,P:IProgram>(HitSurface shading,float3 direction
         let reflected=all(guide_specular.directional_albedo>=float3(0.)) ? guide_specular.directional_albedo : specular_reflectance(guide_specular,moments,internal_reflection_quadrature<V>(base));
         transmitted=guide_layers.throughput*guide_layers.crossing*(float3(1.)-reflected)*base.transmission_weight*(1.-base.base_metalness);
     }
-    let albedo=shading.s.is_hair ? strand_world(shading.s.hair0,shading.s.hair1,shading.s.strand,shading.s.geometric,-direction,float3(1.)) : response.diffuse+response.reflected+transmitted;
+    let albedo=shading.s.is_hair ? strand_world(shading.s.hair0,shading.s.hair1,shading.s.strand,shading.s.geometric,-direction,float3(1.)) : reflected_diffuse+transmitted;
     guide_albedo=float4(clamp(albedo*weight,float3(0.),float3(1.)),1.);
-    guide_normal=float4(response.normal,0.);
+    guide_normal=float4(color_view ? shading.s.normal : c.geometry_normal,0.);
 }
 
 // Bound the optimization graph in the whole-path program.
@@ -272,17 +369,29 @@ RgbClosure path_closure<V:IVariant,P:IProgram,let separate_table:bool=false>(Die
     return rgb;
 }
 
-float3 path_surface_origin(float3 world,float3 error,float3 face,float3 normal,float4 shadow_offset,float3 direction) {
-    let reflection=dot(normal,direction)>0.;
-    return surface_ray_origin(world+select(reflection,surface_shadow_offset(shadow_offset,face,normal,direction),float3(0.)),error,
-        select(reflection,normal,face),direction);
+// Straight pass-throughs use pass_through_origin instead.
+float3 receiver_offset(HitSurface h,float3 direction) {
+    return receiver_offset(h.k.shadow_offset,h.face,h.s.geometric,direction,h.s.closure.geometry_thin_walled);
+}
+float3 path_surface_origin(HitSurface h,float3 world,float3 error,float3 direction) {
+    let reflection=dot(h.s.geometric,direction)>0.;
+    return surface_ray_origin(world+receiver_offset(h,direction),error,
+        select(reflection,h.s.geometric,h.face),direction);
+}
+
+// Whether path_origin leaves world along direction only within the position's
+// rounding box: then a connection from that origin to a point on the ray from
+// world, and the ray launched from it, test one visibility segment. A smooth-
+// surface offset or a strand exit moves it further.
+bool path_origin_on_ray(HitSurface h,float3 direction) {
+    return !h.s.is_hair && all(receiver_offset(h,direction)==float3(0.));
 }
 
 // A fiber scatter is one event across its cross-section. Start the outgoing
 // ray beyond this strand, preserving blockers from all other strands.
 float3 path_origin(HitSurface h,float3 world,float3 error,float3 direction) {
     if (!h.s.is_hair) {
-        return path_surface_origin(world,error,h.face,h.s.geometric,h.k.shadow_offset,direction);
+        return path_surface_origin(h,world,error,direction);
     }
     let outward=h.face*select(h.entering,1.,-1.);
 #ifdef VORK_NATIVE_CURVES
@@ -290,6 +399,15 @@ float3 path_origin(HitSurface h,float3 world,float3 error,float3 direction) {
         return curve_strand_origin(path_scene,PathGeometry(path_words,path_hit_buffers),h.v.object,uint(h.v.tangent_metadata.y),world,error,outward,direction);
 #endif
     return surface_ray_origin(world,error,outward,direction);
+}
+
+// A pass-through keeps the incident ray: a null or submerged crossing, a
+// matched interior or a cutout continues along the direction it arrived with,
+// from the actual facet by rounding alone. Moving it to a reconstructed surface
+// would shift whatever is seen through it. A strand crossing still leaves
+// beyond the strand when `strand_exit` (path_origin).
+float3 pass_through_origin(HitSurface h,float3 world,float3 error,float3 direction,bool strand_exit) {
+    return strand_exit && h.s.is_hair ? path_origin(h,world,error,direction) : surface_ray_origin(world,error,h.face,direction);
 }
 
 #endif

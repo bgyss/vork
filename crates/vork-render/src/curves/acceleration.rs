@@ -214,7 +214,7 @@ impl CurveAcceleration {
             &wgpu::CreateBlasDescriptor {
                 label: Some("smooth curve strands"),
                 flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
             },
             size,
         );

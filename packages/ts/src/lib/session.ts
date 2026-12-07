@@ -25,7 +25,7 @@ export type SessionRenderResult = RenderResult & {
   /** True for an early picture that is not the final one; never delivery. */
   provisional: boolean;
 } & Record<typeof REUSE_FIELD, SessionReuse>;
-export interface SessionRenderOptions extends RenderOptions {
+export interface SessionRenderOptions extends Omit<RenderOptions, 'gpuMemoryMiB'> {
   /** The first picture available instead of the final one; the result says `provisional: true`. */
   provisional?: boolean;
 }
@@ -34,6 +34,8 @@ export interface SessionOpenOptions {
   base?: string;
 }
 export interface SessionOptions {
+  /** Worker GPU memory allowance in MiB. */
+  gpuMemoryMiB?: number;
   /** Hardware GPU index in PCI bus order, or "cpu"; default the high-performance GPU. */
   gpu?: number | 'cpu';
 }
@@ -51,8 +53,9 @@ export class Session {
   private closed = false;
   private terminalError?: string;
   constructor(options: SessionOptions = {}) {
-    checkOptions(options, ['gpu']);
+    checkOptions(options, ['gpuMemoryMiB','gpu']);
     const args = ['session', ...(options.gpu !== undefined ? ['--gpu', String(options.gpu)] : [])];
+    if (options.gpuMemoryMiB !== undefined) args.push('--gpu-memory-mib', String(options.gpuMemoryMiB));
     this.child = spawn(engine(), args, { stdio: ['pipe', 'pipe', 'inherit'] });
     this.child.on('error', () => {});
     this.replies = createInterface({ input: this.child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();

@@ -1,15 +1,24 @@
 //! The renderer's single persistent store. Callers own content keys and payload
 //! formats; this module owns location, integrity, atomic publication and eviction.
-mod image_id;
 mod pipeline_seed;
-pub(crate) use pipeline_seed::{NativeWriter, PipelineFamily, PipelineInput};
+pub(crate) mod setup_recipes;
 #[cfg(target_os = "linux")]
-pub(crate) use pipeline_seed::has_packaged_seed;
+pub(crate) use pipeline_seed::setup_recipe;
+pub(crate) use pipeline_seed::{RasterCapabilities, NativeWriter, PipelineFamily, PipelineInput};
+#[doc(hidden)]
+pub use pipeline_seed::{capture_release_capabilities, downloaded_seed_files, publish_downloaded_seed_pair, release_cache_inputs};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub use pipeline_seed::{SEED_PLATFORM, SeedAsset, pipeline_seed_asset};
+#[cfg(target_os = "linux")]
+pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_seed_families};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use pipeline_seed::pending_seed_download;
 
 use crate::constants::{DISK_CACHE_BUDGET, DISK_CACHE_HEADROOM_DIVISOR};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -18,19 +27,44 @@ use std::{
 pub struct Store {
     root: PathBuf,
     identity: blake3::Hash,
+    // Retained simulation state depends on the simulation engine and the
+    // device and driver that computed it.
+    // None where no driver build is known: such a store keeps no checkpoints.
+    simulation: Option<blake3::Hash>,
     native: Option<std::sync::Arc<pipeline_seed::NativeWriter>>,
 }
 impl Store {
     #[cfg(test)]
     pub(crate) fn for_test(root: PathBuf) -> Self {
-        Self { native: None, root, identity: blake3::hash(b"isolated-test-store") }
+        Self { native: None, root, identity: blake3::hash(b"isolated-test-store"), simulation: Some(simulation_identity(blake3::hash(b"isolated-test-store"), b"test driver")) }
+    }
+    #[cfg(test)]
+    pub(crate) fn without_simulation_identity(mut self) -> Self {
+        self.simulation = None;
+        self
+    }
+    /// This store's identities, kept in another directory.
+    #[cfg(test)]
+    pub(crate) fn rooted(mut self, root: PathBuf) -> Self {
+        self.root = root;
+        self
+    }
+    /// Stand in for a build whose simulation engine differs from this one.
+    #[cfg(test)]
+    pub(crate) fn with_simulation_engine(mut self, engine: &[u8]) -> Self {
+        self.simulation = self.simulation.map(|simulation| blake3::keyed_hash(simulation.as_bytes(), engine));
+        self
     }
     /// Host preprocessing shares the renderer's store, checksums and eviction.
     pub fn host() -> Self {
-        let store=Self {native: None,root:std::env::var_os("VORK_CACHE_DIR").map(PathBuf::from).unwrap_or_else(default_root),identity:blake3::hash(b"host-preprocessing")};
-        store.trim();store
+        let store = Self::host_paths();
+        store.trim();
+        store
     }
-    pub fn new(adapter: &wgpu::AdapterInfo) -> Self {
+    pub(crate) fn host_paths() -> Self {
+        Self { native: None, root: cache_root(), identity: blake3::hash(b"host-preprocessing"), simulation: None }
+    }
+    pub fn new(adapter: &wgpu::AdapterInfo, device: &wgpu::Device) -> Self {
         let device_identity = device_identity(adapter);
         let mut identity = blake3::Hasher::new();
         identity.update(env!("VORK_BUILD_ID").as_bytes());
@@ -38,22 +72,19 @@ impl Store {
         let store = Self {
             native: None,
             identity: identity.finalize(),
-            root: std::env::var_os("VORK_CACHE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_root),
+            simulation: pipeline_seed::backend_key(device).map(|driver| simulation_identity(device_identity, &driver)),
+            root: cache_root(),
         };
         store.trim();
         store
     }
-    pub(crate) fn surface_tier(&self, flight: bool, no_film: bool) -> PathBuf {
-        self.path("surface-tier", 2, blake3::hash(&[flight.into(), no_film.into()]))
-    }
     pub fn path(&self, kind: &str, version: u32, hash: blake3::Hash) -> PathBuf {
+        debug_assert_ne!(kind, "simulation", "simulation checkpoints are addressed by Store::simulation_path");
         let mut key = blake3::Hasher::new();
         // CPU decoding is independent of renderer builds and adapters. Codec
         // revisions belong in the caller's explicit format version.
         match kind {
-            "decoded-texture" | "native-decoded-texture" | "decoded-display-table" | "curve-tubes" => {}
+            "decoded-texture" | "native-decoded-texture" | "decoded-display-table" | "curve-tubes" | "metal-library" => {}
             // Slang emits native source/IR, not device machine code. Generated
             // scene text is the caller's key; embedded modules, generators and
             // pinned compiler inputs have their own content identity.
@@ -70,18 +101,44 @@ impl Store {
                 key.update(self.identity.as_bytes());
             }
         }
+        self.entry(key, kind, version, hash)
+    }
+    pub(crate) fn supports_simulation_checkpoints(&self) -> bool {
+        self.simulation.is_some()
+    }
+
+    /// Where a simulation checkpoint lives. Logical checkpoints are independent
+    /// of page layout, but not of the engine, device and driver that computed
+    /// them; the caller's key holds the scene, solver and compiled-program
+    /// lineage. None when this store's device reports no driver build.
+    pub(crate) fn simulation_path(&self, version: u32, hash: blake3::Hash) -> Option<PathBuf> {
+        let mut key = blake3::Hasher::new();
+        key.update(self.simulation?.as_bytes());
+        Some(self.entry(key, "simulation", version, hash))
+    }
+    fn entry(&self, mut key: blake3::Hasher, kind: &str, version: u32, hash: blake3::Hash) -> PathBuf {
         key.update(hash.as_bytes());
         key.update(kind.as_bytes());
         key.update(&version.to_le_bytes());
         self.root
             .join(format!("{}.{kind}-v{version}.entry", key.finalize()))
     }
-    /// Opening a store trims it, including what older builds left; every publication makes its own room.
+    /// Trim on open when idle. A concurrent publisher already enforces the
+    /// budget, and readers can use committed entries without the writer lock.
     pub fn trim(&self) {
         network_notice(&self.root);
         let _ = (|| -> std::io::Result<()> {
-            let _lock = lock_store(&self.root)?;
-            self.make_room(0)?;
+            let file = open_store_lock(&self.root)?;
+            file.try_lock()?;
+            let lock = recover_store_lock(&self.root, file)?;
+            recover_staged_entries(&self.root);
+            if lock.bytes(&self.root).is_some_and(|bytes| bytes <= current_budget(&self.root, bytes, 0)) {
+                return Ok(());
+            }
+            lock.invalidate_bytes()?;
+            if let Some(bytes) = reserve_bytes(&self.root, 0, &[], &[], true, 0)? {
+                lock.record_bytes(&self.root, bytes);
+            }
             Ok(())
         })();
     }
@@ -97,7 +154,7 @@ impl Store {
         replaced: &[&Path],
         protected: &[&Path],
     ) -> std::io::Result<bool> {
-        self.reserve(incoming, replaced, protected, true)
+        reserve(&self.root, incoming, replaced, protected, true)
     }
     fn reserve(
         &self,
@@ -106,82 +163,168 @@ impl Store {
         protected: &[&Path],
         evict: bool,
     ) -> std::io::Result<bool> {
-        let mut files = Vec::new();
-        let mut bytes = 0u64;
-        let mut credit = 0;
-        let mut pinned = 0;
-        for entry in fs::read_dir(&self.root)?.flatten() {
-            let path = entry.path();
-            // Every writer holds the store lock from creating its temporary file to renaming it, and
-            // the caller holds that lock now: a temporary file here was left by a process that
-            // ended mid-publication (a one-shot exits without waiting for a background save).
-            if path.extension().is_some_and(|ext| ext == "tmp")
-                && entry.file_name().to_string_lossy().starts_with("store-")
-            {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            if path.extension().is_none_or(|ext| ext != "entry") {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_file() {
-                let size = metadata.len();
-                if pipeline_seed::rejection_entry(&path, size) {
-                    continue;
-                }
-                bytes += size;
-                if replaced.contains(&path.as_path()) {
-                    credit += size;
-                } else if protected.contains(&path.as_path()) {
-                    pinned += size;
-                } else if evict {
-                    files.push((metadata.modified()?, size, path));
-                }
-            }
-        }
+        reserve(&self.root, incoming, replaced, protected, evict)
+    }
+}
 
-        let configured = std::env::var("VORK_CACHE_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DISK_CACHE_BUDGET);
-        let budget = available_space(&self.root).map_or(configured, |free| {
-            configured.min(bytes.saturating_add(free) / DISK_CACHE_HEADROOM_DIVISOR)
-        });
-        if incoming > budget || pinned > budget - incoming {
-            return Ok(false);
+fn reserve(
+    root: &Path,
+    incoming: u64,
+    replaced: &[&Path],
+    protected: &[&Path],
+    evict: bool,
+) -> std::io::Result<bool> {
+    reserve_bytes(root, incoming, replaced, protected, evict, 0).map(|bytes| bytes.is_some())
+}
+
+fn reserve_bytes(
+    root: &Path,
+    incoming: u64,
+    replaced: &[&Path],
+    protected: &[&Path],
+    evict: bool,
+    staged: u64,
+) -> std::io::Result<Option<u64>> {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut credit = 0;
+    let mut pinned = 0;
+    let mut account = |path: PathBuf, size, modified: Option<SystemTime>| {
+        bytes += size;
+        if replaced.contains(&path.as_path()) {
+            credit += size;
+        } else if protected.contains(&path.as_path()) {
+            pinned += size;
+        } else if let Some(used) = modified {
+            files.push((used, size, path));
         }
-        if !evict {
-            return Ok(bytes - credit <= budget - incoming);
+    };
+    for entry in fs::read_dir(root)?.flatten() {
+        let path = entry.path();
+        if entry.file_name() == "pipeline-seeds" && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            for (used, size, pair) in pipeline_seed::downloaded_seed_directories(&path) {
+                account(pair, size, evict.then_some(used));
+            }
+            continue;
         }
-        let remaining = self.trim_to_budget(files, bytes - credit, budget - incoming);
-        Ok(remaining <= budget - incoming)
+        // The grouped publications using this prefix stage under the store lock.
+        // Their leftover files have no live owner while we hold it.
+        if path.extension().is_some_and(|ext| ext == "tmp")
+            && entry.file_name().to_string_lossy().starts_with("store-")
+        {
+            if entry.file_name() == pipeline_seed::DOWNLOAD_STAGE && entry.file_type()?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "entry") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_file() {
+            let size = metadata.len();
+            if pipeline_seed::rejection_entry(&path, size) {
+                continue;
+            }
+            // Keep verified coverage with its ledger, unless it would prevent
+            // the writer from publishing that ledger's replacement.
+            let linked = pipeline_seed::coverage_ledger(&path)
+                .is_some_and(|ledger| ledger.is_file() && !replaced.contains(&ledger.as_path()));
+            let modified = (evict && !linked).then(|| metadata.modified()).transpose()?;
+            account(path, size, modified);
+        }
     }
-    fn trim_to_budget(
-        &self,
-        mut files: Vec<(SystemTime, u64, PathBuf)>,
-        mut bytes: u64,
-        budget: u64,
-    ) -> u64 {
+
+    let budget = current_budget(root, bytes, staged);
+    if incoming > budget || pinned > budget - incoming {
+        return Ok(None);
+    }
+    let after_removal = if evict {
+        trim_to_budget(files, bytes - credit, budget - incoming)
+    } else {
+        bytes - credit
+    };
+    Ok((after_removal <= budget - incoming).then(|| after_removal + incoming))
+}
+
+fn current_budget(root: &Path, committed: u64, staged: u64) -> u64 {
+    let configured = configured_budget();
+    available_space(root).map_or(configured, |free| {
+        // This transaction's stage consumed space and is counted again as
+        // incoming committed bytes.
+        configured.min(committed.saturating_add(free).saturating_add(staged) / DISK_CACHE_HEADROOM_DIVISOR)
+    })
+}
+fn trim_to_budget(
+    mut files: Vec<(SystemTime, u64, PathBuf)>,
+    mut bytes: u64,
+    budget: u64,
+) -> u64 {
+    if bytes <= budget {
+        return bytes;
+    }
+    // Advisory records never take precedence over a driver archive or shader payload.
+    files.sort_unstable_by_key(|(used, _, path)| {
+        (!pipeline_seed::advisory_entry(path), *used)
+    });
+    for (_, len, path) in files {
         if bytes <= budget {
-            return bytes;
+            break;
         }
-        // Advisory records never take precedence over a driver archive or shader payload.
-        files.sort_unstable_by_key(|(used, _, path)| {
-            (!(pipeline_seed::advisory_entry(path) || image_id::advisory_entry(path)), *used)
-        });
-        for (_, len, path) in files {
-            if bytes <= budget {
-                break;
-            }
-            if fs::remove_file(path).is_ok() {
-                bytes -= len;
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if removed.is_ok() {
+            bytes -= len;
+            if let Some(record) = pipeline_seed::coverage_record(&path)
+                && let Ok(metadata) = fs::symlink_metadata(&record)
+                && metadata.is_file()
+                && !pipeline_seed::rejection_entry(&record, metadata.len())
+                && fs::remove_file(&record).is_ok()
+            {
+                bytes -= metadata.len();
             }
         }
-        bytes
     }
+    bytes
+}
+
+fn configured_budget() -> u64 {
+    std::env::var("VORK_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DISK_CACHE_BUDGET)
+}
+
+/// The share of the store simulation checkpoints plan for. Replays space their
+/// checkpoints so one clip's set fits it; the shared eviction still governs.
+pub(crate) fn simulation_checkpoint_budget() -> u64 {
+    configured_budget() / crate::constants::SIMULATION_CHECKPOINT_SHARE
+}
+
+#[doc(hidden)]
+pub fn disk_cache_enabled() -> bool {
+    configured_budget() != 0
+}
+
+/// The engine build that computes simulation state, on this device and driver
+/// build. The driver key is the one the driver-pipeline cache trusts
+/// (`pipeline_seed::backend_key`): the Vulkan driver version and pipeline-cache
+/// UUID, or Metal's archive key, which names the OS build that supplies the
+/// Metal compiler. Metal's adapter description carries no driver at all.
+fn simulation_identity(device: blake3::Hash, driver: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(env!("VORK_SIMULATION_ID").as_bytes());
+    hash.update(device.as_bytes());
+    hash.update(&(driver.len() as u64).to_le_bytes());
+    hash.update(driver);
+    hash.finalize()
 }
 
 /// What makes a driver blob reusable: the GPU model and the driver build, never where the card
@@ -190,7 +333,7 @@ impl Store {
 /// cloud or multi-GPU machine miss caches built for an identical card. A blob the driver does not
 /// accept is still caught when it is loaded: wgpu validates the pipeline-cache header, and a
 /// rejected blob recompiles.
-fn device_identity(adapter: &wgpu::AdapterInfo) -> blake3::Hash {
+pub(crate) fn device_identity(adapter: &wgpu::AdapterInfo) -> blake3::Hash {
     let wgpu::AdapterInfo { name, vendor, device, device_type, driver, driver_info, backend, .. } = adapter;
     blake3::hash(format!("{name:?}|{vendor}|{device}|{device_type:?}|{driver:?}|{driver_info:?}|{backend:?}").as_bytes())
 }
@@ -245,9 +388,8 @@ pub(crate) fn persistence_bytes() -> usize {persistence_admission().state.lock()
 
 /// Optional persistence owns its payload after GPU readback, and the pipeline cache is saved
 /// here too (`pipelines::Compiler::save_soon`). One process worker serializes publication
-/// through the ordinary store lock and eviction policy. Enqueueing never waits for the
-/// filesystem; process exit may discard pending work, and leaves no partial entry: an
-/// unpublished temporary file is removed by the next writer (`make_room`).
+/// using the ordinary store budget. Enqueueing never waits for the filesystem.
+/// Process exit may discard pending work. Startup trim reclaims unpublished staging files.
 pub(crate) fn persist(task: impl FnOnce() + Send + 'static) {
     type Task = Box<dyn FnOnce() + Send>;
     static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Task>>> = std::sync::OnceLock::new();
@@ -271,21 +413,85 @@ pub(crate) fn wait_persistence() -> anyhow::Result<()> {
 /// Writers and eviction share a persistent advisory lock across processes. Never
 /// unlink the lock file: existing waiters must keep locking the same inode.
 pub(crate) struct StoreLock(fs::File);
+impl StoreLock {
+    // The same lock serializes every change to committed entries. Invalidate
+    // before a mutation and record the new count only after it succeeds, so
+    // an interrupted mutation forces the next client to scan.
+    fn invalidate_bytes(&self) -> std::io::Result<()> {
+        self.0.set_len(0)
+    }
+
+    fn bytes(&self, root: &Path) -> Option<u64> {
+        let mut file = &self.0;
+        let mut record = [0; 40 + blake3::OUT_LEN];
+        if file.metadata().ok()?.len() != record.len() as u64 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut record).ok()?;
+        let (data, digest) = record.split_at(40);
+        let (stamp, bytes) = data.split_at(32);
+        (blake3::hash(data).as_bytes() == digest && stamp == store_stamp(root)?)
+            .then(|| u64::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn record_bytes(&self, root: &Path, bytes: u64) {
+        let Some(stamp) = store_stamp(root) else { return };
+        let mut record = [0; 40 + blake3::OUT_LEN];
+        let (data, digest) = record.split_at_mut(40);
+        data[..32].copy_from_slice(&stamp);
+        data[32..].copy_from_slice(&bytes.to_le_bytes());
+        digest.copy_from_slice(blake3::hash(data).as_bytes());
+        let mut file = &self.0;
+        let _ = file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&record));
+    }
+}
+
+fn store_stamp(root: &Path) -> Option<[u8; 32]> {
+    // Catch cache-directory changes from outside this process protocol.
+    // Stages live below a separate directory and touches of existing entries
+    // only update LRU timestamps.
+    let stamp = |path: &Path| {
+        match fs::metadata(path) {
+            Ok(metadata) => metadata.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()
+                .map(|age| age.as_nanos()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        }
+    };
+    let mut result = [0; 32];
+    result[..16].copy_from_slice(&stamp(root)?.to_le_bytes());
+    result[16..].copy_from_slice(&stamp(&root.join("pipeline-seeds"))?.to_le_bytes());
+    Some(result)
+}
+
 impl Drop for StoreLock {
     fn drop(&mut self) {
         // A forked child may retain the descriptor beyond this scope.
         let _ = self.0.unlock();
     }
 }
-pub(crate) fn lock_store(root: &Path) -> std::io::Result<StoreLock> {
+fn open_store_lock(root: &Path) -> std::io::Result<fs::File> {
     fs::create_dir_all(root)?;
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("store.lock"))?;
+        .open(root.join("store.lock"))
+}
+fn acquire_store_lock(root: &Path) -> std::io::Result<StoreLock> {
+    let file = open_store_lock(root)?;
     file.lock()?;
+    recover_store_lock(root, file)
+}
+
+pub(crate) fn lock_store(root: &Path) -> std::io::Result<StoreLock> {
+    let lock = acquire_store_lock(root)?;
+    lock.invalidate_bytes()?;
+    Ok(lock)
+}
+fn recover_store_lock(root: &Path, file: fs::File) -> std::io::Result<StoreLock> {
     let lock = StoreLock(file);
     // Recover the fixed-name reservation used by older writers. No live
     // writer can own it while we hold the store lock.
@@ -294,6 +500,11 @@ pub(crate) fn lock_store(root: &Path) -> std::io::Result<StoreLock> {
         _ => {}
     }
     Ok(lock)
+}
+
+#[doc(hidden)]
+pub fn cache_root() -> PathBuf {
+    std::env::var_os("VORK_CACHE_DIR").map(PathBuf::from).unwrap_or_else(default_root)
 }
 
 /// Platform cache location for the same content-addressed store and trim policy.
@@ -364,17 +575,48 @@ fn read_with_shaders<'a>(path: &Path, shaders: impl FnOnce() -> Option<&'a Path>
             return None;
         }
         let packed = fs::read(shaders()?.join(format!("{name}.xz"))).ok()?;
-        let mut entry = Vec::new();
-        lzma_rs::xz_decompress(&mut packed.as_slice(), &mut entry).ok()?;
-        let (digest, payload) = entry.split_at_checked(blake3::OUT_LEN)?;
-        let mut checked = entry_hasher(path);
-        checked.update(payload);
-        if checked.finalize().as_bytes() != digest {
-            return None;
-        }
-        let _ = write_entry(path, payload);
-        Some(payload.to_vec())
+        let payload = expand_shader(path, &packed)?;
+        let _ = write_entry(path, &payload);
+        Some(payload)
     })
+}
+
+fn expand_shader(path: &Path, mut packed: &[u8]) -> Option<Vec<u8>> {
+    let mut entry = Vec::new();
+    lzma_rs::xz_decompress(&mut packed, &mut entry).ok()?;
+    let (digest, payload) = entry.split_at_checked(blake3::OUT_LEN)?;
+    let mut checked = entry_hasher(path);
+    checked.update(payload);
+    (checked.finalize().as_bytes() == digest).then(|| payload.to_vec())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn read_packaged_metal_library(
+    store: &Store,
+    source_entry: &Path,
+    shaders: &Path,
+    packed_digest: &str,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    let name = source_entry.file_name()?.to_str()?;
+    // Two packages can emit different libraries for the same source entry.
+    // Keep the expanded entry tied to the same bytes as the PSO archive key.
+    let mut key = blake3::Hasher::new();
+    key.update(b"packaged-metal-library\0").update(name.as_bytes()).update(b"\0");
+    key.update(packed_digest.as_bytes());
+    let expanded = store.path("metal-library", 1, key.finalize());
+    if let Some(payload) = read_bounded(&expanded, usize::MAX as u64) {
+        return Some(payload);
+    }
+
+    let packed = fs::read(shaders.join(format!("{name}.xz"))).ok()?;
+    if format!("{:x}", Sha256::digest(&packed)) != packed_digest {
+        return None;
+    }
+    let payload = expand_shader(source_entry, &packed)?;
+    let _ = write_entry(&expanded, &payload);
+    Some(payload)
 }
 
 fn portable_name(name: &str) -> bool {
@@ -384,7 +626,7 @@ fn portable_name(name: &str) -> bool {
             | "slang-resolve-v2.entry" | "aov-resolve-v1.entry" | "slang-closed-input-v1.entry")
 }
 
-fn shipped_shaders() -> Option<&'static Path> {
+pub(crate) fn shipped_shaders() -> Option<&'static Path> {
     static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(path) = DIRECTORY.get() {
         return Some(path);
@@ -532,67 +774,158 @@ pub(crate) fn write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
 }
 
 fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
+    publish_entry(path, parts, true)
+}
+
+/// Stage independent entries concurrently. Only final budget accounting,
+/// eviction and the rename share the store lock.
+fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<bool> {
     let root = path.parent().unwrap();
-    let _lock = lock_store(root)?;
     let incoming = parts
         .iter()
         .try_fold(blake3::OUT_LEN as u64, |n, p| n.checked_add(p.len() as u64))
         .ok_or_else(|| std::io::Error::other("cache payload overflow"))?;
-    let store = Store {
-        native: None,
-        root: root.to_owned(),
-        identity: blake3::hash(b""),
-    };
-    if !store.make_room(incoming)? {
+    if incoming > configured_budget() {
         return Ok(false);
     }
-    publish_locked(path, parts)?;
+    let mut staged = open_stage(root)?;
+    fill_stage(path, parts, &mut staged)?;
+    let lock = acquire_store_lock(root)?;
+    let ordinary = path.extension().is_some_and(|ext| ext == "entry")
+        && !pipeline_seed::advisory_entry(path);
+    let fits = lock.bytes(root).filter(|_| ordinary).and_then(|bytes| {
+        let previous = fs::symlink_metadata(path).ok().filter(|metadata| metadata.is_file())
+            .map_or(0, |metadata| metadata.len());
+        let total = bytes.checked_sub(previous)?.checked_add(incoming)?;
+        (total <= current_budget(root, bytes, incoming)).then_some(total)
+    });
+    // Budget scans can evict files, so invalidate before a scan as well as a rename.
+    lock.invalidate_bytes()?;
+    let total = match fits {
+        Some(total) => total,
+        None => {
+            let Some(total) = reserve_bytes(root, incoming, &[path], &[], evict, incoming)? else {
+                return Ok(false);
+            };
+            total
+        }
+    };
+    staged.commit(path)?;
+    if ordinary {
+        lock.record_bytes(root, total);
+    }
     Ok(true)
 }
 
-// Caller holds the store lock and has reserved room for all entries in the publication.
-fn publish_locked(path: &Path, parts: &[&[u8]]) -> std::io::Result<blake3::Hash> {
-    let root = path.parent().unwrap();
+struct StagedEntry {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl StagedEntry {
+    // Caller holds the store lock, so the reaper cannot run between closing
+    // the staging file (necessary for rename on some filesystems) and rename.
+    fn commit(mut self, path: &Path) -> std::io::Result<()> {
+        drop(self.file.take());
+        fs::rename(&self.path, path)
+    }
+}
+
+impl Drop for StagedEntry {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+const STAGED_DIRECTORY: &str = "pending-entries";
+
+fn recover_staged_entries(root: &Path) {
+    let Ok(entries) = fs::read_dir(root.join(STAGED_DIRECTORY)) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path)
+            && file.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn create_stage(root: &Path, prefix: &str) -> std::io::Result<(PathBuf, fs::File)> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (temporary, mut file) = loop {
-        let temporary = root.join(format!("store-{}-{}-{}.tmp", std::process::id(),
+    loop {
+        let temporary = root.join(format!("{prefix}{}-{}-{}.tmp", std::process::id(),
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
-            Ok(file) => break (temporary, file),
+        match fs::OpenOptions::new().read(true).write(true).create_new(true).open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
-    };
-    // Cleanup below only owns a file after exclusive creation succeeds. A
-    // collision must never unlink another client's unpublished file.
-    let result = (|| {
-        let mut digest = entry_hasher(path);
-        for part in parts {
-            digest.update(part);
+    }
+}
+
+fn open_stage(root: &Path) -> std::io::Result<StagedEntry> {
+    let directory = root.join(STAGED_DIRECTORY);
+    fs::create_dir_all(&directory)?;
+    loop {
+        let (path, file) = create_stage(&directory, "entry-")?;
+        let staged = StagedEntry { path, file: Some(file) };
+        match staged.file.as_ref().unwrap().try_lock() {
+            Ok(()) if staged.path.try_exists()? => return Ok(staged),
+            // Trim may acquire the file lock and unlink it between create
+            // and try_lock. Retry with a fresh name in either case.
+            Ok(()) | Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
-        let digest = digest.finalize();
-        file.write_all(digest.as_bytes())?;
-        for part in parts {
-            file.write_all(part)?;
-        }
-        // No fsync. Readers only ever see a whole file: the rename is atomic for every process, and
-        // the bytes survive this process ending. Only a machine that loses power can keep a renamed
-        // entry without its bytes, and the digest above turns that entry into an ordinary miss. A
-        // cache needs no more. With the flush, publishing one pipeline entry took 0.003 to 1.07 s on
-        // an L4 host, and a short render exited before its entry was published; on macOS the flush
-        // is a full device flush.
-        drop(file);
-        fs::rename(&temporary, path)?;
-        Ok(digest)
-    })();
-    let _ = fs::remove_file(temporary);
-    result
+    }
+}
+
+fn fill_stage(path: &Path, parts: &[&[u8]], stage: &mut StagedEntry) -> std::io::Result<blake3::Hash> {
+    let mut digest = entry_hasher(path);
+    for part in parts {
+        digest.update(part);
+    }
+    let digest = digest.finalize();
+    let file = stage.file.as_mut().unwrap();
+    file.write_all(digest.as_bytes())?;
+    for part in parts {
+        file.write_all(part)?;
+    }
+    // There is no device flush. If power loss tears a committed file, its
+    // digest makes it a cache miss. Process death during staging leaves the
+    // previous entry intact.
+    Ok(digest)
+}
+
+// Caller holds the store lock and reserved space for the entire grouped publication.
+fn publish_locked(path: &Path, parts: &[&[u8]]) -> std::io::Result<blake3::Hash> {
+    let (temporary, file) = create_stage(path.parent().unwrap(), "store-")?;
+    let mut stage = StagedEntry { path: temporary, file: Some(file) };
+    let digest = fill_stage(path, parts, &mut stage)?;
+    stage.commit(path)?;
+    Ok(digest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_cache_open_recovers_legacy_reservation_when_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let legacy = root.path().join("store.tmp");
+        let lock = lock_store(root.path()).unwrap();
+        fs::write(&legacy, b"writer reservation").unwrap();
+
+        store.trim();
+        assert!(legacy.exists(), "startup trim must leave an active writer's reservation");
+        drop(lock);
+        store.trim();
+        assert!(!legacy.exists(), "read-only startup must recover the interrupted write");
+    }
 
     #[test]
     fn store_lock_releases_retained_descriptor_on_all_exits() {
@@ -737,16 +1070,88 @@ mod tests {
     }
 
     #[test]
+    fn simulation_checkpoints_follow_the_engine_device_and_driver_only() {
+        let lineage = blake3::hash(b"scene, solver and program lineage");
+        let l4 = |driver_info: &str| wgpu::AdapterInfo {
+            name: "NVIDIA L4".into(), vendor: 0x10de, device: 0x27b8,
+            device_type: wgpu::DeviceType::DiscreteGpu, device_pci_bus_id: String::new(),
+            driver: "NVIDIA".into(), driver_info: driver_info.into(), backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false,
+        };
+        // What wgpu-hal reports for every Metal device: a name, no IDs, no driver.
+        let m2 = wgpu::AdapterInfo {
+            name: "Apple M2".into(), vendor: 0, device: 0,
+            device_type: wgpu::DeviceType::IntegratedGpu, device_pci_bus_id: String::new(),
+            driver: String::new(), driver_info: String::new(), backend: wgpu::Backend::Metal,
+            subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: true,
+        };
+        // The same construction as `Store::new`, with the backend's driver key given.
+        let store = |identity: &[u8], adapter: &wgpu::AdapterInfo, driver: Option<&[u8]>| Store {
+            native: None,
+            root: PathBuf::from("cache"),
+            identity: blake3::hash(identity),
+            simulation: driver.map(|driver| simulation_identity(device_identity(adapter), driver)),
+        };
+        let checkpoint = |store: &Store| store.simulation_path(3, lineage).unwrap();
+        let here = store(b"renderer build A", &l4("610.57.04"), Some(b"vulkan 610.57.04 cache uuid A"));
+        // The general cache identity is independent of simulation checkpoint keys.
+        assert_eq!(checkpoint(&here), checkpoint(&store(b"renderer build B", &l4("610.57.04"), Some(b"vulkan 610.57.04 cache uuid A"))));
+        // Another driver computes other floating-point results.
+        assert_ne!(checkpoint(&here), checkpoint(&store(b"renderer build A", &l4("610.58.01"), Some(b"vulkan 610.58.01 cache uuid B"))));
+        // So does another Metal compiler on the same Mac: an OS update changes
+        // the archive key while the adapter description stays identical.
+        let sequoia = store(b"renderer build A", &m2, Some(b"metal archive key, Version 15.5 (Build 24F74)"));
+        assert_eq!(checkpoint(&sequoia), checkpoint(&store(b"renderer build B", &m2, Some(b"metal archive key, Version 15.5 (Build 24F74)"))));
+        assert_ne!(checkpoint(&sequoia), checkpoint(&store(b"renderer build A", &m2, Some(b"metal archive key, Version 15.6 (Build 24G84)"))));
+        // A device that reports no driver build keeps no checkpoints.
+        assert!(store(b"renderer build A", &m2, None).simulation_path(3, lineage).is_none());
+        // Another simulation engine build may compute different state.
+        let other = here.clone().with_simulation_engine(b"another engine");
+        assert_ne!(checkpoint(&here), checkpoint(&other));
+        assert_eq!(here.path("curve-tubes", 1, lineage), other.path("curve-tubes", 1, lineage));
+    }
+
+    // Exercise the same source tree hashing the build script uses.
+    mod simulation_sources {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/build_simulation.rs"));
+
+        fn engine(src: &Path) -> blake3::Hash {
+            let mut hash = blake3::Hasher::new();
+            hash_tree(src, &mut hash);
+            hash.finalize()
+        }
+
+        #[test]
+        fn simulation_identity_covers_modules_with_trailing_comments() {
+            let root = tempfile::tempdir().unwrap();
+            let src = root.path().join("src");
+            fs::create_dir_all(src.join("programs")).unwrap();
+            fs::write(src.join("compute.rs"), "include!(\"solver.rs\");\n").unwrap();
+            fs::write(src.join("solver.rs"), "fn seed() -> u32 { 0 }\n").unwrap();
+            fs::write(src.join("programs.rs"), "mod nested; // Solver bindings.\n").unwrap();
+            let module = src.join("programs/nested.rs");
+            fs::write(&module, "fn bindings() -> u32 { 1 }\n").unwrap();
+
+            let before = engine(&src);
+            assert_eq!(before, engine(&src));
+            fs::write(module, "fn bindings() -> u32 { 2 }\n").unwrap();
+            assert_ne!(before, engine(&src), "editing the declared module must change the simulation identity");
+        }
+    }
+
+    #[test]
     fn portable_artifacts_share_content_across_builds_and_devices() {
         let a = Store {
             native: None,
             root: PathBuf::from("cache"),
             identity: blake3::hash(b"build A device A"),
+            simulation: None,
         };
         let b = Store {
             native: None,
             root: a.root.clone(),
             identity: blake3::hash(b"build B device B"),
+            simulation: None,
         };
         let content = blake3::hash(b"image");
         for kind in [
@@ -798,6 +1203,40 @@ mod tests {
         fs::write(shaders.join(format!("{NAME}.xz")), damaged).unwrap();
         assert!(read_with_shaders(&cache.join(NAME), || Some(&shaders)).is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packaged_metal_library_switch_uses_the_current_catalogue() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().join("cache"));
+        let path = store.path("metal-library", 1, blake3::hash(b"same source and compiler"));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let package = |directory: &str, payload: &[u8]| {
+            let shaders = root.path().join(directory);
+            let entry = shaders.join(name);
+            write(&entry, payload).unwrap();
+            let bytes = fs::read(entry).unwrap();
+            let mut packed = Vec::new();
+            lzma_rs::xz_compress(&mut bytes.as_slice(), &mut packed).unwrap();
+            fs::write(shaders.join(format!("{name}.xz")), &packed).unwrap();
+            (shaders, format!("{:x}", Sha256::digest(&packed)))
+        };
+        let (first, first_digest) = package("first", b"first library");
+        let (second, second_digest) = package("second", b"second library");
+
+        write(&path, b"unscoped library cached by an older build").unwrap();
+        let load = |shaders: &Path, digest: &str| {
+            read_packaged_metal_library(&store, &path, shaders, digest)
+        };
+        assert_eq!(load(&first, &first_digest).unwrap(), b"first library");
+        // An otherwise valid stream cannot populate the other package's key.
+        assert!(load(&first, &second_digest).is_none());
+        assert_eq!(load(&second, &second_digest).unwrap(), b"second library");
+        let missing = root.path().join("missing");
+        assert_eq!(load(&missing, &second_digest).unwrap(), b"second library");
+        assert_eq!(load(&missing, &first_digest).unwrap(), b"first library");
     }
 
     #[test]
@@ -890,12 +1329,121 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_publication_worker() {
+        let Some(root) = std::env::var_os("VORK_PUBLICATION_TEST_ROOT") else { return };
+        let root = PathBuf::from(root);
+        if std::env::var_os("VORK_PUBLICATION_TEST_INTERRUPT").is_some() {
+            let mut stage = open_stage(&root).unwrap();
+            // Leave only the beginning of the replacement's envelope on disk.
+            let partial = entry_hasher(&root.join("shared.entry")).finalize();
+            stage.file.as_mut().unwrap().write_all(&partial.as_bytes()[..16]).unwrap();
+            fs::write(root.join("staged"), stage.path.file_name().unwrap().as_encoded_bytes()).unwrap();
+            loop { std::thread::park(); }
+        }
+
+        let shared = root.join("shared.entry");
+        let payload = vec![42; 256 * 1024];
+        for i in 0..12 {
+            let path = root.join(format!("{}-{i}.entry", std::process::id()));
+            assert!(write_entry(&path, &payload).unwrap());
+            assert!(write_entry(&shared, &payload).unwrap());
+            assert_eq!(read(&shared).unwrap(), payload);
+            assert_eq!(read(&path).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn concurrent_publication_preserves_entries_when_a_writer_is_killed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let shared = root.path().join("shared.entry");
+        let payload = vec![42; 256 * 1024];
+        assert!(write_entry(&shared, &payload).unwrap());
+
+        let worker = || {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "disk_cache::tests::concurrent_publication_worker"])
+                .env("VORK_PUBLICATION_TEST_ROOT", root.path())
+                .env("VORK_CACHE_BYTES", (32 * 1024 * 1024).to_string())
+                .stdout(std::process::Stdio::null());
+            command
+        };
+        let mut interrupted = worker().env("VORK_PUBLICATION_TEST_INTERRUPT", "1").spawn().unwrap();
+        let marker = root.path().join("staged");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let staged = loop {
+            if let Ok(name) = fs::read_to_string(&marker)
+                && name.ends_with(".tmp")
+            {
+                break root.path().join(STAGED_DIRECTORY).join(name);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = interrupted.kill();
+                let _ = interrupted.wait();
+                panic!("writer did not stage its partial entry");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        store.trim();
+        let active_stage_survived = staged.exists();
+        let mut children: Vec<_> = (0..4).map(|_| worker().spawn().unwrap()).collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let published_while_staging = loop {
+            if children.iter_mut().any(|child| child.try_wait().unwrap().is_some_and(|status| status.success())) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        interrupted.kill().unwrap();
+        assert!(!interrupted.wait().unwrap().success());
+
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+            for i in 0..12 {
+                let path = root.path().join(format!("{}-{i}.entry", child.id()));
+                assert_eq!(read(&path).unwrap(), payload);
+            }
+        }
+        assert!(active_stage_survived, "trim reclaimed a live writer's staging file");
+        assert!(published_while_staging, "other writers waited for an unfinished stage");
+        assert_eq!(read(&shared).unwrap(), payload);
+        store.trim();
+        assert!(!staged.exists(), "trim did not reclaim the killed writer's staging file");
+    }
+
+    #[test]
+    fn incomplete_budget_record_forces_a_scan_after_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("first.entry");
+        assert!(write_entry(&path, b"first").unwrap());
+        let lock = acquire_store_lock(root.path()).unwrap();
+        assert_eq!(lock.bytes(root.path()), Some(37));
+        lock.invalidate_bytes().unwrap();
+        // Simulate a writer interrupted between rename and recording the new total.
+        let second = root.path().join("second.entry");
+        publish_locked(&second, &[b"second"]).unwrap();
+        (&lock.0).seek(SeekFrom::Start(0)).unwrap();
+        (&lock.0).write_all(&[0; 17]).unwrap();
+        drop(lock);
+
+        let third = root.path().join("third.entry");
+        assert!(write_entry(&third, b"third").unwrap());
+        let lock = acquire_store_lock(root.path()).unwrap();
+        assert_eq!(lock.bytes(root.path()), Some(37 + 38 + 37));
+        assert_eq!(read(&second).unwrap(), b"second");
+    }
+
+    #[test]
     fn opened_reader_survives_eviction_and_hits_refresh_lru() {
         let root = std::env::temp_dir().join(format!("vork-reader-test-{}", std::process::id()));
         let store = Store {
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"test"),
+            simulation: None,
         };
         let old = store.path("texture", 1, blake3::hash(b"old"));
         let recent = store.path("texture", 1, blake3::hash(b"recent"));
@@ -919,7 +1467,7 @@ mod tests {
                 (meta.modified().unwrap(), meta.len(), path.clone())
             })
             .collect();
-        store.trim_to_budget(files, 73, 35);
+        trim_to_budget(files, 73, 35);
         assert!(old.exists());
         assert!(!recent.exists());
         let mut bytes = Vec::new();
@@ -969,6 +1517,7 @@ mod tests {
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),
+            simulation: None,
         };
         let hash = blake3::hash(b"source");
         let path = store.path("texture", 1, hash);
@@ -1018,7 +1567,9 @@ mod tests {
         assert!(read(&path).is_none());
         write(&path, b"recomputed").unwrap();
         assert_eq!(read(&path).unwrap(), b"recomputed");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert!(!root.join("store.tmp").exists());
+        assert!(!root.join("store-1-2-3.tmp").exists());
+        assert_eq!(fs::read_dir(root.join(STAGED_DIRECTORY)).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1030,6 +1581,7 @@ mod tests {
             native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),
+            simulation: None,
         };
         let old = store.path("pipeline", 1, blake3::hash(b"old"));
         let recent = store.path("hdr", 1, blake3::hash(b"recent"));
@@ -1050,16 +1602,29 @@ mod tests {
                 (meta.modified().unwrap(), meta.len(), path.clone())
             })
             .collect();
-        store.trim_to_budget(files, 1026, 1024);
+        trim_to_budget(files, 1026, 1024);
         assert!(!old.exists());
         assert!(recent.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
 
+#[cfg(all(test, unix))]
+type AvailableSpace = Box<dyn Fn(&Path) -> u64>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static TEST_AVAILABLE_SPACE: std::cell::RefCell<Option<AvailableSpace>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Query the filesystem containing the one cache; unavailable accounting skips eviction.
 #[cfg(unix)]
 fn available_space(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = TEST_AVAILABLE_SPACE.with(|value| value.borrow().as_ref().map(|free| free(path))) {
+        return Some(free);
+    }
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -1111,7 +1676,7 @@ fn network_notice(root: &Path) {
         existing = parent;
     }
     if network_filesystem(existing) {
-        NOTICE.call_once(|| eprintln!("vork: cache is on a network filesystem; consider a local VORK_CACHE_DIR for reliable, faster caching"));
+        NOTICE.call_once(|| { let _ = writeln!(std::io::stderr(), "vork: cache is on a network filesystem; consider a local VORK_CACHE_DIR for reliable, faster caching"); });
     }
 }
 

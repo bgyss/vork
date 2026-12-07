@@ -18,6 +18,46 @@ pub(crate) fn instance(desc: wgpu::InstanceDescriptor, loss: &crate::failure::Se
     nvidia_instance(desc, entry, loss)
 }
 
+/// RADV publishes Mesa's package version in driverInfo, and also encodes it
+/// in driverVersion. conformanceVersion is the Vulkan CTS version.
+pub(crate) fn radv_aco_scratch_wrap(id: vk::DriverId, info: &str, packed: u32) -> bool {
+    if id != vk::DriverId::MESA_RADV {
+        return false;
+    }
+    let version = mesa_release(info).unwrap_or_else(|| (
+        vk::api_version_major(packed), vk::api_version_minor(packed), vk::api_version_patch(packed),
+    ));
+    version < (25, 3, 4)
+}
+
+fn mesa_release(info: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = info.trim().strip_prefix("Mesa ")?.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?;
+    let end = patch.find(|c: char| !c.is_ascii_digit()).unwrap_or(patch.len());
+    Some((major, minor, patch[..end].parse().ok()?))
+}
+
+#[cfg(test)]
+#[test]
+fn radv_aco_scratch_wrap_uses_the_mesa_release() {
+    let radv = vk::DriverId::MESA_RADV;
+    let old = vk::make_api_version(0, 25, 2, 8);
+    let fixed = vk::make_api_version(0, 25, 3, 4);
+    for info in ["Mesa 24.3.10", "Mesa 25.2.8-0ubuntu0.24.04.1", "Mesa 25.3.0", "Mesa 25.3.3"] {
+        assert!(radv_aco_scratch_wrap(radv, info, fixed), "{info}");
+    }
+    for info in ["Mesa 25.3.4", "Mesa 25.3.4-1", "Mesa 25.3.10", "Mesa 26.0.0", "Mesa 26.1.2 (git-abcdef)"] {
+        assert!(!radv_aco_scratch_wrap(radv, info, old), "{info}");
+    }
+    assert!(radv_aco_scratch_wrap(radv, "?", old));
+    assert!(!radv_aco_scratch_wrap(radv, "?", fixed));
+    for id in [vk::DriverId::AMD_PROPRIETARY, vk::DriverId::NVIDIA_PROPRIETARY, vk::DriverId::MESA_LLVMPIPE] {
+        assert!(!radv_aco_scratch_wrap(id, "Mesa 25.2.8", old), "{id:?}");
+    }
+}
+
 /// NVIDIA's Vulkan acceleration-structure runtime can fault inside libcuda
 /// when the selected Vulkan device is hidden from CUDA.
 #[cfg(target_os = "linux")]
@@ -101,22 +141,44 @@ fn supports_direct_loading(entry: &ash::Entry) -> Result<bool> {
 /// The CLI can retry a legacy loader in a fresh process with an EGL manifest.
 /// Return the failed default probe so the retry can report both attempts.
 #[cfg(target_os = "linux")]
-pub fn legacy_vulkan_failure() -> Option<anyhow::Error> {
+pub fn legacy_vulkan_failure(setup: bool) -> Option<anyhow::Error> {
     let entry = unsafe { ash::Entry::load() }.ok()?;
     if supports_direct_loading(&entry).ok()? { return None; }
     let desc = wgpu::InstanceDescriptor {
         flags: wgpu::InstanceFlags::default().with_env(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     };
-    let (_, adapter) = match initialized_instance(&desc, None) {
+    let (instance, preferred) = match initialized_instance(&desc, None) {
         Ok(opened) => opened,
         Err(error) => return Some(error),
     };
-    let info = adapter.get_info();
+    let selected = match crate::selected_gpu() {
+        Ok(selected) => selected,
+        Err(error) => return Some(error),
+    };
+    legacy_adapter_failure(setup, selected, |requirements| {
+        let (adapter, _) = pollster::block_on(crate::default_render_adapter(
+            &instance, wgpu::Backends::VULKAN, preferred, requirements, &Default::default(),
+        ))?;
+        Ok(adapter.get_info())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_adapter_failure(
+    setup: bool, selected: Option<crate::GpuSelection>,
+    probe: impl FnOnce(crate::AdapterRequirements) -> Result<wgpu::AdapterInfo>,
+) -> Option<anyhow::Error> {
+    // Discovery checks eligibility for the operation without starting the ray runtime.
+    let requirements = crate::AdapterRequirements::new(setup, wgpu::Features::empty(), selected);
+    let info = match probe(requirements) {
+        Ok(info) => info,
+        Err(error) => return Some(error),
+    };
     if info.device_type == wgpu::DeviceType::Cpu {
         return Some(anyhow::anyhow!("default Vulkan discovery selected software adapter {}", info.name));
     }
-    crate::rt::require_adapter(&info, adapter.features()).err()
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -179,8 +241,24 @@ fn initialized_instance(
     };
     // Use the fallible HAL initializer for ordinary discovery too: Instance::new
     // discards the native backend initialization errors needed for diagnosis.
+    let ordinary = callback.is_none();
     let hal = unsafe { wgpu::hal::vulkan::Instance::init_with_callback(&hal_desc, callback) }
-        .context("Vulkan loader could not initialize the driver")?;
+        .map_err(|error| {
+            // The HAL retains native initialization errors behind an Arc.
+            let status = std::error::Error::source(&error).and_then(|cause| {
+                let cause = cause
+                    .downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
+                    .map_or(cause, |source| source.as_ref());
+                cause.downcast_ref::<vk::Result>()
+            });
+            let absent = ordinary && status == Some(&vk::Result::ERROR_INCOMPATIBLE_DRIVER);
+            let message = "Vulkan loader could not initialize the driver";
+            if absent {
+                anyhow::Error::new(error).context(crate::NoEligibleAdapter(message.into()))
+            } else {
+                anyhow::Error::new(error).context(message)
+            }
+        })?;
     // from_hal resets core flags to defaults, which re-enables indirect-command
     // validation in release builds. Preserve the same policy as the native HAL.
     let mut core = unsafe { wgpu::wgc::instance::Instance::from_hal_instance::<wgpu::hal::api::Vulkan>("vork".into(), hal) };
@@ -193,34 +271,40 @@ fn initialized_instance(
         ..Default::default()
     })).map_err(|error| {
         let diagnostic = adapter_failure(&instance, &error);
-        match diagnostic { Ok(message) => anyhow::Error::new(error).context(message), Err(native) => native }
+        match diagnostic {
+            Ok((message, true)) => anyhow::Error::new(error).context(crate::NoEligibleAdapter(message)),
+            Ok((message, false)) => anyhow::Error::new(error).context(message),
+            Err(native) => native,
+        }
     })?;
     Ok((instance, adapter))
 }
 
-pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::Display) -> anyhow::Result<String> {
+pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::Display) -> anyhow::Result<(String, bool)> {
     let driver = if cfg!(target_os = "windows") {
         "Vulkan loader is available, but no usable driver/device was exposed. Install the vendor Vulkan graphics driver and check device access"
     } else {
         "Vulkan loader is available, but no usable driver/device was exposed. Install the vendor Vulkan ICD and check device access. NVIDIA containers need graphics driver libraries mounted by NVIDIA Container Toolkit, not only compute/utility access"
     };
     let Some(hal) = (unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }) else {
-        return Ok(format!("{driver}; native adapter error: {error}"));
+        return Ok((format!("{driver}; native adapter error: {error}"), true));
     };
     let raw = hal.shared_instance().raw_instance();
     Ok(match unsafe { raw.enumerate_physical_devices() } {
         Ok(devices) if !devices.is_empty() => {
+            let mut any_graphics = false;
             let details: Vec<_> = devices.into_iter().map(|device| {
                 let properties = unsafe { raw.get_physical_device_properties(device) };
                 let name = properties.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| "unnamed Vulkan device".into());
                 let graphics = unsafe { raw.get_physical_device_queue_family_properties(device) }
                     .iter().any(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS));
+                any_graphics |= graphics;
                 format!("{name} (graphics queue: {graphics})")
             }).collect();
-            format!("GPU driver enumerated {}, but none could be opened as a graphics adapter. Compute-only hardware cannot gain graphics/ray capabilities from container flags; use supported graphics hardware such as an NVIDIA L4. Native adapter error: {error}", details.join(", "))
+            (format!("GPU driver enumerated {}, but none could be opened as a graphics adapter. Compute-only hardware cannot gain graphics/ray capabilities from container flags; use supported graphics hardware such as an NVIDIA L4. Native adapter error: {error}", details.join(", ")), !any_graphics)
         }
-        Ok(_) => format!("{driver}; native adapter error: {error}"),
+        Ok(_) => (format!("{driver}; native adapter error: {error}"), true),
         Err(native) => return Err(anyhow::Error::new(native).context(format!("Vulkan driver failed to enumerate physical devices; native adapter error: {error}. Check the vendor driver installation and device access"))),
     })
 }
@@ -283,6 +367,28 @@ impl std::fmt::Display for DiscoveryFailure {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_egl_retry_keeps_raster_adapter_for_setup() {
+        let info = wgpu::AdapterInfo {
+            name: "Vulkan test adapter".into(), vendor: crate::constants::NVIDIA_VENDOR_ID, device: 0,
+            device_type: wgpu::DeviceType::DiscreteGpu, device_pci_bus_id: String::new(),
+            driver: "NVIDIA".into(), driver_info: String::new(), backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false,
+        };
+        let probe = |setup, features| legacy_adapter_failure(setup, None, |requirements| {
+            requirements.check_driver(&info, features, true, || -> Result<()> {
+                panic!("legacy discovery must leave the ray runtime unrequested")
+            })?;
+            Ok(info.clone())
+        });
+        let full = wgpu::Features::all();
+        let raster = full - wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        assert!(probe(true, raster).is_none());
+        let error = probe(false, raster).unwrap();
+        assert!(error.root_cause().to_string().contains("EXPERIMENTAL_RAY_QUERY"), "{error:#}");
+        assert!(probe(false, full).is_none());
+    }
 
     #[test]
     #[ignore = "requires Vulkan; set VORK_GPU_TESTS=1"]

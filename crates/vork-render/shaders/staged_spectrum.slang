@@ -7,11 +7,13 @@ static float path_wavelength_scale;
 #ifdef VORK_STAGED_CAMERA
 // Keep one column address across material calls. Load the factors only in
 // branches that actually evaluate a spectral color or publish an arrival.
+static const uint wavelength_or_illuminant_offset=3u;
 static uint path_basis_word;
 static uint path_camera_callable_base;
 float spectral_factor(uint index) {
     return asfloat(path_pixels[path_basis_word-index*path_settings.propagation.y]);
 }
+float stored_illuminant() { return spectral_factor(wavelength_or_illuminant_offset); }
 float3 spectral_factors(uint first) {
     return float3(spectral_factor(first),spectral_factor(first+1u),spectral_factor(first+2u));
 }
@@ -52,7 +54,7 @@ float3 path_arrival(float optical_length) {
 float3 path_spectrum(float3 rgb,bool emission=false) {
     if (vork_path_wavelength<=0.) return rgb;
 #ifdef VORK_STAGED_CAMERA
-    return float3(dot(max(rgb,float3(0.)),spectral_factors(0u))*(emission ? spectral_factor(3u) : 1.));
+    return float3(dot(max(rgb,float3(0.)),spectral_factors(0u))*(emission ? stored_illuminant() : 1.));
 #else
     return spectral_value(rgb,path_sensor_context.wavelength*path_wavelength_scale,emission);
 #endif

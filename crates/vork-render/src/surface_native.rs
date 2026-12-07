@@ -1,7 +1,18 @@
 //! Built-in surface entry families. Capabilities specialize in SPIR-V; only
 //! resource interfaces (ray bindings and probes) select a shipped module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceKernel { Evaluate, Indirect, Occupancy, Gi, Reflections, Probes, Directional }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SurfaceInterface {
+    pub family: SurfaceKernel,
+    pub rays: bool,
+    pub probes: bool,
+    pub coverage: bool,
+    pub boundaries: u32,
+    pub packed_attributes: bool,
+}
+
 #[allow(dead_code)] // Entry generation is shared with build_slang.rs.
 impl SurfaceKernel {
     pub const ALL: [Self;7] = [Self::Evaluate,Self::Indirect,Self::Occupancy,Self::Gi,Self::Reflections,Self::Probes,Self::Directional];

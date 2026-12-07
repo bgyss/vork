@@ -22,10 +22,15 @@ test('editor schema validates the bundled starter', () => {
 });
 
 test('editor schema validates representative public examples', () => {
-  for (const name of ['first-scene', 'sweep', 'black-hole/scene', 'water/scene',
-    ...['fog-glow', 'ghosts', 'simple-star', 'streaks'].map(name => `compositor-effects/glare-${name}`)]) {
-    const value = JSON.parse(readFileSync(new URL(`../../../examples/${name}.json`, import.meta.url)));
-    assert.equal(validate(value), true, `${name}: ${JSON.stringify(validate.errors)}`);
+  for (const file of [
+    '../../../examples/first-scene.json',
+    '../../../examples/quickstart/camera-move.json',
+    '../../../examples/quickstart/lower-third.json',
+    '../../../examples/quickstart/rigid-drop.json',
+    '../../../examples/quickstart/striped-surface.json',
+  ]) {
+    const value = JSON.parse(readFileSync(new URL(file, import.meta.url)));
+    assert.equal(validate(value), true, `${file}: ${JSON.stringify(validate.errors)}`);
   }
 });
 

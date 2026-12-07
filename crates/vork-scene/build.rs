@@ -1,7 +1,48 @@
 //! Generates the OpenPBR parameter table from the checked-in specification copy.
 use std::{env, fmt::Write, fs, path::Path};
 
+/// Lower the private solver recipe to ordinary shader bindings and the
+/// snapshot contract. Both outputs use the key of the same buffer input.
+fn rigid_recipe(out: &Path) {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Rollback { AttemptScratch }
+
+    let path = "../../libraries/sim/rigid/compute.json";
+    println!("cargo:rerun-if-changed={path}");
+    let mut recipe: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let programs = recipe["programs"].clone();
+    let mut policies = std::collections::BTreeMap::new();
+    for (name, material) in recipe["materials"].as_object_mut().unwrap() {
+        let unit = programs[material["program"].as_str().unwrap()]["program"].as_str().unwrap();
+        let mut scratch = Vec::new();
+        for (alias, input) in material["inputs"].as_object_mut().unwrap() {
+            let Some(binding) = input.as_object_mut() else { continue };
+            let Some(value) = binding.remove("rollback") else { continue };
+            let policy: Rollback = serde_json::from_value(value)
+                .unwrap_or_else(|e| panic!("rigid {name}.{alias} rollback: {e}"));
+            assert!(binding.get("buffer").and_then(|v| v.as_str()).is_some(),
+                "rigid {name}.{alias}: rollback requires a buffer binding");
+            match policy { Rollback::AttemptScratch => scratch.push(alias.clone()) }
+        }
+        scratch.sort_unstable();
+        let policy = policies.entry(unit).or_insert_with(|| scratch.clone());
+        assert_eq!(policy, &scratch, "rigid {name}: conflicting rollback policy for {unit}");
+    }
+    let mut arms = String::new();
+    for (unit, scratch) in policies {
+        if !scratch.is_empty() {
+            writeln!(arms, "{unit:?} => &{scratch:?},").unwrap();
+        }
+    }
+    fs::write(out.join("rigid_compute.json"), serde_json::value_to_vec(&recipe).unwrap()).unwrap();
+    fs::write(out.join("rigid_scratch.rs"), format!("match unit {{ {arms} _ => &[] }}")).unwrap();
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(vork_switch_fixture)");
+    rigid_recipe(Path::new(&env::var("OUT_DIR").unwrap()));
     println!("cargo:rerun-if-changed=src/starter.json");
     let starter = fs::read_to_string("src/starter.json").expect("read starter scene");
     let starter = starter.replace("{VERSION}", &env::var("CARGO_PKG_VERSION").unwrap());
@@ -14,6 +55,15 @@ fn main() {
     if std::env::var("VORK_PRIVATE_TESTS").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=vork_private_tests");
     }
+    let receipt = "../../libraries/sim/rigid/receipt.slang";
+    println!("cargo:rerun-if-changed={receipt}");
+    let mut offsets = String::new();
+    for line in fs::read_to_string(receipt).unwrap().lines().filter(|line| !line.starts_with("//")) {
+        let field = line.strip_prefix("static const uint RIGID_").unwrap().strip_suffix(';').unwrap();
+        let (name, value) = field.split_once(" = ").unwrap();
+        writeln!(offsets, "pub const {name}: usize = {};", value.parse::<usize>().unwrap()).unwrap();
+    }
+    fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("rigid_receipt.rs"), offsets).unwrap();
     let source = "openpbr-params.md";
     println!("cargo:rerun-if-changed={source}");
     let text = fs::read_to_string(source).expect("read openpbr-params.md");

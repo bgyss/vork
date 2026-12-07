@@ -2,6 +2,7 @@
 import frame;
 import stream;
 import curve_raster;
+import point_disc;
 #ifndef VORK_ATTRIBUTES
 #define VORK_ATTRIBUTES 0
 #endif
@@ -37,13 +38,19 @@ CurveRasterVertex raster_strand(uint header,uint vertex,uint pose,out uint key,o
     return curve_raster_vertex(a,point_vec4(first+step),point_vec4(first+step*2u),d,
         preceding,following,left,inv,(vertex/3u)%144u,vertex%3u);
 }
+uint point_vertex_index(uint header, uint vertex, uint shape_vertices) {
+    let indices = point_words[header + 5u];
+    if (indices == 0u) return vertex;
+    return vertex / indices * shape_vertices + point_words[point_words[header + 4u] + vertex % indices];
+}
 float3 point_position(float3 fallback,uint object,uint vertex_index) {
     let header=point_header(object);if(header==0u) return fallback;
     if((header>>31u)!=0u) {uint key,strand;return raster_strand(header&0x7fffffffu,vertex_index,0u,key,strand).position;}
     let base=point_words[header];let count=point_words[base];let shape_count=point_words[base+1u];
-    let row=vertex_index/shape_count;let shape=base+2u+count*10u+(vertex_index%shape_count)*5u;
-    let pose=base+2u+row*10u;
-    return point_vec3(pose)+point_vec3(shape)*asfloat(point_words[pose+3u])*0.5;
+    let vertex=point_vertex_index(header,vertex_index,shape_count);
+    let row=vertex/shape_count;let shape=base+2u+count*10u+(vertex%shape_count)*5u;
+    let pose=base+2u+row*10u;let a=point_words[header+1u]+row*point_words[header+3u];
+    return point_vec3(pose)+point_shape_offset(point_vec3(a+4u),point_vec3(shape))*asfloat(point_words[pose+3u])*0.5;
 }
 VertexIn point_vertex(VertexIn v,uint object) {
     let header=point_header(object);if(header==0u) return v;
@@ -99,14 +106,18 @@ VertexIn point_vertex(VertexIn v,uint object) {
         return v;
     }
     let base=point_words[header];let count=point_words[base];let shape_count=point_words[base+1u];
-    let row=v.vertex_index/shape_count;let shape=base+2u+count*10u+(v.vertex_index%shape_count)*5u;
+    let vertex=point_vertex_index(header,v.vertex_index,shape_count);
+    let row=vertex/shape_count;let shape=base+2u+count*10u+(vertex%shape_count)*5u;
     let pose=base+2u+row*10u;let a=point_words[header+1u]+row*point_words[header+3u];
     let history=point_words[header+2u]+row*20u;
-    v.NORMAL=point_vec3(shape);v.TANGENT=float4(0.);
-    v.POSITION=point_vec3(pose)+v.NORMAL*asfloat(point_words[pose+3u])*0.5;
-    v.previous_p=point_vec3(history)+v.NORMAL*asfloat(point_words[history+3u])*0.5;
-    v.next_p=point_vec3(history+10u)+v.NORMAL*asfloat(point_words[history+13u])*0.5;
-    v.rest=point_vec3(a)+v.NORMAL*asfloat(point_words[a+3u])*0.5;
+    // Every pose of a row shares its authored orientation (a+4: zero for a sphere).
+    let unit=point_vec3(shape);let row_normal=point_vec3(a+4u);
+    let offset=point_shape_offset(row_normal,unit);
+    v.NORMAL=point_shape_normal(row_normal,unit);v.TANGENT=float4(0.);
+    v.POSITION=point_vec3(pose)+offset*asfloat(point_words[pose+3u])*0.5;
+    v.previous_p=point_vec3(history)+offset*asfloat(point_words[history+3u])*0.5;
+    v.next_p=point_vec3(history+10u)+offset*asfloat(point_words[history+13u])*0.5;
+    v.rest=point_vec3(a)+offset*asfloat(point_words[a+3u])*0.5;
     v.TEXCOORD_0=asfloat(uint2(point_words[shape+3u],point_words[shape+4u]));v.TEXCOORD_1=float2(0.);
     v.COLOR_0=point_vec4(a+7u);
 #if VORK_ATTRIBUTES > 0

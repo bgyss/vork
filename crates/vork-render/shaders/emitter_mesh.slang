@@ -10,13 +10,24 @@ import surface;
 
 // The surface closure is the sole physical emission definition. Light samples
 // carry zero differentials; hits retain their footprint. Lit is never queried.
+float3 emitter_mesh_lobe<V:IVariant>(Surface lobe, float3 view) {
+    return surface_emission(lobe.closure,layers<V>(lobe.closure,view))*lobe.weight;
+}
+
+// The picked lobe's share: the whole emission of a single-lobe surface. It
+// evaluates no material, so a caller that already holds the closure adds none.
+float3 emitter_mesh_first_lobe<V:IVariant>(HitSurface source) {
+    let first=source.s;
+    if(first.discarded || first.is_hair) {return float3(0.);}
+    return emitter_mesh_lobe<V>(first,first.view);
+}
 float3 emitter_mesh_sum<V:IVariant,P:IProgram>(HitSurface source) {
     let first=source.s;
     if(first.discarded || first.is_hair) {return float3(0.);}
-    var radiance=surface_emission(first.closure,layers<V>(first.closure,first.view))*first.weight;
+    var radiance=emitter_mesh_lobe<V>(first,first.view);
     for(uint i=1u;i<first.lobes;i++) {
         let s=surface_at<V,P>(source.v,source.entering,first.view,source.k,Lobe(i,0.));
-        radiance+=surface_emission(s.closure,layers<V>(s.closure,first.view))*s.weight;
+        radiance+=emitter_mesh_lobe<V>(s,first.view);
     }
     return radiance;
 }
@@ -45,15 +56,4 @@ float3 emitter_mesh_first_radiance<V:IVariant,P:IProgram>(HitSurface source) {
 #else
     return emitter_mesh_sum<V,P>(source);
 #endif
-}
-
-// A picked single lobe already contains the complete surface emission. A lit
-// replacement and a multi-lobe pick still need the original indexed closures.
-float3 hit_radiance<V:IVariant,P:IProgram>(HitSurface source) {
-#if defined(VORK_NO_PROCEDURAL_HITS) && !defined(VORK_PROGRAM_TRACE)
-    if (V.has_scattering && source.s.lobes==1u && !(P.lit && P.lit_material(source.v))) {
-        return emitter_mesh_sum<V,P>(source);
-    }
-#endif
-    return emitter_mesh_radiance<V,P>(source);
 }

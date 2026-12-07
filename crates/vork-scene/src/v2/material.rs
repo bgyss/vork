@@ -187,9 +187,25 @@ pub enum MinFilter {
     #[default]
     LinearMipmapLinear,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SimCallback { SmokeSource, SmokeModifier, SmokeForce, RigidForce }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
+    /// Resolved bundled compute entry, used by the scheduler for endpoint sampling and diagnostics.
+    #[serde(skip)]
+    pub bundled_compute: Option<String>,
+    /// Original declaration for diagnostics after resolving named compute invocations.
+    #[serde(skip)]
+    pub callback_origin: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[schemars(extend("x-source" = "simulation invocation", "x-help-path" = "program.sim_callback", "x-help" = "smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder"))]
+    pub sim_callback: Option<SimCallback>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[schemars(extend("x-source" = "vork bundled compute programs", "x-help-path" = "program.program", "x-help" = "named compute source, e.g. sim/smoke_advect; XOR file or source"))]
+    pub program: Option<String>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "program.schedule", "x-help" = "install|frame|simulation; frame uses output FPS; simulation uses scene.simulation pass order; each material instance dispatches with its inputs"))]
     pub schedule: Option<ComputeSchedule>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "program.dispatch", "x-help" = "item count or [x,y,z] threads; install/init dt=0; frame schedule frame 0 dt=0; simulation ticks use fixed dt"))]
@@ -247,12 +263,85 @@ pub struct Simulation {
     /// Ordered compute program names advancing Sn to Sn+1.
     #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.steps", "x-help" = "program-name[]; ordered tick passes with storage barriers; schedule simulation"))]
     pub steps: Vec<String>,
+    /// Ordered, nonoverlapping ranges of tick passes with bounded iteration counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.repeats", "x-help" = "ordered disjoint ranges in steps; start inclusive, end exclusive; 1 to 32 iterations, or up to 255 with until"))]
+    pub repeats: Vec<SimulationRepeat>,
+    /// Bundled solvers as their builders recorded them. A recorded solver's
+    /// expanded resources and passes are a read-only view of this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.solvers", "x-help" = "[{library, options}]; written by vork sim rigid; its expanded resources and passes are read-only: admission rebuilds them from options and refuses any difference; change a solver by re-running vork sim rigid"))]
+    pub solvers: Vec<SolverRecord>,
+}
+/// One bundled solver's intent: the library and the options its builder took.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SolverRecord {
+    /// Bundled solver library, such as `sim/rigid`.
+    pub library: String,
+    /// The builder options, including the solver name.
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationRepeat {
+    /// Index of the first step in the repeated block.
+    pub start: usize,
+    /// Index of the first step after the block.
+    pub end: usize,
+    /// Maximum number of passes through the block.
+    pub iterations: u64,
+    /// A matching word at the end of a sweep declares all later sweeps no-ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.repeats.until", "x-help" = "optional {buffer, equals}. Stop when a sweep leaves the named one-word u32 buffer equal to the given value. Later sweeps must be no-ops because replay may run one extra sweep"))]
+    pub until: Option<RepeatUntil>,
+    /// Buffers grown together when the measured count exceeds their row capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.repeats.grow", "x-help" = "count names a single-u32 state buffer; buffers lists one-dimensional state buffers scaled together on tick retry; shortest length sets initial row capacity"))]
+    pub grow: Option<GrowableBuffers>,
+    /// Fixed u32[3] control: requested subdivision factor, substep index, substeps per tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "simulation.repeats.substeps", "x-help" = "fixed three-u32 state buffer for whole-tick retry; the solver raises word zero above one for a shorter substep; words one and two are its index and count"))]
+    pub substeps: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatUntil {
+    /// Single-u32 simulation state buffer written within the repeated range.
+    pub buffer: String,
+    /// Word value that ends the repeat.
+    pub equals: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrowableBuffers {
+    /// Fixed, single-u32 state buffer holding the number of required rows.
+    pub count: String,
+    /// One-dimensional state buffers scaled together. The shortest declared length
+    /// is the initial row capacity. Other lengths must be whole multiples of it.
+    pub buffers: Vec<String>,
+}
+impl Simulation {
+    pub fn valid_dt(dt: &vork_time::Clock) -> bool {
+        let seconds = dt.as_f32();
+        seconds.is_finite() && seconds > 0.
+    }
 }
 impl Program {
     /// Compute schedules invoke the exported `compute` entry, verified by Slang.
     /// Materials select surface (Closure or curves-only Hair), entries they consume.
     pub fn is_compute(&self) -> bool {
         self.schedule.is_some()
+    }
+    /// Whether this compute program writes the buffer bound to its input
+    /// `alias`; `simulation_state` when the scene's simulation owns that
+    /// buffer. A simulation callback writes only its role's slots; a frame
+    /// program only reads simulation state.
+    pub fn binding_writes(&self, alias: &str, simulation_state: bool) -> bool {
+        match self.sim_callback {
+            Some(role) => role.writes_binding(alias),
+            None => self.schedule != Some(ComputeSchedule::Frame) || !simulation_state,
+        }
     }
 }
 fn openpbr() -> String {
@@ -268,7 +357,7 @@ pub struct Material {
     #[schemars(with = "NameOr<Program>")]
     pub program: String,
     #[serde(default)]
-    #[schemars(extend("x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
+    #[schemars(extend("x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
     pub inputs: Table<Input>,
     #[serde(default = "material_double_sided")]
     #[schemars(extend("x-source" = "Blender renders both sides; imported glTF retains doubleSided", "x-help-path" = "material.double_sided", "x-help" = "bool; false culls back faces"))]
@@ -326,6 +415,7 @@ pub enum Input {
     Attribute(AttributeBinding),
     Grid(GridBinding),
     Aov(AovBinding),
+    Coverage(CoverageBinding),
     Channel(ChannelBinding),
     Step(StepBinding),
     /// An enum token of the program's reflected input type.
@@ -367,12 +457,40 @@ pub struct GridBinding {
 pub struct AovBinding {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.aov.aov", "x-help" = "render.aovs name"))]
     pub aov: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-help-path" = "material.aov.resolve", "x-help" = "coverage; raster compositor scalar mask integrated over camera visibility samples"))]
+    pub resolve: Option<AovResolve>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AovResolve { Coverage }
+impl AovBinding {
+    pub fn image_key(&self) -> String {
+        format!("{}:{}", if self.resolve.is_some() { "coverage_aov" } else { "aov" }, self.aov)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageBinding {
+    pub coverage: ObjectCoverage,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectCoverage {
+    #[schemars(extend("x-help-path" = "material.coverage.object_index", "x-help" = "array of object IDs selected before the four-rank cutoff; ID 0 selects background"))]
+    pub object_index: std::collections::BTreeSet<u32>,
+}
+impl CoverageBinding {
+    pub fn image_key(&self) -> String {
+        let ids = self.coverage.object_index.iter().map(u32::to_string).collect::<Vec<_>>();
+        format!("coverage_ids:{}", ids.join(","))
+    }
 }
 /// A kernel image channel read by a compositor program.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelBinding {
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.channel.channel", "x-help" = "color|depth|view_normal|object_index|motion|shadow_catcher; compositor programs"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.channel.channel", "x-help" = "color|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher; compositor programs"))]
     pub channel: KernelChannel,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -382,6 +500,7 @@ pub enum KernelChannel {
     Depth,
     ViewNormal,
     ObjectIndex,
+    ObjectIndexCoverage,
     Motion,
     ShadowCatcher,
 }
@@ -392,6 +511,7 @@ impl KernelChannel {
             Self::Depth => "depth",
             Self::ViewNormal => "view_normal",
             Self::ObjectIndex => "object_index",
+            Self::ObjectIndexCoverage => "object_index_coverage",
             Self::Motion => "motion",
             Self::ShadowCatcher => "shadow_catcher",
         }

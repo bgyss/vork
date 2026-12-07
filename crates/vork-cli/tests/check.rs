@@ -25,6 +25,836 @@ fn starter() -> Value {
 }
 
 #[test]
+fn check_refuses_divergent_height_fog_world() {
+    let mut scene = json!({
+        "version": 2, "render": {"resolution": [16, 16]},
+        "nodes": [
+            {"type": "light", "shape": "environment", "name": "sky",
+             "medium": {"program": "std/height_fog", "inputs": {"emission": [0.5, 1, 0]}}},
+            {"type": "camera"}
+        ]
+    });
+    let output = check(&scene);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("unbounded medium emission has no proven finite integral"), "{stderr}");
+    assert!(stderr.contains("sky") && stderr.contains("inputs.emission"), "{stderr}");
+
+    // A uniform second layer bounds both emitting channels even though the
+    // first layer still has a finite optical depth towards +Y.
+    scene["nodes"][0]["medium"]["inputs"]["density2"] = json!(0.1);
+    let output = check(&scene);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn check_names_the_sampled_raster_camera_range() {
+    let mut scene = json!({
+        "version": 2, "render": {"resolution": [16, 16]},
+        "nodes": [
+            {"name": "box", "type": "mesh", "geometry": {"std": "box"}},
+            {"name": "eye", "type": "camera", "translation": [0, 0, 10],
+             "material": {"program": "std/camera", "inputs": {"clip_start": 0.000001}}}
+        ]
+    });
+    let output = check_with(&scene, "std/final");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("camera \"eye\"") && stderr.contains("clip_start"), "{stderr}");
+    for profile in ["std/path", "std/previs"] {
+        let output = check_with(&scene, profile);
+        assert!(output.status.success(), "{profile}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    scene["nodes"][1]["material"]["inputs"]["clip_start"] = json!(0.00001);
+    let output = check_with(&scene, "std/final");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    scene["nodes"][1]["material"]["inputs"]["clip_start"] = json!(0.1);
+    scene["nodes"][1]["translation"] = json!([30_000_000, 0, 10]);
+    let output = check_with(&scene, "std/final");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("camera \"eye\"") && stderr.contains("translation"), "{stderr}");
+}
+
+#[test]
+fn check_samples_final_range_when_the_camera_moves() {
+    let mut scene = json!({
+        "version": 2,
+        "render": {"resolution": [16, 16], "duration": 1000000},
+        "nodes": [
+            {"name": "box", "type": "mesh", "geometry": {"std": "box"}},
+            {"name": "rig", "type": "node", "children": [
+                {"name": "eye", "type": "camera", "translation": [0, 0, 10]}
+            ]}
+        ],
+        "animation": [{"tracks": [{
+            "path": ["nodes", "box", "translation"], "keys": [[0, [0, 0, 0]], [1, [1, 0, 0]]]
+        }]}]
+    });
+    let output = check_with(&scene, "std/final");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    scene["render"]["duration"] = json!(2);
+    scene["animation"][0]["tracks"][0]["path"][1] = json!("rig");
+    scene["animation"][0]["tracks"][0]["keys"][1][1] = json!([30_000_000, 0, 0]);
+    let output = check_with(&scene, "std/final");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("camera \"eye\"") && stderr.contains("translation"), "{stderr}");
+}
+
+#[test]
+fn check_warns_once_for_open_solid_glass() {
+    let corners = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1], [0, -1, 0]];
+    let dome = [[0, 2, 1], [0, 3, 2], [0, 4, 3], [0, 1, 4]];
+    let sphere = [dome, [[5, 1, 2], [5, 2, 3], [5, 3, 4], [5, 4, 1]]].concat();
+    let split: Vec<_> = sphere.iter().flatten().map(|&i| corners[i]).collect();
+    let uv: Vec<_> = sphere.iter().flat_map(|_| [[0, 0], [1, 0], [0, 1]]).collect();
+    let mut mixed = split.clone();
+    mixed.extend([[3, 0, 0], [4, 0, 0], [3, 1, 0]]);
+    let scene = json!({
+        "version": 2,
+        "materials": {
+            "key_glass": {"inputs": {"transmission_weight": 1, "geometry_thin_walled": false}},
+            "sheet_glass": {"inputs": {"transmission_weight": 1, "geometry_thin_walled": true}},
+            "opaque": {"inputs": {"base_color": [0.4, 0.4, 0.4]}}
+        },
+        "buffers": {
+            "key_positions": {"type": "vec3", "data": [[0, 0, 0], [3, 0, 0]]}
+        },
+        "geometry": {
+            "dome": {
+                "attributes": {"POSITION": {"type": "vec3", "data": corners}},
+                "indices": {"type": "u32", "data": dome.as_flattened()}
+            },
+            "sphere": {
+                "attributes": {"POSITION": {"type": "vec3", "data": corners}},
+                "indices": {"type": "u32", "data": sphere.as_flattened()}
+            },
+            "split_sphere": {"attributes": {
+                "POSITION": {"type": "vec3", "data": split},
+                "TEXCOORD_0": {"type": "vec2", "data": uv}
+            }},
+            "mixed": {
+                "attributes": {"POSITION": {"type": "vec3", "data": mixed}},
+                "material_ranges": [
+                    {"start": 0, "count": split.len(), "material_index": 0},
+                    {"start": split.len(), "count": 3, "material_index": 1}
+                ]
+            },
+            "sheet": {"attributes": {
+                "POSITION": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}
+            }}
+        },
+        "nodes": [
+            {"type": "camera", "translation": [0, 0, 8]},
+            {"type": "mesh", "name": "key_top", "geometry": "dome", "materials": ["key_glass"],
+                "instances": {"attributes": {"TRANSLATION": "key_positions"}}},
+            {"type": "mesh", "name": "sphere", "geometry": "sphere", "materials": ["key_glass"]},
+            {"type": "mesh", "name": "split", "geometry": "split_sphere", "materials": ["key_glass"]},
+            {"type": "mesh", "name": "disconnected_trim", "geometry": "mixed", "materials": ["key_glass", "opaque"]},
+            {"type": "mesh", "name": "thin_sheet", "geometry": "sheet", "materials": ["sheet_glass"]},
+            {"type": "mesh", "name": "std_sphere", "geometry": {"std": "sphere"}, "materials": ["key_glass"]},
+            {"type": "mesh", "name": "std_box", "geometry": {"std": "box"}, "materials": ["key_glass"]}
+        ]
+    });
+    for profile in ["std/path", "std/final", "std/previs"] {
+        let output = check_with(&scene, profile);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{profile}: {stderr}");
+        let glass: Vec<_> = stderr.lines().filter(|line| line.contains("on an open surface")).collect();
+        assert_eq!(glass.len(), 1, "{profile}: {stderr}");
+        assert!(glass[0].contains("object `key_top` uses solid glass material `key_glass`"), "{stderr}");
+        assert!(glass[0].contains("Close the mesh, or set geometry_thin_walled: true"), "{stderr}");
+    }
+}
+
+#[test]
+fn check_uses_imported_wall_type_for_open_glass() {
+    let dir = tempfile::tempdir().unwrap();
+    let positions = [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.];
+    let bytes: Vec<_> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::write(dir.path().join("triangle.bin"), bytes).unwrap();
+    let mut nodes = vec![json!({"type":"camera", "translation":[0,0,3]})];
+    for (wall, thickness) in [("solid", 1), ("thin", 0)] {
+        let gltf = json!({
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}], "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "buffers":[{"uri":"triangle.bin","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+            "extensionsUsed":["KHR_materials_transmission","KHR_materials_volume"],
+            "materials":[{"name":"GLTF Glass","extensions":{
+                "KHR_materials_transmission":{"transmissionFactor":1},
+                "KHR_materials_volume":{"thicknessFactor":thickness}
+            }}]
+        });
+        let fbx = format!(r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {{ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}}
+Objects: {{
+ Model: 1,"Model::Triangle","Mesh" {{ }}
+ Geometry: 2,"Geometry::Triangle","Mesh" {{
+  Vertices: *9 {{ a: 0,0,0,100,0,0,0,100,0 }}
+  PolygonVertexIndex: *3 {{ a: 0,1,-3 }}
+ }}
+ Material: 3,"Material::FBX Glass","" {{
+  Version: 102
+  ShadingModel: "unknown"
+  Properties70: {{
+   P: "3dsMax|ClassIDa","int","","",{class_id_a}
+   P: "3dsMax|ClassIDb","int","","",{class_id_b}
+   P: "3dsMax|Parameters|transmission_weight","double","","",1
+   P: "3dsMax|Parameters|geometry_thin_walled","bool","","",{thin}
+  }}
+ }}
+}}
+Connections: {{
+ C: "OO",1,0
+ C: "OO",2,1
+ C: "OO",3,1
+}}
+"#, class_id_a = 0xf1551e33_u32 as i32, class_id_b = 0x37fb1337_u32, thin = 1 - thickness);
+        for (format, source) in [("fbx", fbx), ("gltf", gltf.to_string())] {
+            let file = format!("{wall}.{format}");
+            std::fs::write(dir.path().join(&file), source).unwrap();
+            nodes.push(json!({"type":"asset", "name":format!("{format}_{wall}"), "file":file}));
+        }
+    }
+    let scene = dir.path().join("scene.json");
+    std::fs::write(&scene, json!({"version":2, "nodes":nodes}).to_string()).unwrap();
+    for profile in ["std/path", "std/final", "std/previs"] {
+        let result = Command::new(support::binary()).arg("check").arg(&scene)
+            .args(["--profile", profile]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{profile}: {stderr}");
+        let warnings: Vec<_> = stderr.lines().filter(|line| line.contains("on an open surface")).collect();
+        assert_eq!(warnings.len(), 2, "{profile}: {stderr}");
+        for (object, material) in [("fbx_solid", "/Materials/FBX Glass"), ("gltf_solid", "GLTF Glass")] {
+            let warning = format!("object `{object}` uses solid glass material `{material}`");
+            assert!(warnings.iter().any(|line| line.contains(&warning)), "{profile}: {stderr}");
+        }
+    }
+}
+
+#[test]
+#[cfg(vork_private_tests)] // Exercises the private Cycles benchmark generator.
+fn generated_cycles_profile_passes_production_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/path_cycles.py");
+    assert!(Command::new("python3").arg(script).arg(directory.path()).status().unwrap().success());
+    let profile = directory.path().join("diffuse.profile.json");
+    let scene = serde_json::from_slice(&std::fs::read(directory.path().join("diffuse.json")).unwrap()).unwrap();
+    let result = check_with(&scene, profile.to_str().unwrap());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+fn build_scene(builder: [&str; 2], request: Value) -> Value {
+    let output = Command::new(support::binary())
+        .args(builder)
+        .arg(request.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{builder:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_scene_loads(scene: &Value) {
+    let output = check(scene);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn rigid_builder_output_loads() {
+    let mut scene = starter();
+    scene["geometry"]["piece"] = json!({"attributes": {
+        "POSITION": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}
+    }});
+    let response = build_scene(["sim", "rigid"], json!({
+        "scene": scene,
+        "options": {"name": "load", "body": [
+            {"geometry": "piece", "shape": {"type": "box", "size": [1, 1, 1]}},
+            {"geometry": "piece", "shape": {"type": "sphere", "radius": 0.5}}
+        ]}
+    }));
+    let scene = &response["scene"];
+    assert_scene_loads(scene);
+
+    let pieces = scene["nodes"].as_array().unwrap().iter()
+        .find(|node| node["name"] == "load_pieces_0").unwrap();
+    let ids = pieces["instances"]["ids"].as_str().unwrap();
+    assert_eq!(scene["buffers"][ids], json!({"type": "u32", "data": [0, 1]}));
+}
+
+#[test]
+fn rigid_builder_names_the_scene_field_for_non_object_values() {
+    let work = tempfile::tempdir().unwrap();
+    let request_file = work.path().join("request.json");
+    for scene in [json!("scene.json"), json!([])] {
+        let request = json!({"scene":scene,"options":{"name":"load"}});
+        std::fs::write(&request_file, request.to_string()).unwrap();
+        let output = Command::new(support::binary())
+            .args(["sim", "rigid"]).arg(&request_file).output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("request.scene must be a JSON object"), "{stderr}");
+        assert!(stderr.contains("pass the request file as the command argument"), "{stderr}");
+    }
+}
+
+#[test]
+fn smoke_builder_output_loads() {
+    let response = build_scene(["sim", "smoke"], json!({
+        "scene": starter(),
+        "options": {"name": "gas"}
+    }));
+    assert_scene_loads(&response["scene"]);
+}
+
+#[test]
+fn smoke_take_binding_names_the_playback_scene_edit() {
+    for name in ["gas", "steam"] {
+        let response = build_scene(["sim", "smoke"], json!({
+            "scene": starter(),
+            "options": {"name": name}
+        }));
+        let mut scene = response["scene"].clone();
+        let output = format!("{name}_volume");
+        let geometry = &mut scene["geometry"][&output];
+        geometry["take"] = json!("smoke.vtake");
+        geometry["generation"] = json!("93891c604c590febf84a24d671d8c9b4");
+        geometry["output"] = json!(output);
+        let result = check(&scene);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(stderr.contains(&format!("geometry {output}.take binds playback")), "{stderr}");
+        assert!(stderr.contains("remove simulation") && stderr.contains(&format!("remove geometry {output}.tile_grid"))
+            && stderr.contains("vork help take"), "{stderr}");
+    }
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    const EXTENDED: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    bytes.iter().map(|&byte| match byte {
+        0x80..=0x9f => EXTENDED[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }).collect()
+}
+
+/// A tool reading the reply in Windows-1252 can extract and rewrite the scene
+/// as escaped JSON without corrupting Unicode or breaking solver admission.
+#[test]
+fn recorded_builder_replies_check_after_a_windows_round_trip() {
+    let mut smoke = starter();
+    smoke["nodes"].as_array_mut().unwrap().push(json!(
+        {"type": "mesh", "name": "slab", "geometry": {"std": "box", "size": [2, 0.2, 2]}, "translation": [0, -0.05, 0]}));
+    smoke["programs"]["push"] = json!({"source": "import sim; public struct Inputs { public float strength = 1.; }; \
+        public float3 force(Cell c, Inputs i) { return float3(0., i.strength, 0.); }"});
+    let mut rigid = starter();
+    rigid["geometry"]["crate"] = json!({"std": "box", "size": [0.3, 0.3, 0.3]});
+    rigid["geometry"]["ball"] = json!({"std": "sphere", "radius": 0.2});
+    rigid["nodes"].as_array_mut().unwrap().push(json!({"type": "mesh", "name": "ground", "geometry": {"std": "grid"}}));
+    rigid["programs"]["wind"] = json!({"source": "import sim; public struct Inputs { public float k = 1.; }; \
+        public float3 force(Point p, Inputs i) { return float3(i.k, 0., 0.); }"});
+    let crate_body = json!({"geometry": "crate", "shape": {"type": "box", "size": [0.3, 0.3, 0.3]}, "translation": [0, 1, 0]});
+    let cases = [
+        ("smoke", starter(), json!({"name": "gas"})),
+        ("smoke", smoke, json!({"name": "fire",
+            "domain": {"origin": [-0.4, 0, -0.4], "size": [0.8, 1.2, 0.8], "resolution": [16, 24, 16]},
+            "boundary": "open", "expansion": 0.2, "radius": 0.15, "source": [{"rate": [1, 600, 1]}, {"rate": [0.2, 0, 0]}],
+            "force": {"program": "push"}, "emission": [2, 1, 0.5], "extinction": 3, "cooling_rate": 2, "collider": ["slab"]})),
+        ("rigid", rigid.clone(), json!({"name": "load", "body": [crate_body]})),
+        ("rigid", rigid, json!({"name": "load", "gravity": [0, -5, 0], "sleep": false, "dt": "1/120", "seed": 7,
+            "force": {"program": "wind", "inputs": {"k": 0.5}},
+            "body": [{"geometry": "crate", "shape": {"type": "box", "size": [0.3, 0.3, 0.3]}, "translation": [0, 1, 0],
+                      "mass": 2, "friction": 0.3, "bounciness": 0.4, "velocity": [0.5, 0, 0]},
+                     {"geometry": "ball", "shape": {"type": "sphere", "radius": 0.2}, "translation": [0.5, 1.5, 0],
+                      "angular_velocity": [0, 1, 0]}],
+            "collider": [{"node": "ground", "shape": {"type": "triangle_mesh"}, "friction": 0.8}]})),
+    ];
+    // sim/soft reads a USD body, which needs `vork setup --usd`; its passes are
+    // bundled programs named in the scene, not copied library text.
+    for (builder, mut scene, options) in cases {
+        let camera_name = if builder == "smoke" { "café" } else { "cámara 📷" };
+        let camera = scene["nodes"].as_array_mut().unwrap().iter_mut()
+            .find(|node| node["type"] == "camera").unwrap();
+        camera["name"] = json!(camera_name);
+        for to_file in [false, true] {
+            let case = format!("sim {builder} {options} {}", if to_file { "--output" } else { "stdout" });
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("request.json"), json!({"scene": scene, "options": options}).to_string()).unwrap();
+            let mut command = Command::new(support::binary());
+            command.current_dir(dir.path()).args(["sim", builder, "request.json"])
+                .env("VORK_EXPERIMENTAL", "1");
+            if to_file { command.args(["--output", "reply.json"]); }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+            let reply = if to_file { std::fs::read(dir.path().join("reply.json")).unwrap() } else { output.stdout };
+            let text = decode_windows_1252(&reply);
+            let scene = serde_json::from_str::<Value>(&text).unwrap()["scene"].take();
+            let has_camera = |scene: &Value| scene["nodes"].as_array().unwrap().iter()
+                .any(|node| node["type"] == "camera" && node["name"] == camera_name);
+            assert!(has_camera(&scene), "{case}: Windows-1252 read lost {camera_name}");
+            assert!(reply.is_ascii(), "{case}: expected an ASCII-escaped reply");
+
+            // JSON escaping makes the extracted scene writable in Windows-1252.
+            // A literal UTF-8 write takes a different byte path and would garble the name.
+            let written = serde_json::value_to_vec(&scene).unwrap();
+            let literal = scene.to_string();
+            assert!(written.is_ascii(), "{case}: rewritten scene cannot be written as ASCII");
+            assert!(written != literal.as_bytes(), "{case}: rewritten scene kept the UTF-8 bytes");
+            let misread = decode_windows_1252(literal.as_bytes());
+            assert!(misread.as_bytes() != literal.as_bytes(), "{case}: code-page control kept the UTF-8 bytes");
+            assert!(!has_camera(&serde_json::from_str(&misread).unwrap()), "{case}: code-page control preserved the name");
+
+            let path = dir.path().join("windows.json");
+            std::fs::write(&path, written).unwrap();
+            let output = Command::new(support::binary()).current_dir(dir.path()).arg("check").arg(&path)
+                .env("VORK_GPU", "not-a-device")
+                .env("VK_ICD_FILENAMES", "/missing/check-must-not-open-vulkan.json")
+                .env("VORK_EXPERIMENTAL", "1")
+                .output().unwrap();
+            assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+}
+
+// Compiler diagnostics are not user output. A scene force program is compiled
+// inside vork's own smoke adapter, whose arithmetic must not make Slang warn.
+#[test]
+fn smoke_force_program_checks_without_compiler_warnings() {
+    let mut scene = starter();
+    scene["programs"]["push"] = json!({"source": "import sim; public struct Inputs { public float strength = 1.; }; \
+        public float3 force(Cell c, Inputs i) { return float3(0., i.strength, 0.); }"});
+    let response = build_scene(["sim", "smoke"], json!({
+        "scene": scene,
+        "options": {"name": "gas", "force": {"program": "push"}}
+    }));
+    let output = check(&response["scene"]);
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(support::compiler_warnings(&text).is_empty(), "{text}");
+}
+
+#[test]
+fn open_stock_fire_requires_opt_in_to_build_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |switch: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(support::binary());
+        command.current_dir(dir.path()).args(args).env_remove("VORK_EXPERIMENTAL");
+        if let Some(value) = switch {
+            command.env("VORK_EXPERIMENTAL", value);
+        }
+        command.output().unwrap()
+    };
+    let message = "For the closed-boundary fire recipe, set boundary to \"closed\" and expansion to 0.";
+    let refused = |output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("stock fire with an open floor boundary") && stderr.contains(message)
+            && stderr.contains("VORK_EXPERIMENTAL=1"), "{stderr}");
+    };
+    let mut request = json!({"scene": starter(), "options": {"name":"fire", "boundary":"open"}});
+    let write_request = |request: &Value| {
+        std::fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
+    };
+    let sim = ["sim", "smoke", "request.json"];
+    let check = ["check", "scene.json"];
+    write_request(&request);
+    refused(run(None, &sim));
+    refused(run(Some("0"), &sim));
+    let built = run(Some("1"), &sim);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let reply: Value = serde_json::from_slice(&built.stdout).unwrap();
+    std::fs::write(dir.path().join("scene.json"), reply["scene"].to_string()).unwrap();
+    refused(run(None, &check));
+    refused(run(None, &["render", "scene.json", "--out", "frame.png"]));
+    assert!(!dir.path().join("frame.png").exists());
+    let checked = run(Some("1"), &check);
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+
+    request["options"]["source"] = json!({"rate": [1, 200, 0]});
+    write_request(&request);
+    let smoke = run(None, &sim);
+    assert!(smoke.status.success(), "{}", String::from_utf8_lossy(&smoke.stderr));
+    request["options"]["boundary"] = json!("closed");
+    request["options"].as_object_mut().unwrap().remove("source");
+    write_request(&request);
+    let fire = run(None, &sim);
+    assert!(fire.status.success(), "{}", String::from_utf8_lossy(&fire.stderr));
+}
+
+#[test]
+fn geo_scatter_builder_output_loads() {
+    let mut scene = starter();
+    scene["geometry"]["surface"] = json!({"attributes": {
+        "POSITION": {"type": "vec3", "data": [[0, 0, 0], [0, 0, 2], [2, 0, 0]]}
+    }});
+    scene["buffers"]["weights"] = json!({"type": "f32", "data": [0.5, 1, 1]});
+    let fragment = build_scene(["geo", "scatter"], json!({
+        "scene": scene, "name": "scatter", "geometry": "surface", "instance": "surface",
+        "density": 8, "seed": 1, "density_mask": "weights"
+    }));
+    scene["nodes"].as_array_mut().unwrap()
+        .extend(fragment["nodes"].as_array().unwrap().iter().cloned());
+    for (name, buffer) in fragment["buffers"].as_object().unwrap() {
+        scene["buffers"][name] = buffer.clone();
+    }
+    assert_scene_loads(&scene);
+}
+
+#[test]
+fn scatter_packs_typed_columns_like_inline_scene_buffers() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let request = json!({
+        "scene": {
+            "version": 2,
+            "nodes": [],
+            "geometry": {"surface": {"attributes": {
+                "POSITION": {"type": "vec3", "data": [[0, 0, 0], [0, 0, 2], [2, 0, 0]]}
+            }}}
+        },
+        "name": "plants", "geometry": "surface",
+        "instance": [{"instance": "surface", "weight": 100}, {"instance": "surface"}],
+        "seed": 7, "density": 1600, "rotation": {"yaw": true}, "scale": 1
+    });
+    std::fs::write(dir.join("request.json"), request.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        let result = Command::new(support::binary()).current_dir(dir).args(args).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        result.stdout
+    };
+    let inline = run(&["geo", "scatter", "request.json", "--inline"]);
+    std::fs::write(dir.join("inline.json"), inline).unwrap();
+    run(&["write-scene", "inline.json", "--output", "reference/shot.json"]);
+    run(&["geo", "scatter", "request.json", "--output", "scatter/shot.json"]);
+    let reference = std::fs::read(dir.join("reference/shot.json")).unwrap();
+    assert_eq!(reference, std::fs::read(dir.join("scatter/shot.json")).unwrap());
+
+    let saved: Value = serde_json::from_slice(&reference).unwrap();
+    let first = &saved["buffers"]["plants_instances_0_TRANSLATION"];
+    let second = &saved["buffers"]["plants_instances_1_TRANSLATION"];
+    for semantic in ["TRANSLATION", "ROTATION", "SCALE", "variant"] {
+        assert!(saved["buffers"][format!("plants_instances_0_{semantic}")]["file"].is_string());
+        assert!(saved["buffers"][format!("plants_instances_1_{semantic}")]["data"].is_array());
+    }
+    let file = first["file"].as_str().unwrap();
+    let bytes = std::fs::read(dir.join("scatter").join(file)).unwrap();
+    assert_eq!(bytes, std::fs::read(dir.join("reference").join(file)).unwrap());
+
+    let stdout: Value =
+        serde_json::from_slice(&run(&["geo", "scatter", "request.json"])).unwrap();
+    assert_eq!(second, &stdout["buffers"]["plants_instances_1_TRANSLATION"]);
+    let stdout_file = stdout["buffers"]["plants_instances_0_TRANSLATION"]["file"].as_str().unwrap();
+    assert_eq!(bytes, std::fs::read(dir.join(stdout_file)).unwrap());
+}
+
+#[test]
+fn scatter_asset_placements_match_mesh_with_only_referenced_columns() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let mut request = json!({
+        "scene": {
+            "version": 2,
+            "nodes": [{"name": "tree", "type": "asset", "file": "tree.gltf"}],
+            "geometry": {"surface": {"attributes": {
+                "POSITION": {"type": "vec3", "data": [[0, 0, 0], [0, 0, 2], [2, 0, 0]]}
+            }}}
+        },
+        "name": "plants", "geometry": "surface", "instance": [{"instance": "surface"}],
+        "seed": 7, "density": 1600, "rotation": {"yaw": true, "tilt": 0.2}, "scale": [0.5, 2]
+    });
+    let run = |request: &Value, args: &[&str]| {
+        let output = Command::new(support::binary())
+            .current_dir(dir)
+            .args(["geo", "scatter"])
+            .arg(request.to_string())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    let mesh: Value = serde_json::from_slice(&run(&request, &["--inline"])).unwrap();
+    run(&request, &["--output", "mesh/shot.json"]);
+    let saved_mesh: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("mesh/shot.json")).unwrap()).unwrap();
+    let attributes = &mesh["nodes"][0]["instances"]["attributes"];
+    let column = |semantic: &str| {
+        let key = attributes[semantic].as_str().unwrap();
+        let file = saved_mesh["buffers"][key]["file"].as_str().unwrap();
+        assert!(dir.join("mesh").join(file).is_file());
+        mesh["buffers"][key]["data"].as_array().unwrap()
+    };
+    let translations = column("TRANSLATION");
+    let rotations = column("ROTATION");
+    let scales = column("SCALE");
+    assert_eq!(column("variant").len(), translations.len());
+
+    request["instance"][0]["instance"] = json!("tree");
+    run(&request, &["--output", "asset/shot.json"]);
+    let asset: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("asset/shot.json")).unwrap()).unwrap();
+    let columns = asset["buffers"].as_object().unwrap();
+    let asset_attributes = asset["nodes"][0]["instances"]["attributes"].as_object().unwrap();
+    assert_eq!(columns.len(), 3);
+    assert_eq!(columns.len(), asset_attributes.len());
+    assert_eq!(std::fs::read_dir(dir.join("asset")).unwrap().count(), 2);
+    for (semantic, expected) in [("TRANSLATION", translations), ("ROTATION", rotations), ("SCALE", scales)] {
+        let key = asset_attributes[semantic].as_str().unwrap();
+        let buffer = &columns[key];
+        let file = buffer["file"].as_str().unwrap();
+        let bytes = std::fs::read(dir.join("asset").join(file)).unwrap();
+        let offset = buffer["offset"].as_u64().unwrap_or(0) as usize;
+        let expected: Vec<_> = expected.iter().flat_map(|row| row.as_array().unwrap())
+            .flat_map(|v| (v.as_f64().unwrap() as f32).to_le_bytes()).collect();
+        assert_eq!(&bytes[offset..offset + expected.len()], expected);
+    }
+    let children = asset["nodes"][0]["children"].as_array().unwrap();
+    assert_eq!(children.len(), 1);
+    let file = children[0]["file"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(file).file_name().unwrap(), "tree.gltf");
+}
+
+/// A standalone geo call reads its operands by their fields: a malformed
+/// buffer and image that share the operand's name are not its resources.
+#[test]
+#[cfg(target_os="linux")]
+fn geo_bevel_publishes_large_columns_without_an_inline_json_tree() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    // A 64-segment box fits here as typed columns. Expanding every coordinate and
+    // index to Value in the publication path exhausts the process address space.
+    for _ in 0..2 {
+        let mut command = Command::new(support::binary());
+        command.current_dir(dir.path()).env("XDG_CACHE_HOME",dir.path().join("cache")).args([
+            "geo","bevel",r#"{"scene":{"version":2,"nodes":[],"geometry":{"box":{"std":"box"}}},"name":"s","input":"box","width":0.2,"segments":64}"#
+        ]);
+        unsafe { command.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur:768 << 20, rlim_max:768 << 20 };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 { Ok(()) } else {Err(std::io::Error::last_os_error())}
+        }); }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let fragment:Value = serde_json::from_slice(&output.stdout).unwrap();
+        let view = &fragment["geometry"]["s_mesh"]["attributes"]["POSITION"];
+        assert!(view["count"].as_u64().unwrap() > 4096);
+        assert!(dir.path().join(view["file"].as_str().unwrap()).is_file());
+    }
+}
+
+#[test]
+fn geo_bevel_keeps_the_nonplanar_sweep_corner_manifold() {
+    use std::collections::BTreeMap;
+
+    let request = json!({
+        "scene": {"version": 2, "nodes": [], "geometry": {"w": {
+            "std": "sweep",
+            "profile": [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1], [-0.1, -0.1]],
+            "path": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [2, 1, 0.5]]
+        }}},
+        "name": "t", "input": "w", "width": 0.02, "segments": 1
+    });
+    let output = Command::new(support::binary())
+        .args(["geo", "bevel", "--inline"])
+        .arg(request.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let fragment: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mesh = &fragment["geometry"]["t_mesh"];
+    let positions: Vec<[f32; 3]> = serde_json::from_value(mesh["attributes"]["POSITION"]["data"].clone()).unwrap();
+    let indices: Vec<usize> = serde_json::from_value(mesh["indices"]["data"].clone()).unwrap();
+    assert!(!indices.is_empty() && indices.len() % 3 == 0);
+    // Packed corners may differ in shading attributes. Only equal positions
+    // identify the same vertex. A tolerance can collapse narrow facets here.
+    let vertex = |index: usize| positions[index].map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+    let mut links = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for face in indices.chunks_exact(3) {
+        let [a, b, c] = [face[0], face[1], face[2]].map(vertex);
+        assert!(a != b && b != c && c != a, "collapsed face {face:?}");
+        for (center, from, to) in [(a, b, c), (b, c, a), (c, a, b)] {
+            assert!(links.entry(center).or_default().insert(from, to).is_none(),
+                "repeated directed edge {center:?} to {from:?}");
+        }
+    }
+    for (center, link) in &links {
+        for neighbor in link.keys() {
+            assert!(links[neighbor].contains_key(center), "edge has no reverse incidence");
+        }
+        let start = *link.keys().next().unwrap();
+        let mut next = start;
+        for step in 1..=link.len() {
+            next = link[&next];
+            assert_eq!(next == start, step == link.len(), "vertex link at {center:?}");
+        }
+    }
+}
+
+#[test]
+fn geo_bevel_ignores_an_unrelated_resource_with_the_operands_name() {
+    let mut scene = starter();
+    scene["buffers"]["box"] = json!({"type": "vec3", "data": "not a buffer"});
+    scene["images"]["box"] = json!({"canvas": {"broken": true}});
+    scene["geometry"]["box"] = json!({"std": "box", "size": [1, 1, 1]});
+    let fragment = build_scene(["geo", "bevel"], json!({
+        "scene": scene, "name": "rounded", "input": "box", "width": 0.05, "segments": 2
+    }));
+    let geometry = &fragment["geometry"]["rounded_mesh"];
+    let positions = geometry["attributes"]["POSITION"]["data"].as_array();
+    assert!(positions.is_some_and(|data| data.len() > 24), "{fragment}");
+}
+
+#[test]
+fn geo_help_examples_run_and_builders_share_a_scene_document() {
+    let mut requests = Vec::new();
+    let mut scene = json!({"version": 2, "nodes": [], "geometry": {}, "buffers": {}});
+    for builder in ["boolean", "bevel", "scatter", "terrain"] {
+        let help = Command::new(support::binary())
+            .args(["geo", builder, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("read JSON from stdin"), "{help}");
+        let prefix = format!("vork geo {builder} '");
+        let example = help.lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('\''))
+            .expect("copyable geo help example");
+        let result = Command::new(support::binary())
+            .args(["geo", builder, example])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{builder}: {}", String::from_utf8_lossy(&result.stderr));
+        let request: Value = serde_json::from_str(example).unwrap();
+        for table in ["geometry", "buffers"] {
+            if let Some(entries) = request["scene"][table].as_object() {
+                let shared = scene[table].as_object_mut().unwrap();
+                for (name, definition) in entries {
+                    shared.entry(name.clone()).or_insert_with(|| definition.clone());
+                }
+            }
+        }
+        requests.push((builder, request));
+    }
+    for (builder, mut request) in requests {
+        request["scene"] = scene.clone();
+        let fragment = build_scene(["geo", builder], request.clone());
+        assert!(fragment.as_object().is_some_and(|fields| !fields.is_empty()), "{builder}");
+
+        request["scene"].as_object_mut().unwrap().remove("nodes");
+        request["scene"].as_object_mut().unwrap().remove("version");
+        let mut child = Command::new(support::binary())
+            .args(["geo", builder, "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+        let rejected = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{builder}");
+        assert!(error.contains(r#"scene must be a v2 scene document with "version": 2 and a "nodes" array"#), "{builder}: {error}");
+    }
+}
+
+#[test]
+fn geo_reads_operands_and_relative_resources_from_a_saved_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scene.json");
+    let run = |builder: &str, options: Value| {
+        let output = Command::new(support::binary())
+            .args(["geo", builder, "--scene"])
+            .arg(&path)
+            .arg(options.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{builder}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let scene = json!({
+        "version": 2, "nodes": [],
+        "buffers": {
+            "p": {"type": "vec3", "file": "positions.bin", "count": 3},
+            "normals": {"type": "vec3", "file": "normals.bin", "count": 3},
+            "mask": {"type": "f32", "file": "mask.bin", "count": 3}
+        },
+        "geometry": {
+            "box": {"std": "box"},
+            "ground": {"attributes": {"POSITION": "p", "NORMAL": "normals"}},
+            "unrelated": {"geo": "bevel", "input": "missing"}
+        }
+    });
+    std::fs::write(&path, scene.to_string()).unwrap();
+    let positions = [0f32, 0., 0., 0., 0., 2., 2., 0., 0.];
+    let positions: Vec<_> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::write(dir.path().join("positions.bin"), positions).unwrap();
+    let normals: Vec<_> = [1f32, 0., 0.].repeat(3).into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::write(dir.path().join("normals.bin"), normals).unwrap();
+    let weights: Vec<_> = [1f32; 3].into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::write(dir.path().join("mask.bin"), weights).unwrap();
+    let scatter = run("scatter", json!({
+        "name":"plants", "geometry":"ground", "instance":"box", "density":16,
+        "density_mask":"mask", "rotation":{"align":"normal"}, "scale":2, "scale_mask":"mask"
+    }));
+    let attributes = &scatter["nodes"][0]["instances"]["attributes"];
+    for attribute in ["TRANSLATION", "ROTATION", "SCALE"] {
+        let column = attributes[attribute].as_str().unwrap();
+        assert!(!scatter["buffers"][column]["data"].as_array().unwrap().is_empty());
+    }
+    let bevel = run("bevel", json!({"name":"soft", "input":"box", "width":0.1}));
+    assert!(bevel["geometry"]["soft_mesh"]["attributes"]["POSITION"]["data"].is_array());
+
+    let model = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Tetrahedron", "mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"uri": "tetrahedron.bin", "byteLength": 72}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 24}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+             "min": [0, 0, 0], "max": [1, 1, 1]},
+            {"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"}
+        ]
+    });
+    let tetrahedron = [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let faces = [0u16, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+    let bytes: Vec<_> = tetrahedron.into_iter().flat_map(f32::to_le_bytes)
+        .chain(faces.into_iter().flat_map(u16::to_le_bytes)).collect();
+    std::fs::write(dir.path().join("tetrahedron.bin"), bytes).unwrap();
+    std::fs::write(dir.path().join("tetrahedron.gltf"), model.to_string()).unwrap();
+    let imported = json!({"version":2, "nodes":[{"type":"node", "translation":[3,0,0],
+        "children":[{"type":"asset", "name":"source", "file":"tetrahedron.gltf"}]}]});
+    std::fs::write(&path, imported.to_string()).unwrap();
+    let bevel = run("bevel", json!({"name":"soft", "input":"source/Tetrahedron", "width":0.1}));
+    let positions = bevel["geometry"]["soft_mesh"]["attributes"]["POSITION"]["data"]
+        .as_array()
+        .unwrap();
+    assert!(!positions.is_empty());
+    assert!(positions.iter().all(|p| p[0].as_f64().unwrap() > 2.9));
+}
+
+#[test]
 fn program_bindings_refusal_names_the_replacement() {
     let mut scene = starter();
     scene["programs"] = json!({"wind": {"file": "wind.slang", "bindings": {"base": "positions"}}});
@@ -47,32 +877,22 @@ fn failure(scene: &Value, code: i32, text: &str) {
 #[test]
 fn incomplete_installed_final_recipe_is_refused_before_rendering() {
     let dir = tempfile::tempdir().unwrap();
-    let source = support::binary();
-    let bin = dir.path().join(std::path::Path::new(&source).file_name().unwrap());
-    if std::fs::hard_link(&source, &bin).is_err() {
-        std::fs::copy(&source, &bin).unwrap();
-    }
+    let source = std::fs::canonicalize(support::binary()).unwrap();
+    let binary = support::installed_binary(&source, dir.path());
     let installed = dir.path().join("libraries/std/profiles/final.json");
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
     let scene = dir.path().join("scene.json");
     std::fs::write(&scene, vork_scene::STARTER_SCENE).unwrap();
     let custom = dir.path().join("custom.json");
-    std::fs::write(&custom, r#"{"version":1,"base":"std/final","settings":{"samples":128}}"#).unwrap();
-    let recipe: Value = serde_json::from_str(vork_scene::libraries::profile("std/final").unwrap()).unwrap();
-    for (section, key, diagnostic) in [
-        (Some("settings"), "samples", "settings.samples"),
-        (None, "raster", "raster recipe"),
-    ] {
+    std::fs::write(&custom, r#"{"version":1,"base":"std/final","sampling":{"samples":128}}"#).unwrap();
+    let recipe: Value = serde_json::from_str(include_str!("../../../libraries/std/profiles/final.json")).unwrap();
+    for diagnostic in ["version", "primary"] {
         let mut broken = recipe.clone();
-        let field_map = match section {
-            Some(section) => broken[section].as_object_mut().unwrap(),
-            None => broken.as_object_mut().unwrap(),
-        };
-        field_map.remove(key).unwrap();
+        broken.as_object_mut().unwrap().remove(diagnostic);
         std::fs::write(&installed, broken.to_string()).unwrap();
         for profile in ["std/final", custom.to_str().unwrap()] {
             for command in ["check", "render"] {
-                let mut child = Command::new(&bin);
+                let mut child = binary();
                 child.arg(command).arg(&scene).args(["--profile", profile, "--set", "samples=8"]);
                 if command == "render" {
                     child.arg("--out").arg(dir.path().join("frame.png"));
@@ -80,10 +900,83 @@ fn incomplete_installed_final_recipe_is_refused_before_rendering() {
                 let output = child.output().unwrap();
                 let error = String::from_utf8_lossy(&output.stderr);
                 assert_eq!(output.status.code(), Some(2), "{command} {profile}: {error}");
-                assert!(error.contains("final.json") && error.contains(diagnostic), "{error}");
+                assert!(error.contains(diagnostic), "{error}");
                 assert!(!error.contains("panicked"), "{error}");
             }
         }
+    }
+}
+
+#[test]
+fn cargo_std_recipes_work_with_only_the_blender_lut_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = std::fs::canonicalize(env!("CARGO_BIN_EXE_vork")).unwrap();
+    let binary = support::installed_binary(&source, root);
+    let blender = root.join("libraries/blender");
+    std::fs::create_dir_all(&blender).unwrap();
+    std::fs::write(blender.join("filmic.exr"), include_bytes!("../../../libraries/blender/filmic.exr")).unwrap();
+    let scene = root.join("scene.json");
+    std::fs::write(&scene, vork_scene::STARTER_SCENE).unwrap();
+    let result = binary().arg("check").arg(&scene).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn installed_std_recipe_names_are_discovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = std::fs::canonicalize(support::binary()).unwrap();
+    let binary = support::installed_binary(&source, root);
+    let library = root.join("libraries/std");
+    for (path, bytes) in [
+        ("profiles/discovered.json", br#"{"version":1,"primary":"raster","shading":"clay","fragment":"std/lighting","delivery":"std/delivery/video"}"#.as_slice()),
+        ("profiles/Realtime.json", br#"{"version":1,"primary":"raster"}"#),
+        ("fragments/lighting.json", include_bytes!("../../../libraries/std/fragments/studio.json")),
+        ("delivery/video.json", include_bytes!("../../../libraries/std/delivery/previs.json")),
+    ] {
+        let path = library.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let scene = root.join("scene.json");
+    std::fs::write(&scene, vork_scene::STARTER_SCENE).unwrap();
+    let check = |name: &str| binary().arg("check").arg(&scene)
+        .args(["--profile", name]).output().unwrap();
+    let expect_error = |name: &str, diagnostic: &str, available: &str| {
+        let result = check(name);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(diagnostic) && stderr.contains(available), "{stderr}");
+    };
+    let result = check("std/discovered");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    #[cfg(unix)]
+    {
+        let launcher = root.join("bin/vork");
+        std::fs::create_dir(launcher.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(binary().get_program(), &launcher).unwrap();
+        let result = std::process::Command::new(launcher)
+            .arg("check").arg(&scene)
+            .args(["--profile", "std/discovered"]).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    expect_error("std/missing", "unknown profile std/missing", "available: std/discovered");
+    expect_error("std/final", "unknown profile std/final", "available: std/discovered");
+    expect_error("std/realtime", "std/realtime is reserved", "until real-time ships");
+    expect_error("std/Realtime", "std/realtime is reserved", "until real-time ships");
+    std::fs::create_dir(library.join("profiles/directory.json")).unwrap();
+    expect_error("std/directory", "unknown profile std/directory", "available: std/discovered");
+    for (field, path, unknown, available) in [
+        ("fragment", "fragments/unknown.json", "std/unknown", "available: std/lighting"),
+        ("delivery", "delivery/unknown.json", "std/delivery/unknown", "available: std/delivery/video"),
+    ] {
+        std::fs::write(library.join("profiles/invalid.json"), json!({
+            "version": 1, "base": "std/discovered", (field): unknown
+        }).to_string()).unwrap();
+        expect_error("std/invalid", &format!("unknown {field} {unknown}"), available);
+        std::fs::create_dir(library.join(path)).unwrap();
+        expect_error("std/invalid", &format!("unknown {field} {unknown}"), available);
     }
 }
 
@@ -337,10 +1230,11 @@ fn environment_fragment_survives_a_scene_bundle_move() {
 }
 
 #[test]
+#[cfg(vork_private_tests)]
 fn water_example_checks_without_a_gpu() {
     let output = Command::new(env!("CARGO_BIN_EXE_vork"))
         .arg("check")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/water/scene.json"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/water/scene.json")) // export-example-private: water is outside the public example payload
         .env("VORK_GPU", "not-a-device")
         .env("VK_ICD_FILENAMES", "/missing/check-must-not-open-vulkan.json")
         .output().unwrap();
@@ -600,4 +1494,253 @@ fn camera_obstruction_reports_authored_and_imported_stock_cameras() {
             .unwrap(),
         true,
     );
+}
+
+#[test]
+#[ignore = "requires pinned Slang"]
+fn surface_and_environment_share_prelude_constants() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prelude.json");
+    let procedural_source = r#"
+        import vork;
+        import blender.procedurals;
+        static const float PI = 3.;
+        struct Inputs {};
+        Closure surface(ShadingContext c, Inputs i) {
+            static_assert(PI == 3. && TAU > 6., "use authored PI and default TAU");
+            return unlit(float3(noise(float3(PI / TAU))));
+        }
+    "#;
+    let mut scene = json!({
+        "version": 2,
+        "programs": {
+            "surface": {"source": "import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return unlit(float3(PI / TAU)); }"},
+            "surface_local": {"source": "import vork; static const float PI=1.; static const float TAU=2.; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { static_assert(PI == 1. && TAU == 2., \"use authored constants\"); return unlit(float3(PI / TAU)); }"},
+            "sky": {"source": "import vork; struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { return float3(PI / TAU); }"},
+            "sky_local": {"source": "import vork; static const float PI=.75; struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { static_assert(PI == .75 && TAU > 6., \"use authored PI and default TAU\"); return float3(PI / TAU); }"},
+            "procedural": {"source": procedural_source}
+        },
+        "materials": {
+            "surface": {"program": "surface"},
+            "surface_local": {"program": "surface_local"},
+            "sky": {"program": "sky"},
+            "procedural": {"program": "procedural"}
+        },
+        "nodes": [
+            {"type": "camera"},
+            {"type": "light", "shape": "environment", "material": "sky"},
+            {"type": "mesh", "geometry": {"std": "sphere"}, "translation": [-1,0,-4], "materials": ["surface"]},
+            {"type": "mesh", "geometry": {"std": "sphere"}, "translation": [1,0,-4], "materials": ["surface_local"]},
+            {"type": "mesh", "geometry": {"std": "sphere"}, "translation": [0,2,-4], "materials": ["procedural"]}
+        ]
+    });
+    for sky in ["sky", "sky_local"] {
+        scene["materials"]["sky"]["program"] = json!(sky);
+        std::fs::write(&path, scene.to_string()).unwrap();
+        for profile in ["std/path", "std/final"] {
+            let output = Command::new(support::binary()).arg("check").arg(&path)
+                .args(["--profile", profile, "--shaders"]).output().unwrap();
+            assert!(output.status.success(), "{profile}, {sky}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+}
+
+#[test]
+fn builder_sidecars_are_portable_and_use_the_scene_writer() {
+    let work = tempfile::tempdir().unwrap();
+    let directory = work.path();
+    let heights = vec![vec![0; 24]; 24];
+    let terrain = json!({"scene":{"version":2,"nodes":[]},"name":"hill","spacing":1,"height":heights});
+    let run = |args: &[&str], request: &Value| {
+        let request_path = directory.join("request.json");
+        std::fs::write(&request_path, request.to_string()).unwrap();
+        let output = Command::new(support::binary()).current_dir(directory)
+            .args(args).arg(request_path).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    let smoke = json!({"scene":{"version":2,"geometry":{"mesh":{"std":"sphere"}},
+        "nodes":[{"type":"mesh","name":"wall","geometry":"mesh"}],
+        "animation":[{"tracks":[{"path":["nodes","wall","translation"],
+            "keys":[[0,[0,0,0]],[1,[1,0,0]]]}]}]},
+        "options":{"name":"gas","collider":["wall"]}});
+    let reply: Value = serde_json::from_slice(&run(&["sim", "smoke"], &smoke)).unwrap();
+    let scene = &reply["scene"];
+    assert!(scene["buffers"]["gas_collider_0_triangles"]["file"].is_string());
+    let recorded = json!({"scene":scene,"options":scene["simulation"]["solvers"][0]["options"]});
+    let rebuilt: Value = serde_json::from_slice(&run(&["sim", "smoke"], &recorded)).unwrap();
+    assert_eq!(rebuilt, reply);
+
+    let fragment: Value = serde_json::from_slice(&run(&["geo", "terrain"], &terrain)).unwrap();
+    let position = fragment["geometry"]["hill_mesh"]["attributes"]["POSITION"].as_str().unwrap();
+    let packed = &fragment["buffers"][position];
+    assert!(packed["data"].is_null(), "{packed}");
+    assert_eq!(packed["count"], 576);
+    assert!(directory.join(packed["file"].as_str().unwrap()).is_file());
+
+    let mut scene = starter();
+    scene["geometry"]["hill"] = fragment["geometry"]["hill_mesh"].clone();
+    scene["geometry"]["ball"] = json!({"std":"sphere","radius":0.5});
+    for (name, buffer) in fragment["buffers"].as_object().unwrap() {
+        scene["buffers"][name] = buffer.clone();
+    }
+    scene["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","name":"hill_collider","geometry":"hill"}));
+    let request = json!({"scene":scene,"options":{"name":"load","body":[
+        {"geometry":"ball","shape":{"type":"sphere","radius":0.5}}],
+        "collider":[{"node":"hill_collider","shape":{"type":"triangle_mesh"}}]}});
+    let compact: Value = serde_json::from_slice(&run(&["sim", "rigid"], &request)).unwrap();
+    let inline: Value = serde_json::from_slice(&run(&["sim", "rigid", "--inline"], &request)).unwrap();
+    let packed_buffers: Vec<_> = compact["scene"]["buffers"].as_object().unwrap().iter()
+        .filter_map(|(name, buffer)| {
+            let data = inline["scene"]["buffers"][name]["data"].as_array()?;
+            let sidecar = buffer["file"].as_str()?;
+            assert_eq!(buffer["count"].as_u64().unwrap() as usize, data.len(), "{name}");
+            Some((name, buffer, sidecar))
+        }).collect();
+    assert!(!packed_buffers.is_empty());
+    std::fs::write(directory.join("sim.json"), compact["scene"].to_string()).unwrap();
+    let check = Command::new(support::binary()).current_dir(directory)
+        .args(["check", "sim.json"]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+
+    run(&["write-scene", "--output", "moved/shot.json"], &inline["scene"]);
+    let saved: Value = serde_json::from_slice(&std::fs::read(directory.join("moved/shot.json")).unwrap()).unwrap();
+    for (name, buffer, sidecar) in packed_buffers {
+        let hash = std::path::Path::new(sidecar).file_name().unwrap().to_str().unwrap();
+        assert_eq!(saved["buffers"][name]["file"], format!("shot.json.buffers.{hash}"));
+        assert_eq!(saved["buffers"][name]["offset"], buffer["offset"]);
+    }
+
+    run(&["write-scene", "--output", "shot.json"], &compact["scene"]);
+    run(&["write-scene", "--output", "sim.json"], &starter());
+    let check = Command::new(support::binary()).current_dir(directory)
+        .args(["check", "shot.json"]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+}
+
+
+#[test]
+fn rigid_builder_checks_the_rewritten_scene_before_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("sim.json");
+    let mut scene = starter();
+    scene["geometry"]["rigid_box"] = json!({"std":"box","size":[1,1,1]});
+    let request = |scene, colliders| json!({
+        "scene": scene,
+        "options": {"name":"rig", "body":[{"geometry":"rigid_box",
+            "translation":[0,3,0], "shape":{"type":"box","size":[1,1,1]}}],
+            "collider":colliders}
+    });
+    let run = |request: Value| {
+        Command::new(support::binary()).args(["sim", "rigid", &request.to_string(), "--output"])
+            .arg(&destination).output().unwrap()
+    };
+    let mut invalid_node = scene.clone();
+    invalid_node["nodes"].as_array_mut().unwrap().push(
+        json!({"name":"bad_light","type":"light","light":{"shape":"sun"}}));
+    let bad = run(request(invalid_node, json!([])));
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("unknown field") && stderr.contains("\"light\""), "{stderr}");
+    assert!(!destination.exists());
+
+    scene["geometry"]["ruler"] = json!({"std":"box","size":[1,1,1]});
+    scene["nodes"].as_array_mut().unwrap().extend([
+        json!({"name":"ruler0","type":"mesh","geometry":"ruler"}),
+        json!({"name":"group","type":"node","children":[
+            {"name":"ruler1","type":"mesh","geometry":"ruler","translation":[2,0,0]}
+        ]}),
+    ]);
+    for shape in [json!({"type":"box","size":[1,1,1]}), json!({"type":"sphere","radius":0.5})] {
+        let shared = run(request(scene.clone(), json!([
+            {"node":"ruler0","shape":{"type":"box","size":[1,1,1]}},
+            {"node":"ruler1","shape":shape},
+        ])));
+        assert!(shared.status.success(), "{}", String::from_utf8_lossy(&shared.stderr));
+        let reply: Value = serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+        assert_scene_loads(&reply["scene"]);
+        let mistaken_scene = check(&reply);
+        let stderr = String::from_utf8_lossy(&mistaken_scene.stderr);
+        assert!(!mistaken_scene.status.success());
+        assert!(stderr.contains("save its .scene member"), "{stderr}");
+        std::fs::remove_file(&destination).unwrap();
+    }
+
+    let colliders = json!([
+        {"node":"ruler0","shape":{"type":"triangle_mesh"}},
+        {"node":"ruler1","shape":{"type":"triangle_mesh"}},
+    ]);
+    let shared = run(request(scene.clone(), colliders.clone()));
+    assert!(!shared.status.success());
+    let stderr = String::from_utf8_lossy(&shared.stderr);
+    assert!(stderr.contains("triangle_mesh collider nodes cannot share a geometry entry; give \"ruler1\" its own"), "{stderr}");
+    assert!(!destination.exists());
+
+    scene["geometry"]["second_ruler"] = scene["geometry"]["ruler"].clone();
+    scene["nodes"].as_array_mut().unwrap().last_mut().unwrap()["children"][0]["geometry"] =
+        json!("second_ruler");
+    let separate = run(request(scene, colliders));
+    assert!(separate.status.success(), "{}", String::from_utf8_lossy(&separate.stderr));
+    assert!(destination.is_file());
+}
+
+#[test]
+fn dense_smoke_colliders_require_opt_in_for_build_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = starter();
+    let nodes = scene["nodes"].as_array_mut().unwrap();
+    let ball = nodes.len();
+    nodes.push(json!({
+        "type":"mesh", "name":"smoke_ball", "translation":[0,0.5,0],
+        "geometry":{"std":"sphere", "radius":0.2, "segments":16, "rings":8}
+    }));
+    nodes.push(json!({
+        "type":"mesh", "name":"smoke_slab", "translation":[0,-0.1,0],
+        "geometry":{"std":"box", "size":[1.6,0.2,1.6]}
+    }));
+    scene["animation"] = json!([{"tracks":[{
+        "path":["nodes","smoke_ball","translation"],
+        "keys":[[0,[-0.12,0.5,0]], [1,[0.12,0.5,0]]]
+    }]}]);
+    let build = |scene: &Value, opt_in: bool| {
+        let request = json!({"scene":scene,"options":{"name":"gas","collider":["smoke_slab","smoke_ball"]}});
+        std::fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
+        Command::new(support::binary())
+            .current_dir(dir.path())
+            .args(["sim","smoke","request.json","--output","reply.json"])
+            .env("VORK_EXPERIMENTAL", if opt_in { "1" } else { "0" })
+            .output().unwrap()
+    };
+    let replay = |command: &str, opt_in: bool| {
+        let mut cli = Command::new(support::binary());
+        cli.current_dir(dir.path()).args([command,"scene.json","--profile","std/path"])
+            .env("VORK_EXPERIMENTAL", if opt_in { "1" } else { "0" })
+            .env("VORK_GPU", "not-a-device");
+        if command == "render" { cli.args(["--out","frame.png"]); }
+        cli.output().unwrap()
+    };
+    let save_expansion = || {
+        let reply: Value = serde_json::from_slice(&std::fs::read(dir.path().join("reply.json")).unwrap()).unwrap();
+        std::fs::write(dir.path().join("scene.json"), reply["scene"].to_string()).unwrap();
+    };
+    let accept = |output: Output| assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let refuse = |output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("512 candidate triangles per projected smoke column"), "{stderr}");
+        assert!(stderr.contains("closed collision proxy") && stderr.contains("VORK_EXPERIMENTAL=1"), "{stderr}");
+    };
+
+    accept(build(&scene, false));
+    save_expansion();
+    accept(replay("check", false));
+
+    scene["nodes"][ball]["geometry"]["segments"] = json!(128);
+    scene["nodes"][ball]["geometry"]["rings"] = json!(64);
+    refuse(build(&scene, false));
+    accept(build(&scene, true));
+    save_expansion();
+    refuse(replay("check", false));
+    refuse(replay("render", false));
+    accept(replay("check", true));
 }

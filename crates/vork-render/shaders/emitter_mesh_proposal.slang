@@ -1,7 +1,9 @@
+import loop_bound;
 // Current area/emission mesh proposal over conservative, immutable source support.
 // Read current corners through the consumer's existing hit geometry; own no
 // geometry buffers, random stream, footprint or surface/emission evaluator.
 import hit_geometry;
+import light_tree;
 import frame;
 import vork_constants;
 import stream;
@@ -15,7 +17,10 @@ public uint emitter_mesh_leaves(uint count) {return count<=1u ? 1u : (1u<<(first
 public EmitterTriangle emitter_mesh_triangle<G:IHitGeometry>(G g,uint base,uint triangle) {
     let count=g.word(base);
     var low=0u;var high=count;
-    while (low<high) {let middle=(low+high)/2u;if (triangle<g.word(emitter_mesh_source<G>(g,base,middle)+2u)) {high=middle;} else {low=middle+1u;}}
+    for(uint comparisons=0u;;comparisons++) {
+        if(!(low<high)) break;
+        if(loop_exhausted(comparisons,REG_U32_SEARCH_STEPS,REG_LOOP_SITE_EMITTER_TRIANGLE_SEARCH)) return (EmitterTriangle)0;
+        let middle=low+(high-low)/2u;if (triangle<g.word(emitter_mesh_source<G>(g,base,middle)+2u)) {high=middle;} else {low=middle+1u;}}
     let record=emitter_mesh_source<G>(g,base,low);
     EmitterTriangle result={};result.instance=g.word(record);result.object=g.word(record+1u);
     result.primitive=triangle-(low==0u ? 0u : g.word(emitter_mesh_source<G>(g,base,low-1u)+2u));
@@ -27,6 +32,10 @@ public struct MeshPlacement {
     public uint count;
     public uint topStart;
     public uint subtree;
+    public bool point_row() {return subtree==0xffffffffu;}
+    public bool point_disc() {return subtree==0xfffffffdu;}
+    public bool point_source() {return subtree>=0xfffffffdu;}
+    public bool shared_guide() {return subtree!=0u && !point_source();}
 };
 public uint mesh_directory<G:IHitGeometry>(G g, uint base) {
     return emitter_mesh_source<G>(g,base,g.word(base));
@@ -49,7 +58,8 @@ public MeshPlacement mesh_placement<G:IHitGeometry>(G g,uint base,uint source) {
 }
 public MeshPlacement mesh_top_placement<G:IHitGeometry>(G g,uint base,uint leaf) {
     uint low=0u, high=g.word(base);
-    while(low<high) {
+    // At most 32 halvings for the u32 placement count, including a miss.
+    for(uint comparisons=0u; comparisons<REG_U32_SEARCH_STEPS && low<high; comparisons++) {
         let mid=low+(high-low)/2u;
         uint end;
         if(mesh_shared<G>(g,base)) end=g.word(mesh_directory<G>(g,base)+1u+2u*mid);
@@ -87,6 +97,37 @@ float mesh_node_score(StructuredBuffer<float> distribution,uint offset,uint leav
     let r=center-world;
     return distribution[5u*stride+node]/max(max(dot(r,r),area/(2.*REG_PI)),1e-12);
 }
+// Convolve the reflected and refracted directions with the angular extent
+// of the family. The diffuse component supplies a broad incidence guide.
+public struct FamilyLobes {
+    public float3 reflected;
+    public float3 transmitted;
+    public float roughness;
+    public float3 weights;
+    public float response(float3 axis,float extent_squared) {
+        let width=clamp(roughness*roughness+extent_squared,.002,1.);
+        let offset=1.-clamp(float2(dot(axis,reflected),dot(axis,transmitted)),-1.,1.);
+        let tail=width+offset;
+        return weights.x+dot(weights.yz,width/(tail*tail));
+    }
+    public float analytic_response(LightTreeNode root,float3 world) {
+        if(light_tree_infinite(root)) return 1.;
+        let center=.5*root.lower_power.xyz+.5*root.upper_infinite.xyz-world;
+        let extent=.5*root.upper_infinite.xyz-.5*root.lower_power.xyz;
+        let d2=max(dot(center,center),1e-12);
+        return response(center*rsqrt(d2),dot(extent,extent)/d2);
+    }
+};
+public float mesh_family_score<G:IHitGeometry>(G g,uint base,StructuredBuffer<float> weights,float3 world,float4 receiver,FamilyLobes lobes) {
+    let leaves=emitter_mesh_leaves(mesh_top_count(g,base));
+    let stride=2u*leaves;
+    let delta=float3(weights[stride+1u],weights[2u*stride+1u],weights[3u*stride+1u])-world;
+    let cosine=dot(receiver.xyz,delta)*rsqrt(max(dot(delta,delta),1e-12));
+    let incidence=receiver.w>0. ? abs(cosine) : cosine;
+    let d2=max(dot(delta,delta),1e-12);
+    let response=lobes.response(delta*rsqrt(d2),weights[4u*stride+1u]/(REG_PI*d2));
+    return float(leaves)*mesh_node_score(weights,0u,leaves,1u,world)*max(.1,incidence)*response;
+}
 float mesh_split(StructuredBuffer<float> distribution,uint offset,uint leaves,uint parent,float3 world) {
     let left=mesh_node_score(distribution,offset,leaves,2u*parent,world);
     let right=mesh_node_score(distribution,offset,leaves,2u*parent+1u,world);
@@ -105,7 +146,10 @@ float mesh_branch(StructuredBuffer<float> weights,uint offset,uint leaves,uint n
 }
 uint mesh_descend(StructuredBuffer<float> weights,uint offset,uint leaves,bool guided,float3 receiver,inout float choice) {
     uint node=1u;
-    while(node<leaves) {
+    let depth=uint(firstbithigh(leaves));
+    for(uint level=0u;;level++) {
+        if(node>=leaves) break;
+        if(loop_exhausted(level,depth,REG_LOOP_SITE_MESH_TREE_DESCENT)) return 0u;
         let p=mesh_branch(weights,offset,leaves,node,guided,receiver);
         if(choice<p) {choice/=p;node*=2u;}
         else {choice=(choice-p)/(1.-p);node=2u*node+1u;}
@@ -123,13 +167,15 @@ float mesh_replay(StructuredBuffer<float> weights,uint offset,uint leaves,uint l
     }
     return probability;
 }
-float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> weights,bool guided,float3 receiver) {
+public float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> weights,bool guided,float3 receiver) {
     if(g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu || weights[1]<=0.) return 0.;
     let p=mesh_placement<G>(g,base,g.word(base+3u+instance));
     let leaves=emitter_mesh_leaves(mesh_top_count<G>(g,base));
     let mixture=guided ? (weights[10u*leaves+1u]>0. ? .01 : 1.) : REG_MESH_SOURCE_UNIFORM_MIX;
     float weighted=mesh_replay(weights,0u,leaves,p.topStart+(p.subtree==0u ? primitive : 0u),guided,receiver);
-    if(p.subtree!=0u) {
+    if(p.point_source()) {
+        weighted/=float(p.count);
+    } else if(p.shared_guide()) {
         let local=guided ? mul(object_normal(g.word(p.record+1u)),float4(receiver,1.)).xyz : float3(0.);
         weighted*=mesh_replay(weights,p.subtree,emitter_mesh_leaves(p.count),primitive,guided,local);
     }
@@ -142,7 +188,16 @@ float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitiv
 public float emitter_mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> weights) {
     return mesh_probability<G>(g,base,instance,primitive,weights,false,float3(0.));
 }
-public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,StructuredBuffer<float> weights,bool guided,float3 receiver,out float2 square) {
+// High half of bits * count, using 16-bit limbs to keep shader arithmetic
+// at 32 bits. The full-width draw can address triangles between lattice taps.
+uint point_primitive(uint bits,uint count) {
+    let low=bits&0xffffu;let high=bits>>16u;
+    let countLow=count&0xffffu;let countHigh=count>>16u;
+    let carry=high*countLow+((low*countLow)>>16u);
+    let middle=low*countHigh+(carry&0xffffu);
+    return high*countHigh+(carry>>16u)+(middle>>16u);
+}
+public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,uint primitiveBits,StructuredBuffer<float> weights,bool guided,float3 receiver,out float2 square) {
     square=float2(0.);
     if(weights[1]<=0.) return emitter_mesh_triangle<G>(g,base,0u);
     let leaves=emitter_mesh_leaves(mesh_top_count<G>(g,base));
@@ -158,8 +213,12 @@ public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,Struct
         let source=min(uint(coordinate),sources-1u);
         let p=mesh_placement<G>(g,base,source);
         result.instance=g.word(p.record);result.object=g.word(p.record+1u);
-        result.primitive=min(uint(u.y*float(p.count)),p.count-1u);
-        radial=frac(frac(coordinate)+frac(u.y*float(p.count)));
+        if(p.point_source()) {
+            result.primitive=point_primitive(primitiveBits,p.count);
+        } else {
+            result.primitive=min(uint(u.y*float(p.count)),p.count-1u);
+            radial=frac(frac(coordinate)+frac(u.y*float(p.count)));
+        }
     } else if(uniform) {
         let count=g.word(base+1u);
         result=emitter_mesh_triangle<G>(g,base,min(uint(choice*float(count)),count-1u));
@@ -168,7 +227,9 @@ public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,Struct
         let p=mesh_top_placement<G>(g,base,leaf);
         result.instance=g.word(p.record); result.object=g.word(p.record+1u);
         result.primitive=leaf-p.topStart;
-        if(p.subtree!=0u) {
+        if(p.point_source()) {
+            result.primitive=point_primitive(primitiveBits,p.count);
+        } else if(p.shared_guide()) {
             var primitiveChoice=min(u.y,asfloat(0x3f7fffffu));
             let local=guided ? mul(object_normal(result.object),float4(receiver,1.)).xyz : float3(0.);
             result.primitive=mesh_descend(weights,p.subtree,emitter_mesh_leaves(p.count),guided,local,primitiveChoice);
@@ -184,9 +245,9 @@ public float2 emitter_area_barycentrics(float2 square) {
     let b=radius*(1.-square.y);
     return float2(b,radius-b);
 }
-public EmitterTriangle emitter_mesh_sample<G:IHitGeometry>(G g,uint base,float3 u,StructuredBuffer<float> distribution) {
+public EmitterTriangle emitter_mesh_sample<G:IHitGeometry>(G g,uint base,float3 u,uint primitiveBits,StructuredBuffer<float> distribution) {
     float2 square;
-    var result=mesh_select<G>(g,base,u,distribution,false,float3(0.),square);
+    var result=mesh_select<G>(g,base,u,primitiveBits,distribution,false,float3(0.),square);
     result.barycentrics=emitter_area_barycentrics(square);
     return result;
 }

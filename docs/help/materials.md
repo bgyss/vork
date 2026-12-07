@@ -5,14 +5,15 @@ Instance attributes are equal-length columns in node.instances.attributes. Bind 
 Bind material.inputs.impacts = {"buffer":"impacts"} to read impacts_load(i) and impacts_count in surface or lit.
 Custom logic needs a surface program. Data bindings share shipped code.
 Custom surfaces can add first-render compilation.
-OpenPBR defines emission_luminance in cd/m²; currently vork uses its value
-directly as scene-linear radiance. emission_color is linear RGB.
+OpenPBR names emission_luminance in cd/m², but vork uses its value directly as
+scene-linear radiance. emission_color is linear RGB.
 Coat absorption follows the refracted path. coat_color tints beneath the coat, including emission; coat_darkening reduces
 reflected base light. Emission alone does not make a surface unlit. Preview
 emissive-lighting coverage: vork help profiles.
 base_color is linear RGB; base_metalness=1
 makes metal; specular_roughness controls highlight width. Inputs and defaults:
-vork help field material.inputs
+vork help field material.inputs. For one input, use vork help field std/openpbr.specular_roughness.
+For terrain material inputs and bindings, use vork help std/soil, std/stone or std/ground.
 Image inputs bind {"image": name}; std/openpbr uses UV0, red for scalar inputs
 and RGB for colour. Add attribute and/or factor to multiply their linear values, e.g. {"image":"cloth","attribute":"COLOR_0","factor":[1,0.8,0.6]}.
 With an image, channel selects the sampled image component. With only an attribute, it selects the attribute component. Custom UV transforms need a program.
@@ -20,10 +21,10 @@ For tiled colour textures and rotated normal maps, see vork help images.
 For true displacement, subdivide the mesh or supply a dense grid. Bind a height
 image and UV attribute to an authored program with surface and displace stages.
 Return an object-local offset from displace. std/openpbr has no displacement input.
-  vork render examples/recipes/displaced-terrain.json --profile std/path --out terrain.png
 For glass panes use transmission_weight: 1 and geometry_thin_walled: true.
 Use transmission_color for glass tint and subsurface_color for scattering colour.
 Use std/path when refraction or indirect lighting is important.
+Final omits higher-bounce illumination from emissive meshes and light scattered through thin translucent shades.
 Profile coverage, emissive lighting and transport selection: vork help profiles.
 OpenPBR diffuse roughness uses Lambert diffuse. On a static closed mesh under
 std/path, set positive transmission_weight and transmission_depth, then set
@@ -40,9 +41,13 @@ The owner supplies IOR/absorption; lower-priority boundaries pass through. Touch
 faces cross directly between media; thin sheets have no interior.
 With transmission_depth=0, a closed solid shows the authored transmission_color;
 each thin sheet applies the full tint.
-Thin-walled subsurface suits leaves, paper and curtains: geometry_thin_walled=true,
-subsurface_weight>0. Set subsurface_color and subsurface_scatter_anisotropy;
-positive anisotropy favours transmission. Radius controls apply to thick objects.
+For paper, leaves and curtains, use geometry_thin_walled=true, transmission_weight=0 and
+subsurface_weight=1. Set subsurface_color to the paper colour and leave
+specular_color white for a highlight the colour of the light. Under that highlight,
+the sheet scatters paper-coloured light to both sides. With subsurface_scatter_anisotropy
+at zero, half returns to the lit side and half passes through. Increase it for
+stronger backlighting, or decrease it for more front-lit colour. Lower
+subsurface_weight to mix in opaque base_color. Radius has no effect on a sheet.
 On thick meshes, transmission_weight mixes glass with the subsurface substrate.
 Thick subsurface transport freezes homogeneous coefficients at entry and uses an
 index-matched diffuse boundary; zero mean-free-path channels retain local response.
@@ -54,7 +59,9 @@ shading, including mixed metals and thin subsurface. Raster transport remains an
 approximation; use std/path to assess indirect lighting.
 Use constant, texture or named attribute bindings for geometry_opacity and
 alpha_cutoff; camera and ray hits share evaluation, preserving custom surface
-programs and animation. Computed instance bindings: vork help buffers --all.
+programs and animation. To use one RGBA image for base_color and opacity, set
+geometry_opacity to {"image":"foliage","channel":"a"} and use the same image
+for base_color. Computed instance bindings: vork help buffers --all.
 Numeric inputs animate with material tracks. Weighted/additive program tracks
 start from the authored input, or zero when omitted. Untracked inputs retain
 program initializers. Custom shading: vork help programs --all.

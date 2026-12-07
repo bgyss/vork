@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/ufbx", "vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves"]
+exclude = ["vendor/manifold", "vendor/ufbx", "vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves", "vendor/opensubdiv-rs"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "LicenseRef-vork-Preview"
 publish = false
@@ -45,3 +45,7 @@ basisu_c_sys = { path = "vendor/basisu_c_sys" }
 # Moda's patch: one `would_apply` fix for Indic below-base forms in the shaper Moda's degraded text tier
 # (cosmic-text) uses; see vendor/harfrust/MODA-PATCH.md.
 harfrust = { path = "vendor/harfrust" }
+
+# Build each refinement level from exactly sized arrays, so subdivision's memory
+# admission counts what is held; see vendor/opensubdiv-rs/PROVENANCE.md.
+opensubdiv-rs = { path = "vendor/opensubdiv-rs" }

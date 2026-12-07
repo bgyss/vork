@@ -1,5 +1,6 @@
 //! Host memory admission for canvas frame workers.
 
+use std::io::Write as _;
 const MIB: u64 = 1024 * 1024;
 
 use vork_slang::host_memory::{Monitor, Sample};
@@ -194,8 +195,7 @@ impl Guard {
                 if sample.is_none_or(|sample| sample.available < floor) {
                     state.stopped = true;
                     if self.diagnostics {
-                        eprintln!(
-                            "canvas concurrency: host pressure at frame {frame}; sample={sample:?}, reserve={floor}"
+                        let _ = writeln!(std::io::stderr(), "canvas concurrency: host pressure at frame {frame}; sample={sample:?}, reserve={floor}"
                         );
                     }
                     return Err(wgpu::optional_allocations::Refused);

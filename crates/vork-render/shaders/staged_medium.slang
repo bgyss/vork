@@ -1,6 +1,8 @@
+import loop_bound;
 #ifdef VORK_PATH_CONTEXT
 #ifdef VORK_PATH_MEDIA
 import path_medium;
+import volume_emission;
 import vork_medium_point;
 import vork_medium_domain;
 export Frame medium_frame() {return frame;}
@@ -13,8 +15,15 @@ void record_medium_discarded_radiance(float3 value) {
     if(!all(isfinite(value))) {return;}
     let amount=dot(abs(value),REG_LUMINANCE);
     if(amount<=0.) {return;}
-    var expected=shader_errors[REG_DISCARDED_MEDIUM_RADIANCE_WORD];
-    for(;;) {
+    uint expected;
+    InterlockedOr(shader_errors[REG_DISCARDED_MEDIUM_RADIANCE_WORD],0u,expected);
+    // Only positive additions write this sticky sum. A failed strong CAS
+    // observes a strictly larger float bit pattern even when other additions
+    // round to the same number. Once saturated the next CAS must succeed.
+    let maximum=asuint(REG_FP32_MAX);
+    let limit=1u+maximum-min(expected,maximum);
+    for(uint attempts=0u;;attempts++) {
+        if(loop_exhausted(attempts,limit,REG_LOOP_SITE_MEDIUM_RADIANCE_SUM)) return;
         let sum=min(asfloat(expected)+amount,REG_FP32_MAX);
         uint observed;
         InterlockedCompareExchange(shader_errors[REG_DISCARDED_MEDIUM_RADIANCE_WORD],expected,asuint(sum),observed);
@@ -68,7 +77,8 @@ export bool path_carrier_crossings(uint object,uint root,float3 origin,float3 di
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=after;ray.TMax=bounds.y;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(path_scene,RAY_FLAG_NONE,REG_RAY_VOLUME,ray);
-    while(query.Proceed()) {
+    for(uint trips=0u;query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_MEDIUM_CARRIER)) return true;
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_boundary_step()) {return true;}
 #endif
@@ -110,9 +120,11 @@ uint membership_address(uint slot,uint kind,uint word) {
         +(3u*word+kind)*path_settings.propagation.y+slot;
 }
 void save_membership(uint slot,uint kind,uint first) {
-    for(uint carrier=0u;carrier<path_medium_bounds();carrier+=32u) {
+    let words=(path_medium_bounds()+31u)>>5u;
+    for(uint word=0u;word<words;word++) {
+        let carrier=word<<5u;
         let bits=carrier==0u ? first : path_pixels[medium_mask_address(carrier)];
-        path_pixels[membership_address(slot,kind,carrier>>5u)]=bits;
+        path_pixels[membership_address(slot,kind,word)]=bits;
     }
 }
 static uint medium_path_slot;
@@ -152,6 +164,8 @@ void check_declared_extinction(MediumSample m, uint input_base) {
 #if VORK_PATH_HETEROGENEOUS
 void scale_medium_point(inout MediumSample m,uint program,uint base,float height,float log_scale);
 #endif
+// The world medium's carrier is the environment light: its link tags are the world's.
+uint world_medium_groups() {return material_words[frame.medium.x+REG_MEDIUM_WORLD_GROUPS];}
 struct PathMediumInterval {
     MediumSample components[VORK_PATH_MEDIUM_BOUNDS+1];
     float end;
@@ -159,14 +173,23 @@ struct PathMediumInterval {
     float3 emission;
     float scattering_power;
     uint component_groups[VORK_PATH_MEDIUM_BOUNDS+1];
-    uint receiver_groups;
 #if VORK_PATH_HETEROGENEOUS
     uint programs[VORK_PATH_MEDIUM_BOUNDS+1];
     uint input_bases[VORK_PATH_MEDIUM_BOUNDS+1];
     uint component_objects[VORK_PATH_MEDIUM_BOUNDS+1];
     float majorant;
+#ifdef VORK_SPATIAL_MAJORANTS
+    uint spatial_directory;
+    uint spatial_object;
+    float other_majorant;
+    float source_floor;
+    float span_begin;
+    float span_end;
+    float span_rate;
+#endif
     float log_scale;
     bool varying;
+    bool varying_support;
     bool exponential;
     bool valid;
 #endif
@@ -185,8 +208,11 @@ struct PathMediumInterval {
         if(carrier>=32u) mask=path_pixels[medium_mask_address(carrier)];
         return volume_instance_binding(carrier,(mask&(1u<<(carrier&31u)))!=0u);
     }
-    uint bounds() {
-        return max(cached_medium_bounds(),last_occupied);
+    // Loops read this once before they start: a buffer read in a loop condition puts the
+    // descriptor in a per-lane register that lavapipe before Mesa 26.2 can read through lane 0.
+    uint component_count() {
+        // One world slot plus the carriers in the packed descriptor table.
+        return 1u+max(cached_medium_bounds(),last_occupied);
     }
     MediumSample component(uint slot,out uint groups) {
         if(slot>VORK_PATH_MEDIUM_BOUNDS) {
@@ -195,9 +221,9 @@ struct PathMediumInterval {
             if(instance.program==0xffffffffu || !catcher_keeps(instance.object)) return MediumSample();
             groups=objects[instance.object].metadata.x;
             if(cache_phase_samples) {
+                MediumSample cached=MediumSample();
                 let at=phase_sample_address(slot);
                 let stride=path_settings.propagation.y;
-                MediumSample cached=MediumSample();
                 cached.scattering=float3(asfloat(path_pixels[at]),asfloat(path_pixels[at+stride]),asfloat(path_pixels[at+2u*stride]));
                 cached.anisotropy=asfloat(path_pixels[at+3u*stride]);
                 return cached;
@@ -226,7 +252,8 @@ struct PathMediumInterval {
     MediumSample component(uint slot) { uint groups;return component(slot,groups); }
     float3 linked_phase(float cosine,uint contribution,uint groups,bool delta=false) {
         var value=float3(0.);
-        for(var i=0u;i<=bounds();i++) {
+        let count=component_count();
+        for(var i=0u;i<count;i++) {
             uint receiver;let m=component(i,receiver);
             if(light_receives(contribution,groups,receiver)) {
                 value+=m.scattering*(delta ? (m.anisotropy==cosine ? 1. : 0.) : medium_phase(m.anisotropy,cosine));
@@ -236,7 +263,8 @@ struct PathMediumInterval {
     }
     float3 phase(float cosine) {
         var value=float3(0.);
-        for (var i=0u;i<=bounds();i++) {
+        let count=component_count();
+        for (var i=0u;i<count;i++) {
             let m=component(i);value+=m.scattering*medium_phase(m.anisotropy,cosine);
         }
         return value;
@@ -312,7 +340,8 @@ uint height_base(PathMediumInterval interval, uint slot) {
 }
 float3 height_tau(PathMediumInterval interval, float3 position, float3 direction, float length, bool infinite, bool absorption_only=false, bool tail_only=false, float3 spectral_basis=float3(0.)) {
     var tau = float3(0.);
-    for (uint slot=0; slot<=interval.bounds(); ++slot) {
+    let components=interval.component_count();
+    for (uint slot=0; slot<components; ++slot) {
         let base = height_base(interval, slot);
         if (base == ~0u) continue;
         for (uint k=0; k<2; ++k) {
@@ -353,6 +382,31 @@ void medium_component(inout PathMediumInterval interval,uint slot,uint id,uint o
     else if(any(sigma>float3(bound))) {path_boundary_error(REG_PATH_MEDIUM_MAJORANT,asuint(max(sigma.x,max(sigma.y,sigma.z))));interval.valid=false;}
 #endif
 }
+// Both estimators pick the same labelled carrier in an overlap. Other
+// carriers and world emission keep their own independent MIS partitions.
+uint emission_header(uint carrier) {
+    let base=frame.medium.x;
+    let offset=medium_word(volume_descriptor(volume_domain_count())+carrier);
+    return offset!=0u ? base+offset : 0u;
+}
+float emission_angular_pdf(float density,float3 local,float3 axis,float distance,float4x4 inverse) {
+    return density*distance*distance*emission_chord(local,mul(float4(axis,0.),inverse).xyz,distance)/float(volume_domain_count());
+}
+static float continuation_emission_pdf=0.;
+static float3 continuation_emission_origin=float3(0.);
+float segment_emission_weight(uint carrier,float3 world,MediumInstance instance) {
+    let header=emission_header(carrier);
+    if(header==0u) return 1.;
+    let proposal=volume_emission_proposal(header);
+    let local=mul(float4(world,1.),instance.context.inverse).xyz;
+    let cells=.5*(local+1.)*float3(proposal.grid_cells);
+    let cell_volume=emission_cell_volume(proposal.grid_cells,(float3x3)object_model(instance.object));
+    let density=proposal.pdf(cells,cell_volume);
+    let delta=world-continuation_emission_origin;
+    let distance=length(delta);
+    if(density<=0. || distance<=0.) return 1.;
+    return mis_power(continuation_emission_pdf,emission_angular_pdf(density,local,delta/distance,distance,instance.context.inverse));
+}
 // The participating solid's own medium at the RGB proposal and at the deferred
 // wavelength. A requested owner is evaluated by medium_sum's coefficient
 // dispatch, never by a call of its own: RADV compiles one resume shader per
@@ -382,24 +436,31 @@ void medium_sum(inout PathMediumInterval interval,bool derive_bound,float log_sc
     MediumAggregate sum={};
     interval.finite_extinction=0.;
 #if VORK_PATH_HETEROGENEOUS
-    if(derive_bound) {interval.majorant=0.;}
+    if(derive_bound) {
+        interval.majorant=0.;
+#ifdef VORK_SPATIAL_MAJORANTS
+        interval.spatial_directory=0u;
+        interval.other_majorant=0.;
+        interval.span_end=0.;
+#endif
+    }
 #endif
     MediumInstance owned={};owned.program=~0u;
     if(owner.requested && interval.contains_owner) owned=owner.instance();
     owner.requested=false;
-    let carriers=interval.bounds();
+    let components=interval.component_count();
     let wavelength=vork_path_wavelength;
-    for(var i=0u;i<=carriers+(owned.program!=~0u ? 2u : 0u);i++) {
+    for(var i=0u;i<components+(owned.program!=~0u ? 2u : 0u);i++) {
         // Cached and streamed carriers use one coefficient dispatch. A streamed
         // sample contributes to the sum without displacing a cached carrier.
         // A requested owner takes two more passes: RGB, then its wavelength.
-        let owner_pass=i>carriers;
+        let owner_pass=i>=components;
         let streamed=!owner_pass && i>VORK_PATH_MEDIUM_BOUNDS;
         let slot=streamed || owner_pass ? 1u : i;
         MediumInstance instance={};
         if(owner_pass) {
             instance=owned;
-            vork_path_wavelength=i==carriers+1u ? wavelength : owner.wavelength;
+            vork_path_wavelength=i==components ? wavelength : owner.wavelength;
         } else if(streamed) {
             instance=interval.streamed_instance(i);
             if(instance.program==~0u || !catcher_keeps(instance.object)) continue;
@@ -416,7 +477,7 @@ void medium_sum(inout PathMediumInterval interval,bool derive_bound,float log_sc
             let point=path_medium_coefficients(instance.program,interval.sample_position,instance.context);
             vork_path_wavelength=wavelength;
             if(owner_pass) {
-                if(i==carriers+1u) owner.rgb_extinction=point.absorption+point.scattering;
+                if(i==components) owner.rgb_extinction=point.absorption+point.scattering;
                 else owner.spectral_extinction=point.absorption.x+point.scattering.x;
                 continue;
             }
@@ -430,15 +491,29 @@ void medium_sum(inout PathMediumInterval interval,bool derive_bound,float log_sc
         let height=height_program(instance.program);
         if(!height && log_scale==0.) interval.finite_extinction+=m.absorption+m.scattering;
         if(derive_bound && !height) {
-            let bound=path_medium_homogeneous(instance.program) ? medium_sample_majorant(m.absorption,m.scattering) : asfloat(material_words[instance.context.input_base-REG_MEDIUM_TRACKING_BOUND_BACK]);
+            let homogeneous=path_medium_homogeneous(instance.program);
+            if(!homogeneous) {
+                let first=asfloat(material_words[instance.context.input_base-REG_MEDIUM_VACUUM_START_BACK]);
+                let last=asfloat(material_words[instance.context.input_base-REG_MEDIUM_VACUUM_END_BACK]);
+                interval.varying_support|=!(frame.scene.x>=first && frame.scene.x<=last);
+            }
+            let bound=homogeneous ? medium_sample_majorant(m.absorption,m.scattering) : asfloat(material_words[instance.context.input_base-REG_MEDIUM_TRACKING_BOUND_BACK]);
             interval.majorant=medium_majorant_add(interval.majorant,bound);
+#ifdef VORK_SPATIAL_MAJORANTS
+            uint directory=0u;
+            if(instance.object!=~0u && !path_medium_homogeneous(instance.program))
+                directory=material_words[instance.context.input_base-REG_MEDIUM_SPATIAL_DIRECTORY_BACK];
+            if(directory!=0u && interval.spatial_directory==0u) {
+                interval.spatial_directory=frame.medium.x+directory;
+                interval.spatial_object=instance.object;
+            } else interval.other_majorant=medium_majorant_add(interval.other_majorant,bound);
+#endif
         }
         if(log_scale!=0. && resample) {
             scale_medium_point(m,instance.program,instance.context.input_base,interval.sample_position.y,log_scale);
         }
         if(!streamed) {VORK_MEDIUM_WRITE(interval,slot,m);}
         if(streamed) {
-            interval.receiver_groups|=objects[instance.object].metadata.x;
             if(cache_phase_samples) {
                 let at=phase_sample_address(i);
                 let stride=path_settings.propagation.y;
@@ -448,6 +523,8 @@ void medium_sum(inout PathMediumInterval interval,bool derive_bound,float log_sc
                 path_pixels[at+3u*stride]=asuint(m.anisotropy);
             }
         }
+        if(i!=0u && continuation_emission_pdf>0. && any(m.emission!=float3(0.)))
+            m.emission*=segment_emission_weight(i-1u,interval.sample_position,instance);
         medium_add(sum,m);
     }
     interval.log_scale=log_scale;
@@ -472,17 +549,18 @@ float medium_candidate(float cursor,float majorant,inout uint rng VORK_WORK_PARA
 }
 #endif
 #if VORK_PATH_HETEROGENEOUS
-float medium_interval_candidate(PathMediumInterval medium,float3 origin,float3 direction,float cursor,inout uint rng VORK_WORK_PARAMETER) {
-    if(!medium.exponential) {return medium_candidate(cursor,medium.majorant,rng VORK_WORK_ARGUMENT);}
+float medium_interval_candidate(PathMediumInterval medium,float3 origin,float3 direction,float cursor,float majorant,float end,inout uint rng VORK_WORK_PARAMETER) {
+    if(!medium.exponential) {return medium_candidate(cursor,majorant,rng VORK_WORK_ARGUMENT);}
 #ifdef VORK_MEDIUM_WORK_LIMIT
     // All component proposals together sample one free-flight event.
     if(!medium_work_step(medium_work)) {return REG_FP32_MAX;}
 #endif
     // The first arrival of independent Poisson processes samples their summed rate.
     var step = -1.;
-    if (medium.majorant > 0.) step = -log(1.-path_random(rng))/medium.majorant;
+    if (majorant > 0.) step = -log(1.-path_random(rng))/majorant;
     let position = origin+direction*cursor;
-    for (uint slot=0; slot<=medium.bounds(); ++slot) {
+    let components=medium.component_count();
+    for (uint slot=0; slot<components; ++slot) {
         let base = height_base(medium, slot);
         if (base == ~0u) continue;
         for (uint k=0; k<2; ++k) {
@@ -493,17 +571,19 @@ float medium_interval_candidate(PathMediumInterval medium,float3 origin,float3 d
             if (arrival>=0. && (step<0. || arrival<step)) step=arrival;
         }
     }
-    if(step<0.) return medium.end;
-    if(medium.end==REG_FP32_MAX && cursor+step>=REG_FP32_MAX)
+    if(step<0.) return end;
+    if(end==REG_FP32_MAX && cursor+step>=REG_FP32_MAX)
         path_boundary_error(REG_PATH_MEDIUM_DISTANCE,0xffffffffu);
-    if(step>=medium.end-cursor) {return medium.end;}
+    if(step>=end-cursor) {return end;}
     return max(cursor+step,asfloat(asuint(cursor)+1u));
 }
+#include "spatial_majorant.slang"
 MediumRate medium_interval_rate(PathMediumInterval medium,float3 position) {
     if(!medium.exponential) {return MediumRate(medium.majorant,0.);}
     MediumRate rate={};
     if(medium.majorant>0.) rate.add_log(log(medium.majorant));
-    for (uint slot=0; slot<=medium.bounds(); ++slot) {
+    let components=medium.component_count();
+    for (uint slot=0; slot<components; ++slot) {
         let base = height_base(medium, slot);
         if (base == ~0u) continue;
         for (uint k=0; k<2; ++k) {
@@ -524,13 +604,13 @@ float3 medium_finite_extinction(PathMediumInterval medium) {
 }
 #endif
 PathMediumInterval medium_interval(float3 origin,float3 direction,float after,float limit,bool camera_ray VORK_WORK_PARAMETER
-    ,uint saved_membership=~0u,bool defer_samples=false,float log_scale=0.,uint inside_object=~0u,float bounded_limit=REG_FP32_MAX
+    ,uint saved_membership=~0u,bool defer_samples=false,float log_scale=0.,uint inside_object=~0u,uint candidates=~0u,float bounded_limit=REG_FP32_MAX,bool shadow_ray=false
 ) {
     MediumOwner none={};
-    return medium_interval(origin,direction,after,limit,camera_ray VORK_WORK_ARGUMENT,saved_membership,defer_samples,log_scale,inside_object,bounded_limit,none);
+    return medium_interval(origin,direction,after,limit,camera_ray VORK_WORK_ARGUMENT,saved_membership,defer_samples,log_scale,inside_object,candidates,bounded_limit,shadow_ray,none);
 }
 PathMediumInterval medium_interval(float3 origin,float3 direction,float after,float limit,bool camera_ray VORK_WORK_PARAMETER
-    ,uint saved_membership,bool defer_samples,float log_scale,uint inside_object,float bounded_limit,inout MediumOwner owner
+    ,uint saved_membership,bool defer_samples,float log_scale,uint inside_object,uint candidates,float bounded_limit,bool shadow_ray,inout MediumOwner owner
 ) {
     let bounded_end=min(limit,bounded_limit);
     // The world can continue past the camera's bounded-medium interval.
@@ -547,8 +627,11 @@ PathMediumInterval medium_interval(float3 origin,float3 direction,float after,fl
 #endif
     result.sample_position=origin+direction*after;
     uint overflow_mask=0u;
-    for(uint i=0u;i<=path_medium_bounds();i++) {
-        let world=i==path_medium_bounds();
+    // Each carrier owns multiple packed words, leaving room for the world slot.
+    let carriers=path_medium_bounds();
+    for(uint i=0u;i<carriers+1u;i++) {
+        let world=i==carriers;
+        if(!world && i<32u && (candidates&(1u<<i))==0u) continue;
         MediumInstance instance;
         if(!world && after>=bounded_end) {
             instance=volume_instance_binding(i,false);
@@ -557,6 +640,8 @@ PathMediumInterval medium_interval(float3 origin,float3 direction,float after,fl
             if(!world) occupied=(path_pixels[membership_address(medium_path_slot,saved_membership,i>>5u)]&(1u<<(i&31u)))!=0u;
             instance=volume_instance_binding(i,occupied);
         } else instance=volume_instance(i,origin,direction,after,bounded_end,inside_object,camera_ray,result.end);
+        // A light's shadow ray skips a carrier with visible_shadow: false, as it skips such a surface.
+        if(shadow_ray && instance.object!=0xffffffffu && (objects[instance.object].metadata.y&REG_RAY_SHADOW)==0u) instance.program=0xffffffffu;
         if(!world && instance.program!=~0u && volume_matches_owner(volume_descriptor(i),inside_object)) result.contains_owner=true;
         if(!world && i<32u && instance.program!=~0u) result.occupied_mask|=1u<<(i&31u);
         if(!world && i>=VORK_PATH_MEDIUM_BOUNDS) {
@@ -573,10 +658,10 @@ PathMediumInterval medium_interval(float3 origin,float3 direction,float after,fl
         }
         if(instance.program==0xffffffffu || (instance.object!=0xffffffffu && !catcher_keeps(instance.object))) {continue;}
         let slot=world ? 0u : i+1u;
-        if(instance.object!=0xffffffffu) {
-            result.component_groups[slot]=objects[instance.object].metadata.x;
-            result.receiver_groups|=result.component_groups[slot];
-        }
+        // Groups are word addresses of whole sets: each component keeps its own, and
+        // linking is applied per component, never to a merged address.
+        if(instance.object!=0xffffffffu) result.component_groups[slot]=objects[instance.object].metadata.x;
+        else if(world) result.component_groups[slot]=world_medium_groups();
         result.programs[slot]=instance.program;
         result.input_bases[slot]=instance.context.input_base;
         result.component_objects[slot]=instance.object;
@@ -597,6 +682,20 @@ PathMediumInterval medium_interval(float3 origin,float3 direction,float after,fl
 #endif
     return result;
 }
+uint medium_interval_limit() {
+#if VORK_MEDIUM_WORLD_ONLY
+    return 2u;
+#else
+    return material_words[frame.medium.x+REG_MEDIUM_INTERVAL_LIMIT];
+#endif
+}
+// All path distances are nonnegative finite floats. medium_candidate and
+// medium_interval_candidate force progress by at least one representable
+// distance, and medium_interval enforces a strictly advancing endpoint.
+// abs canonicalizes negative zero before reinterpreting the distance.
+uint medium_distance_steps(float begin,float end) {
+    return asuint(abs(end))-asuint(abs(begin))+1u;
+}
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
 float3 interval_transmittance(PathMediumInterval segment,float3 origin,float3 direction,float cursor,float end,float3 attenuation,inout uint rng VORK_WORK_PARAMETER) {
     segment.end=end;
@@ -604,14 +703,17 @@ float3 interval_transmittance(PathMediumInterval segment,float3 origin,float3 di
     return attenuation;
 }
 #endif
-float3 straight_participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER,uint inside_object=~0u) {
+float3 straight_participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER,uint inside_object=~0u,bool shadow_ray=false) {
     var attenuation=float3(1.);var cursor=0.;
     PathMediumInterval segment={};
     bool initial=true;
-    float candidate=0.;
-    while(cursor<distance) {
+    float candidate=0.,proposal_rate=0.;
+    let straight_transmission_limit=2u*medium_distance_steps(0.,distance);
+    for(uint trips=0u;;trips++) {
+        if(!(cursor<distance)) break;
+        if(loop_exhausted(trips,straight_transmission_limit,REG_LOOP_SITE_STRAIGHT_TRANSMISSION)) {return float3(0.);}
         if(initial) {
-            segment=medium_interval(origin,direction,cursor,distance,false VORK_WORK_ARGUMENT,~0u,true,0.,inside_object);
+            segment=medium_interval(origin,direction,cursor,distance,false VORK_WORK_ARGUMENT,~0u,true,0.,inside_object,~0u,REG_FP32_MAX,shadow_ray);
         } else {
 #ifdef VORK_MEDIUM_WORK_LIMIT
             if(!medium_work_step(medium_work)) return float3(0.);
@@ -630,9 +732,9 @@ float3 straight_participating_transmittance(float3 origin,float3 direction,float
         if(!segment.varying) {
             attenuation*=segment.end==REG_FP32_MAX ? medium_infinite_transmittance(segment.extinction) : exp(-segment.extinction*(segment.end-cursor));
         } else if(segment.majorant>0.) {
-            if(!initial) attenuation*=float3(1.)-medium_finite_extinction(segment)/segment.majorant;
+            if(!initial) attenuation*=float3(1.)-medium_finite_extinction(segment)/proposal_rate;
             if(!any(attenuation>float3(0.))) return float3(0.);
-            candidate=medium_candidate(initial ? cursor : candidate,segment.majorant,rng VORK_WORK_ARGUMENT);
+            candidate=next_medium_proposal(segment,origin,direction,initial ? cursor : candidate,segment.end,false,proposal_rate,rng VORK_WORK_ARGUMENT);
             if(candidate<segment.end) {initial=false;continue;}
         } else if(initial && !segment.exponential) {
             candidate=lerp(cursor,segment.end,path_random(rng));
@@ -647,14 +749,15 @@ struct PathPhaseDirection {float3 direction;float3 weight;float pdf;float measur
 PathPhaseDirection phase_direction(PathMediumInterval medium,float3 incident,float3 u) {
     PathPhaseDirection result={};if(medium.scattering_power<=0.) {return result;}
     var select=u.z*medium.scattering_power;var selected=0u;
-    for (var i=0u;i<=medium.bounds();i++) {
+    let components=medium.component_count();
+    for (var i=0u;i<components;i++) {
         let power=dot(medium.component(i).scattering,REG_LUMINANCE);
         if(power>0.) {selected=i;}if (select<power) {break;}select-=power;
     }
     let phase=medium_phase_sample(medium.component(selected).anisotropy,u.x);result.cosine=phase.cosine;
     if(phase.delta) {
         result.direction=incident*phase.cosine;var mass=0.;var value=float3(0.);
-        for (var i=0u;i<=medium.bounds();i++) {
+        for (var i=0u;i<components;i++) {
             let m=medium.component(i);if(m.anisotropy==phase.cosine) {mass+=dot(m.scattering,REG_LUMINANCE);value+=m.scattering;}
         }
         result.measure=mass/medium.scattering_power;result.weight=value/result.measure;return result;
@@ -755,26 +858,35 @@ struct EquiangularDistance {
         return (height/radius)/((upper-lower)*radius);
     }
 };
-EquiangularDistance medium_light_arc<V:IVariant>(float3 origin,float3 direction,float limit,uint guide_light,PathSampler sampler,bool stratify,inout uint rng) {
-    EquiangularDistance arc={};
-    let count=path_light_nodes[0].links.w;
-    if(count==0u) return arc;
-    var i=0u;
-    if(guide_light!=0xffffffffu) {i=guide_light;}
-    else if(count>1u) {
-        let u=path_random(rng);let v=path_random(rng);
-        float probability;i=pick_light(float2(u,v),origin,probability);
-        if(probability<=0.) return arc;
-    } else {i=path_light_nodes[0].source.y;}
-    let light=light_values<V>(i);
-    if(light.position.w<=0. || (lights[i].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD]&REG_RAY_VOLUME)==0u) return arc;
-    var point=light.position.xyz;
-    if(light.position.w==3.) {
-        let u=path_random(rng);let v=path_random(rng);
-        let point_sample=stratify ? path_medium_guide_point(sampler) : float2(u,v);
-        float distance;let axis=emitter_direction(light,origin,point_sample,distance);
-        point=origin+axis*distance;
+#ifndef VORK_NO_AREA_SPREAD
+// Intersect a medium segment with the positive half-space value + t*slope >= 0.
+void medium_clip_plane(float value,float slope,inout float lower,inout float upper) {
+    if(slope>0.) lower=max(lower,-value/slope);
+    else if(slope<0.) upper=min(upper,-value/slope);
+    else if(value<0.) upper=lower;
+}
+// The part [lower, upper] of a segment inside a spread area light's beam: in
+// front of the emitter and inside the expanding rectangle that encloses the
+// cones from every emitter point (the emitter prism for a parallel beam).
+void medium_spread_segment(float3 origin,float3 direction,float limit,LightValues light,out float lower,out float upper) {
+    let tangent=max(0.,light.emitter_v.w);
+    let forward=normalize(light.direction.xyz);
+    let relative=origin-light.position.xyz;
+    let z=dot(relative,forward);let dz=dot(direction,forward);
+    lower=0.;upper=limit;
+    medium_clip_plane(z,dz,lower,upper);
+    [unroll] for(uint dim=0u;dim<2u;dim++) {
+        let edge=dim==0u ? light.emitter_u.xyz : light.emitter_v.xyz;
+        let axis=normalize(edge);
+        let extent=.5*length(edge)+z*tangent;
+        let x=dot(relative,axis);let dx=dot(direction,axis);
+        medium_clip_plane(extent-x,dz*tangent-dx,lower,upper);
+        medium_clip_plane(extent+x,dz*tangent+dx,lower,upper);
     }
+}
+#endif
+EquiangularDistance medium_point_arc(float3 origin,float3 direction,float limit,float3 point,LightValues light) {
+    EquiangularDistance arc={};
     let offset=origin-point;
     arc.projection=-dot(offset,direction);
     let normal=offset+arc.projection*direction;
@@ -782,6 +894,14 @@ EquiangularDistance medium_light_arc<V:IVariant>(float3 origin,float3 direction,
     if(arc.height<=0. || !isfinite(arc.height)) return arc;
     arc.lower=atan2(-arc.projection,arc.height);
     arc.upper=atan2(limit-arc.projection,arc.height);
+#ifndef VORK_NO_AREA_SPREAD
+    if(light.position.w==3. && light.emitter_v.w!=0.) {
+        float lower,upper;
+        medium_spread_segment(origin,direction,limit,light,lower,upper);
+        arc.lower=atan2(lower-arc.projection,arc.height);
+        arc.upper=atan2(upper-arc.projection,arc.height);
+    }
+#endif
     if(light.position.w==2. && light.direction.w>=0.) {
         let axis=normalize(light.direction.xyz);
         let a=dot(axis,normal/arc.height);let b=dot(axis,direction);
@@ -793,12 +913,91 @@ EquiangularDistance medium_light_arc<V:IVariant>(float3 origin,float3 direction,
     }
     return arc;
 }
+// The integral of inverse square along a segment is the swept angle divided
+// by the impact parameter. Broaden internal nodes by their bounding radius.
+float segment_importance<V:IVariant>(LightTreeNode node,float3 origin,float3 direction,float limit) {
+    if(light_tree_infinite(node)) return node.lower_power.w;
+    let center=.5*node.lower_power.xyz+.5*node.upper_infinite.xyz;
+    let delta=origin-center;
+    let along=-dot(delta,direction);
+    let h=max(sqrt(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED),max(length(delta+along*direction),
+        length(.5*node.upper_infinite.xyz-.5*node.lower_power.xyz)));
+    var angle=atan2(limit-along,h)-atan2(-along,h);
+    let leaf=node.links.x==0xffffffffu;
+    if(leaf || node.source.x!=0u) {
+        var light=light_values<V>(leaf ? node.source.y : node.source.x-1u);
+        if(light.position.w==2.) {
+            var apex=light.position.xyz;
+            if(!leaf) {
+                let radius=length(.5*node.upper_infinite.xyz-.5*node.lower_power.xyz);
+                light.direction.w=asfloat(node.source.y);
+                let sine=sqrt(max(0.,1.-light.direction.w*light.direction.w));
+                if(radius>0. && sine==0.) return node.lower_power.w*(angle/h);
+                apex=center-(radius>0. ? radius/sine : 0.)*normalize(light.direction.xyz);
+            }
+            let arc=medium_point_arc(origin,direction,limit,apex,light);
+            if(arc.height>0.) angle=max(0.,arc.upper-arc.lower);
+        }
+#ifndef VORK_NO_AREA_SPREAD
+        // A spread light is finite: score only the part of the segment its
+        // beam reaches, with the same broadened inverse-square sweep.
+        else if(leaf && light.position.w==3. && light.emitter_v.w!=0.) {
+            float lower,upper;
+            medium_spread_segment(origin,direction,limit,light,lower,upper);
+            angle=upper>lower ? atan2(upper-along,h)-atan2(lower-along,h) : 0.;
+        }
+#endif
+    }
+    return node.lower_power.w*(angle/h);
+}
+struct SegmentLightImportance<V:IVariant> : ILightTreeImportance {
+    float3 origin;
+    float3 direction;
+    float limit;
+    float branch(LightTreeNode left, LightTreeNode right) {
+        let x=segment_importance<V>(left,origin,direction,limit);
+        let y=segment_importance<V>(right,origin,direction,limit);
+        return isfinite(x+y) && x+y>0. ? x/(x+y) : float(left.links.w)/float(left.links.w+right.links.w);
+    }
+}
+uint medium_segment_source<V:IVariant>(float3 origin,float3 direction,float limit,inout uint rng,out float probability) {
+    let count=path_light_nodes[0].links.w;
+    probability=1.;
+    if(count==0u) return ~0u;
+    if(count==1u) return path_light_nodes[0].source.y;
+    let u=path_random(rng);
+    let v=path_random(rng);
+    SegmentLightImportance<V> importance;
+    importance.origin=origin;
+    importance.direction=direction;
+    importance.limit=limit;
+    let pick=light_tree_pick<SegmentLightImportance<V>>(path_light_nodes,2u*count-1u,importance,float2(u,v));
+    probability=pick.probability;
+    return pick.leaf==~0u ? ~0u : pick.identity;
+}
+EquiangularDistance medium_light_arc<V:IVariant>(float3 origin,float3 direction,float limit,uint i,PathSampler sampler,bool stratify,inout uint rng) {
+    EquiangularDistance arc={};
+#ifdef VORK_NO_LOCAL_MEDIUM_GUIDES
+    return arc;
+#else
+    if(i==~0u) return arc;
+    let light=light_values<V>(i);
+    if(light.position.w<=0. || (lights[i].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD]&REG_RAY_VOLUME)==0u) return arc;
+    var point=light.position.xyz;
+    if(light.position.w==3.) {
+        let u=path_random(rng);let v=path_random(rng);
+        let point_sample=stratify ? path_medium_guide_point(sampler) : float2(u,v);
+        float distance;let axis=emitter_direction(light,origin,point_sample,distance);
+        point=origin+axis*distance;
+    }
+    return medium_point_arc(origin,direction,limit,point,light);
+#endif
+}
 // For a scattering vertex at distance R from a light, the next ray
 // misses by R*sin(theta). Uniform polar angle supplies the matching
 // 1/sin(theta) solid-angle density. Retain the original physical phase
 // PDF for the complementary emitter/phase MIS weights on other terms.
-PathPhaseDirection medium_guided_continuation<V:IVariant>(PathMediumInterval medium,PathPhaseDirection phase,float3 incident,float3 world,inout uint rng,out uint guide_light) {
-    guide_light=0xffffffffu;
+PathPhaseDirection medium_guided_continuation<V:IVariant>(PathMediumInterval medium,PathPhaseDirection phase,float3 incident,float3 world,inout uint rng) {
     let count=path_light_nodes[0].links.w;if(count==0u) return phase;
     var i=path_light_nodes[0].source.y;
     if(count>1u) {
@@ -812,7 +1011,6 @@ PathPhaseDirection medium_guided_continuation<V:IVariant>(PathMediumInterval med
     let delta=l.position.xyz-world;let distance=length(delta);
     if(distance<=0.) return phase;
     let axis=delta/distance;
-    guide_light=i;
     if(path_random(rng)<.5) {
         let theta=REG_PI*path_random(rng);let phi=REG_TAU*path_random(rng);
         let tangent=normalize(cross(abs(axis.z)<abs(axis.x) ? float3(0.,0.,1.) : float3(1.,0.,0.),axis));
@@ -866,9 +1064,9 @@ void accumulate_segment_emission(inout MediumLightPoint point,inout uint selecti
 #endif
 }
 #define VORK_SEGMENT_EMISSION(value, distance) accumulate_segment_emission(light_point,emission_rng,radiance,(value),float3(distance))
-bool advance_medium<V:IVariant,P:IProgram>(PathSampler sampler,bool stratify,bool guide,uint guide_light,out float analytic_weight,float3 origin,float3 direction,float limit,float bounded_limit,PathBoundary optical,bool camera_ray,float optical_length,inout PrefixMediumWeight prefix,inout float3 throughput VORK_COVERAGE_PARAMETER,inout float3 radiance,inout uint rng,out float distance,out PathMediumInterval vertex,out MediumLightPoint light_point,inout bool noisy_medium VORK_WORK_PARAMETER) {
+bool advance_medium<V:IVariant,P:IProgram>(PathSampler sampler,bool stratify,uint guide_light,out float analytic_weight,float3 origin,float3 direction,float limit,uint candidates,float bounded_limit,PathBoundary optical,bool camera_ray,float optical_length,inout PrefixMediumWeight prefix,inout float3 throughput VORK_COVERAGE_PARAMETER,inout float3 radiance,inout uint rng,out float distance,out PathMediumInterval vertex,out MediumLightPoint light_point,inout bool noisy_medium VORK_WORK_PARAMETER) {
 #else
-bool advance_medium(float3 origin,float3 direction,float limit,float bounded_limit,PathBoundary optical,bool camera_ray,float optical_length,inout PrefixMediumWeight prefix,inout float3 throughput VORK_COVERAGE_PARAMETER,inout float3 radiance,inout uint rng,out float distance,out PathMediumInterval vertex,inout bool noisy_medium VORK_WORK_PARAMETER) {
+bool advance_medium(float3 origin,float3 direction,float limit,uint candidates,float bounded_limit,PathBoundary optical,bool camera_ray,float optical_length,inout PrefixMediumWeight prefix,inout float3 throughput VORK_COVERAGE_PARAMETER,inout float3 radiance,inout uint rng,out float distance,out PathMediumInterval vertex,inout bool noisy_medium VORK_WORK_PARAMETER) {
 #endif
     var cursor=0.;vertex={};distance=limit;
     light_point={};
@@ -878,31 +1076,38 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
     analytic_weight=1.;
     float3 distances=0.;
 #endif
-    while(cursor<limit) {
+    let medium_intervals_limit=medium_interval_limit();
+    for(uint trips=0u;;trips++) {
+        if(!(cursor<limit)) break;
+        if(loop_exhausted(trips,medium_intervals_limit,REG_LOOP_SITE_MEDIUM_INTERVALS)) {throughput=float3(0.);return false;}
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
         bool stratified=false;
 #endif
-#if defined(VORK_MEDIUM_LOCAL_LIGHTS) && VORK_PATH_HETEROGENEOUS
+#if defined(VORK_MEDIUM_LOCAL_LIGHTS) && VORK_PATH_HETEROGENEOUS && !defined(VORK_NO_LOCAL_MEDIUM_GUIDES)
+        // The guided estimator shares one density call site across requests.
+        // Without finite guide points the straight collision loop suffices.
         const bool defer_samples=true;
 #else
         const bool defer_samples=false;
 #endif
-        var medium=medium_interval(origin,direction,cursor,limit,camera_ray VORK_WORK_ARGUMENT,~0u,defer_samples,0.,optical.object,bounded_limit,prefix.owner);
+        var medium=medium_interval(origin,direction,cursor,limit,camera_ray VORK_WORK_ARGUMENT,~0u,defer_samples,0.,optical.object,candidates,bounded_limit,false,prefix.owner);
         // A surface-owned carrier follows the selected dielectric for the entire
         // leg, until bounded media end. World-only intervals use the RGB basis.
         if(!medium.contains_owner) {
             prefix.owner.rgb_extinction=0.;
             prefix.owner.spectral_extinction=0.;
         }
-#if defined(VORK_MEDIUM_LOCAL_LIGHTS) && VORK_PATH_HETEROGENEOUS
+#if defined(VORK_MEDIUM_LOCAL_LIGHTS) && VORK_PATH_HETEROGENEOUS && !defined(VORK_NO_LOCAL_MEDIUM_GUIDES)
         let interval_start=cursor;
         let length=medium.end-cursor;
         EquiangularDistance arc={};
-        float guide_t=0.,guide_pdf=0.,candidate=cursor,sample=0.;
+        float guide_t=0.,guide_pdf=0.,candidate=cursor,sample=0.,proposal_rate=0.;
         float3 transmission=1.,initial_finite=0.,initial_world_emission=0.;
         bool emission_only=false;
         var request=MediumRequest.Initial;
-        for(;;) {
+        let medium_requests_limit=2u*medium_distance_steps(cursor,medium.end)+3u;
+        for(uint trips=0u;;trips++) {
+            if(loop_exhausted(trips,medium_requests_limit,REG_LOOP_SITE_MEDIUM_REQUESTS)) {throughput=float3(0.);return false;}
             // All densities for this leg go through one dispatch. The request
             // identifies which estimator consumes the returned coefficients.
 #ifdef VORK_MEDIUM_WORK_LIMIT
@@ -911,7 +1116,11 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
             medium.sample_position=origin+direction*candidate;
             MediumRate rate={};
             if((request==MediumRequest.Collision && !emission_only) || request==MediumRequest.GuidePoint)
-                rate=medium_interval_rate(medium,medium.sample_position);
+            {
+                var proposal=medium;
+                if(request==MediumRequest.Collision) proposal.majorant=proposal_rate;
+                rate=medium_interval_rate(proposal,medium.sample_position);
+            }
             medium_sum(medium,request==MediumRequest.Initial,rate.log_scale,prefix.owner);
             if(request==MediumRequest.Initial && !isfinite(medium.majorant)) {
                 path_boundary_error(REG_PATH_MEDIUM_MAJORANT,asuint(medium.majorant));medium.valid=false;
@@ -920,10 +1129,11 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
             if(request==MediumRequest.Initial) {
                 initial_finite=medium.finite_extinction;
                 initial_world_emission=medium.components[0].emission;
-                noisy_medium|=length>0. && (medium.scattering_power>0. || medium.varying);
+                // A camera sample can escape without evaluating any proposal.
+                noisy_medium|=length>0. && (medium.scattering_power>0. || medium.varying_support);
                 stratified=stratify && !medium.varying && medium.scattering_power>0.;
                 if(stratified) {distances=path_medium_distance(sampler);stratify=false;}
-                if(guide && (medium.scattering_power>0. || medium.varying)) {
+                if(medium.scattering_power>0. || medium.varying) {
                     arc=medium_light_arc<V>(origin+direction*cursor,direction,length,guide_light,sampler,stratified,rng);
                     if(arc.upper>arc.lower) {
                         let u=path_random(rng);
@@ -937,7 +1147,7 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                             if(!medium.varying) transmission*=cursor+guide_t==REG_FP32_MAX ? medium_infinite_transmittance(medium.extinction) : exp(-medium.extinction*guide_length);
                             if(any(transmission>0.)) {
                                 if(medium.varying) {
-                                    if(medium.majorant>0.) candidate=medium_candidate(cursor,medium.majorant,rng VORK_WORK_ARGUMENT);
+                                    if(medium.majorant>0.) candidate=next_medium_proposal(medium,origin,direction,cursor,cursor+guide_t,false,proposal_rate,rng VORK_WORK_ARGUMENT);
                                     else if(!medium.exponential) candidate=lerp(cursor,cursor+guide_t,path_random(rng));
                                     if((medium.majorant>0. && candidate<cursor+guide_t) || (medium.majorant<=0. && !medium.exponential)) {
                                         request=MediumRequest.Transmission;continue;
@@ -950,14 +1160,15 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                 }
             } else if(request==MediumRequest.Transmission) {
                 if(medium.majorant>0.) {
-                    transmission*=float3(1.)-medium.finite_extinction/medium.majorant;
+                    transmission*=float3(1.)-medium.finite_extinction/proposal_rate;
                     if(any(transmission>0.)) {
-                        candidate=medium_candidate(candidate,medium.majorant,rng VORK_WORK_ARGUMENT);
+                        candidate=next_medium_proposal(medium,origin,direction,candidate,cursor+guide_t,false,proposal_rate,rng VORK_WORK_ARGUMENT);
                         if(candidate<cursor+guide_t) continue;
                     }
                 }
                 request=MediumRequest.Guide;
             } else if(request==MediumRequest.Collision) {
+                noisy_medium|=any(medium.extinction>0.) || any(medium.emission>0.);
                 if(emission_only) {
                     VORK_SEGMENT_EMISSION(throughput*medium.emission*boundary_attenuation(optical,sample)*length,optical_length+candidate*boundary_ior(optical));
                     prefix.segment(optical,length);
@@ -1004,6 +1215,7 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                 request=MediumRequest.GuidePoint;
             }
             if(request==MediumRequest.GuidePoint && any(transmission!=float3(0.)) && medium.scattering_power>0.) {
+                noisy_medium=true;
                 light_point.count++;
                 if(light_point.count==1u || path_random(selection_rng)*float(light_point.count)<1.) {
                     save_membership(medium_path_slot,leg_membership,medium.occupied_mask);
@@ -1042,6 +1254,9 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                         let minimum_normal=1.17549435e-38;
                         let source_rate=max(minimum_normal,1./max(length,minimum_normal));
                         medium.majorant=max(medium.majorant,source_rate);
+#ifdef VORK_SPATIAL_MAJORANTS
+                        medium.source_floor=source_rate;
+#endif
                     }
 #endif
                 } else break;
@@ -1050,7 +1265,7 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                 sample=length*path_random(rng);
                 candidate=cursor+sample;
             } else {
-                candidate=medium_interval_candidate(medium,origin,direction,cursor,rng VORK_WORK_ARGUMENT);
+                candidate=next_medium_proposal(medium,origin,direction,cursor,medium.end,true,proposal_rate,rng VORK_WORK_ARGUMENT);
                 let stop=min(candidate,medium.end);
                 prefix.segment(optical,stop-cursor);
                 throughput*=boundary_attenuation(optical,stop-cursor);
@@ -1063,22 +1278,21 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
         if(cursor>=medium.end) continue;
 #else
         let length=medium.end-cursor;
-        // A camera segment through a sampled medium needs filtering even if
-        // this realization reaches the environment without a collision.
-        noisy_medium |= length>0. && (medium.scattering_power>0.
+        // Include uncertain varying intervals even when this sample escapes.
+        bool medium_support=medium.scattering_power>0.;
 #if VORK_PATH_HETEROGENEOUS
-            || medium.varying
+        medium_support|=medium.varying_support;
 #endif
-        );
+        noisy_medium |= length>0. && medium_support;
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
         EquiangularDistance arc={};
         stratified=stratify && medium.scattering_power>0.;
         if(stratified) {distances=path_medium_distance(sampler);stratify=false;}
-        if(guide && (medium.scattering_power>0.
+        if(medium.scattering_power>0.
 #if VORK_PATH_HETEROGENEOUS
             || medium.varying
 #endif
-        )) {
+        ) {
             arc=medium_light_arc<V>(origin+direction*cursor,direction,length,guide_light,sampler,stratified,rng);
             if(arc.upper>arc.lower) {
                 let u=path_random(rng);
@@ -1095,6 +1309,7 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                         if(medium.varying) point=medium_at(medium,world VORK_WORK_ARGUMENT);
 #endif
                         if(point.scattering_power>0.) {
+                            noisy_medium=true;
                             light_point.count++;
                             if(light_point.count==1u || path_random(selection_rng)*float(light_point.count)<1.) {
                                 save_membership(medium_path_slot,leg_membership,point.occupied_mask);
@@ -1142,16 +1357,22 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                 let minimum_normal=1.17549435e-38;
                 let source_rate=max(minimum_normal,1./max(length,minimum_normal));
                 medium.majorant=max(medium.majorant,source_rate);
+#ifdef VORK_SPATIAL_MAJORANTS
+                        medium.source_floor=source_rate;
+#endif
             }
 #endif
-            while(cursor<medium.end) {
+            let medium_collisions_limit=medium_distance_steps(cursor,medium.end);
+            for(uint trips=0u;;trips++) {
+                if(!(cursor<medium.end)) break;
+                if(loop_exhausted(trips,medium_collisions_limit,REG_LOOP_SITE_MEDIUM_COLLISIONS)) {throughput=float3(0.);return false;}
                 float sample=0.;
-                float candidate;
+                float candidate,proposal_rate=0.;
                 if(emission_only) {
                     sample=length*path_random(rng);
                     candidate=cursor+sample;
                 } else {
-                    candidate=medium_interval_candidate(medium,origin,direction,cursor,rng VORK_WORK_ARGUMENT);
+                    candidate=next_medium_proposal(medium,origin,direction,cursor,medium.end,true,proposal_rate,rng VORK_WORK_ARGUMENT);
                     let stop=min(candidate,medium.end);
                     prefix.segment(optical,stop-cursor);
                     throughput*=boundary_attenuation(optical,stop-cursor);
@@ -1161,9 +1382,10 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
                 }
                 let position=origin+direction*candidate;
                 MediumRate rate={};
-                if(!emission_only) rate=medium_interval_rate(medium,position);
+                if(!emission_only) {var proposal=medium;proposal.majorant=proposal_rate;rate=medium_interval_rate(proposal,position);}
                 let point=medium_at(medium,position VORK_WORK_ARGUMENT,rate.log_scale);
                 if(!point.valid) {throughput=float3(0.);return false;}
+                noisy_medium|=any(point.extinction>0.) || any(point.emission>0.);
                 if(emission_only) {
                     VORK_SEGMENT_EMISSION(throughput*point.emission*boundary_attenuation(optical,sample)*length,optical_length+candidate*boundary_ior(optical));
                     prefix.segment(optical,length);
@@ -1273,21 +1495,22 @@ bool advance_medium(float3 origin,float3 direction,float limit,float bounded_lim
     return false;
 }
 #else
-float3 straight_participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER,uint inside_object=~0u) {return float3(1.);}
+float3 straight_participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER,uint inside_object=~0u,bool shadow_ray=false) {return float3(1.);}
 #endif
 
-float3 participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER) {
+float3 participating_transmittance(float3 origin,float3 direction,float distance,inout uint rng VORK_WORK_PARAMETER,bool shadow_ray=false) {
 #ifndef VORK_PROPAGATION
-    return straight_participating_transmittance(origin,direction,distance,rng VORK_WORK_ARGUMENT);
+    return straight_participating_transmittance(origin,direction,distance,rng VORK_WORK_ARGUMENT,~0u,shadow_ray);
 #else
     var escaped=false;var previous_distance=0.;var result=float3(1.);var remaining=distance;
     PropagationCycle cycle={};
-    for(;;) {
+    for(uint steps=0u;;steps++) {
+        if(loop_exhausted(steps,REG_FLIGHT_DISPATCH_STEPS,REG_LOOP_SITE_MEDIUM_FLIGHT)) return float3(0.);
         if(!escaped && flight_repeats(cycle,origin,direction,previous_distance,remaining,result,rng)) return float3(0.);
         float limit;float3 transfer;
         if(!propagation_segment(origin,direction,escaped,previous_distance,limit,transfer)) return float3(0.);
         limit=min(limit,remaining);
-        result*=straight_participating_transmittance(origin,direction,limit,rng VORK_WORK_ARGUMENT);
+        result*=straight_participating_transmittance(origin,direction,limit,rng VORK_WORK_ARGUMENT,~0u,shadow_ray);
         if(limit==REG_FP32_MAX || limit>=remaining) return result;
         origin+=direction*limit;remaining-=limit;
     }

@@ -10,6 +10,7 @@ struct Job {
     native: Option<Native>,
     normals: Option<crate::geometry_stage_source::Normals>,
     displacement: Option<displacement::Canonical>,
+    timed_displacement: bool,
     displacement_first: bool,
     source: Option<crate::geometry_stage_source::Source>,
     count: u32,
@@ -37,9 +38,121 @@ pub(crate) struct Inputs {
     targets: crate::targets::Plan,
     pages: BTreeMap<(u32, u32), wgpu::Buffer>,
     jobs: Vec<Job>,
+    displacement_tracks: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ChangedNodes {
+    transforms: BTreeSet<usize>,
+    morphs: BTreeSet<usize>,
+    materials: BTreeSet<(String, String)>,
+}
+
+pub(crate) type PoseChanges = BTreeMap<vork_time::exact::Rational, ChangedNodes>;
+
+pub(crate) struct ColliderNodes {
+    dependencies: BTreeSet<usize>,
+    mesh: usize,
+    pose_roots: Vec<usize>,
+    materials: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Inputs {
+    pub(crate) fn collider_nodes(&self, name: &str) -> Result<ColliderNodes> {
+        let mesh = self.nodes.iter().position(|node| node.node.name == name)
+            .with_context(|| format!("unknown collider node {name}"))?;
+        ensure!(!self.jobs.iter().any(|job| job.root.node == mesh && job.timed_displacement),
+            "unsupported collider motion on {name}: animated procedural displacement has no swept bound; bind an undisplaced collision mesh");
+        let mut roots = vec![mesh];
+        if let NodeKind::Mesh { skin: Some(skin), .. } = &self.nodes[mesh].node.kind {
+            for joint in &skin.joints {
+                roots.push(self.nodes.iter().position(|node| node.node.name == *joint)
+                    .with_context(|| format!("unknown joint {joint} of collider {name}"))?);
+            }
+        }
+        let mut dependencies = BTreeSet::new();
+        let mut pending = roots.clone();
+        while let Some(index) = pending.pop() {
+            if !dependencies.insert(index) { continue; }
+            pending.extend(self.nodes[index].parent);
+            pending.extend(self.targets.rig_dependencies[index].iter().copied());
+            pending.extend(self.targets.aims[index].and_then(crate::targets::Aim::node));
+        }
+        let mut materials = BTreeMap::new();
+        if self.jobs.iter().any(|job| job.root.node == mesh && job.displacement.is_some()) {
+            if let NodeKind::Mesh { materials: names, .. } = &self.nodes[mesh].node.kind {
+                for name in names.iter() {
+                    if let Some(inputs) = self.displacement_tracks.get(name) {
+                        materials.insert(name.clone(), inputs.clone());
+                    }
+                }
+            }
+        }
+        Ok(ColliderNodes { dependencies, mesh, pose_roots: roots, materials })
+    }
+
+    pub(crate) fn collider_events(&self, nodes: &ColliderNodes, cache: &mut PoseChanges,
+        lo: &vork_time::exact::Rational, hi: &vork_time::exact::Rational)
+        -> Result<BTreeMap<vork_time::exact::Rational,bool>> {
+        let embedded = nodes.dependencies.iter().filter_map(|&i| {
+            self.nodes[i].embedded.map(|(asset,node,_,_)| (asset,node))
+        }).collect();
+        let reference = self.reference.as_ref().and_then(|table|
+            table.references.iter().find(|r| r.root.node == nodes.mesh))
+            .context("missing collider geometry reference")?;
+        let offset = vork_time::exact::ieee(reference.root.time_offset)?;
+        let mut events = self.animation.collider_events(&nodes.dependencies, &embedded, &nodes.materials,
+            &(lo + &offset), &(hi + &offset))?;
+        for (time, reset) in &mut events {
+            if !*reset { continue; }
+            use std::collections::btree_map::Entry;
+            let changes = match cache.entry(time.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(self.changed_pose_inputs(time)?),
+            };
+            *reset = changes.morphs.contains(&nodes.mesh)
+                || changes.materials.iter().any(|(material, input)|
+                    nodes.materials.get(material).is_some_and(|fields| fields.contains(input)))
+                || nodes.pose_roots.iter().any(|i| changes.transforms.contains(i));
+        }
+        Ok(events.into_iter().map(|(time, reset)| (time - &offset, reset)).collect())
+    }
+
+    fn changed_pose_inputs(&self, time: &vork_time::exact::Rational) -> Result<ChangedNodes> {
+        use vork_time::exact::Germ;
+        let pose = |instant| -> Result<_> {
+            let mut samples = self.animation.samples();
+            let mut values = values::sample_storage(&self.nodes);
+            let mut worlds: Vec<_> = self.nodes.iter().map(|node| node.world).collect();
+            values::sample_pose_inputs(&self.nodes, &self.assets, &self.animation,
+                &self.targets, vork_time::Request::Exact(instant), &mut samples,
+                &mut values, &mut worlds)?;
+            Ok((worlds, values, samples))
+        };
+        let (left, before, before_samples) = pose(Germ::left(time.clone()))?;
+        let (right, after, after_samples) = pose(Germ::right(time.clone()))?;
+        let mut changes = ChangedNodes { materials: self.animation.changed_material_inputs(&before_samples, &after_samples), ..Default::default() };
+        if let Some(table) = &self.reference {
+            let before_nodes = values::SampledNodes::new(&self.nodes, &before);
+            let after_nodes = values::SampledNodes::new(&self.nodes, &after);
+            for reference in &table.references {
+                if reference.frame(&before_nodes, &left) != reference.frame(&after_nodes, &right) {
+                    changes.transforms.insert(reference.root.node);
+                }
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if left[i] != right[i] { changes.transforms.insert(i); }
+            let a = &before[i].as_ref().unwrap_or(node).node.kind;
+            let b = &after[i].as_ref().unwrap_or(node).node.kind;
+            if matches!((a, b), (NodeKind::Mesh { morph_weights: a, .. },
+                NodeKind::Mesh { morph_weights: b, .. }) if a != b) {
+                changes.morphs.insert(i);
+            }
+        }
+        Ok(changes)
+    }
+
     pub(crate) fn page(&self, object: u32, page: u32) -> Option<&wgpu::Buffer> {
         self.pages.get(&(object, page))
     }
@@ -60,6 +173,7 @@ impl Inputs {
         draws: &[install::Draw],
         order: &[crate::geometry_chain::Kind],
         displacement: Option<&displacement::Pipeline>,
+        displacement_tracks: BTreeMap<String, BTreeSet<String>>,
         material_table: &materials::MaterialTable,
         objects: &[Object],
         attribute_names: &[String],
@@ -105,6 +219,7 @@ impl Inputs {
             targets: targets.clone(),
             pages: BTreeMap::new(),
             jobs: Vec::new(),
+            displacement_tracks,
         };
         if result.materials.is_some() {
             result.publish = Some(compute::pipeline_layout(
@@ -464,6 +579,7 @@ impl Inputs {
                     }),
                 native,
                 normals,
+                timed_displacement: draw.displacement.as_ref().is_some_and(|mesh| mesh.timed),
                 displacement: displaced,
                 displacement_first,
                 source,
@@ -643,11 +759,14 @@ impl Inputs {
             }
         }
         if let Some(table) = &self.reference {
-            for reference in &table.references {
+            // The 24-word reference headers precede all variable geometry and
+            // skin data. Refresh their matrices with one ordered buffer copy.
+            let mut headers = table.headers.clone();
+            for group in table.references.chunk_by(|a, b| a.root.time_offset == b.root.time_offset) {
                 let request = vork_time::Request::Exact(
                     request
                         .exact()?
-                        .add(&vork_time::Request::Numeric(reference.root.time_offset).exact()?),
+                        .add(&vork_time::Request::Numeric(group[0].root.time_offset).exact()?),
                 );
                 let mut samples = self.animation.samples();
                 let mut values = values::sample_storage(&self.nodes);
@@ -662,16 +781,102 @@ impl Inputs {
                     &mut values,
                     &mut worlds,
                 )?;
-                let matrix = reference.root.world(&worlds).to_cols_array();
+                let nodes = values::SampledNodes::new(&self.nodes, &values);
+                for reference in group {
+                    let frame = reference.frame(&nodes, &worlds);
+                    let first = reference.slot * 24 + 4;
+                    headers[first..first + 16].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&frame)));
+                }
+            }
+            if !headers.is_empty() {
                 let upload = init(
                     &self.device,
                     "canonical collider frame",
-                    bytemuck::cast_slice(&matrix),
+                    bytemuck::cast_slice(&headers),
                     wgpu::BufferUsages::COPY_SRC,
                 );
-                encoder.copy_buffer_to_buffer(&upload, 0, &table.buffer, reference.row + 16, 64);
+                encoder.copy_buffer_to_buffer(&upload, 0, &table.buffer, 0, upload.size());
             }
         }
         Ok(())
     }
+}
+
+impl crate::geometry_reference::Reference {
+    fn frame(&self, nodes: &values::SampledNodes<'_>, worlds: &[Mat4]) -> crate::geometry_reference::ColliderFrame {
+        // Compose sampled local offsets before rounding the translation. The
+        // linear part comes from the evaluated pose (including aim and rig).
+        let mut i = self.root.frame();
+        let mut offset = worlds[i].as_dmat4().transform_vector3(
+            self.root.local.w_axis.truncate().as_dvec3(),
+        );
+        loop {
+            let node = &nodes[i];
+            if node.embedded.is_some() {
+                offset += worlds[i].w_axis.truncate().as_dvec3();
+                break;
+            }
+            let local = Vec3::from_array(node.node.transform.translation).as_dvec3();
+            let Some(parent) = node.parent else {
+                offset += local;
+                break;
+            };
+            offset += worlds[parent].as_dmat4().transform_vector3(local);
+            i = parent;
+        }
+        let world = self.root.world(worlds);
+        let high = offset.as_vec3();
+        crate::geometry_reference::ColliderFrame {
+            columns: [
+                world.x_axis.truncate().to_array(),
+                world.y_axis.truncate().to_array(),
+                world.z_axis.truncate().to_array(),
+                high.to_array(),
+            ],
+            translation_residual: (offset - high.as_dvec3()).as_vec3().to_array(),
+            padding: 0,
+        }
+    }
+}
+
+
+#[test]
+fn collider_translation_uses_the_subtree_placement_frame() -> Result<()> {
+    let node = |name: &str, x: f32| -> Result<EvalNode> {
+        Ok(EvalNode {
+            camera: None,
+            node: vork_scene::v2::from_test_value(serde_json::json!({
+                "name": name,
+                "translation": [x, 0.0, 0.0],
+            }))?,
+            parent: None,
+            world: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            dynamic: false,
+            embedded: None,
+        })
+    };
+    let nodes = [node("source", 10.0)?, node("placement", 40.0)?];
+    let worlds = [nodes[0].world, nodes[1].world];
+    let sampled = values::SampledNodes::new(&nodes, &[None, None]);
+    let reference = crate::geometry_reference::Reference {
+        object: 0,
+        root: install::MeshRoot {
+            node: 0,
+            subtree_placement: Some((1, 0)),
+            local: Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+            time_offset: 0.0,
+            instance_index: None,
+            imported_visibility: 0,
+            imported_pose: None,
+            closed_solid: false,
+        },
+        slot: 0,
+        vertex_word: 0,
+        palette_word: 0,
+        count: 0,
+    };
+    let frame = reference.frame(&sampled, &worlds);
+    assert_eq!(frame.columns[3], [43.0, 0.0, 0.0]);
+    assert_eq!(frame.translation_residual, [0.0; 3]);
+    Ok(())
 }

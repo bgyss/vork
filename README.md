@@ -15,6 +15,36 @@ shot to Claude Code or any other coding agent. The agent writes the scene as
 code, renders a preview on your GPU, looks at the frame and fixes it. The output
 is rendered from code, not AI video.
 
+**On NVIDIA L4 GPUs, vork rendered seven 1080p movies 1.1–2.3× faster than Blender EEVEE and exported twelve 1080p 2D clips 2.4–14.8× faster than Remotion and 3.2–13.3× faster than HyperFrames.**
+
+Against each competitor’s fastest measured settings, vork exported fastest on 9 of 12 clips on NVIDIA L4 and 11 of 12 on Apple M4. [2D benchmark](benchmarks/vs-2d/README.md#fastest-measured-settings).
+
+- [Seven movies vs Blender EEVEE](benchmarks/vs-eevee/README.md)
+- [Million-bird skim timings and Blender projections](benchmarks/birds/README.md)
+- [2D exports vs Remotion, HyperFrames and fframes](benchmarks/vs-2d/README.md)
+
+## Why vork
+
+- **Built for the agent loop.** The agent writes the scene, renders, looks at
+  the frame and fixes it. A kept-alive session (`vork session`, or the Python
+  and TypeScript SDKs) re-renders most edits without reinstalling the scene.
+  `vork help` is written for agents, and refusals name the fix.
+- **Code, not AI video.** Every frame comes from a scene file you can read,
+  diff, version and re-render. Change one light and only that light
+  changes.
+- **One engine for 3D, VFX and motion graphics.** Full path tracing
+  (`std/path`), a fast ray-traced final look (`std/final`), 2D titles, charts
+  and captions, rigid bodies, fluids, fire and smoke, terrain, rigging and
+  solid modelling, with glTF and USD import.
+- **Physically based light.** Spectral rendering splits light through glass
+  into its colours, and thin films show interference colours, from the
+  material values alone.
+- **Fast on your own GPU.** Apple Silicon Macs, and Linux or Windows with a
+  recent GPU. On an NVIDIA L4, vork beat Blender EEVEE on every movie and
+  Remotion and HyperFrames on all twelve clips of our
+  [2D benchmark](benchmarks/vs-2d/README.md). No GPU? Use
+  [vork cloud](https://voyager.so/cloud/vork).
+
 ## Get started
 
 Paste this into your agent:
@@ -37,24 +67,14 @@ Windows with a recent NVIDIA GPU. No GPU? Render on
 
 https://github.com/user-attachments/assets/03cfa020-be40-483a-89af-1ef77467b7a0
 
-**One million birds, each on its own path.** The 192-frame 1080p skim rendered in
-**97 seconds** on one NVIDIA L4. [Timing](benchmarks/RESULTS.md#birds--stddraft-4--oidn-defaults-unmodified) · [Scene recipe](examples/murmuration/README.md) · [Credits](examples/murmuration/CREDITS)
-
-**3D benchmark.** On an NVIDIA L4, the recorded `std/final` run on build
-`81ae2b075` rendered seven 1080p test movies **1.1–2.3× faster** than Blender
-EEVEE, with different quality settings and timing boundaries.
-[Benchmark results](benchmarks/RESULTS.md#stdfinal-vs-eevee--seven-full-movies)
+After setup and a still warmup, one NVIDIA L4 rendered the 192-frame, 1080p million-bird skim in **92 seconds** with four-sample std/final, ray-traced lighting, OIDN and an instantaneous shutter. [Benchmark](benchmarks/birds/README.md) · [More scenes](https://github.com/voyager-so/vork-examples)
 
 ## 2D motion graphics
 
 Animate charts and titles, time captions to footage, and composite text, shapes
 and video. **Tide** uses Slang to paint moving waves inside letter outlines.
 
-[![Tide, a title with turquoise waves painted inside each letter](examples/2d/path-title/still.png)](examples/2d/path-title/README.md)
-
-[Animated bar chart](examples/2d/bar-chart/still.png) · [Captions on footage](examples/2d/kinetic-captions/still.png) · [Lower third](examples/2d/lower-third/still.png) · [Product card](examples/2d/product-card/still.png) · [All 2D scene files](examples/2d/README.md)
-
-**2D benchmark.** In paired NVIDIA L4 tests, vork exported a logo animation and a bar chart **6–13×** faster than Remotion and took longer on heavy shadow cards. [Export timings and method](benchmarks/2d-export.md)
+Try the bundled lower third with `vork help examples`.
 
 ## Install
 
@@ -115,7 +135,7 @@ vork render scene.json --profile std/final --out final.png
 
 Start with `vork help` and use `vork help TOPIC --all` for the fields in a topic.
 [Help topics](docs/help/index.md) · [Python and TypeScript](docs/help/sdk.md) ·
-[Agent skill](skills/vork/SKILL.md) · [Examples](examples/)
+[Agent skill](skills/vork/SKILL.md) · [More examples](https://github.com/voyager-so/vork-examples)
 
 ## Licence
 

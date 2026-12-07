@@ -3,13 +3,15 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
+import json
 import os
 import platform
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+import time
 import shutil
 import unittest
 import zipfile
@@ -108,7 +110,8 @@ class InstallerDownloadTests(unittest.TestCase):
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # macOS may report the temporary directory through the /var symlink.
+        self.root = Path(self.tmp.name).resolve()
         self.env = dict(os.environ, PREFIX=str(self.root / 'prefix'), HOME=str(self.root / 'home'),
                         VERSION='test', VORK_DOWNLOAD_BASE=self.root.as_uri())
         self.archive = self.root / ('vork-test-darwin-arm64.tar.gz' if platform.system() == 'Darwin' else 'vork-test-linux-x64.tar.gz')
@@ -117,14 +120,22 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fixture(self, member='vork', binary=b'#!/bin/sh\necho fixture "$@"\n'):
+    def fixture(self, member='vork', binary=b'#!/bin/sh\necho fixture "$@"\n', *, extra=None, notice=b'notices'):
         with tarfile.open(self.archive, 'w:gz') as tar:
             for name, data, mode in [(member, binary, 0o755),
                                      ('examples/scene.json', b'{}', 0o644), # export-example-generated: synthetic tar member
                                      ('slang/bin/slangc', b'compiler', 0o755),
                                      ('oidn/lib/model', b'model', 0o644),
-                                     ('NOTICE', b'notices', 0o644)]:
+                                     ('sdk/package.json', json.dumps({
+                                         'name': '@voyager-so/vork', 'version': self.env['VERSION'],
+                                         'type': 'module'}, indent=2).encode(), 0o644),
+                                     ('NOTICE', notice, 0o644)]:
                 info = tarfile.TarInfo(name); info.size = len(data); info.mode = mode
+                tar.addfile(info, io.BytesIO(data))
+            if extra:
+                data = b'old'
+                info = tarfile.TarInfo(extra)
+                info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
         self.checksum()
 
@@ -171,10 +182,12 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.root / 'prefix').exists())
 
     def test_bundled_upgrade_replaces_tree_and_preserves_it_on_corruption(self):
+        self.fixture(extra='dropped-by-new-release')
         self.assertEqual(self.bundled_installer().returncode, 0)
         installed = self.root / 'prefix/lib/vork'
         stale = installed / 'dropped-by-new-release'
-        stale.write_text('old')
+        self.assertTrue(stale.exists())
+        self.fixture()
         result = self.bundled_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists())
@@ -199,6 +212,233 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'relative-prefix/bin/vork').resolve().is_file())
 
+    def test_default_install_preserves_shared_prefix(self):
+        del self.env['PREFIX']
+        prefix = self.root / 'home/.local'
+        unrelated = {
+            prefix / 'bin/my-tool': 'my tool',
+            prefix / 'share/my-app/config': 'my settings',
+            prefix / 'lib/my-library': 'my library',
+            prefix / '\n': 'my file',
+        }
+        for path, contents in unrelated.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((prefix / 'bin/vork').resolve(), prefix / 'lib/vork/vork')
+        self.assertIn('fixture setup', result.stdout)
+        for path, contents in unrelated.items():
+            self.assertEqual(path.read_text(), contents)
+
+    def test_refuses_occupied_paths_before_fetching(self):
+        prefix = self.root / 'prefix'
+        tools = self.root / 'tools'
+        tools.mkdir()
+        write_executable(tools / 'curl', '#!/bin/sh\ntouch "$HOME/download-attempted"\nexit 1\n')
+        (self.root / 'home').mkdir()
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        for name in ('lib/vork', 'bin/vork'):
+            with self.subTest(name=name):
+                unrelated = prefix / name
+                unrelated.parent.mkdir(parents=True, exist_ok=True)
+                unrelated.write_text('my file')
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(str(unrelated), result.stderr)
+                self.assertIn('Choose another PREFIX', result.stderr)
+                self.assertFalse((self.root / 'home/download-attempted').exists())
+                self.assertEqual(unrelated.read_text(), 'my file')
+                unrelated.unlink()
+
+    def refuse_downloads(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        attempted = self.root / 'download-attempted'
+        write_executable(tools / 'curl', f'#!/bin/sh\ntouch "{attempted}"\nexit 1\n')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        return attempted
+
+    @unittest.skipIf(os.name != 'nt' and os.geteuid() == 0, 'root can write to a read-only directory')
+    def test_read_only_prefix_with_writable_bin_and_lib(self):
+        prefix = self.root / 'prefix'
+        (prefix / 'bin').mkdir(parents=True)
+        (prefix / 'lib').mkdir()
+        prefix.chmod(0o555)
+        try:
+            result = self.run_installer()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((prefix / 'lib/vork/NOTICE').read_bytes(), b'notices')
+            self.assertEqual((prefix / 'bin/vork').resolve(), prefix / 'lib/vork/vork')
+        finally:
+            prefix.chmod(0o755)
+
+    @unittest.skipIf(os.name != 'nt' and os.geteuid() == 0, 'root can write to a read-only directory')
+    def test_read_only_bin_is_refused_before_download(self):
+        prefix = self.root / 'prefix'
+        (prefix / 'lib').mkdir(parents=True)
+        bin_dir = prefix / 'bin'
+        bin_dir.mkdir(mode=0o555)
+        attempted = self.refuse_downloads()
+        try:
+            result = self.run_installer()
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(str(bin_dir), result.stderr)
+            self.assertFalse(attempted.exists())
+            self.assertEqual(list((prefix / 'lib').iterdir()), [])
+        finally:
+            bin_dir.chmod(0o755)
+
+    def test_newline_prefix_cannot_upgrade_the_shortened_sibling(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        sibling = self.root / 'prefix/lib/vork/NOTICE'
+        prefix = self.root / 'prefix\n'
+        self.env['PREFIX'] = str(prefix)
+        self.fixture(notice=b'different release')
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('newline', result.stderr)
+        self.assertFalse(prefix.exists())
+        self.assertEqual(sibling.read_bytes(), b'notices')
+
+        # The newline can also appear only after following a directory symlink.
+        prefix.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(prefix, target_is_directory=True)
+        self.env['PREFIX'] = str(alias)
+        attempted = self.refuse_downloads()
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('newline', result.stderr)
+        self.assertFalse(attempted.exists())
+        self.assertEqual(sibling.read_bytes(), b'notices')
+
+    def test_refuses_non_directory_parents_before_download(self):
+        prefix = self.root / 'prefix'
+        attempted = self.refuse_downloads()
+        for path in (prefix, prefix / 'lib', prefix / 'bin'):
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                for dangling in (False, True):
+                    with self.subTest(dangling=dangling):
+                        if dangling:
+                            path.symlink_to(self.root / 'missing')
+                        else:
+                            path.write_text('my file')
+                        try:
+                            result = self.run_installer()
+                            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn(str(path), result.stderr)
+                            self.assertIn('directory', result.stderr)
+                            self.assertFalse(attempted.exists())
+                            self.assertTrue(path.is_symlink() if dangling else path.is_file())
+                        finally:
+                            path.unlink()
+                            attempted.unlink(missing_ok=True)
+
+    def test_live_retirement_cannot_be_recovered_by_another_installer(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        self.fixture(notice=b'new release')
+        tools = self.root / 'tools'
+        tools.mkdir()
+        ready = self.root / 'retired'
+        resume = self.root / 'resume'
+        write_executable(tools / 'mv', f'''#!/bin/sh
+"{shutil.which('mv')}" "$@" || exit $?
+case "$2" in */.vork-previous/vork)
+    touch "{ready}"
+    while [ ! -f "{resume}" ]; do sleep 0.05; done
+    ;;
+esac
+''')
+        env = dict(self.env, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+        with subprocess.Popen(['sh', str(INSTALLER)], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), 'first installer did not retire its old runtime')
+                alias = self.root / 'alias'
+                alias.symlink_to(self.root / 'prefix', target_is_directory=True)
+                env = dict(self.env, PREFIX=str(alias), VORK_DOWNLOAD_BASE=(self.root / 'absent').as_uri())
+                second = subprocess.run(['sh', str(INSTALLER)], cwd=self.root, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertFalse((alias / 'lib/vork').exists(), second.stdout + second.stderr)
+                self.assertEqual((alias / 'lib/.vork-previous/vork/NOTICE').read_bytes(), b'notices')
+                self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertIn('another vork installer', second.stderr)
+            finally:
+                resume.touch()
+                stdout, stderr = first.communicate(timeout=15)
+        self.assertEqual(first.returncode, 0, stdout + stderr)
+        self.assertEqual((self.root / 'prefix/lib/vork/NOTICE').read_bytes(), b'new release')
+
+    def test_failed_launcher_creation_leaves_no_fresh_runtime(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        write_executable(tools / 'ln', '#!/bin/sh\necho "injected link failure" >&2\nexit 1\n')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('injected link failure', result.stderr)
+        self.assertFalse((self.root / 'prefix/lib/vork').exists())
+
+    def test_failed_runtime_publication_removes_fresh_launcher(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        write_executable(tools / 'mv', f'''#!/bin/sh
+case "$2" in */.vork-new.*/vork)
+    test -L "$PREFIX/bin/vork" || exit 2
+    echo "injected second publication failure" >&2
+    exit 1
+    ;;
+esac
+exec "{shutil.which('mv')}" "$@"
+''')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('injected second publication failure', result.stderr)
+        self.assertFalse((self.root / 'prefix/bin/vork').is_symlink())
+        self.assertFalse((self.root / 'prefix/lib/vork').exists())
+
+    def test_refuses_unrelated_empty_retirement_slot(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        slot = self.root / 'prefix/lib/.vork-previous'
+        slot.mkdir()
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(slot), result.stderr)
+        self.assertTrue(slot.is_dir())
+        self.assertEqual(list(slot.iterdir()), [])
+
+    def test_preserves_retirement_slot_contents_before_fetching(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        library = self.root / 'prefix/lib'
+        slot = library / '.vork-previous'
+        slot.mkdir()
+        contents = b'Project ownership notes\nvork\nKeep the original scene files.\n'
+        (slot / 'owner').write_bytes(contents)
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Could not download', result.stderr)
+        self.assertFalse(slot.exists())
+        self.assertEqual((library / 'vork/NOTICE').read_bytes(), b'notices')
+        saved = library.glob('.vork-slot.*/.vork-previous/owner')
+        self.assertEqual([path.read_bytes() for path in saved], [contents])
+
+    def test_refuses_unrelated_runtime_directory(self):
+        unrelated = self.root / 'prefix/lib/vork/scene.vork'
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text('my file')
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(unrelated.parent), result.stderr)
+        self.assertEqual(unrelated.read_text(), 'my file')
+
     def test_corruption_fails_before_install(self):
         self.archive.write_bytes(self.archive.read_bytes() + b'corruption')
         self.assertNotEqual(self.run_installer().returncode, 0)
@@ -217,15 +457,72 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(self.run_installer().returncode, 0)
         self.assertFalse((self.root / 'prefix/bin/vork').exists())
 
-    def test_rerun_removes_files_a_release_dropped(self):
+    def test_fresh_install_and_two_upgrades(self):
+        prefix = self.root / 'prefix'
+        prefix.mkdir()
+        self.fixture(extra='dropped-by-new-release')
         self.assertEqual(self.run_installer().returncode, 0)
-        stale = self.root / 'prefix/lib/vork/dropped-by-new-release'
-        stale.write_text('old')
+        stale = prefix / 'lib/vork/dropped-by-new-release'
+        self.assertTrue(stale.exists())
+        for version in ('next', 'latest'):
+            with self.subTest(version=version):
+                self.archive = self.archive.with_name(self.archive.name.replace(
+                    '-' + self.env['VERSION'] + '-', '-' + version + '-'))
+                self.env['VERSION'] = version
+                self.fixture(notice=version.encode())
+                result = self.run_installer()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(stale.exists())
+                self.assertEqual((prefix / 'lib/vork/NOTICE').read_text(), version)
+                self.assertTrue((prefix / 'bin/vork').resolve().is_file())
+
+    def test_upgrade_keeps_files_added_to_the_installed_tree(self):
         result = self.run_installer()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(stale.exists())
-        self.assertTrue((self.root / 'prefix/lib/vork/NOTICE').exists())
-        self.assertEqual([p.name for p in (self.root / 'prefix/lib').iterdir()], ['vork'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        library = self.root / 'prefix/lib'
+        runtime = library / 'vork'
+        scene = runtime / 'my scene.vork'
+        scene.write_text('my scene')
+        component_file = runtime / 'usd/test/my layer.usda'
+        component_file.parent.mkdir(parents=True)
+        component_file.write_text('my layer')
+        for release in (b'next', b'latest'):
+            self.fixture(notice=release)
+            result = self.run_installer()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((runtime / 'NOTICE').read_bytes(), release)
+            self.assertIn('Previous vork installation kept at', result.stdout)
+        saved = list(library.glob('.vork-saved.*/.vork-previous/vork/my scene.vork'))
+        self.assertEqual([p.read_text() for p in saved], ['my scene'])
+        self.assertEqual((saved[0].parent / 'usd/test/my layer.usda').read_text(), 'my layer')
+
+    @unittest.skipUnless(os.environ.get('VORK_TEST_080_RELEASE'), 'needs published v0.8.0 assets')
+    def test_upgrade_from_shipped_080(self):
+        release = Path(os.environ['VORK_TEST_080_RELEASE']).resolve()
+        home = self.root / 'home'
+        home.mkdir()
+        self.env.pop('PREFIX')
+        env = dict(self.env, VERSION='0.8.0', VORK_DOWNLOAD_BASE=release.as_uri(),
+                   VORK_SKIP_SETUP='1', VORK_NO_MODIFY_PATH='1')
+        result = subprocess.run(['sh', str(release / 'install.sh')], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('0.8.0', result.stdout)
+        launcher = home / '.local/bin/vork'
+        self.assertTrue(launcher.is_symlink())
+        # The shipped Unix layout can share its bin directory with other tools.
+        sibling = launcher.with_name('my-tool')
+        sibling.write_text('my tool')
+        tools = self.root / 'tools'
+        tools.mkdir()
+        for name in ('python', 'python3'):
+            write_executable(tools / name, '#!/bin/sh\ntouch "$HOME/python-attempted"\nexit 1\n')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('fixture --version', result.stdout)
+        self.assertFalse((home / 'python-attempted').exists())
+        self.assertEqual(sibling.read_text(), 'my tool')
 
     def test_failed_download_names_the_url_and_keeps_the_install(self):
         self.assertEqual(self.run_installer().returncode, 0)
@@ -246,6 +543,55 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((home / '.zshenv').read_text().count('export PATH="$HOME/.local/bin:$PATH"'), 1)
         self.assertIn('New shells that read', result.stdout)
         self.assertIn(str(home / '.local/bin/vork'), result.stdout)
+
+    def test_prefix_containing_path_separator_with_path_opt_in_is_refused_before_download(self):
+        attempted = self.refuse_downloads()
+        home = self.root / 'home'
+        home.mkdir()
+        prefix = self.root / 'Studio:Archive'
+        self.env.update(HOME=str(home), PREFIX=str(prefix), SHELL='/bin/zsh', VORK_MODIFY_PATH='1')
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("':' is a PATH separator", result.stderr)
+        self.assertFalse(attempted.exists())
+        self.assertFalse(prefix.exists())
+        self.assertFalse((home / '.zshenv').exists())
+
+    def test_prefix_containing_path_separator_installs_without_path_updates(self):
+        home = self.root / 'home'
+        home.mkdir()
+        physical = self.root / "Rendus:O'Neil"
+        physical.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(physical, target_is_directory=True)
+        for prefix, opt_in, opt_out in [(physical, '0', '0'), (alias, '1', '1')]:
+            with self.subTest(prefix=prefix):
+                self.env.update(HOME=str(home), PREFIX=str(prefix), SHELL='/bin/zsh',
+                                VORK_MODIFY_PATH=opt_in, VORK_NO_MODIFY_PATH=opt_out)
+                result = self.run_installer()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                command = result.stdout.split("Call vork directly: ", 1)[1].splitlines()[0]
+                probe = subprocess.run(['sh', '-c', command + ' --version'],
+                                       capture_output=True, text=True, check=True)
+                self.assertEqual(probe.stdout.strip(), 'fixture --version')
+                self.assertNotIn('export PATH=', result.stdout)
+                self.assertFalse((home / '.zshenv').exists())
+
+    def test_default_home_alias_with_path_separator_is_refused_before_download(self):
+        del self.env['PREFIX']
+        attempted = self.refuse_downloads()
+        for logical_name, physical_name in [('home:alias', 'home'), ('alias', 'home:physical')]:
+            with self.subTest(logical_name=logical_name, physical_name=physical_name):
+                home = self.root / physical_name
+                home.mkdir()
+                alias = self.root / logical_name
+                alias.symlink_to(home, target_is_directory=True)
+                self.env.update(HOME=str(alias), SHELL='/bin/zsh')
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(attempted.exists())
+                self.assertEqual(list(home.iterdir()), [])
+                self.assertIn("':' is a PATH separator", result.stderr)
 
     def test_custom_prefix_path_opt_in_and_no_modify_precedence(self):
         home = self.root / 'home'; home.mkdir()
@@ -414,7 +760,19 @@ class InstallerTests(unittest.TestCase):
         tools = self.root / 'tools'; tools.mkdir()
         real_tar = shutil.which('tar')
         fake = tools / 'tar'
-        write_executable(fake, '#!/bin/sh\nif [ "$1" = -xzf ]; then i=0; while [ "$i" -lt 2000 ]; do echo "tar: No space left on device" >&2; i=$((i+1)); done; exit 2; fi\nexec "' + real_tar + '" "$@"\n')
+        write_executable(fake, f'''#!/bin/sh
+if [ "$1" = -xzf ]; then
+    for target do :; done
+    printf 'my scene' > "$target/my scene.vork"
+    i=0
+    while [ "$i" -lt 2000 ]; do
+        echo "tar: No space left on device" >&2
+        i=$((i+1))
+    done
+    exit 2
+fi
+exec "{real_tar}" "$@"
+''')
         self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
@@ -422,7 +780,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('No space left on device', result.stderr)
         self.assertEqual(result.stderr.count('tar: No space left on device'), 8)
         self.assertEqual((self.root / 'prefix/lib/vork/NOTICE').read_bytes(), notice)
-        self.assertEqual([p.name for p in (self.root / 'prefix/lib').iterdir()], ['vork'])
+        library = self.root / 'prefix/lib'
+        saved = library.glob('.vork-new.*/vork/my scene.vork')
+        self.assertEqual([p.read_text() for p in saved], ['my scene'])
+        self.assertIn('Unpublished vork staging tree kept at', result.stderr)
 
     def tar_calls(self, refuse=()):
         # A tar that records its arguments and refuses the given flags, like a tar that lacks them.
@@ -459,12 +820,66 @@ class InstallerTests(unittest.TestCase):
         tools = self.root / 'tools'; tools.mkdir()
         real_mv = shutil.which('mv')
         fake = tools / 'mv'
-        write_executable(fake, '#!/bin/sh\ncase "$1" in */.vork-new.*) echo "injected rename failure" >&2; exit 1;; esac\nexec "' + real_mv + '" "$@"\n')
+        write_executable(fake, f'''#!/bin/sh
+case "$*" in *'/.vork-new.'*'/vork '*) echo "injected rename failure" >&2; exit 1;; esac
+exec "{real_mv}" "$@"
+''')
         self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.root / 'prefix/bin/vork').resolve().is_file())
-        self.assertEqual([p.name for p in (self.root / 'prefix/lib').iterdir()], ['vork'])
+        library = self.root / 'prefix/lib'
+        self.assertFalse((library / '.vork-previous').exists())
+        self.assertIn('Unpublished vork staging tree kept at', result.stderr)
+
+    def test_interrupted_publication_restores_previous_tree(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        tools = self.root / 'tools'
+        tools.mkdir()
+        real_mv = shutil.which('mv')
+        write_executable(tools / 'mv', f'''#!/bin/sh
+"{real_mv}" "$@" || exit $?
+case "$2" in */.vork-previous/vork) kill -KILL "$PPID";; esac
+''')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        self.fixture(notice=b'new release')
+        interrupted = self.run_installer()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        runtime = self.root / 'prefix/lib/vork'
+        self.assertFalse(runtime.exists())
+        (tools / 'mv').unlink()
+        original_base = self.env['VORK_DOWNLOAD_BASE']
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertEqual((runtime / 'NOTICE').read_bytes(), b'notices')
+        self.env['VORK_DOWNLOAD_BASE'] = original_base
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((runtime / 'NOTICE').read_bytes(), b'new release')
+
+    def test_publication_collision_preserves_retired_runtime(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        tools = self.root / 'tools'
+        tools.mkdir()
+        real_mv = shutil.which('mv')
+        write_executable(tools / 'mv', f'''#!/bin/sh
+case "$*" in
+    *'/.vork-new.'*'/vork '*)
+        mkdir "$PREFIX/lib/vork"
+        printf 'my scene' > "$PREFIX/lib/vork/my scene.vork"
+        ;;
+esac
+exec "{real_mv}" "$@"
+''')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        self.fixture(notice=b'new release')
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        library = self.root / 'prefix/lib'
+        self.assertEqual((library / 'vork/my scene.vork').read_text(), 'my scene')
+        self.assertEqual([path.read_bytes() for path in library.glob('.vork-previous/vork/NOTICE')],
+                         [b'notices'])
 
     def test_printed_commands_are_shell_literals(self):
         self.env['PREFIX'] = str(self.root / "Zoë O'Neil $(touch injected) `touch injected2`")
@@ -536,35 +951,6 @@ class PowerShellLiteralTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(b'Checksums:', result.stdout)
 
-    def test_custom_prefix_path_opt_in_and_no_modify_precedence(self):
-        source = PS_INSTALLER.read_text()
-        block = source[source.index('    # Let a new window'):source.index("    if ($env:VORK_SKIP_SETUP")]
-        quote = source[source.index('function Quote-ShellLiteral'):source.index('$bin = $prefix')]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            folder = str(root / "Zoë O'Neil $(throw 'injected') `x`")
-            script = root / 'test.ps1'
-            script.write_text("$ErrorActionPreference = 'Stop'\n" +
-                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" + quote +
-                "\n$bin = @'\n" + folder + "\n'@\n$quotedBin = Quote-ShellLiteral $bin\n" +
-                "$global:added = @(); function Add-UserPath([string]$folder) { $global:added += $folder }\n" +
-                "$env:Path = 'existing'; $env:PREFIX = if ($env:TEST_CUSTOM -eq '1') { $bin } else { '' }\n" +
-                block + block +
-                "\n@{added=$global:added; path=$env:Path} | ConvertTo-Json -Compress\n", encoding='utf-8-sig')
-            shell = shutil.which('pwsh') or 'powershell'
-            import json
-            for custom in ['0', '1']:
-                for opt_in in ['0', '1']:
-                    for opt_out in ['0', '1']:
-                        with self.subTest(custom=custom, opt_in=opt_in, opt_out=opt_out):
-                            result = subprocess.run([shell, '-NoProfile', '-File', str(script)], capture_output=True, text=True, encoding='utf-8',
-                                env={**os.environ, 'TEST_CUSTOM':custom, 'VORK_MODIFY_PATH':opt_in, 'VORK_NO_MODIFY_PATH':opt_out})
-                            self.assertEqual(result.returncode, 0, result.stderr)
-                            data = json.loads(result.stdout)
-                            modifies = opt_out != '1' and (custom != '1' or opt_in == '1')
-                            self.assertEqual(data['added'], [folder, folder] if modifies else [])
-                            self.assertEqual(data['path'], folder + ';existing' if modifies else 'existing')
-
     def test_prefix_form_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -632,29 +1018,6 @@ class PowerShellLiteralTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('PREFIX must name an install directory', result.stderr)
 
-    def test_staged_version_is_silent_and_failures_keep_output(self):
-        source = PS_INSTALLER.read_text()
-        staged = source[source.index('    try { $stagedVersionOutput'):source.index('    if (Test-Path -LiteralPath $prefix)')]
-        installed = source[source.index('    & $exe --version'):source.index('    # Let a new window')]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            native = root / 'native.ps1'
-            native.write_text("'fixture version'; $global:LASTEXITCODE = [int]$env:PROBE_EXIT\n")
-            script = root / 'test.ps1'
-            script.write_text("$ErrorActionPreference = 'Stop'\n$stageExe = $exe = '" + str(native) + "'\n" + staged + installed)
-            shell = shutil.which('pwsh') or 'powershell'
-            for code in ['0', '7']:
-                result = subprocess.run([shell, '-NoProfile', '-File', str(script)],
-                                        env={**os.environ, 'PROBE_EXIT': code}, capture_output=True, text=True)
-                if code == '0':
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), 'fixture version')
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn('Staged vork --version failed', result.stderr)
-                    self.assertIn('fixture version', result.stderr)
-                    self.assertEqual(result.stdout, '')
-
     def test_retry_path_is_not_evaluated_as_shell_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -673,9 +1036,40 @@ class PowerShellLiteralTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), 'native setup')
 
-@unittest.skipUnless(os.name == 'nt', 'PowerShell installer is Windows-only')
-class PowerShellInstallerTests(unittest.TestCase):
-    """VORK_TEST_BINARY (a real vork.exe on a GPU host) enables the full install and warm-up."""
+class PowerShellArchiveFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if os.name != 'nt':
+            cls.fixture_binary = b'#!/bin/sh\necho fixture version\n'
+            return
+        cls.tools = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tools.cleanup)
+        compiler = Path(cls.tools.name) / 'fixture.ps1'
+        compiler.write_text(
+            "param([string]$OutputPath)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "Add-Type -OutputAssembly $OutputPath -OutputType ConsoleApplication -TypeDefinition @'\n"
+            "public class Fixture { public static void Main(string[] args) {\n"
+            "    if (args[0] == \"--wait\") System.Threading.Thread.Sleep(30000);\n"
+            "    if (args[0] == \"setup\") {\n"
+            "      System.IO.Directory.SetCurrentDirectory(System.AppDomain.CurrentDomain.BaseDirectory);\n"
+            "      System.IO.Directory.CreateDirectory(\"vdb/test\");\n"
+            "      System.IO.File.WriteAllText(\"vdb/test.setup-lock\", \"\");\n"
+            "      System.IO.File.WriteAllText(\"vdb/test.setup-error\", \"missing asset\");\n"
+            "      System.IO.File.WriteAllText(\"vdb/test/vork-vdb.exe\", \"helper\");\n"
+            "      System.IO.Directory.CreateDirectory(\"usd/test/lib\");\n"
+            "      System.IO.File.WriteAllText(\"usd/test/lib/reader.dll\", \"reader\");\n"
+            "    }\n"
+            "    System.Console.WriteLine(\"fixture version\");\n"
+            "    var probeExit = System.Environment.GetEnvironmentVariable(\"VORK_TEST_PROBE_EXIT\");\n"
+            "    if (args[0] == \"--version\" && probeExit != null) System.Environment.Exit(int.Parse(probeExit));\n"
+            "} }\n"
+            "'@\n")
+        executable = compiler.with_name('fixture.exe')
+        subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                        str(compiler), str(executable)], check=True, timeout=30)
+        cls.fixture_binary = executable.read_bytes()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -688,11 +1082,17 @@ class PowerShellInstallerTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fixture(self, member, binary=b'not an executable'):
+    def fixture(self, member, binary=b'not an executable', *, notice='notices', extra=None):
         with zipfile.ZipFile(self.archive, 'w') as z:
-            z.writestr(member, binary)
+            executable = zipfile.ZipInfo(member)
+            executable.external_attr = 0o100755 << 16
+            z.writestr(executable, binary)
             z.writestr('examples/scene.json', '{}') # export-example-generated: synthetic zip member
-            z.writestr('NOTICE', 'notices')
+            z.writestr('NOTICE', notice)
+            z.writestr('sdk/package.json', json.dumps({'name': '@voyager-so/vork',
+                                                     'version': self.env['VERSION']}))
+            if extra:
+                z.writestr(extra, 'previous release')
             for name, variable in [('slang', 'VORK_TEST_SLANG'), ('oidn', 'VORK_TEST_OIDN')]:
                 if os.environ.get(variable):
                     tool = Path(os.environ[variable])
@@ -702,10 +1102,323 @@ class PowerShellInstallerTests(unittest.TestCase):
         (self.root / 'SHA256SUMS').write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() +
                                             '  ' + self.archive.name + '\n')
 
-    def run_installer(self, *args):
+    def run_installer(self, *args, installer=PS_INSTALLER, encoding=None):
         shell = shutil.which('pwsh') or 'powershell'
-        return subprocess.run([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(PS_INSTALLER), *args],
-                              cwd=self.root, env=self.env, capture_output=True, text=True)
+        return subprocess.run([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(installer), *args],
+                              cwd=self.root, env=self.env, capture_output=True, text=True, encoding=encoding, timeout=120)
+
+    def install_fixture(self, **kwargs):
+        self.env['VORK_SKIP_SETUP'] = '1'
+        self.env['VORK_NO_MODIFY_PATH'] = '1'
+        self.fixture('vork.exe', self.fixture_binary, **kwargs)
+        return self.run_installer()
+
+@unittest.skipUnless(shutil.which('pwsh') or os.name == 'nt', 'needs PowerShell')
+class PowerShellPathTests(PowerShellArchiveFixture):
+    def test_semicolon_prefix_and_path_opt_out(self):
+        self.fixture('vork.exe', self.fixture_binary)
+        runner = self.root / 'check-path.ps1'
+        runner.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+            "$processPath = $env:Path\n"
+            "$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')\n"
+            "& $env:TEST_INSTALLER\n"
+            "if ($env:Path -cne $processPath -or "
+            "[Environment]::GetEnvironmentVariable('Path', 'User') -cne $userPath) { "
+            "throw 'The installer changed PATH' }\n",
+            encoding='utf-8-sig',
+        )
+        self.env.update(VORK_SKIP_SETUP='1', TEST_INSTALLER=str(PS_INSTALLER),
+                        PROCESSOR_ARCHITEW6432='AMD64')
+        cases = [
+            ("Projects;Archive", '1', '0'),
+            ("Zoë O'Neil;old `bins`", '1', '0'),
+            ("Custom opt-in required", '0', '0'),
+            ("Explicit opt-out", '1', '1'),
+        ]
+        for folder, opt_in, opt_out in cases:
+            with self.subTest(folder=folder):
+                prefix = self.root / folder
+                self.env.update(PREFIX=str(prefix), VORK_MODIFY_PATH=opt_in,
+                                VORK_NO_MODIFY_PATH=opt_out)
+                result = self.run_installer(installer=runner, encoding='utf-8')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                exe = prefix / 'vork.exe'
+                self.assertTrue(exe.is_file())
+                self.assertIn(f'Installed to {exe}.', result.stdout)
+                if ';' in folder:
+                    quoted_exe = str(exe).replace("'", "''")
+                    self.assertIn(f"Run vork with: & '{quoted_exe}'", result.stdout)
+                else:
+                    quoted_prefix = str(prefix).replace("'", "''")
+                    self.assertIn(f"'Path', '{quoted_prefix}' + ';'", result.stdout)
+
+@unittest.skipUnless(os.name == 'nt', 'PowerShell installer is Windows-only')
+class PowerShellInstallerTests(PowerShellArchiveFixture):
+    """VORK_TEST_BINARY (a real vork.exe on a GPU host) enables the full install and warm-up."""
+
+    def test_refuses_unrelated_prefix_before_fetching(self):
+        prefix = self.root / 'prefix'
+        prefix.mkdir()
+        scene = prefix / 'my scene.vork'
+        scene.write_text('my scene')
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                body = (self.server.fixture / self.path.lstrip('/')).read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with HTTPServer(('127.0.0.1', 0), Handler) as server:
+            server.fixture = self.root
+            self.env['VORK_DOWNLOAD_BASE'] = f'http://127.0.0.1:{server.server_port}'
+            self.env['NO_PROXY'] = '127.0.0.1'
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                result = self.install_fixture()
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(prefix), result.stderr)
+        self.assertIn('Choose another PREFIX', result.stderr)
+        self.assertEqual(requests, [])
+        self.assertEqual(list(prefix.iterdir()), [scene])
+        self.assertEqual(scene.read_text(), 'my scene')
+        self.assertFalse(prefix.with_name(prefix.name + '.vork-lock').exists())
+
+    def test_refuses_unrelated_empty_swap_directories(self):
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        for name in ('prefix.vork-stage', 'prefix.vork-previous'):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.mkdir()
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(str(path), result.stderr)
+                self.assertTrue(path.is_dir())
+                self.assertEqual(list(path.iterdir()), [])
+                path.rmdir()
+
+    def test_fresh_install_and_two_upgrades(self):
+        prefix = self.root / 'prefix'
+        prefix.mkdir()
+        retired_example = 'examples/retired.vork'  # export-example-generated: synthetic entry in the previous release archive
+        result = self.install_fixture(extra=retired_example)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((prefix / retired_example).is_file())
+        self.assertFalse(prefix.with_name('prefix.vork-stage').exists())
+        self.assertEqual(list(self.root.glob('prefix.vork-stage-*')), [])
+        self.assertEqual(list(self.root.glob('prefix.vork-abandoned-*')), [])
+        self.assertNotIn('Abandoned vork staging tree', result.stdout)
+        for version in ('next', 'latest'):
+            with self.subTest(version=version):
+                self.env['VERSION'] = version
+                self.archive = self.archive.with_name(f'vork-{version}-windows-x64.zip')
+                result = self.install_fixture(notice=version)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((prefix / 'NOTICE').read_text(), version)
+                self.assertFalse((prefix / retired_example).exists())
+                self.assertIn('fixture version', result.stdout)
+
+    def test_preserves_stream_on_empty_prefix(self):
+        prefix = self.root / 'prefix'
+        prefix.mkdir()
+        document = b'my scene\x00\r\n'
+        Path(f'{prefix}:scene').write_bytes(document)
+
+        result = self.install_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((prefix / 'vork.exe').is_file())
+        saved = list(self.root.glob('prefix.vork-saved-*'))
+        self.assertEqual(len(saved), 1, result.stdout + result.stderr)
+        self.assertEqual(Path(f'{saved[0]}:scene').read_bytes(), document)
+
+    def test_upgrade_keeps_files_added_to_the_installed_tree(self):
+        result = self.install_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        scene = prefix / 'my scene.vork'
+        scene.write_text('my scene')
+        component_file = prefix / 'usd/test/my layer.usda'
+        component_file.parent.mkdir(parents=True)
+        component_file.write_text('my layer')
+        for release in ('next', 'latest'):
+            result = self.install_fixture(notice=release)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((prefix / 'NOTICE').read_text(), release)
+            self.assertIn('Previous vork installation kept at', result.stdout)
+        saved = list(self.root.glob('prefix.vork-saved-*/my scene.vork'))
+        self.assertEqual([p.read_text() for p in saved], ['my scene'])
+        self.assertEqual((saved[0].parent / 'usd/test/my layer.usda').read_text(), 'my layer')
+
+    def test_staged_version_is_silent_and_failures_keep_output(self):
+        result = self.install_fixture(notice='old release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count('fixture version'), 1)
+        prefix = self.root / 'prefix'
+        self.env['VORK_TEST_PROBE_EXIT'] = '7'
+        result = self.install_fixture(notice='new release')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Staged vork --version failed (exit 7)', result.stderr)
+        self.assertIn('fixture version', result.stderr)
+        self.assertNotIn('fixture version', result.stdout)
+        self.assertEqual((prefix / 'NOTICE').read_text(), 'old release')
+
+    def test_interrupted_upgrade_restores_previous_tree_before_fetching(self):
+        result = self.install_fixture(notice='old release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        # A stop after retirement leaves the previous tree beside an absent prefix.
+        retired = self.root / 'prefix.vork-previous'
+        prefix.rename(retired)
+        self.archive.unlink()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertEqual((prefix / 'NOTICE').read_text(), 'old release')
+        self.assertFalse(retired.exists())
+        result = self.install_fixture(notice='new release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((prefix / 'NOTICE').read_text(), 'new release')
+
+    def test_preserves_abandoned_stage_before_fetching(self):
+        result = self.install_fixture(notice='old release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        # A stop before publication leaves the owned stage and live tree together.
+        staging = self.root / 'prefix.vork-stage'
+        scene = staging / 'vork/examples/my scene.vork'
+        scene.parent.mkdir(parents=True)
+        scene.write_text('my scene')
+        (staging / 'owner').write_text(self.env['PREFIX'], encoding='utf-8')
+        (staging / 'vork/vork.exe').write_bytes(self.fixture_binary)
+        self.archive.unlink()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertEqual((prefix / 'NOTICE').read_text(), 'old release')
+        self.assertFalse(staging.exists())
+        self.assertIn('Abandoned vork staging tree kept at', offline.stdout)
+        saved = self.root.glob('prefix.vork-abandoned-*/vork/examples/my scene.vork')
+        self.assertEqual([p.read_text() for p in saved], ['my scene'])
+
+    def test_preserves_stream_on_abandoned_stage_receipt(self):
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        staging = self.root / 'prefix.vork-stage'
+        staging.mkdir()
+        owner = staging / 'owner'
+        owner.write_text(self.env['PREFIX'], encoding='utf-8')
+        document = b'my scene\x00\r\n'
+        Path(f'{owner}:scene').write_bytes(document)
+
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertIn('Could not copy', offline.stderr)
+        self.assertFalse(staging.exists())
+        saved = list(self.root.glob('prefix.vork-abandoned-*/owner'))
+        self.assertEqual(len(saved), 1, offline.stdout + offline.stderr)
+        self.assertEqual(Path(f'{saved[0]}:scene').read_bytes(), document)
+
+    def test_recovers_previous_installers_retired_prefix(self):
+        prefix = self.root / 'prefix'
+        for name in ('prefix.vork-old', 'prefix.old-123'):
+            with self.subTest(name=name):
+                result = self.install_fixture(notice='old release')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                (prefix / '.vork-installed').unlink()
+                retired = self.root / name
+                prefix.rename(retired)
+                self.archive.unlink()
+                offline = self.run_installer()
+                self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+                self.assertEqual((prefix / 'NOTICE').read_text(), 'old release')
+                self.assertFalse(retired.exists())
+
+    @unittest.skipUnless(os.environ.get('VORK_TEST_080_RELEASE'), 'needs published v0.8.0 assets')
+    def test_upgrade_from_shipped_080(self):
+        release = Path(os.environ['VORK_TEST_080_RELEASE']).resolve()
+        env = dict(self.env, VERSION='0.8.0', VORK_DOWNLOAD_BASE=release.as_uri(),
+                   VORK_SKIP_SETUP='1', VORK_NO_MODIFY_PATH='1')
+        shell = shutil.which('pwsh') or 'powershell'
+        result = subprocess.run([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                 str(release / 'install.ps1')], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('0.8.0', result.stdout)
+        result = self.install_fixture(notice='new release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('fixture version', result.stdout)
+        self.assertEqual((self.root / 'prefix/NOTICE').read_text(), 'new release')
+
+    def test_concurrent_install_through_parent_junction_is_refused(self):
+        parent = self.root / 'parent'
+        alias = self.root / 'alias'
+        parent.mkdir()
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(parent)],
+                       capture_output=True, text=True, check=True)
+        self.addCleanup(lambda: alias.rmdir() if alias.exists() else None)
+        self.fixture('vork.exe', self.fixture_binary)
+        self.env.update(PREFIX=str(alias / 'prefix'), VORK_SKIP_SETUP='1', VORK_NO_MODIFY_PATH='1')
+        started = Event()
+        release = Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                started.set()
+                if not release.wait(60):
+                    self.send_error(504)
+                    return
+                body = (self.server.fixture / self.path.lstrip('/')).read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(('127.0.0.1', 0), Handler) as server:
+            server.fixture = self.root
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            shell = shutil.which('pwsh') or 'powershell'
+            env = dict(self.env, PREFIX=str(parent / 'prefix'),
+                       VORK_DOWNLOAD_BASE=f'http://127.0.0.1:{server.server_port}')
+            try:
+                with subprocess.Popen([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                       str(PS_INSTALLER)], cwd=self.root, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+                    try:
+                        self.assertTrue(started.wait(30), 'first installer never started downloading')
+                        second = self.run_installer()
+                        self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+                        self.assertIn('Another vork installer', second.stderr)
+                    finally:
+                        release.set()
+                        stdout, stderr = first.communicate(timeout=45)
+                    self.assertEqual(first.returncode, 0, stdout + stderr)
+                    self.assertTrue((parent / 'prefix/vork.exe').is_file())
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_running_install_is_refused(self):
+        result = self.install_fixture(notice='old release')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        with subprocess.Popen([str(prefix / 'vork.exe'), '--wait']) as running:
+            try:
+                result = self.install_fixture(notice='new release')
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('vork is still running', result.stderr)
+                self.assertEqual((prefix / 'NOTICE').read_text(), 'old release')
+            finally:
+                running.terminate()
 
     @unittest.skipUnless(all(os.environ.get(k) for k in ('VORK_TEST_BINARY', 'VORK_TEST_SLANG', 'VORK_TEST_OIDN')), 'needs vork.exe, pinned toolchains and GPU')
     def test_global_install_and_setup(self):

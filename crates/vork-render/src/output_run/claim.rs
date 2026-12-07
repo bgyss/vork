@@ -1,7 +1,7 @@
 //! A short admission gate protects the directory's live filename claims.
 //! Each claim carries its own kernel lock for the lifetime of the writers.
 use super::{Name, Token, overlaps};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Write},
@@ -127,8 +127,51 @@ fn legacy_range(name: &Name) -> Option<Name> {
     ranged.then(|| Name::new(tokens))
 }
 
+fn in_use(destination: &Path) -> anyhow::Error {
+    anyhow::anyhow!("another vork process is writing {} now; wait for it or choose a different output", destination.display())
+        .context(crate::failure::FailureKind::Output)
+}
+
 pub(super) struct Claim {
-    records: Vec<(File, PathBuf)>,
+    /// Each claim file, and whether this run created it (and so removes it when done).
+    records: Vec<(File, PathBuf, bool)>,
+}
+
+/// Take over a claim file a killed run left, under the gate: reopen it for writing,
+/// check it is still that claim and unlocked, and rewrite it with this run's names.
+/// Reusing it keeps abandoned claims from piling up without removing them.
+fn reuse(path: &Path, heading: &str, payload: &[u8]) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let Ok(mut file) = options.open(path) else { return Ok(None) };
+    if !file.metadata()?.is_file() { return Ok(None); }
+    let mut first = Vec::new();
+    BufReader::new(&file).take(512).read_until(b'\n', &mut first)?;
+    if first != heading.as_bytes() { return Ok(None); }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    use std::io::Seek;
+    file.set_len(0)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    file.write_all(heading.as_bytes())?;
+    file.write_all(payload)?;
+    file.unlock()?;
+    file.lock_shared()?;
+    Ok(Some(file))
 }
 
 impl Claim {
@@ -136,6 +179,8 @@ impl Claim {
         let _gate = Gate::open(directory)
             .with_context(|| format!("admit outputs in {}", directory.display()))?;
 
+        // Claims a killed run left, by header, for this run to reuse.
+        let mut abandoned: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -154,15 +199,13 @@ impl Claim {
             };
             match file.try_lock() {
                 Ok(()) => {
-                    // An abandoned claim has a valid record but no live owner lock.
-                    if live.is_some() {
-                        super::remove(&path)?;
-                    }
+                    // An abandoned claim has no live owner lock: it is kept, and reused below.
                     file.unlock()?;
+                    if live.is_some() { abandoned.push(path); }
                 }
                 Err(TryLockError::WouldBlock) => {
                     let Some(live) = live else {
-                        bail!("output already in use: {}", requests[0].0.display());
+                        return Err(in_use(requests[0].0));
                     };
                     for (destination, requested) in requests {
                         if requested
@@ -174,7 +217,7 @@ impl Claim {
                                     .filter_map(legacy_range)
                                     .any(|a| live.iter().any(|b| overlaps(&a, b))))
                         {
-                            bail!("output already in use: {}", destination.display());
+                            return Err(in_use(destination));
                         }
                     }
                 }
@@ -196,6 +239,18 @@ impl Claim {
             (LEGACY, serde_json::to_vec(&legacy)?),
             (CURRENT, serde_json::to_vec(&names)?),
         ] {
+            let mut reused = None;
+            for i in 0..abandoned.len() {
+                let heading = header(owner, abandoned[i].file_name().unwrap().to_str().unwrap());
+                if let Some(file) = reuse(&abandoned[i], &heading, &payload)? {
+                    reused = Some((file, abandoned.swap_remove(i)));
+                    break;
+                }
+            }
+            if let Some((file, path)) = reused {
+                records.push((file, path, false));
+                continue;
+            }
             let mut claim = tempfile::Builder::new()
                 .prefix(PREFIX)
                 .suffix(SUFFIX)
@@ -204,14 +259,10 @@ impl Claim {
             claim.write_all(heading.as_bytes())?;
             claim.write_all(&payload)?;
             claim.as_file().lock_shared()?;
-            records.push(claim);
+            let (file, path) = claim.keep()?;
+            records.push((file, path, true));
         }
-        Ok(Self {
-            records: records
-                .into_iter()
-                .map(|file| file.keep())
-                .collect::<Result<_, _>>()?,
-        })
+        Ok(Self { records })
     }
 }
 
@@ -220,8 +271,8 @@ impl Drop for Claim {
         // Hold the gate through unlinking and closing the name. This also
         // prevents an admission from opening a delete-pending claim on Windows.
         let gate = Gate::open(self.records[0].1.parent().unwrap());
-        for (owner, path) in &self.records {
-            if gate.is_ok()
+        for (owner, path, created) in &self.records {
+            if *created && gate.is_ok()
                 && let Ok(Some((file, _, _))) = open_claim(path)
             {
                 drop(file);

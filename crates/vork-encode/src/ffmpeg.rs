@@ -1,5 +1,8 @@
 //! FFmpeg transports preserve ordered frame identity across their rate parsers.
 use super::*;
+use vork_limits::encode::{
+    FFMPEG_H264_DEMUXER_HZ, FFMPEG_LEGACY_MOVIE_HZ, FFMPEG_LEGACY_RATE_COMPONENT_LIMIT,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Input {
@@ -192,20 +195,20 @@ impl Clock {
         // parser (bounded to 1001000), and H.264's 1/1200000 demuxer clock.
         if !self.packet_clock {
             ensure!(
-                p <= 1_001_000 && q <= 1_001_000,
-                "ffmpeg lacks setts duration for exact fps {fps}; install FFmpeg 5.1+ on PATH"
+                p <= FFMPEG_LEGACY_RATE_COMPONENT_LIMIT && q <= FFMPEG_LEGACY_RATE_COMPONENT_LIMIT,
+                "ffmpeg lacks setts duration for exact fps {fps} (rate component limit {FFMPEG_LEGACY_RATE_COMPONENT_LIMIT}); install FFmpeg 5.1+ on PATH"
             );
             let mov = crate::is_prores(&path);
             ensure!(
-                mov || 1_200_000 % p == 0,
-                "ffmpeg lacks setts duration for exact H.264 muxing at fps {fps}; install FFmpeg 5.1+ on PATH"
+                mov || FFMPEG_H264_DEMUXER_HZ % p == 0,
+                "ffmpeg lacks setts duration for exact H.264 muxing at fps {fps} ({FFMPEG_H264_DEMUXER_HZ} Hz demuxer clock); install FFmpeg 5.1+ on PATH"
             );
         }
         // setts evaluates N*q as binary64. Strip powers of two from q:
         // up to 2^53 every integer is exact, then the first odd product
         // above that limit cannot be represented. N starts at zero.
         let odd_q = q >> q.trailing_zeros();
-        let first_inexact_frame = (((1u128 << 53) / odd_q) + 1) | 1;
+        let first_inexact_frame = (((1u128 << f64::MANTISSA_DIGITS) / odd_q) + 1) | 1;
         ensure!(
             u128::from(frames) <= first_inexact_frame,
             "FFmpeg cannot represent exact packet timestamps for {frames} frames at fps {fps}; use at most {first_inexact_frame} frames or choose another rate"
@@ -218,7 +221,7 @@ impl Clock {
         // Older MOV/MP4 muxers fix the movie/edit clock at 1000 Hz. The entire
         // selected clip must fit it exactly, including single-frame clips.
         ensure!(
-            self.movie_timescale || (u128::from(frames) * q * 1000) % p == 0,
+            self.movie_timescale || (u128::from(frames) * q * FFMPEG_LEGACY_MOVIE_HZ) % p == 0,
             "ffmpeg lacks movie_timescale for exactly {frames} frames at fps {fps}; install FFmpeg 5.1+ on PATH"
         );
         Ok(())

@@ -35,7 +35,7 @@ public uint4 load_ms(Texture2DMS<uint4> t,int2 p,int s) { __intrinsic_asm "$0.re
 #else
 #define MS_LOAD(t,p,s) t.Load(p,s)
 #endif
-struct RasterSurface { float2 depth; int nearest; uint4 ids; };
+public struct RasterSurface { public float2 depth; public int nearest; public uint4 ids; };
 #define SURFACE_BODY \
     var z=1.;var nearest=0; \
     for(var s=0;s<int(samples);s++) { \
@@ -72,11 +72,8 @@ struct RasterSurface { float2 depth; int nearest; uint4 ids; };
         normal,float4(fill,CONTROL_LOAD(ambient,p,nearest).w), \
         CONTROL_LOAD(motion,p,nearest));
 #define CONTROL_LOAD(t,p,s) MS_LOAD(t,p,s)
-RasterSurface sample_surface(int2 p,Texture2DMS<float> depth,Texture2DMS<uint4> ids,uint samples) {
+public RasterSurface sample_surface(int2 p,Texture2DMS<float> depth,Texture2DMS<uint4> ids,uint samples) {
     SURFACE_BODY
-}
-public float sample_surface_depth(int2 p,Texture2DMS<float> depth,Texture2DMS<uint4> ids,uint samples) {
-    return sample_surface(p,depth,ids,samples).depth.x;
 }
 public RasterControls sample_controls(int2 p,Texture2DMS<float> depth,Texture2DMS<uint4> ids,Texture2DMS<float4> normals,Texture2DMS<float4> ambient,Texture2DMS<float4> motion,uint samples) {
     CONTROL_BODY

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Compare lit emission, cutout misses and colored glass prefixes in linear RGB."""
 import argparse
+import cmath
 import copy
 import json
 import math
 import subprocess
+import sys
 import tempfile
+import traceback
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 from pathlib import Path
 from statistics import mean
 
@@ -36,11 +41,15 @@ def test_lit_sensor(binary, directory, scene):
     env["energy"] = 0
     card["materials"] = ["lit-reads"]
     program = scene["programs"]["lit-reads"]
-    program["source"] = program["source"].replace("return unlit(.7*light.direct);", """
+    program["source"] = program["source"].replace(
+        "struct Inputs {};", "struct Inputs { float attempted_dispersion; };"
+    ).replace("return unlit(.7*light.direct);", """
         Closure c=unlit(float3(1.,.1,.01));
         c.transmission_weight=1.;
-        c.transmission_dispersion_scale=1.;
+        c.transmission_dispersion_scale=i.attempted_dispersion;
         return c;""")
+    inputs = {"attempted_dispersion": 1.}
+    scene["materials"]["lit-reads"]["inputs"] = inputs
     scene["nodes"].append(dict(type="mesh", name="offscreen", geometry="quad",
                                translation=[10000, 0, 0], materials=["dispersion"]))
     sensor = means(render(binary, directory, "sensor", scene, 1024))
@@ -57,7 +66,7 @@ def test_lit_sensor(binary, directory, scene):
     eager = means(render(binary, directory, "eager-lit", scene, 1024, seed=41))
     # The lit ABI discards transmission. Removing its attempted dispersion
     # must give the same emission even with spectral transport already active.
-    program["source"] = program["source"].replace("c.transmission_dispersion_scale=1.;", "")
+    inputs["attempted_dispersion"] = 0.
     eager_control = means(render(binary, directory, "eager-control", scene, 1024, seed=41))
     assert max(eager) > .5 and eager == eager_control, (eager, eager_control)
     print("lit RGB and camera-spectral means", sensor, eager, flush=True)
@@ -129,7 +138,7 @@ def test_participating_slab_prefix(binary, directory, scene):
         assert max(abs(a-b) for a, b in zip(beam, reference)) < .02, (beam, reference)
 
 
-def test_far_clip_prefix(binary, directory):
+def test_far_clip_prefix(binary, directory, _scene):
     # The camera starts inside a neutral participating solid. Only world fog
     # remains beyond 5 cm. A scattered ray can then hit the second shell and
     # promote its deferred prefix before seeing the surrounding emitter.
@@ -161,11 +170,15 @@ def test_far_clip_prefix(binary, directory):
     assert reference > .01 and abs(deferred / reference - 1) < .1, (reference, deferred)
 
 
-def test_coloured_owner_prefix(binary, directory):
+def test_coloured_owner_prefix(binary, directory, _scene):
     # Start inside glass. World scattering can redirect a clipped camera ray
     # toward the emissive dispersive shell, promoting the prefix after the clip.
     # Forward scattering keeps its transmitted light measurable at both distances.
     sensor = json.loads(FIXTURE.read_text())["programs"]["sensor-camera"]["source"]
+    sensor = sensor.replace("struct Inputs {};", "struct Inputs { float clip_end; };")
+    sensor = sensor.replace("1000.0/dot", "i.clip_end/dot")
+    eager_sensor = sensor.replace(
+        "return float3(1.);", "return float3(c.wavelength>0. ? 1.:0.);")
     glass = dict(base_weight=0, transmission_weight=1, specular_roughness=0, specular_ior=1.01)
     scene = {"version": 2, "render": {"resolution": [32, 32]},
              "programs": {"camera": {"source": sensor}},
@@ -193,12 +206,11 @@ def test_coloured_owner_prefix(binary, directory):
         scene["nodes"] += [foreground, owner] if opaque_first else [owner, foreground]
         scene["nodes"] += [sphere("shell", 2.2)]
         for clip in (.25, 5.):
-            source = sensor.replace("1000.0/dot", f"{clip}/dot")
             name = f"owner-{opaque_first}-{clip}"
-            scene["programs"]["camera"]["source"] = source
+            scene["nodes"][0]["material"]["inputs"] = {"clip_end": clip}
+            scene["programs"]["camera"]["source"] = sensor
             late = means(render(binary, directory, name+"-late", scene, 1024))
-            scene["programs"]["camera"]["source"] = source.replace(
-                "return float3(1.);", "return float3(c.wavelength>0. ? 1.:0.);")
+            scene["programs"]["camera"]["source"] = eager_sensor
             eager = means(render(binary, directory, name+"-eager", scene, 1024, seed=41))
             print(name, "deferred", late, "camera spectral", eager, flush=True)
             if not (max(eager) > .1 and all(abs(a-b) < .02 for a, b in zip(late, eager))):
@@ -247,15 +259,43 @@ def test_film_wavelengths(binary, directory, scene):
         thin_film_weight=1, thin_film_thickness=.38, thin_film_ior=2.4)}
     scene["nodes"].append(dict(card, name="film", materials=["film"], translation=[0, 0, 1]))
     film = means(render(binary, directory, "film", scene, 1024))
-    # Airy intensity of an air/film/substrate interface, followed by the
-    # renderer's incoherent two-interface sheet transmission (1-R)/(1+R).
+    # Zero specular weight makes the optical substrate match the incident
+    # medium. The Airy formula sums the coherent reflections from both film
+    # interfaces, so the lossless air/film/air stack transmits 1 - R.
     a, b = (1-2.4)/(1+2.4), (2.4-1)/(2.4+1)
     for nm, measured, white in zip(wavelengths, film, reference):
         cross = 2*a*b*math.cos(4*math.pi*2.4*380/nm)
         r = (a*a+b*b+cross)/(1+(a*b)**2+cross)
-        expected = (1-r)/(1+r)
+        expected = 1-r
         assert white > 0 and abs(measured/white-expected) < .015, (nm, measured, white, expected)
         print(f"{nm} nm sheet transmittance {measured/white:.6f}, analytic {expected:.6f}", flush=True)
+
+    # Normalize all indices to the exterior glass (1.5) and multiply the
+    # physical thickness by 1.5. Snell angles and optical phases are invariant.
+    layer = scene["materials"]["film"]["inputs"]
+    film_index = 1 / 1.5
+    layer["thin_film_ior"] = film_index
+    critical = math.asin(film_index)
+    for angle, thicknesses in ((math.radians(60), (0, .0001, .025, .1, .3, 2)),
+                               (math.radians(35), (.1,)),
+                               (critical - .0001, (.1,)), (critical + .0001, (.1,))):
+        scene["nodes"][-1]["rotation"] = [0, math.sin(angle/2), 0, math.cos(angle/2)]
+        incident = math.cos(angle)
+        normal = cmath.sqrt(film_index**2 - math.sin(angle)**2)
+        for thickness in thicknesses:
+            layer["thin_film_thickness"] = 1.5 * thickness
+            name = f"oblique-{angle:.6f}-{thickness}"
+            pixels = means(render(binary, directory, name, scene, 1024))
+            for nm, measured, white in zip(wavelengths, pixels, reference):
+                wave = cmath.exp(4j * math.pi * normal * layer["thin_film_thickness"] * 1000 / nm)
+                powers = []
+                for admittance in (normal, normal / film_index**2):
+                    a = (incident - admittance) / (incident + admittance)
+                    powers.append(abs(a * (1 - wave) / (1 - a*a*wave))**2)
+                r = mean(powers)
+                expected = 1-r
+                print(f"{name} {nm} nm sheet T {measured/white:.6f}, analytic {expected:.6f}", flush=True)
+                assert abs(measured/white-expected) < .015, (name, nm, measured/white, expected)
 
 
 def test_walk_cap(binary, directory, scene):
@@ -301,6 +341,7 @@ def test_height_fog_prefix(binary, directory, scene):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
     scene = json.loads(FIXTURE.read_text())
     scene["render"]["resolution"] = [32, 32]
@@ -308,18 +349,42 @@ def main():
     nodes["lit-reads"].update(materials=["dispersion"], translation=[0, 0, 0], scale=[10, 10, 1])
     nodes["env"].update(color=[1, 1, 1], energy=1)
     scene["nodes"] = [nodes["camera"], nodes["lit-reads"], nodes["env"]]
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    binary = args.binary.resolve()
+    # Start the render groups with the most shader variants first. Each group
+    # retains its paired renders, seeds, output directory and assertions.
+    tests = (test_coloured_owner_prefix, test_lit_sensor, test_film_wavelengths,
+             test_film_prefix, test_far_clip_prefix, test_hole, test_prefix,
+             test_height_fog_prefix, test_walk_cap, test_participating_slab_prefix)
     with tempfile.TemporaryDirectory() as directory:
-        test_coloured_owner_prefix(args.binary.resolve(), Path(directory))
-        test_far_clip_prefix(args.binary.resolve(), Path(directory))
-        for test in (test_lit_sensor, test_hole, test_prefix, test_height_fog_prefix, test_film_prefix,
-                     test_film_wavelengths, test_walk_cap, test_participating_slab_prefix):
+        def run(test):
             case = copy.deepcopy(scene)
             if test != test_lit_sensor:
                 del case["nodes"][0]["material"]
             output = Path(directory) / test.__name__
             output.mkdir()
-            test(args.binary.resolve(), output, case)
+            print(f"Checking {test.__name__}", flush=True)
+            test(binary, output, case)
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            remaining = iter(tests)
+            active = {workers.submit(run, test): test for test in islice(remaining, args.jobs)}
+            while active:
+                finished, _ = wait(active, return_when=FIRST_COMPLETED)
+                failed = False
+                for future in finished:
+                    test = active.pop(future)
+                    if error := future.exception():
+                        print(f"{test.__name__} failed", file=sys.stderr, flush=True)
+                        traceback.print_exception(error)
+                        failed = True
+                if failed:
+                    return 1
+                for test in islice(remaining, len(finished)):
+                    active[workers.submit(run, test)] = test
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -17,14 +17,14 @@ pub(crate) struct Acceleration {
 impl Acceleration {
     pub fn new(r:&Renderer,dims:[u32;3],spans:&[(wgpu::Buffer,buffers::AttributeSpan)],object:u32) -> Result<Self> {
         let blocks=dims.map(|d|(d-1).div_ceil(BLOCK));
-        let bytes=blocks.into_iter().map(u64::from).product::<u64>()*4;
+        let bytes=(1+blocks.into_iter().map(u64::from).product::<u64>())*4;
         let buffer=gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
             label:Some("implicit occupied blocks"),size:bytes,
-            usage:wgpu::BufferUsages::STORAGE,mapped_at_creation:false,
+            usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
         });
         let mut code=String::new();
         for i in 0..spans.len() {writeln!(code,"@group(0) @binding({i}) var<storage,read> page_{i}:array<u32>;")?;}
-        writeln!(code,"@group(0) @binding({}) var<storage,read_write> blocks:array<u32>;",spans.len())?;
+        writeln!(code,"@group(0) @binding({}) var<storage,read_write> blocks:array<atomic<u32>>;",spans.len())?;
         code.push_str("fn value(i:u32)->f32 {\n");
         for (i,(_,span)) in spans.iter().enumerate() {
             writeln!(code,"if(i>={}u && i-{}u<{}u) {{return bitcast<f32>(page_{i}[{}u+i-{}u]);}}",span.first,span.first,span.count,span.offset,span.first)?;
@@ -54,7 +54,15 @@ impl Acceleration {
         }
     }
     atomicOr(&signs,bits);workgroupBarrier();
-    if(lane==0u) {blocks[group.x+counts.x*(group.y+counts.y*group.z)]=atomicLoad(&signs);}
+    if(lane==0u) {
+        let block=group.x+counts.x*(group.y+counts.y*group.z);
+        let sign=atomicLoad(&signs);
+        atomicStore(&blocks[1u+block],sign);
+        // The header is strictly positive only after a publication began and
+        // every block found strictly positive finite values.
+        let flags=select(0u,2u,block==0u)|select(0u,1u,sign!=2u);
+        if(flags!=0u) {atomicOr(&blocks[0],flags);}
+    }
 }
 "#);
         let module=crate::timing::shader_module(&r.device,wgpu::ShaderModuleDescriptor {label:Some("implicit occupied blocks"),source:wgpu::ShaderSource::Wgsl(code.into())});
@@ -72,7 +80,7 @@ impl Acceleration {
 @group(0) @binding(0) var<storage,read> blocks:array<u32>;
 @group(0) @binding(1) var<storage,read_write> errors:array<atomic<u32>>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
-    if(id.x<arrayLength(&blocks) && (blocks[id.x]&4u)!=0u) {{
+    if(id.x+1u<arrayLength(&blocks) && (blocks[id.x+1u]&4u)!=0u) {{
         atomicMax(&errors[0],{invalid}u);atomicMin(&errors[1],{object}u);
     }}
 }}
@@ -106,6 +114,7 @@ impl Acceleration {
     }
     pub fn encode(&self,encoder:&mut wgpu::CommandEncoder) {
         #[cfg(test)] self.builds.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        encoder.clear_buffer(&self.buffer,0,Some(4));
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("implicit occupied blocks"),timestamp_writes:None});
         pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&self.bind,&[]);
         pass.dispatch_workgroups(self.blocks[0],self.blocks[1],self.blocks[2]);

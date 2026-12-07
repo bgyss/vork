@@ -2,7 +2,12 @@
 //!
 //! A module named `<library>/<module>` is imported as `import <library>.<module>;`;
 //! a material program is referenced as `"program": "<library>/<module>"`.
+pub mod simulation;
 pub mod terrain;
+pub mod modelling;
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 
 pub struct Module {
     pub name: &'static str,
@@ -33,10 +38,8 @@ pub struct Library {
     /// `vork help <library>`.
     pub help: &'static str,
     /// A small ordinary scene exposing the fixed compute interfaces warmed by setup.
-    pub compute_scene: Option<&'static str>,
+    pub compute_scenes: &'static [&'static str],
     pub modules: &'static [Module],
-    /// Render profiles `<library>/<name>`: settings-tier data files.
-    pub profiles: &'static [(&'static str, &'static str)],
     /// Data a bundled program reads through an `Image` input the author leaves
     /// unbound. It ships with the library, like the program's source.
     pub images: &'static [ProgramData],
@@ -60,8 +63,13 @@ pub struct ProgramData {
 }
 
 macro_rules! modules {
-    ($library:literal: $($module:literal $material:literal $(=> $exposure:literal)?),* $(,)?) => {
+    ($library:literal: $($module:literal $material:literal $(=> $exposure:literal)?),* $(,)? $(; $root:literal)?) => {
         &[$(Module {
+            name: $root,
+            source: include_str!(concat!("../../../libraries/", $root, "/", $root, ".slang")),
+            material: false,
+            exposure_input: None,
+        },)? $(Module {
             name: concat!($library, "/", $module),
             source: include_str!(concat!("../../../libraries/", $library, "/", $module, ".slang")),
             material: $material,
@@ -88,18 +96,13 @@ pub const LIBRARIES: &[Library] = &[
         name: "std",
         listed: true,
         help: include_str!("../../../libraries/std/HELP.txt"),
-        compute_scene: None,
+        compute_scenes: &[],
         modules: modules!("std":
             "openpbr_core" false, "texture" false, "normal_filter" false, "hair" true, "hair_bsdf" false,
-            "ground" true, "soil" true, "stone" true,
+            "ground" true, "soil" true, "stone" true, "terrain" true, "terrain_core" false, "terrain_scan" false,
             "height_fog" true, "camera" true, "sky" true, "environment_image" true, "grid" false, "pnanovdb" false,
             "color" false, "white_balance" false, "bloom" true, "procedurals" false, "vector" false,
             "agx" true => "exposure", "agx_destination" false, "standard" true => "exposure", "view" false, "gaussian_math" false, "gaussian" true),
-        profiles: &[
-            ("std/previs", include_str!("../../../libraries/std/profiles/previs.json")),
-            ("std/final", include_str!("../../../libraries/std/profiles/final.json")),
-            ("std/path", include_str!("../../../libraries/std/profiles/path.json")),
-        ],
         images: &[
             ProgramData { program: "std/agx", input: "lut", image: ProgramImage::Embedded(&AGX_LUT), displays: &[], luminances: &[], instead_of: None, read_when: None },
             // The destination bakes are the default look's; the other looks are baked for sRGB only.
@@ -116,54 +119,43 @@ pub const LIBRARIES: &[Library] = &[
         name: "geo",
         listed: false,
         help: include_str!("../../../libraries/geo/HELP.txt"),
-        compute_scene: None,
-        modules: &[], profiles: &[], images: &[],
+        compute_scenes: &[],
+        modules: &[], images: &[],
     },
     Library {
         name: "sim",
         listed: false,
         help: include_str!("../../../libraries/sim/HELP.txt"),
-        compute_scene: None,
-        modules: &[], profiles: &[], images: &[],
+        compute_scenes: &[include_str!("../../../libraries/sim/smoke/compute.json"),
+            RIGID_RECIPE],
+        modules: modules!("sim": "sparse/grid" false, "sparse/cut_face" false, "sparse/collider_queries" false, "smoke/grid" false, "smoke/velocity" false, "smoke/advect" false, "smoke/sources" false,
+            "smoke/forces" false, "smoke/divergence" false, "smoke/pressure" false, "smoke/project" false; "sim"), images: &[],
     },
     // Blender node and socket compatibility for the bridge and Blender-faithful scenes.
     Library {
         name: "blender",
         listed: true,
         help: include_str!("../../../libraries/blender/HELP.txt"),
-        compute_scene: None,
+        compute_scenes: &[],
         modules: modules!("blender":
             "nodes" false, "volume" false, "white_balance" false,
             "texture_coordinate" false, "color" false, "vector" false, "procedurals" false, "filmic" true => "exposure", "display_lut" false),
-        profiles: &[],
         images: &[ProgramData { program: "blender/filmic", input: "lut", image: ProgramImage::File("libraries/blender/filmic.exr"), displays: &[], luminances: &[], instead_of: None, read_when: None }],
     },
     Library {
         name: "fluid",
         listed: true,
         help: include_str!("../../../libraries/fluid/HELP.txt"),
-        compute_scene: None,
-        modules: modules!("fluid": "config" false, "solver" false, "surface" false, "whitewater" false, "film" false, "particles" false, "volume" false, "reconstruction" false),
-        profiles: &[],
-        images: &[],
-    },
-    Library {
-        name: "smoke",
-        listed: true,
-        help: include_str!("../../../libraries/smoke/HELP.txt"),
-        compute_scene: Some(include_str!("../../../libraries/smoke/compute.json")),
-        modules: modules!("smoke": "grid" false, "advect" false, "sources" false,
-            "forces" false, "divergence" false, "pressure" false, "project" false),
-        profiles: &[],
+        compute_scenes: &[],
+        modules: modules!("fluid": "config" false, "solver" false, "surface" false, "whitewater" false, "film" false, "particles" false, "volume" false, "reconstruction" false, "entry" false),
         images: &[],
     },
     Library {
         name: "cloth",
         listed: true,
-        help: include_str!("../../../libraries/cloth/HELP.txt"),
-        compute_scene: None,
-        modules: modules!("cloth": "solver" false, "body" false, "self" false),
-        profiles: &[],
+        help: include_str!("../../../libraries/sim/soft/cloth-help.txt"),
+        compute_scenes: &[],
+        modules: modules!("sim/soft": "solver" false, "body" false, "self" false, "volume" false, "membrane" false, "hinge" false, "closest" false, "contact" false, "contact_constraint" false, "rate" false),
         images: &[],
     },
 
@@ -184,13 +176,126 @@ pub(crate) fn profile_name(name: &str) -> &str {
     if name == "std/draft" { "std/final" } else { name }
 }
 
-/// A bundled profile's file text by `<library>/<name>`.
-pub fn profile(name: &str) -> Option<&'static str> {
-    let name = profile_name(name);
-    LIBRARIES.iter().flat_map(|library| library.profiles).find(|(key, _)| *key == name).map(|(_, text)| *text)
+#[derive(Clone, Copy)]
+pub(crate) enum StdJson {
+    Profile,
+    Fragment,
+    Delivery,
 }
-pub fn profile_names() -> impl Iterator<Item = &'static str> {
-    LIBRARIES.iter().flat_map(|library| library.profiles).map(|(name, _)| *name)
+
+impl StdJson {
+    const ALL: [Self; 3] = [Self::Profile, Self::Fragment, Self::Delivery];
+
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Profile => "profiles",
+            Self::Fragment => "fragments",
+            Self::Delivery => "delivery",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Fragment => "fragment",
+            Self::Delivery => "delivery",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Profile | Self::Fragment => "std/",
+            Self::Delivery => "std/delivery/",
+        }
+    }
+
+    fn is_reserved(self, stem: &str) -> bool {
+        matches!(self, Self::Profile) && stem.eq_ignore_ascii_case("realtime")
+    }
+
+    fn available(self, root: &Path) -> Result<Vec<String>> {
+        let dir = root.join(self.directory());
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).with_context(|| format!("list {}", dir.display())),
+        };
+        let mut stems = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                && valid_std_stem(stem)
+                && !self.is_reserved(stem)
+                && !(matches!(self, Self::Profile) && stem == "draft")
+                && path.is_file()
+            {
+                stems.push(stem.to_owned());
+            }
+        }
+        stems.sort_unstable();
+        Ok(stems)
+    }
+
+    pub(crate) fn path(self, root: &Path, name: &str) -> Result<PathBuf> {
+        if let Some(stem) = name.strip_prefix(self.prefix()).filter(|stem| valid_std_stem(stem)) {
+            anyhow::ensure!(!self.is_reserved(stem), "profile std/realtime is reserved until real-time ships");
+            let path = root.join(self.directory()).join(format!("{stem}.json"));
+            match path.metadata() {
+                Ok(metadata) if metadata.is_file() => return Ok(path),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+            }
+        }
+        Err(self.unknown(root, name)?)
+    }
+
+    pub(crate) fn unknown(self, root: &Path, name: &str) -> Result<anyhow::Error> {
+        let names = self.names(root)?;
+        let available = if names.is_empty() { "none installed".into() } else { names.join(", ") };
+        Ok(anyhow::anyhow!("unknown {} {name}; available: {available}", self.label()))
+    }
+
+    fn names(self, root: &Path) -> Result<Vec<String>> {
+        Ok(self.available(root)?.into_iter().map(|stem| format!("{}{stem}", self.prefix())).collect())
+    }
+}
+
+fn valid_std_stem(stem: &str) -> bool {
+    !stem.is_empty() && !matches!(stem, "." | "..") && !stem.contains(['/', '\\', ':'])
+}
+
+/// Packaged data lives beside the executable. Cargo builds use the source
+/// checkout when the executable has no installed std library directory.
+pub(crate) fn std_json_root() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    let executable = executable.canonicalize().unwrap_or(executable);
+    let installed = executable.with_file_name("libraries").join("std");
+    if installed.is_dir() {
+        return Ok(installed);
+    }
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/std"))
+}
+
+pub fn profile_names() -> Result<Vec<String>> {
+    StdJson::Profile.names(&std_json_root()?)
+}
+
+/// External std recipe data to include in the release's library inventory.
+pub fn std_json_inputs(source: Option<&Path>) -> Result<Vec<String>> {
+    let root = match source {
+        Some(source) => source.join("libraries/std"),
+        None => std_json_root()?,
+    };
+    anyhow::ensure!(root.is_dir(), "missing std library directory {}", root.display());
+    let mut paths = Vec::new();
+    for kind in StdJson::ALL {
+        for stem in kind.available(&root)? {
+            paths.push(format!("libraries/std/{}/{stem}.json", kind.directory()));
+        }
+    }
+    Ok(paths)
 }
 
 pub fn library(name: &str) -> Option<&'static Library> {
@@ -205,6 +310,72 @@ pub fn module(name: &str) -> Option<&'static Module> {
 }
 pub fn module_source(name: &str) -> Option<&'static str> {
     module(name).map(|module| module.source)
+}
+/// Resolved setup bindings from the bundled rigid solver description.
+pub const RIGID_RECIPE: &str = include_str!(concat!(env!("OUT_DIR"), "/rigid_compute.json"));
+
+/// Bindings initialized by this kernel on every simulation attempt.
+pub fn rigid_attempt_scratch(unit: &str) -> &'static [&'static str] {
+    let unit = unit.strip_suffix("_world").unwrap_or(unit);
+    include!(concat!(env!("OUT_DIR"), "/rigid_scratch.rs"))
+}
+
+pub mod rigid_receipt { include!(concat!(env!("OUT_DIR"), "/rigid_receipt.rs")); }
+
+/// Whole compute entries use the caller's typed bindings and dispatch.
+pub fn compute_program(name: &str) -> Option<&'static str> {
+    // The same vertex writer serves two sample times declared by the simulation registry.
+    let name = if name == "sim/sparse_collider_midpoint" { "sim/sparse_collider_incoming" } else { name };
+    // Both specializations share contact generation and solver formulas.
+    // With no prescribed primitives the compiler can remove every pose override.
+    macro_rules! pair_source {
+        ($mode:literal, $stage:literal $(, $features:literal)*) => { concat!(
+            $mode,
+            include_str!("../../../libraries/sim/rigid/receipt.slang"),
+            include_str!("../../../libraries/sim/rigid/pair_pose.slang"),
+            $(include_str!(concat!("../../../libraries/sim/rigid/", $features)),)*
+            include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
+    }
+    macro_rules! pair_entries {
+        ($($stage:literal $( => $features:literal)*),+) => { match name {
+            $(concat!("sim/rigid_", $stage) => return Some(pair_source!("", $stage $(, $features)*)),
+              concat!("sim/rigid_", $stage, "_world") =>
+                  return Some(pair_source!("#define RIGID_WORLD_FEATURES_ONLY 1\n", $stage $(, $features)*)),)+
+            _ => {}
+        } };
+    }
+    pair_entries!("sphere_contact" => "pair_features.slang", "convex_axes" => "pair_features.slang" => "cached_pair.slang",
+        "face_contact" => "pair_features.slang", "edge_contact" => "pair_features.slang",
+        "advance_limit" => "pair_features.slang" => "cached_pair.slang", "prepare_contacts" => "cached_pair.slang",
+        "solve_contacts" => "contact_impulse.slang", "dense_solve" => "contact_impulse.slang", "cache_contacts");
+    macro_rules! entry {
+        ("soft", "self_count") => { concat!("#define CLOTH_COUNT_ONLY\n",
+            include_str!("../../../libraries/sim/soft/programs/self_generate.slang")) };
+        ("rigid", "color_pairs") => { concat!(include_str!("../../../libraries/sim/rigid/contact_colour.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/color_pairs.slang")) };
+        ("rigid", "dense_colour") => { concat!(include_str!("../../../libraries/sim/rigid/contact_colour.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/dense_colour.slang")) };
+        ("rigid", "wake_changes") => { concat!(include_str!("../../../libraries/sim/rigid/receipt.slang"),
+            include_str!("../../../libraries/sim/rigid/cached_pair.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/wake_changes.slang")) };
+        ("rigid", $stage:tt) => { concat!(include_str!("../../../libraries/sim/rigid/receipt.slang"),
+            include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
+        ($module:tt, $stage:tt) => { include_str!(concat!("../../../libraries/sim/", $module, "/programs/", $stage, ".slang")) };
+    }
+    macro_rules! entries {
+        ($($module:tt => [$($stage:tt),+]),+) => { match name {
+            $($(concat!("sim/", $module, "_", $stage) => Some(entry!($module, $stage)),)+)+
+            _ => None,
+        } };
+    }
+    entries!(
+        "sparse" => ["reserve_rows", "collider_clock", "collider_incoming", "collider_vertices"],
+        "soft" => ["visual","snapshot", "self_count", "self_generate", "self_refit", "self_solve", "save_tick", "start_tick", "check_tets", "finish_particles", "finish_attempt", "finish_tick", "bend", "contact", "apply_surface_contact", "surface_features", "active_contacts", "contact_patch", "assemble_contact", "refit_collider", "elastic", "predict", "publish", "reset_bend", "reset_membrane", "reset_tet", "strain", "update_velocity"],
+        "smoke" => ["advect", "sources", "forces", "divergence", "pressure", "project", "collider_vertices"],
+        "rigid" => ["support_load", "wake_changes", "clock", "free_velocity", "sample_collider",
+            "pose_shape", "advance_pose", "build_bounds", "color_pairs", "dense_colour", "islands", "kinematic_velocity",
+            "order_pairs", "pair_offsets", "publish_instances", "query_pairs", "sort_bounds", "swept_bounds"]
+    )
 }
 /// The library data a bundled program's unbound `Image` input reads when its result is for `display`. The
 /// caller checks `luminances` against the destination's.
@@ -226,6 +397,8 @@ pub fn material_programs<'a>() -> impl Iterator<Item = &'a str> {
 /// Error-only guidance for removed module names; these never resolve to source.
 pub fn removed_module(name: &str) -> Option<String> {
     let key = match name {
+        "smoke" => "smoke",
+        old if old.starts_with("smoke/") || old.starts_with("smoke.") => "smoke",
         "post/white_balance" | "post.white_balance" => "post/white_balance",
         "std/particles" | "std.particles" => "std/particles",
         "std/display" | "std.display" => "std/display",
@@ -245,6 +418,8 @@ fn permanent_std_homes_are_visible_and_unique() {
 #[test]
 fn geometry_and_simulation_libraries_have_help() {
     for name in ["geo", "sim"] {
-        assert!(library(name).unwrap().help.starts_with(name));
+        let library = library(name).unwrap();
+        assert!(!library.listed);
+        assert!(library.help.starts_with(name));
     }
 }

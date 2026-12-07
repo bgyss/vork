@@ -1,6 +1,8 @@
 """Runtime selection must not silently borrow a different installation."""
 import sys
 import json
+import io
+from contextlib import redirect_stderr
 import os
 import shutil
 from pathlib import Path
@@ -41,6 +43,23 @@ def npm_installation(binary, root, *, global_install=False, nested=False):
     return launcher, native
 
 
+class SimulationBuilderDiagnostics(unittest.TestCase):
+    def test_successful_builders_forward_stderr(self):
+        from vork.sim import _builder
+
+        for name in ("rigid", "smoke"):
+            with self.subTest(builder=name):
+                warning = f"{name} warning\n"
+                reply = SimpleNamespace(returncode=0, stderr=warning,
+                                        stdout='{"scene":{"version":2},"result":{}}')
+                stderr = io.StringIO()
+                scene = {}
+                with patch.object(_builder, "run_engine", return_value=reply), redirect_stderr(stderr):
+                    self.assertEqual(_builder.build(name, scene, {}), {})
+                self.assertEqual(scene, {"version": 2})
+                self.assertEqual(stderr.getvalue(), warning)
+
+
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures')
 class EngineDiscovery(unittest.TestCase):
     def setUp(self):
@@ -61,6 +80,20 @@ class EngineDiscovery(unittest.TestCase):
         expected = self.binary('vork')
         self.assertEqual(engine(), expected)
         subprocess.run([engine(), '--version'], check=True, capture_output=True)
+
+    def test_std_reply_preserves_unicode_in_a_non_utf8_locale(self):
+        path = Path(self.binary('vork'))
+        for label in ['Zoë', '東京']:
+            with self.subTest(label=label):
+                reply = json.dumps(label, ensure_ascii=False).encode('utf-8')
+                escaped = ''.join(f'\\{byte:03o}' for byte in reply)
+                write_executable(path, '#!/bin/sh\n'
+                    + f'if [ "$1" = "--version" ]; then printf "{escaped}" >&2; echo "vork {VERSION} (commit abc; API v2)"; '
+                    + f"else printf '{escaped}'; fi\n")
+                subprocess.run([sys.executable, '-c',
+                    f'import vork; assert vork.std("probe") == {ascii(label)}'],
+                    env={**os.environ, 'LC_ALL': 'C', 'PYTHONUTF8': '0',
+                         'PYTHONCOERCECLOCALE': '0'}, check=True)
 
     def test_override_precedes_path(self):
         self.binary('vork', '0.1.0-internal.5')
@@ -162,6 +195,9 @@ fn main() {
         println!("vork VERSION (commit abcdef; API v2)");
     } else {
         std::fs::write(std::env::var("VORK_TEST_ARGS").unwrap(), args.join("\\n")).unwrap();
+        if args.len() >= 2 && args[args.len() - 2] == "--report-file" {
+            std::fs::write(args.last().unwrap(), r#"{"warnings":[]}"#).unwrap();
+        }
         println!("[]");
     }
 }
@@ -201,9 +237,10 @@ fn main() {
                         scene = str(root / (name + '.json'))
                         Path(scene).write_text('{}')
                         output = str(root / (name + '.png'))
-                        Path(output + '.meta.json').write_text('{"warnings": []}')
                         render(scene, output)
-                        self.assertEqual(record.read_text(encoding='utf-8').splitlines(), ['render', scene, '--out', output])
+                        args = record.read_text(encoding='utf-8').splitlines()
+                        self.assertEqual(args[:-1], ['render', scene, '--out', output, '--report-file'])
+                        self.assertEqual(Path(args[-1]).name, 'report.json')
                         self.assertEqual(ask(scene, []), [])
                         self.assertEqual(record.read_text(encoding='utf-8').splitlines(), ['ask', scene, '-'])
                         asset = str(root / (name + '.glb'))

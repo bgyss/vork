@@ -2,8 +2,10 @@
 //! resolved calls, stores, immutable words, branch joins and fixed-loop execution.
 //! Unsupported operations stay unknown; resource validation stubs are never proofs.
 use super::*;
+mod quotient;
+pub(super) use quotient::Places;
 
-fn bounds(v: &Value) -> Option<(f64, f64)> {
+pub(super) fn bounds(v: &Value) -> Option<(f64, f64)> {
     let (mut a,mut b)=match *v {
         Value::PossiblyNaN(ref value) => return bounds(value),
         Value::Integer(n) => (n as f64,n as f64),
@@ -211,37 +213,73 @@ fn square(v: Value) -> Value {
 
 // Equal intervals do not imply equal values. Two loads of the same
 // place agree within a single Naga Emit, which cannot contain a store.
+// Iterative: `hop` is asked before each projection or load followed, and a
+// refused hop answers "not the same", which only loses precision.
 fn same_operand(
     expressions: &naga::Arena<E>, emit: &std::ops::Range<u32>,
-    a: naga::Handle<E>, b: naga::Handle<E>,
+    mut a: naga::Handle<E>, mut b: naga::Handle<E>, hop: &mut impl FnMut() -> bool,
 ) -> bool {
-    if a == b { return true; }
-    match (&expressions[a], &expressions[b]) {
-        (E::AccessIndex {base: a, index: i}, E::AccessIndex {base: b, index: j}) =>
-            i == j && same_operand(expressions, emit, *a, *b),
-        (E::Load { pointer: x }, E::Load { pointer: y })
-            if emit.contains(&(a.index() as u32)) && emit.contains(&(b.index() as u32)) =>
-            same_operand(expressions, emit, *x, *y),
-        (E::LocalVariable(a), E::LocalVariable(b)) => a == b,
-        (E::FunctionArgument(a), E::FunctionArgument(b)) => a == b,
-        _ => false,
+    loop {
+        if a == b { return true; }
+        (a, b) = match (&expressions[a], &expressions[b]) {
+            (E::AccessIndex {base: x, index: i}, E::AccessIndex {base: y, index: j}) if i == j => (*x, *y),
+            (E::Load { pointer: x }, E::Load { pointer: y })
+                if emit.contains(&(a.index() as u32)) && emit.contains(&(b.index() as u32)) => (*x, *y),
+            (E::LocalVariable(x), E::LocalVariable(y)) => return x == y,
+            (E::FunctionArgument(x), E::FunctionArgument(y)) => return x == y,
+            _ => return false,
+        };
+        if !hop() { return false; }
     }
 }
+/// An identity test's own allowance outside a quotient: `count` hops.
+fn hops(mut count: usize) -> impl FnMut() -> bool {
+    move || { let allowed = count > 0; count = count.saturating_sub(1); allowed }
+}
 
-// A self-dot sums nonnegative products. Repeatedly adding the largest
-// squared lane encloses every accumulation order, including fused products.
+// Squared lanes are nonnegative. The largest possible intermediate sets an
+// ULP bound for every rounding, including reassociated or fused products.
 fn squared_length(vector: Value) -> Value {
+    if let Value::ShellPosition { squared:[lo,hi], .. } = vector { return Value::NumberRange(lo,hi); }
     let Value::Parts(parts) = vector else { return Value::Unknown; };
     let nan = parts.iter().any(may_be_nan);
-    let mut largest = 0f64;
+    let (mut lo, mut hi) = (0., 0.);
     for part in &parts {
-        let Some((_, upper)) = bounds(&square(part.clone())) else { return Value::Unknown; };
-        largest = largest.max(upper);
+        let Some((a,b)) = bounds(&square(part.clone())) else { return Value::Unknown; };
+        lo += a;
+        hi += b;
     }
-    let mut sum = Value::Number(0.);
-    for _ in parts {
-        sum = binary(naga::BinaryOperator::Add, sum, Value::NumberRange(0., largest));
+    let ceiling = (hi as f32).next_up();
+    if !ceiling.next_up().is_finite() { return Value::Unknown; }
+    let error = parts.len() as f64 * (f64::from(ceiling.next_up()) - f64::from(ceiling) + f64::from(f32::MIN_POSITIVE));
+    let value = match enclosure(lo-error, hi+error) {
+        Value::NumberRange(a,b) => Value::NumberRange(a.max(0.),b),
+        other => other,
+    };
+    if nan { possibly_nan(value) } else { value }
+}
+
+// A general dot product encloses each lane product, exact or fused, then
+// every accumulation order: no partial sum exceeds the summed lane
+// magnitudes, so each of the n roundings moves it by at most one ULP of
+// that sum, or by a flushed subnormal.
+fn dot(a: Value, b: Value) -> Value {
+    let (Value::Parts(a), Value::Parts(b)) = (a, b) else { return Value::Unknown; };
+    if a.len() != b.len() || !a.iter().chain(&b).all(|v| matches!(v,
+        Value::Number(_) | Value::NumberRange(..) | Value::PossiblyNaN(_))) {
+        return Value::Unknown;
     }
+    let nan = a.iter().chain(&b).any(may_be_nan);
+    let lanes = a.len() as f64;
+    let (mut lo, mut hi, mut magnitude) = (0f64, 0f64, 0f64);
+    for (x, y) in a.into_iter().zip(b) {
+        let Some((p, q)) = bounds(&binary(naga::BinaryOperator::Multiply, x, y)) else { return Value::Unknown; };
+        lo += p; hi += q; magnitude += p.abs().max(q.abs());
+    }
+    let ceiling = (magnitude as f32).next_up();
+    if !ceiling.next_up().is_finite() { return Value::Unknown; }
+    let error = lanes * (f64::from(ceiling.next_up()) - f64::from(ceiling) + f64::from(f32::MIN_POSITIVE));
+    let sum = enclosure(lo - error, hi + error);
     if nan { possibly_nan(sum) } else { sum }
 }
 
@@ -420,7 +458,7 @@ pub(super) fn guide_operator(e: &E, get: &impl Fn(naga::Handle<E>) -> Value) -> 
         _ => return None,
     })
 }
-pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga::Handle<E>,emit:&std::ops::Range<u32>,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
+pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga::Handle<E>,emit:&std::ops::Range<u32>,places:&dyn Fn()->std::rc::Rc<Places>,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
     use naga::MathFunction as M;
     let expressions = &function.expressions;
     Some(match expressions[handle] {
@@ -439,11 +477,21 @@ pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga
                 }
             }
         },
-        E::Binary {op:naga::BinaryOperator::Multiply,left,right} if same_operand(expressions,emit,left,right) && floating(get(left)) => square(get(left)),
+        E::Binary {op:naga::BinaryOperator::Multiply,left,right} if same_operand(expressions,emit,left,right,&mut hops(64)) && floating(get(left)) => square(get(left)),
+        // The denominator's lower bound is the fallback; a provable term
+        // relation between numerator and denominator gives the tighter bound.
+        E::Binary {op:naga::BinaryOperator::Divide,left,right} if floating(get(left)) || floating(get(right)) => {
+            let fallback=binary(naga::BinaryOperator::Divide,get(left),get(right));
+            match quotient::enclose(function,emit,places,left,right,get) {
+                Some(related) => quotient::intersect(related,fallback),
+                None => fallback,
+            }
+        }
         E::Binary {op,left,right} if floating(get(left)) || floating(get(right))=>binary(op,get(left),get(right)),
         E::Unary {op:naga::UnaryOperator::Negate,expr} if floating(get(expr))=>negate(get(expr)),
         E::Swizzle {size,vector,pattern}=>Value::Parts(pattern[..size as usize].iter().map(|c|get(vector).part(*c as usize)).collect()),
-        E::Math {fun:M::Dot,arg,arg1:Some(b),..} if same_operand(expressions,emit,arg,b) => squared_length(get(arg)),
+        E::Math {fun:M::Dot,arg,arg1:Some(b),..} if same_operand(expressions,emit,arg,b,&mut hops(64)) => squared_length(get(arg)),
+        E::Math {fun:M::Dot,arg,arg1:Some(b),..} => dot(get(arg),get(b)),
         E::Math {fun:M::SmoothStep,arg,arg1:Some(b),arg2:Some(x),..} => smooth_step(get(arg),get(b),get(x)),
         E::Math {fun:M::Sin,arg,..}=>trigonometric(get(arg),false),
         E::Math {fun:M::Cos,arg,..}=>trigonometric(get(arg),true),
@@ -473,42 +521,72 @@ pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga
     })
 }
 
-pub(super) fn failure(e:&E,v:&Value)->Option<String> {
+pub(super) fn failure(e:&E,v:&Value,get:&impl Fn(naga::Handle<E>)->Value)->Option<String> {
     fn unknown(v:&Value)->bool {match v {Value::Unknown|Value::Position|Value::Time|Value::Independent=>true,Value::Parts(p)=>p.iter().any(unknown),_=>false}}
     if !unknown(v) {return None;}
     Some(match e {
         E::Math {fun,..}=>format!("math operation {fun:?} has no finite enclosure for these operands"),
-        E::Binary {op:naga::BinaryOperator::Divide,..}=>"division denominator crosses zero or leaves the certified normal range, or its quotient overflows".into(),
+        // An unbounded operand is reported where it arose; it says nothing about the denominator.
+        E::Binary {op:naga::BinaryOperator::Divide,left,right} if !unknown(&get(*left)) && !unknown(&get(*right))=>
+            "division denominator crosses zero or leaves the certified normal range, or its quotient overflows".into(),
         E::Binary {op,..}=>format!("arithmetic {op:?} has an unbounded/unsupported operand or overflows f32"),
         _=>"unsupported shader expression".into(),
     })
 }
 
 pub(super) fn majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
+    coefficient_bound(module,entry,words,ranges,position,world,times,MediumBound::Extinction)
+}
+
+pub(super) enum MediumBound {
+    Extinction, ShellExtinction([f64;2]),
+    Emission,
+}
+
+pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound)->Result<f32> {
     let (_,function)=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("medium coefficient bridge missing")?;
     ensure!(position.iter().chain(world.iter().flatten()).chain(std::iter::once(&times)).all(|[a,b]|a.is_finite() && b.is_finite() && a<=b),"invalid certification domain");
     let coordinates=|position:[[f32;2];3]| Value::Parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
     let time=Value::NumberRange(f64::from(times[0]),f64::from(times[1]));
     let words=words.iter().copied().collect();
     let ranges = (!ranges.is_empty()).then(|| std::sync::Arc::new(ranges.clone()));
-    let (value,state)=evaluate_mode(module,function,&[coordinates(position),time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),None,true,false,None,None,None,false,ranges);
+    let local=if let MediumBound::ShellExtinction([inner,outer])=coefficient {
+        ensure!(inner>=0. && outer.is_finite() && inner<=outer, "invalid shell");
+        let top = ((outer*outer) as f32).next_up();
+        let error=6.*(f64::from(top.next_up())-f64::from(top)+f64::from(f32::MIN_POSITIVE));
+        let (lo,hi)=bounds(&enclosure(inner*inner-error,outer*outer+error)).context("unrepresentable shell")?;
+        Value::ShellPosition {axes:position,squared:[lo.max(0.),hi]}
+    } else {coordinates(position)};
+    let (value,state)=evaluate_mode(module,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),None,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     for channel in 0..3 {
-        let sigma=binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel));
+        let (sigma,name)=match coefficient {
+            MediumBound::Extinction | MediumBound::ShellExtinction(_) => (binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel)), "extinction"),
+            MediumBound::Emission => (value.part(2).part(channel), "emission"),
+        };
         let (_,upper)=bounds(&sigma).filter(|(_,hi)|hi.is_finite()).with_context(|| {
             let failures=state.proof_failures.lock().unwrap().iter().cloned().collect::<Vec<_>>();
             let reason=if failures.is_empty() {"unbounded dependency, resource read or unsupported shader expression".to_owned()}else{failures.join("; ")};
-            format!("cannot prove finite extinction in channel {channel}: {reason}")
+            format!("cannot prove finite {name} in channel {channel}: {reason}")
         })?;
         maximum=maximum.max(upper as f32);
     }
-    ensure!(maximum.is_finite(),"extinction enclosure overflows f32");
+    ensure!(maximum.is_finite(),"medium coefficient enclosure overflows f32");
     Ok(if maximum>0. {maximum.max(f32::MIN_POSITIVE)}else{maximum})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shell_position_loses_its_radius_after_component_writes() {
+        let mut local = Value::ShellPosition {axes:[[-10.,10.];3], squared:[81.,100.]};
+        assert_eq!(bounds(&squared_length(local.clone())), Some((81.,100.)));
+        for axis in 0..3 { assign(&mut local, &[axis], Value::Number(0.)); }
+        let (lo,hi) = bounds(&squared_length(local)).unwrap();
+        assert!(lo <= 0. && hi < 1.);
+    }
+
     #[test]
     fn negate_keeps_flush_and_signed_zero_uncertainty() {
         let tiny = f64::from(f32::from_bits(1));
@@ -540,9 +618,296 @@ mod tests {
         ] {assert_eq!(binary(op,a,b),expected);}
     }
     fn prove(body:&str)->Result<f32> {
-        let source=format!("struct Coefficients {{absorption:vec3<f32>,scattering:vec3<f32>,emission:vec3<f32>,phase:f32}}\nfn point(p:vec3<f32>,time:f32,base:u32,world:vec3<f32>)->Coefficients {{var m:Coefficients;{body} return m;}}");
+        prove_coefficient(body, MediumBound::Extinction)
+    }
+    fn prove_coefficient(body:&str, coefficient:MediumBound)->Result<f32> {
+        prove_in(body, None, coefficient)
+    }
+    fn prove_in(body:&str, world:Option<[[f32;2];3]>, coefficient:MediumBound)->Result<f32> {
+        prove_declared("", body, world, coefficient)
+    }
+    fn prove_declared(declarations:&str, body:&str, world:Option<[[f32;2];3]>, coefficient:MediumBound)->Result<f32> {
+        let source=format!("{declarations}\nstruct Coefficients {{absorption:vec3<f32>,scattering:vec3<f32>,emission:vec3<f32>,phase:f32}}\nfn point(p:vec3<f32>,time:f32,base:u32,world:vec3<f32>)->Coefficients {{var m:Coefficients;{body} return m;}}");
         let module=naga::front::wgsl::parse_str(&source)?;
-        majorant(&module,"point",&[],&BTreeMap::new(),[[-1.,1.];3],None,[0.,2.])
+        coefficient_bound(&module,"point",&[],&BTreeMap::new(),[[-1.,1.];3],world,[0.,2.],coefficient)
+    }
+    fn prove_world(body:&str, world:[[f32;2];3])->Result<f32> {
+        prove_in(body, Some(world), MediumBound::Extinction)
+    }
+    const DIRECTION: &str = "vec3(-0.877,-0.408,-0.252)";
+    #[test]
+    fn dot_of_distinct_vectors_encloses_every_lane_product() -> Result<()> {
+        // |dot(p, d)| over the unit cube peaks at the sum of |d| lanes.
+        let reach = 0.877f32 + 0.408 + 0.252;
+        let bound = prove(&format!("m.absorption=vec3(dot(p,{DIRECTION})+2.);"))?;
+        assert!(bound >= 2. + reach && bound < 2. + reach + 1e-5, "{bound}");
+        let bound = prove(&format!("m.absorption=vec3(2.-dot(p,{DIRECTION}));"))?;
+        assert!(bound >= 2. + reach && bound < 2. + reach + 1e-5, "{bound}");
+        // The enclosure holds f32 results in every lane order, fused or not.
+        let Value::NumberRange(lo, hi) = dot(
+            Value::Parts(vec![Value::Number(1e8), Value::Number(1.), Value::Number(-1e8)]),
+            Value::Parts(vec![Value::Number(1.), Value::NumberRange(0.5, 3.), Value::Number(1.)]),
+        ) else { panic!("missing enclosure"); };
+        for (a, b, c) in [(1e8f32, 3f32, -1e8f32), (1e8, -1e8, 3.), (3., 1e8, -1e8), (1e8, 0.5, -1e8)] {
+            let sequential = f64::from((a + b) + c);
+            let fused = f64::from(a.mul_add(1., b) + c);
+            assert!(lo <= sequential.min(fused) && sequential.max(fused) <= hi, "[{lo}, {hi}] misses {sequential} {fused}");
+        }
+        assert_eq!(dot(Value::Parts(vec![Value::Unknown, Value::Number(0.)]), Value::Parts(vec![Value::Number(1.); 2])), Value::Unknown);
+        Ok(())
+    }
+    #[test]
+    fn self_dot_is_nonnegative_under_negation() -> Result<()> {
+        // A self-dot's lower end is zero, so its negation never exceeds zero.
+        let bound = prove("m.absorption=vec3(1.+min(-dot(p-vec3(.5),p-vec3(.5)),0.)+max(-dot(p,p),-10.)+10.);")?;
+        assert!(bound >= 11. && bound < 11.0001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn division_by_a_positive_constant_square_keeps_the_sign() -> Result<()> {
+        let bound = prove("let r=.35; m.absorption=vec3(dot(p,p)/(r*r));")?;
+        let expected = 3. / (0.35f32 * 0.35);
+        assert!(bound >= expected && bound < expected * 1.0001, "{bound} vs {expected}");
+        let bound = prove("let r=.35; m.absorption=vec3(1.+min(-dot(p,p)/(r*r),0.));")?;
+        assert!((1. .. 1.00001).contains(&bound), "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn exponential_of_a_nonpositive_operand_is_at_most_one() -> Result<()> {
+        let bound = prove("let r=.35; m.absorption=vec3(.2*exp(-dot(p,p)/(r*r)));")?;
+        assert!(bound >= 0.2 && bound < 0.2 * 1.0001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn axis_falloff_certifies_over_world_carrier_bounds() -> Result<()> {
+        // Sizzle n-robot's sun-shaft dust in a box carrier, read in world space.
+        let body = format!("let d={DIRECTION}; let q=world-vec3(2.2,.96,0.); let a=dot(q,d); let perp=q-vec3(a)*d;
+            let r=.35; let k=.2*exp(-dot(perp,perp)/(r*r)); m.scattering=vec3(k)*vec3(1.,.97,.92);
+            m.absorption=vec3(k)*vec3(.04,.05,.07);");
+        let bound = prove_world(&body, [[0.,4.],[0.,3.],[-2.,2.]])?;
+        let peak = 0.2f32 * 1.04;
+        assert!(bound >= peak && bound < peak * 1.0001, "{bound} vs {peak}");
+        // Without carrier bounds world space stays unbounded.
+        assert!(prove(&body).is_err());
+        Ok(())
+    }
+    #[test]
+    fn unprovable_falloffs_still_refuse() {
+        for body in [
+            // The radius crosses zero inside the carrier.
+            "let r=p.y; m.absorption=vec3(exp(-dot(p,p)/(r*r)));",
+            // A growing exponential overflows somewhere in the carrier.
+            "m.absorption=vec3(exp(1000.*dot(p,vec3(1.,0.,0.))));",
+            "m.absorption=vec3(1./dot(p,p));",
+        ] {
+            let error = prove(body).unwrap_err().to_string();
+            assert!(error.contains("cannot prove finite extinction"), "{body}: {error}");
+        }
+        // An unbounded numerator is reported as such, not as a singular denominator.
+        let error = prove("m.absorption=vec3(world.x/2.);").unwrap_err().to_string();
+        assert!(error.contains("arithmetic Divide has an unbounded") && !error.contains("denominator"), "{error}");
+    }
+    #[test]
+    fn quotient_by_a_floor_of_its_own_weight_is_at_most_the_other_factor() -> Result<()> {
+        // x*7/max(x, eps): the denominator's floor alone gives 7e6.
+        let bound = prove("let x=saturate(p.x); m.absorption=vec3(x)*vec3(7.)/vec3(max(x,1e-6));")?;
+        assert!(bound >= 7. && bound < 7.0001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn weighted_mix_over_its_stored_total_lies_in_the_hull_of_the_weights() -> Result<()> {
+        // Single-store locals, as Slang emits them; channel 2 mixes 3 and -1.
+        let bound = prove("var a:f32=saturate(p.x); var b:f32=saturate(p.y); var total:f32=a+b;
+            var u:vec3<f32>=vec3(a); var den:vec3<f32>=vec3(max(total,1e-6));
+            m.absorption=(u*vec3(.1,.2,3.)+vec3(b)*vec3(2.,.5,-1.))/den;")?;
+        assert!(bound >= 3. && bound < 3.001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn ratio_of_a_square_to_its_shifted_base_is_at_most_the_base() -> Result<()> {
+        // c*c/(c+knee) <= c; the floor alone gives 25/0.04.
+        let bound = prove("let c=saturate(p.x)*5.; m.absorption=vec3(c*c/(c+.04));")?;
+        assert!(bound >= 5. && bound < 5.001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn unprovable_quotient_relations_keep_the_denominator_floor() -> Result<()> {
+        // Each case reaches its fallback value (at least 1e6) somewhere in
+        // the unit cube, so a tighter bound would be a picture bug.
+        for body in [
+            // One weight counted twice: (u+v) at a = 1e-6.
+            "let a=saturate(p.x); m.absorption=vec3(a*.5+a*.5)/vec3(max(a*.5,1e-6));",
+            // A term whose weight is not in the denominator.
+            "let a=saturate(p.x); let b=saturate(p.y); m.absorption=vec3((a+b)/max(a,1e-6));",
+            // A weight that can be negative: max picks the floor.
+            "let x=p.x; m.absorption=vec3(abs(x/max(x,1e-6)));",
+            // The weight is stored again after the total was taken.
+            "var a:f32=saturate(p.x)*1e-9; var t:f32=max(a,1e-6); a=saturate(p.y); m.absorption=vec3(a/t);",
+            // The total is read before its only store, so it is still zero there.
+            "var a:f32=saturate(p.x); var t:f32; let early=max(t,1e-6); t=a; m.absorption=vec3(a/early);",
+            // A weight from a branch is not a single top-level store.
+            "var a:f32=0.; if p.z>0. {a=saturate(p.x);} let t=max(a,1e-6); a=1.; m.absorption=vec3(a/t);",
+        ] {
+            let bound = prove(body)?;
+            assert!(bound >= 1e6 * 0.999, "{body}: {bound}");
+        }
+        Ok(())
+    }
+    /// The largest binary32 result over a grid of the unit cube, evaluated
+    /// in the shader's own operation order (gradual underflow).
+    fn runtime_peak(f: impl Fn(f32, f32, f32) -> f32) -> f32 {
+        let grid = [-1f32, -0.5, 0., 0.25, 0.5, 0.75, 1.];
+        let mut peak = 0f32;
+        for x in grid { for y in grid { for z in grid { peak = peak.max(f(x, y, z)); } } }
+        peak
+    }
+    #[test]
+    fn regrouped_products_are_not_cancelled() -> Result<()> {
+        // Audit 336-1: (x*z)*y over max((x*y)*z, eps) at x = y = 1e-25,
+        // z = 1e30. The denominator's x*y underflows to zero; the numerator
+        // stays normal, so the runtime ratio is 1e10, not about one.
+        let operands = "let x=1e-25*saturate(p.x); let y=1e-25*saturate(p.y); let z=1e30*saturate(p.z);";
+        let saturate = |v: f32| v.clamp(0., 1.);
+        let operands_at = |a: f32, b: f32, c: f32| (1e-25f32 * saturate(a), 1e-25f32 * saturate(b), 1e30f32 * saturate(c));
+        let regrouped = prove(&format!("{operands} m.absorption=vec3(((x*z)*y)/max((x*y)*z,1e-30));"))?;
+        let peak = runtime_peak(|a, b, c| { let (x, y, z) = operands_at(a, b, c); ((x * z) * y) / ((x * y) * z).max(1e-30) });
+        assert!(peak >= 1e10 && regrouped >= peak, "{regrouped} vs runtime {peak}");
+        // The same grouping, written twice, is two evaluations: still the floor.
+        let twice = prove(&format!("{operands} m.absorption=vec3((((x*y)*z)*7.)/max((x*y)*z,1e-30));"))?;
+        let peak = runtime_peak(|a, b, c| { let (x, y, z) = operands_at(a, b, c); (((x * y) * z) * 7.) / ((x * y) * z).max(1e-30) });
+        assert!(peak <= 7. && twice >= 1e6, "{twice} vs runtime {peak}");
+        // One shared evaluation of the weight is the relation.
+        let shared = prove(&format!("{operands} let w=(x*y)*z; m.absorption=vec3((w*7.)/max(w,1e-30));"))?;
+        assert!(shared >= peak && shared < 7.0001, "{shared} vs runtime {peak}");
+        Ok(())
+    }
+    #[test]
+    fn flushed_results_are_amplified_by_later_factors() -> Result<()> {
+        // w*a rounds up to the smallest subnormal (67% high) and b scales
+        // that error by 1e30: 1.40e15 at runtime, above the 8.41e14 the
+        // cofactor a*b allows.
+        let a = 8.407791e-16f32;
+        let bound = prove(&format!("let w=1e-30*saturate(p.x); let a={a:e}*saturate(p.y); let b=1e30*saturate(p.z);
+            m.absorption=vec3(((w*a)*b)/max(w,1e-30));"))?;
+        let peak = runtime_peak(|x, y, z| {
+            let (w, a, b) = (1e-30f32 * x.clamp(0., 1.), a * y.clamp(0., 1.), 1e30f32 * z.clamp(0., 1.));
+            ((w * a) * b) / w.max(1e-30)
+        });
+        assert!(peak > 1.4e15 && bound >= peak, "{bound} vs runtime {peak}");
+        Ok(())
+    }
+    #[test]
+    fn disjoint_enclosures_keep_the_ordinary_result() {
+        let ordinary = Value::NumberRange(5., 6.);
+        assert_eq!(quotient::intersect(Value::NumberRange(1., 2.), ordinary.clone()), ordinary);
+        assert_eq!(quotient::intersect(Value::NumberRange(1., 5.5), ordinary), Value::NumberRange(5., 5.5));
+    }
+    #[test]
+    fn certificate_search_stops_at_its_budget() -> Result<()> {
+        // Audit 336-4: sixteen terms, each the product of the same sixteen
+        // denominator addends, used to multiply 16^16 choices in a machine
+        // word (zero in release, a panic with overflow checks).
+        let factors = (0..16).map(|i| format!("let f{i}=saturate(p.x+{i}.);")).collect::<String>();
+        let product = (0..16).map(|i| format!("f{i}")).collect::<Vec<_>>().join("*");
+        let numerator = vec![format!("({product})"); 16].join("+");
+        let total = (0..16).map(|i| format!("f{i}")).collect::<Vec<_>>().join("+");
+        let bound = prove(&format!("{factors} m.absorption=vec3(({numerator})/({total}));"))?;
+        // Every factor is one at p.x = 1, so the ratio reaches one there.
+        assert!(bound >= 1., "{bound}");
+        // Eight weights is the limit the relation uses; a ninth term is not proved.
+        let weights = |n: usize| {
+            let terms = (0..n).map(|i| format!("a{i}*{}.", i + 1)).collect::<Vec<_>>().join("+");
+            let total = (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>().join("+");
+            let operands = (0..n).map(|i| format!("let a{i}=saturate(p.x+{i}.*.1);")).collect::<String>();
+            prove(&format!("{operands} m.absorption=vec3(({terms})/max({total},1e-6));"))
+        };
+        let eight = weights(8)?;
+        assert!(eight >= 8. && eight < 8.001, "{eight}");
+        assert!(weights(9)? >= 1e6);
+        Ok(())
+    }
+    #[test]
+    fn shared_subexpressions_spend_one_visit_budget() -> Result<()> {
+        // Audit 341-3: thirty doublings `s = s + s` are 31 nodes but 2^30
+        // paths; collecting the denominator's addends used to follow every
+        // path. The shared budget ends the search and the ordinary enclosure
+        // applies: 7 over the floor 2^30 * 1e-20.
+        let chain = |name: &str, first: &str| {
+            let mut lets = format!("let {name}0={first};");
+            for i in 1..=30 { lets += &format!("let {name}{i}={name}{p}+{name}{p};", p = i - 1); }
+            lets
+        };
+        let started = std::time::Instant::now();
+        let x = "let x=saturate(p.x);";
+        let bound = prove(&format!("{x} {} m.absorption=vec3(x*7./s30);", chain("s", "max(x,1e-20)")))?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        let ordinary = (7. / (2f64.powi(30) * f64::from(1e-20f32))) as f32;
+        assert!(bound >= ordinary && bound <= ordinary * 1.001, "{bound} vs {ordinary}");
+        // A short chain stays within the budget and keeps the relation:
+        // x*7 over 2^4 * max(x, eps) is at most 7/16 (proved at most 7).
+        let short = chain("s", "max(x,1e-20)");
+        let short = short.split("let s5").next().unwrap();
+        let bound = prove(&format!("{x} {short} m.absorption=vec3(x*7./s4);"))?;
+        assert!(bound >= 7. / 16. && bound < 7.001, "{bound}");
+        Ok(())
+    }
+    /// Structs nested `depth` deep around one f32, a value of that type
+    /// holding `inner`, and a read of its field.
+    fn nested(depth: usize) -> String {
+        (1..=depth).fold("struct N0 {v:f32}\n".to_owned(), |text, i| text + &format!("struct N{i} {{n:N{}}}\n", i - 1))
+    }
+    fn nest(depth: usize, inner: &str) -> String {
+        (0..=depth).fold(inner.to_owned(), |text, i| format!("N{i}({text})"))
+    }
+    fn field(value: &str, depth: usize) -> String { format!("{value}{}.v", ".n".repeat(depth)) }
+    #[test]
+    fn deep_projections_are_compared_hop_by_hop() -> Result<()> {
+        // e-qualrev on #4786: two separately emitted reads of one nested
+        // field are compared one projection at a time, each hop charged to
+        // the quotient's budget. Within it they are still the same value.
+        let depth = 60;
+        let read = field("t", depth);
+        let bound = prove_declared(&nested(depth), &format!("let t={}; m.absorption=vec3({read}*7./max({read},1e-6));",
+            nest(depth, "saturate(p.x)")), None, MediumBound::Extinction)?;
+        assert!(bound >= 7. && bound < 7.0001, "{bound}");
+        // A different innermost value is not the same, even with every projection equal.
+        let bound = prove_declared(&nested(depth), &format!("let t={}; let u={}; m.absorption=vec3({}*7./max({},1e-6));",
+            nest(depth, "saturate(p.x)"), nest(depth, "saturate(p.x)"), field("t", depth), field("u", depth)), None, MediumBound::Extinction)?;
+        assert!(bound >= 7e6 * 0.999, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn deep_projections_under_shared_sums_spend_the_budget() -> Result<()> {
+        // Fifteen independently built values, each read through sixty
+        // projections and summed: every addend is compared with the others
+        // hop by hop, and within the budget the relation holds.
+        let depth = 60;
+        let values = (0..15).map(|i| format!("let t{i}={};", nest(depth, &format!("saturate(p.x-{i}.*.1)")))).collect::<String>();
+        let total = (0..15).map(|i| field(&format!("t{i}"), depth)).collect::<Vec<_>>().join("+");
+        let numerator = format!("{}*7.", field("t0", depth));
+        let prove_over = |chain: &str, denominator: &str| prove_declared(&nested(depth),
+            &format!("{values} let s0=max({total},1e-20); {chain} m.absorption=vec3({numerator}/{denominator});"), None, MediumBound::Extinction);
+        let bound = prove_over("", "s0")?;
+        assert!(bound >= 7. && bound < 7.001, "{bound}");
+        // Doubled four times, every path repeats those comparisons: about
+        // 500 walk calls, far inside the budget, but sixteen passes of
+        // roughly 6,000 charged projection hops each. The shared budget ends
+        // the search and the ordinary enclosure applies: 7 over 2^4 * 1e-20.
+        let chain = (1..=4).map(|i| format!("let s{i}=s{p}+s{p};", p = i - 1)).collect::<String>();
+        let started = std::time::Instant::now();
+        let bound = prove_over(&chain, "s4")?;
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        let ordinary = (7. / (2f64.powi(4) * f64::from(1e-20f32))) as f32;
+        assert!(bound >= ordinary && bound <= ordinary * 1.001, "{bound} vs {ordinary}");
+        Ok(())
+    }
+    #[test]
+    fn emission_bound_uses_brightest_channel_and_ignores_extinction() -> Result<()> {
+        let bound=prove_coefficient("m.absorption=vec3(100.);m.emission=vec3(0.,3.*max(p.x,0.),1.);",MediumBound::Emission)?;
+        assert!((3.0..3.00001).contains(&bound));
+        assert_eq!(prove_coefficient("m.scattering=vec3(100.);",MediumBound::Emission)?,0.);
+        Ok(())
     }
     #[test]
     fn integer_conversion_encloses_backend_rounding() -> Result<()> {

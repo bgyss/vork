@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 320, 180]},
+  "render": {"resolution": [320, 180], "fps": 8, "duration": 1, "background": "#244a3e"},
+  "nodes": [
+    {"type": "path", "d": "M0 0h320v180H0Z", "fill": "linear-gradient(120deg, #0d2a28, #4b6e52)"},
+    {"name": "lower-third", "translation": [-180, 114, 0], "children": [
+      {"type": "path", "d": "M0 0h180v48H0Z", "fill": "#101d20"},
+      {"type": "path", "d": "M0 0h4v48H0Z", "fill": "#e2e384"},
+      {"type": "text", "content": "Cedar Ridge", "font": "../2d/assets/Aileron-Bold.otf",
+       "translation": [12, 6, 0], "font-size": 19, "fill": "#f5f6ea"},
+      {"type": "text", "content": "WEST TRAIL", "font": "../2d/assets/Aileron-Bold.otf",
+       "translation": [13, 28, 0], "font-size": 10, "letter-spacing": 1, "fill": "#e2e384"}
+    ]}
+  ],
+  "animation": [{"tracks": [
+    {"path": ["nodes", "lower-third", "translation"], "keys": [[0, [-180, 114, 0]], [0.5, [16, 114, 0]]]}
+  ]}]
+}

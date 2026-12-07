@@ -90,11 +90,19 @@ macro_rules! constants {
                     write!(out,"case {index}: return {value:?};").unwrap();
                 }
                 out.push_str("default:return 0.;}}\n");
+                writeln!(out, "public enum LampReplayPlane : uint {{ {} }}", LAMP_REPLAY_PLANES.join(", ")).unwrap();
             }
             out
         }
     };
 }
+/// Lamp replay's receiver planes in the interface record, in order. The
+/// shader's `LampReplayPlane` enum is generated from this list and the host
+/// bound `REG_PATH_LAMP_REPLAY_PLANES` is its length, so the two cannot drift.
+const LAMP_REPLAY_PLANES: &[&str] = &[
+    "Total", "NormalX", "NormalY", "NormalZ", "ReflectedX", "ReflectedY",
+    "ReflectedZ", "Roughness", "DiffuseWeight", "SpecularWeight",
+];
 constants! {
     // Existing path roulette policy, shared with raster continuation. These
     // bound survival probability, never optical-event depth.
@@ -104,6 +112,7 @@ constants! {
     // Bound scalarized dielectric descriptors to 56 words; larger stacks stay indexed.
     REG_PATH_BOUNDED_BOUNDARIES: u32 = 16 => "u32";
     REG_PATH_REGISTER_BOUNDARIES: u32 = 8 => "u32";
+    REG_CAMERA_SOLID_BATCH: u32 = 32 => "u32";
     // Connection rows are shared by the host reservation and shader queues.
     // Analytic estimates pair a source and continuation sample. Other surface
     // families have one row per event (diffuse, reflection, transmission).
@@ -118,6 +127,14 @@ constants! {
     REG_PATH_MESH_BASE: u32 = REG_PATH_ENVIRONMENT_BASE + REG_PATH_EVENT_TERMS => "u32";
     REG_PATH_FIELD_BASE: u32 = REG_PATH_MESH_BASE + REG_PATH_EVENT_TERMS => "u32";
     REG_PATH_SURFACE_TERMS: u32 = REG_PATH_FIELD_BASE + REG_PATH_EVENT_TERMS => "u32";
+    // Each path slot has one interface record. Its owner is decided at install
+    // and checked where the host sizes it (passes/path.rs): boundary queues keep
+    // a dielectric segment pair there (two segments, each one word longer with
+    // interior media, and two flag words); an install without boundary queues
+    // lends the record's first planes to lamp replay's receiver state instead.
+    REG_PATH_SEGMENT_WORDS: u32 = 6 => "u32";
+    REG_PATH_INTERFACE_WORDS: u32 = 2 * REG_PATH_SEGMENT_WORDS + 2 => "u32";
+    REG_PATH_LAMP_REPLAY_PLANES: u32 = LAMP_REPLAY_PLANES.len() as u32 => "u32";
     // Medium scatter reuses the surface reservation for camera and phase
     // scratch, then for source results. Segment results live in their own tail.
     REG_PATH_MEDIUM_CAMERA_ORIGIN_TERM: u32 = REG_PATH_ENVIRONMENT_BASE => "u32";
@@ -133,7 +150,11 @@ constants! {
     // Spatial-source proposal: global uniform support, not a radiance clamp.
     REG_ANALYTIC_LIGHT_SAMPLES: u32 = 8u32 => "u32";
     REG_SAMPLING_STREAM_ANALYTIC_SOURCE: u32 = 26u32 => "u32";
+    // Independent member draw for a coincident lamp run met by a continuation ray.
+    REG_SAMPLING_STREAM_LAMP_RUN: u32 = 27u32 => "u32";
     REG_LIGHT_TREE_UNIFORM_MIX: f32 = 0.25 => "f32";
+    // Quantization steps of each angle of a light-tree leaf's emission-cone axis (16 bits).
+    REG_LIGHT_TREE_AXIS_STEPS: u32 = 65535u32 => "u32";
     // Squared-distance guide regularization inside a punctual source.
     REG_LIGHT_TREE_MIN_DISTANCE_SQUARED: f32 = 1e-12 => "f32";
     // IEEE-754 binary32 spacing at one.
@@ -142,8 +163,6 @@ constants! {
     REG_FP32_MAX: f32 = f32::MAX => "f32";
     // Unit roundoff u=2^-24; gamma(7) bounds a four-term dot product without FMA.
 
-    // math: pi, retaining the environment convolution literal.
-    REG_PI: f32 = common::PI as f32 => "f32";
     // BC7 mode-5/6 principal-axis convergence and endpoint least-squares quality.
     REG_BC7_PCA_ITERATIONS: u32 = 8 => "u32";
     REG_BC7_ENDPOINT_REFINEMENTS: u32 = 2 => "u32";
@@ -292,6 +311,7 @@ constants! {
     REG_LIGHT_RAY_WORD: u32 = common::LIGHT_RAY_WORD as u32 => "u32";
     REG_LIGHT_RAY_LINK_WORD: u32 = common::LIGHT_RAY_LINK_WORD as u32 => "u32";
     REG_LIGHT_RAY_OPAQUE: u32 = common::LIGHT_RAY_OPAQUE as u32 => "u32";
+    REG_LIGHT_RAY_PHOTON: u32 = common::LIGHT_RAY_PHOTON as u32 => "u32";
     REG_LIGHT_RAY_SHADOWED: u32 = common::LIGHT_RAY_SHADOWED as u32 => "u32";
     REG_LIGHT_RAY_SHADOWED_BY_ALL: u32 = common::LIGHT_RAY_SHADOWED_BY_ALL as u32 => "u32";
     // Retained diffusion gets this many probes in addition to the exposure budget:
@@ -342,6 +362,7 @@ constants! {
     REG_SAMPLING_STREAM_PROBE_EMITTER: u32 = 17u32 => "u32";
     REG_SAMPLING_STREAM_PROBE_TRIANGLE: u32 = 18u32 => "u32";
     REG_SAMPLING_STREAM_SECONDARY_EMITTER: u32 = 19u32 => "u32";
+    REG_SAMPLING_STREAM_POINT_PRIMITIVE: u32 = 32u32 => "u32";
     REG_SAMPLING_STREAM_RAY_GI_LOBE: u32 = 7u32 => "u32";
     // Stable visibility prefixes process one fixed block per workgroup.
     REG_CAMERA_CULL_GROUP: u32 = common::CAMERA_CULL_GROUP => "u32";

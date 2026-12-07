@@ -11,12 +11,14 @@ import platform
 import re
 import shutil
 import tempfile
+import time
 import subprocess
 import tarfile
 import tomllib
 import urllib.request
 
-from vdb_dist import check_vdb_asset, vdb_asset
+from release_platforms import extended_windows_path
+from vdb_dist import check_vdb_asset, check_take_io_asset, native_asset
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'dist/vdb'
@@ -85,15 +87,27 @@ def build(args, target):
 
     trees = {}
     for name, spec in SOURCES.items():
-        if 'directory' not in spec:
+        if name == 'alembic' and args.take_io_output is None:
             continue
         archive = fetch(name, spec, cache)
         tree = source / spec['directory']
         if not tree.is_dir():
             source.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=source) as temporary, tarfile.open(archive) as tar:
+            # Source archives can contain paths beyond MAX_PATH even when the
+            # selected CMake targets use only short paths.
+            with tempfile.TemporaryDirectory(dir=extended_windows_path(source)) as temporary, tarfile.open(archive) as tar:
                 tar.extractall(temporary, filter='data')
-                (Path(temporary) / tree.name).rename(tree)
+                staged = Path(temporary) / tree.name
+                # Windows scanners can briefly hold the freshly extracted directory.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        staged.rename(extended_windows_path(tree))
+                        break
+                    except PermissionError as error:
+                        if getattr(error, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.25)
         trees[name] = tree
 
     cmake('zlib', trees['zlib'], ['-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_TESTING=OFF'])
@@ -107,8 +121,11 @@ def build(args, target):
     cmake('tbb', trees['tbb'], ['-DTBB_TEST=OFF', '-DTBB_STRICT=OFF',
                                '-DTBBMALLOC_BUILD=OFF', '-DTBB_ENABLE_IPO=OFF'])
     cmake('imath', trees['imath'], ['-DIMATH_INSTALL_PKG_CONFIG=OFF'])
+    boost_libraries = 'iostreams;interprocess'
+    if args.take_io_output is not None:
+        boost_libraries += ';property_tree'
     cmake('boost', trees['boost'], [
-        '-DBOOST_INCLUDE_LIBRARIES=iostreams;interprocess', '-DBOOST_RUNTIME_LINK=static',
+        f'-DBOOST_INCLUDE_LIBRARIES={boost_libraries}', '-DBOOST_RUNTIME_LINK=static',
         *[f'-DBOOST_IOSTREAMS_ENABLE_{codec}=OFF' for codec in ('ZLIB', 'BZIP2', 'LZMA', 'ZSTD')],
     ])
     vdb_flags = [
@@ -127,14 +144,21 @@ def build(args, target):
         *vdb_flags,
     ])
     suffix = '.lib' if target == 'windows-x64' else '.a'
-    cmake('helper', ROOT / 'tools/vdb', [
+    helper_flags = [
         f'-DCMAKE_MODULE_PATH={(prefix / "lib/cmake/OpenVDB").as_posix()}',
         f'-DNANOVDB_INCLUDE_DIR={(trees["openvdb"] / "nanovdb").as_posix()}',
         f'-DBLOSC_INCLUDE_DIR={(prefix / "include").as_posix()}',
         f'-DBLOSC_LIBRARY={(prefix / "lib" / ("libblosc" + suffix)).as_posix()}',
         f'-DOpenVDB_openvdb_LIBRARY={(prefix / "lib" / ("libopenvdb" + suffix)).as_posix()}',
         *vdb_flags,
-    ], ['vork-vdb', 'vork-vdb-fixture', 'vork-vdb-witness'] if args.fixture else [])
+    ]
+    cmake('helper', ROOT / 'tools/vdb', helper_flags,
+          ['vork-vdb', 'vork-vdb-fixture', 'vork-vdb-witness'] if args.fixture else [])
+    if args.take_io_output is not None:
+        cmake('alembic', trees['alembic'], [
+            '-DUSE_HDF5=OFF', '-DUSE_BINARIES=OFF', '-DUSE_TESTS=OFF', '-DALEMBIC_SHARED_LIBS=OFF',
+        ])
+        cmake('take-io', ROOT / 'tools/take-io', helper_flags)
     return prefix, trees
 
 
@@ -165,9 +189,11 @@ def imports(executable, target):
     }
 
 
-def package(args, target, prefix, trees):
+def package(output_dir, target, prefix, trees, kind):
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
-    executable = prefix / 'bin' / ('vork-vdb.exe' if target == 'windows-x64' else 'vork-vdb')
+    program = f'vork-{kind}'
+    suffix = '.exe' if target == 'windows-x64' else ''
+    executable = prefix / 'bin' / (program + suffix)
     if target == 'linux-x64':
         run('llvm-strip-15', '--strip-all', executable)
     if target == 'darwin-arm64':
@@ -191,20 +217,22 @@ def package(args, target, prefix, trees):
         'blosc': source_files('blosc', 'LICENSE.txt', 'LICENSES/BITSHUFFLE.txt', 'LICENSES/FASTLZ.txt', 'LICENSES/STDINT.txt'),
         'zlib': source_files('zlib', 'LICENSE'),
     }
+    if kind == 'take-io':
+        licenses['alembic'] = {'Alembic-LICENSE.txt': ROOT / 'tools/take-io/Alembic-LICENSE.txt'}
     components = [{
         'name': name, 'version': spec['version'], 'url': spec['url'],
         'source_sha256': spec['sha256'], 'license': spec['license'],
         'linkage': 'static and headers' if name == 'openvdb' else 'static',
         'notices': sorted(licenses[name]),
-    } for name, spec in SOURCES.items()]
+    } for name, spec in SOURCES.items() if name in licenses]
 
     def add_component(name, version, license, linkage, files, source):
         licenses[name] = files
         components.append(dict(name=name, version=version, license=license, linkage=linkage,
                                notices=sorted(files), source=source))
 
-    add_component('vork-vdb', version, 'LicenseRef-vork-Preview', 'executable source',
-                  {'vork-LICENSE.txt': ROOT / 'LICENSE'}, 'tools/vdb')
+    add_component(program, version, 'LicenseRef-vork-Preview', 'executable source',
+                  {'vork-LICENSE.txt': ROOT / 'LICENSE'}, f'tools/{kind}')
     add_component('LZ4', '1.9.4', 'BSD-2-Clause', 'static via Blosc',
                   source_files('blosc', 'LICENSES/LZ4.txt'), 'c-blosc source archive')
     add_component('Bitshuffle and FastLZ', SOURCES['blosc']['version'], 'MIT', 'static via Blosc',
@@ -241,8 +269,8 @@ def package(args, target, prefix, trees):
         'executable_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
         'native_imports': sorted(names), **platform_info, 'components': components,
     }
-    args.output.mkdir(parents=True, exist_ok=True)
-    archive = args.output / vdb_asset(version, target)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    archive = output_dir / native_asset(kind, version, target)
     files = {executable.name: executable.read_bytes(),
              'dependencies.json': (json.dumps(manifest, indent=2) + '\n').encode()}
     for notices in licenses.values():
@@ -254,9 +282,11 @@ def package(args, target, prefix, trees):
                 info.mode = 0o755 if name == executable.name else 0o644
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
-    check_vdb_asset(archive, version, target)
-    sums = args.output / 'SHA256SUMS'
-    sums.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n', newline='\n')
+    check = check_take_io_asset if kind == 'take-io' else check_vdb_asset
+    check(archive, version, target)
+    if kind == 'vdb':
+        sums = output_dir / 'SHA256SUMS'
+        sums.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n', newline='\n')
     print(f'{archive}: {archive.stat().st_size} compressed bytes, {sum(map(len, files.values()))} installed bytes')
 
 
@@ -264,6 +294,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--take-io-output', type=Path, help='also stage the statically linked take I/O helper')
     parser.add_argument('--cmake', default='cmake')
     parser.add_argument('--jobs', default=min(os.cpu_count() or 1, 8), type=int)
     parser.add_argument('--fixture', action='store_true', help='also build the non-shipping import witness generator')
@@ -272,7 +303,9 @@ def main():
     if not target:
         parser.error('build natively on Linux x86_64, macOS arm64 or Windows x86_64')
     prefix, trees = build(args, target)
-    package(args, target, prefix, trees)
+    package(args.output, target, prefix, trees, 'vdb')
+    if args.take_io_output is not None:
+        package(args.take_io_output, target, prefix, trees, 'take-io')
 
 
 if __name__ == '__main__':

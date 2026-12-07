@@ -1,11 +1,8 @@
 // Test-only input and readback for the production CoreVideo/Metal converter.
 // Hardware video decoders can reject I_PCM bitstreams before conversion.
-#import <CoreVideo/CoreVideo.h>
+#include "metal.h"
 #import <Metal/Metal.h>
 #include <string.h>
-
-extern void *vork_conversion_open(void *device, const char *shader);
-extern void *vork_conversion_frame(void *conversion, CVPixelBufferRef pixels, int matrix);
 
 void *vork_vector_conversion_open(const char *shader) {
     @autoreleasepool {
@@ -34,9 +31,15 @@ int vork_metal_vector(void *conversion, const unsigned char *nv12, int width, in
             }
         }
         CVPixelBufferUnlockBaseAddress(pixels, 0);
-        id<MTLTexture> result = (__bridge_transfer id<MTLTexture>)vork_conversion_frame(conversion, pixels, matrix);
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:width height:height mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageShaderWrite;
+        id<MTLTexture> result = [device newTextureWithDescriptor:desc];
+        bool converted = result && vork_conversion_frame(conversion, pixels, matrix, (__bridge void *)result);
         CFRelease(pixels);
-        if (!result || result.mipmapLevelCount != 1) return 0;
+        if (!converted || result.mipmapLevelCount != 1) return 0;
 
         NSUInteger row = (width * 4 + 255) & ~255u;
         id<MTLBuffer> read = [result.device newBufferWithLength:row * height options:MTLResourceStorageModeShared];

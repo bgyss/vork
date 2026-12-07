@@ -114,6 +114,46 @@ impl super::CommandEncoder {
             }
         })
     }
+
+    fn flush_query_copy_results(
+        &mut self,
+        buffer: &super::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        if size == 0
+            || !self
+                .device
+                .workarounds
+                .contains(super::Workarounds::QUERY_COPY_COMPUTE_BARRIER)
+        {
+            return;
+        }
+        // AMD's PAL/AMDVLK driver implements `vkCmdCopyQueryPoolResults` on the
+        // compute stage rather than the fixed-function transfer stage, so
+        // wgpu-core's subsequent `TRANSFER_WRITE -> TRANSFER_READ` barrier does
+        // not order a following `vkCmdCopyBuffer` against it. Bridge the
+        // compute write into the transfer stage immediately after the resolve.
+        let barrier = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer.raw)
+            .offset(offset)
+            .size(size);
+        unsafe {
+            self.device.raw.cmd_pipeline_barrier(
+                self.active,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[barrier],
+                &[],
+            );
+        }
+    }
 }
 
 impl crate::CommandEncoder for super::CommandEncoder {
@@ -489,6 +529,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )
         };
+        self.flush_query_copy_results(buffer, 0, wgt::QUERY_SIZE as vk::DeviceSize);
     }
     unsafe fn reset_queries(&mut self, set: &super::QuerySet, range: Range<u32>) {
         unsafe {
@@ -508,18 +549,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         stride: wgt::BufferSize,
     ) {
+        let count = range.end - range.start;
         unsafe {
             self.device.raw.cmd_copy_query_pool_results(
                 self.active,
                 set.raw,
                 range.start,
-                range.end - range.start,
+                count,
                 buffer.raw,
                 offset,
                 stride.get(),
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )
         };
+        self.flush_query_copy_results(buffer, offset, u64::from(count) * stride.get());
     }
 
     unsafe fn build_acceleration_structures<'a, T>(&mut self, descriptor_count: u32, descriptors: T)

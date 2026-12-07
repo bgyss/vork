@@ -315,7 +315,7 @@ impl Compiler {
             Ok(compact) => Ok(compact),
             Err(error) => {
                 if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
-                    eprintln!("path material optimization failed: {error:#}; passing the original module to the driver");
+                    crate::progress::line(format!("path material optimization failed: {error:#}; passing the original module to the driver"));
                 }
                 Ok(code)
             }

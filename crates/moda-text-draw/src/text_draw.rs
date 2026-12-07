@@ -16,6 +16,7 @@
 //! Fonts come from a `moda_text::TextHost` — vendored bytes under `fixtures/oracle/fonts` natively (env
 //! `MODA_FONTS_DIR` overrides), the installed VFS on wasm.
 
+use std::io::Write as _;
 mod bitmap;
 
 use crate::records::{Column, PendingRecords};
@@ -906,7 +907,7 @@ impl TextDraw {
 
         // M5b (docs/productionization.md): env-gated pipeline-compile stats.
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-            eprintln!("moda-pipeline-stat: {module_id} desc=text msaa={sample_count} blend=-");
+            let _ = writeln!(std::io::stderr(), "moda-pipeline-stat: {module_id} desc=text msaa={sample_count} blend=-");
         }
         let make_pipeline = |check: bool| {
             let bitmap_check = check && composed;

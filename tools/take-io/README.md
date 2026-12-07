@@ -2,7 +2,7 @@
 
 The Linux, Apple Silicon and Windows dependency manifests are in
 [dependencies.json](dependencies.json). Build Alembic with `USE_HDF5=OFF`.
-Install OpenVDB with its CMake find modules. With those prefixes available,
+Install OpenVDB with its CMake find modules and matching NanoVDB headers. For a source checkout set `NANOVDB_INCLUDE_DIR` in CMake to the directory containing `nanovdb/NanoVDB.h`. With those prefixes available,
 build the host executable from the repository root.
 
 ```sh

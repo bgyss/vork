@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "base": "std/final",
-  "settings": {
-    "seed": 0,
-    "denoise": false
-  },
-  "description": "Final quality/cost level."
-}

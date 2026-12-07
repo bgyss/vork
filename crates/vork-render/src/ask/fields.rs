@@ -16,7 +16,7 @@ fn lookup(mut value: Value, path: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn named<'a>(path: &'a str, names: impl Iterator<Item = &'a str>) -> Option<(&'a str, &'a str)> {
+pub(super) fn named<'a>(path: &'a str, names: impl Iterator<Item = &'a str>) -> Option<(&'a str, &'a str)> {
     names
         .filter(|name| !name.is_empty())
         .filter_map(|name| {
@@ -32,6 +32,10 @@ fn node(pose: &Pose, index: usize) -> Result<Value> {
     // These fields deliberately omit defaults when writing a scene; an answer
     // still exposes the decoded Rust value, including an identity rotation.
     value["rotation"] = json!(source.transform.resolved_rotation());
+    // Scene serialization leaves tool data out; a read returns it as authored.
+    if let Some(extras) = &source.extras {
+        value["extras"] = Value::Object(extras.clone());
+    }
     if let Some(composition) = &source.composition {
         value["composition"]["compositor"] = compositor(&composition.compositor)?;
     }
@@ -96,6 +100,22 @@ fn compositor(entries: &[vork_scene::v2::CompositeEntry]) -> Result<Value> {
     Ok(value)
 }
 
+/// A generated column read as explicit expansion publishes it: its rows as
+/// `data` and no file `count`. Only the rows `tail` reaches are formatted.
+fn generated_buffer(scene: &CpuScene, mut entry: Value, name: &str, tail: &str) -> Result<Value> {
+    entry["count"] = Value::Null;
+    if let Some(row) = tail.strip_prefix("data.") {
+        let (index, component) = row.split_once('.').unwrap_or((row, ""));
+        let index = index.parse::<usize>().context("ask: data requires a row index")?;
+        let mut row = scene.buffer(name, false, Some([index, 1]))?;
+        return lookup(row[0].take(), component);
+    }
+    if tail.is_empty() || tail == "data" {
+        entry["data"] = scene.buffer(name, false, None)?;
+    }
+    lookup(entry, tail)
+}
+
 pub(super) fn read(
     scene: &CpuScene,
     pose: &Pose,
@@ -112,7 +132,8 @@ pub(super) fn read(
             .context("ask: field needs a named material and a property")?;
         return lookup(material(scene, name, &pose.materials[name], Some(tail))?, tail);
     }
-    let mut value = serde_json::to_value(&scene.scene)?;
+    // The stored form: generated columns stay descriptors until a field reads them.
+    let mut value = serde_json::to_value::<&vork_scene::v2::SceneFields>(&scene.scene)?;
     value["$schema"] = json!(scene.scene.schema);
     value["simulation"] = serde_json::to_value(&scene.scene.simulation)?;
     value["propagation"] = serde_json::to_value(&scene.scene.propagation)?;
@@ -158,6 +179,12 @@ pub(super) fn read(
                 json!(scene.image_time(name, pose, request)?.numeric()?);
         }
     }
+    if path.is_empty() || path == "buffers" {
+        for name in scene.scene.generated_buffer_words.keys() {
+            let entry = value["buffers"][name].take();
+            value["buffers"][name] = generated_buffer(scene, entry, name, "")?;
+        }
+    }
     for table in ["images", "buffers", "geometry", "programs"] {
         if let Some(path) = path.strip_prefix(&format!("{table}.")) {
             let (name, tail) = named(
@@ -165,6 +192,9 @@ pub(super) fn read(
                 value[table].as_object().unwrap().keys().map(String::as_str),
             )
             .with_context(|| format!("ask: field needs a named {table} entry and a property"))?;
+            if table == "buffers" && scene.scene.generated_buffer_words.contains_key(name) {
+                return generated_buffer(scene, value[table][name].clone(), name, tail);
+            }
             return lookup(value[table][name].clone(), tail);
         }
     }

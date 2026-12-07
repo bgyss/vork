@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -27,13 +28,30 @@ impl Drop for Project {
     }
 }
 
-const FILES: &[&str] = &[
-    "SKILL.md",
-    "references/shot.md",
-    "references/assets.md",
-    "scripts/chunk-export.py",
-];
 const DESTINATIONS: &[&str] = &[".agents/skills/vork", ".claude/skills/vork"];
+
+fn file_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn read_dir(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                read_dir(root, &path, files);
+            } else {
+                assert!(kind.is_file(), "expected a regular file: {}", path.display());
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    read_dir(root, root, &mut files);
+    files
+}
 
 #[test]
 fn help_uses_the_approved_sentence_and_pointer() {
@@ -111,14 +129,14 @@ fn installs_exact_bytes_is_idempotent_and_refreshes_only_owned_files() {
         String::from_utf8(installed.stdout).unwrap(),
         ".agents/skills/vork/\n.claude/skills/vork/\n"
     );
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/vork");
+    let expected = file_tree(&source);
     let mut mtimes = Vec::new();
     for destination in DESTINATIONS {
-        for name in FILES {
-            let path = project.0.join(destination).join(name);
-            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../skills/vork")
-                .join(name);
-            assert_eq!(fs::read(&path).unwrap(), fs::read(source).unwrap());
+        let installed = project.0.join(destination);
+        assert_eq!(file_tree(&installed), expected, "{destination}");
+        for name in expected.keys() {
+            let path = installed.join(name);
             mtimes.push((
                 path.clone(),
                 fs::metadata(path).unwrap().modified().unwrap(),
@@ -154,19 +172,18 @@ fn installs_exact_bytes_is_idempotent_and_refreshes_only_owned_files() {
         assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time);
     }
     for destination in DESTINATIONS {
-        for name in FILES {
+        for name in expected.keys() {
             fs::write(project.0.join(destination).join(name), "old version").unwrap();
         }
     }
     assert!(project.run().status.success());
     for destination in DESTINATIONS {
-        for name in FILES {
-            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../skills/vork")
-                .join(name);
+        for (name, content) in &expected {
             assert_eq!(
                 fs::read(project.0.join(destination).join(name)).unwrap(),
-                fs::read(source).unwrap()
+                *content,
+                "{destination}/{}",
+                name.display()
             );
         }
         assert_eq!(

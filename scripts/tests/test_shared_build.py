@@ -2,12 +2,15 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('shared_build', Path(__file__).parents[1] / 'shared-build.py')
+scripts = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(scripts))
+spec = importlib.util.spec_from_file_location('shared_build', scripts / 'shared-build.py')
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 
@@ -90,7 +93,7 @@ class ArtifactTests(unittest.TestCase):
             with tarfile.open(archive, 'w') as tf:
                 member = tarfile.TarInfo(name); member.type = kind; member.linkname = '/etc/passwd'
                 tf.addfile(member)
-            with self.assertRaisesRegex(ValueError, 'flat regular'):
+            with self.assertRaisesRegex(ValueError, 'archive contains a nonregular file or unexpected path'):
                 b.unpack(archive, self.root / 'extract')
         self.assertFalse((self.root.parent / 'escape').exists())
 

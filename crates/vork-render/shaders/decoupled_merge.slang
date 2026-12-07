@@ -1,3 +1,4 @@
+import loop_bound;
 // Decoupled shading: merge one batch of visibility passes' keys into the
 // per-pixel slots (decoupled.slang). The slots buffer holds, in order:
 // REG_VISIBILITY_SLOTS dense slots per pixel, one overflow list head per pixel,
@@ -25,6 +26,9 @@ import decoupled_fragment_region;
 // Metal numbers buffers in declaration order, matching the binding order.
 struct MergePass { uint first; uint count; uint samples; uint packet_pixels; uint first_row; };
 [[vk::binding(4,0)]] ConstantBuffer<MergePass> merge_pass;
+bool invalid_link(uint link,uint trips,uint capacity,uint site) {
+    return loop_exhausted(link>capacity ? capacity : trips,capacity,site);
+}
 uint allocate(SlotLayout layout, uint head) {
     uint n;InterlockedAdd(overflow[0],1u,n);
     var entry=0u;
@@ -38,8 +42,11 @@ uint allocate(SlotLayout layout, uint head) {
 }
 
 // Adds `bits` (mask word `word`) to key k's slot, allocating one if it is new.
-// Select first, then update once: returning from the nested search makes
-// llvmpipe lower a descriptor load on an empty execution mask to a null pointer.
+// Select first, then update once, and leave the searches by `break`, never by
+// `return`: an early return from a nested search makes Mesa's NIR carry the
+// `slots` descriptor in a register that only active lanes write. llvmpipe
+// before Mesa 26.2 (upstream 63b89856) takes a uniform descriptor from lane 0
+// when no lane is active, reads that register's zero and dereferences it.
 // Keep the dense search's trip count uniform, including lanes already matched.
 bool key_before(uint2 a,uint2 b) {
     return a.x<b.x || (a.x==b.x && a.y<b.y);
@@ -47,7 +54,7 @@ bool key_before(uint2 a,uint2 b) {
 
 void insert(uint2 k, uint bits, SlotLayout layout, uint pixel, uint word,
             uint links, inout uint cursor) {
-    var found=false;var chosen=0u;
+    var found=false;var chosen=0u;var exhausted=false;
     for (uint s=0u;s<REG_VISIBILITY_SLOTS;s++) {
         if (!found) {
             let at=layout.dense(pixel,s);
@@ -62,7 +69,9 @@ void insert(uint2 k, uint bits, SlotLayout layout, uint pixel, uint word,
         // into the index. An empty composition list makes any old head stale.
         if (slots[head]!=0u) {
             following=slots[cursor];
-            while (following!=0u) {
+            for(uint visits=0u;;visits++) {
+                if(following==0u) break;
+                if(invalid_link(following,visits,overflow[2],REG_LOOP_SITE_MERGE_SORTED_INSERT)) {exhausted=true;break;}
                 let at=layout.entry(following-1u)+1u;
                 let key=uint2(slots[at],slots[at+1u]);
                 if (!key_before(key,k)) {
@@ -74,12 +83,16 @@ void insert(uint2 k, uint bits, SlotLayout layout, uint pixel, uint word,
             }
         }
     } else if (!found) {
-        for (var e=slots[head];e!=0u;e=slots[layout.entry(e-1u)]) {
+        var e=slots[head];
+        for(uint visits=0u;e!=0u;visits++) {
+            if(invalid_link(e,visits,overflow[2],REG_LOOP_SITE_MERGE_INSERT)) {exhausted=true;break;}
             let at=layout.entry(e-1u)+1u;
             if (slots[at]==k.x && slots[at+1u]==k.y) {chosen=at;found=true;break;}
+            e=slots[layout.entry(e-1u)];
         }
     }
-    if (!found) {
+    // An exhausted walk was recorded for the host, which refuses the frame.
+    if (!found && !exhausted) {
         let e=allocate(layout,slots[head]);
         if (e!=0u) {
             slots[head]=e;chosen=layout.entry(e-1u)+1u;found=true;
@@ -100,14 +113,29 @@ bool fragment_before(uint a,uint b) {
 // links for its pixel, so it can sort them before assigning persistent slots.
 // Bottom-up merge sort needs no extra storage or bound on the layer count.
 uint sort_fragments(FragmentRegion list,uint head) {
-    for (uint span=1u;;span*=2u) {
+    let capacity=list.capacity();
+    let passes=1u+uint(firstbithigh(capacity));
+    uint span=1u;
+    for(uint pass=0u;;pass++) {
+        if(loop_exhausted(pass,passes,REG_LOOP_SITE_MERGE_PASSES)) return 0u;
+        uint visits=0u;
         var left=head;var tail=0u;var runs=0u;
-        while (left!=0u) {
+        for(uint run=0u;;run++) {
+            if(left==0u) break;
+            if(invalid_link(left,run,capacity,REG_LOOP_SITE_MERGE_RUNS)) return 0u;
             runs++;
             var right=left;var left_count=0u;
-            for (;left_count<span && right!=0u;left_count++) {right=fragments[list.record(right-1u)];}
+            for (;left_count<span && right!=0u;left_count++) {
+                if(invalid_link(right,left_count,capacity,REG_LOOP_SITE_MERGE_SPLIT)) return 0u;
+                right=fragments[list.record(right-1u)];
+            }
             var right_count=span;
-            while (left_count!=0u || (right_count!=0u && right!=0u)) {
+            for(;left_count!=0u || (right_count!=0u && right!=0u);visits++) {
+                if(left_count!=0u && left==0u) {
+                    loop_exhausted(capacity,capacity,REG_LOOP_SITE_MERGE_NODES);
+                    return 0u;
+                }
+                if(invalid_link(left,visits,capacity,REG_LOOP_SITE_MERGE_NODES) || invalid_link(right,visits,capacity,REG_LOOP_SITE_MERGE_NODES)) return 0u;
                 let take_right=left_count==0u || (right_count!=0u && right!=0u &&
                     fragment_before(list.record(right-1u),list.record(left-1u)));
                 let chosen=take_right ? right : left;
@@ -120,6 +148,7 @@ uint sort_fragments(FragmentRegion list,uint head) {
         }
         fragments[list.record(tail-1u)]=0u;
         if (runs==1u) {return head;}
+        span+=min(span,capacity-span);
     }
 }
 
@@ -178,8 +207,10 @@ void merge(uint3 gid : SV_DispatchThreadID) {
         var head=fragments[list.head(layer,gid.xy)];
         if (head==0u) {continue;}
         var cursor=root;
+        if(invalid_link(head,0u,capacity,REG_LOOP_SITE_MERGE_OUTPUT)) return;
         let first=list.record(head-1u);let next=fragments[first];
         if (next==0u) {insert_fragment(first,layout,pixel,word,links,cursor);continue;}
+        if(invalid_link(next,0u,capacity,REG_LOOP_SITE_MERGE_OUTPUT)) return;
         let second=list.record(next-1u);
         if (fragments[second]==0u) {
             let swap=fragment_before(second,first);
@@ -188,8 +219,12 @@ void merge(uint3 gid : SV_DispatchThreadID) {
             continue;
         }
         head=sort_fragments(list,head);
-        for (var e=head;e!=0u;e=fragments[list.record(e-1u)]) {
-            insert_fragment(list.record(e-1u),layout,pixel,word,links,cursor);
+        var e=head;
+        for(uint visits=0u;e!=0u;visits++) {
+            if(invalid_link(e,visits,capacity,REG_LOOP_SITE_MERGE_OUTPUT)) return;
+            let at=list.record(e-1u);
+            insert_fragment(at,layout,pixel,word,links,cursor);
+            e=fragments[at];
         }
     }
 }

@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Condvar, Mutex, OnceLock},
-    time::Duration,
 };
 
 use crate::{
@@ -11,16 +10,15 @@ use crate::{
     host_memory::{Monitor, child_rss},
 };
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
-// The cold fog install reached 3.1 GB in the renderer while building stages.
-// Leave room for heavier material libraries and whole-stage links.
-const PATH_DRIVER_WORKING_SET: u64 = 6 * GIB;
-fn reserve(available: u64) -> u64 {
-    (available / 8).clamp(256 * MIB, 2 * GIB)
-}
-const RETAIN_AT_MOST: u64 = 512 * MIB;
-const POLL: Duration = Duration::from_millis(50);
+use vork_limits::compiler::{
+    DRIVER_CAMERA_WORKING_SET, DRIVER_CONTROL_WORKING_SET, DRIVER_DEFAULT_WORKING_SET,
+    DRIVER_PATH_BYTES_PER_CODE_BYTE, DRIVER_RASTER_BYTES_PER_CODE_BYTE, DRIVER_SECONDARY_WORKING_SET,
+    IDLE_COMPILER_RSS_LIMIT, MAX_BACKGROUND_PATH_WORKERS, MEMORY_POLL_INTERVAL, MIB,
+    OPTIMIZER_WORKING_SET, PATH_DRIVER_WORKING_SET, SLANG_DEFAULT_WORKING_SET,
+    SLANG_REFRACTIVE_WORKING_SET, SLANG_SECONDARY_WORKING_SET, host_memory_reserve,
+};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use vork_limits::compiler::{DRIVER_TRIM_AVAILABLE_THRESHOLD, DRIVER_TRIM_FREE_THRESHOLD};
 
 struct Admission {
     monitor: Option<Monitor>,
@@ -64,14 +62,14 @@ impl State {
         // The watchdog observes what a Slang request actually needs to finish.
         self.running.is_empty()
             || available.is_none_or(|room| {
-                reserved.saturating_add(bytes) <= room.saturating_sub(reserve(room))
+                reserved.saturating_add(bytes) <= room.saturating_sub(host_memory_reserve(room))
             })
     }
 
     fn fits_optional_path(&self, available: u64) -> bool {
         let bytes = PATH_DRIVER_WORKING_SET;
-        self.path_workers < 4
-            && bytes <= available.saturating_sub(reserve(available))
+        self.path_workers < MAX_BACKGROUND_PATH_WORKERS
+            && bytes <= available.saturating_sub(host_memory_reserve(available))
             && self.fits(bytes, false, Some(available))
     }
 
@@ -121,13 +119,13 @@ impl Drop for Permit {
                 .monitor
                 .as_ref()
                 .and_then(Monitor::sample)
-                .is_some_and(|sample| sample.available < 4 * GIB)
+                .is_some_and(|sample| sample.available < DRIVER_TRIM_AVAILABLE_THRESHOLD)
             {
                 // A driver can return gigabytes to its allocator while leaving
                 // those pages resident. Reclaim free arenas before waking Slang.
                 // SAFETY: glibc synchronizes the arena summary and trim.
                 unsafe {
-                    if libc::mallinfo2().fordblks >= GIB as usize {
+                    if libc::mallinfo2().fordblks >= DRIVER_TRIM_FREE_THRESHOLD {
                         libc::malloc_trim(0);
                     }
                 }
@@ -158,7 +156,7 @@ fn admit(bytes: u64, alone: bool) -> Permit {
         if state.fits(bytes, alone, available) {
             break available;
         }
-        state = admission.changed.wait_timeout(state, POLL).unwrap().0;
+        state = admission.changed.wait_timeout(state, MEMORY_POLL_INTERVAL).unwrap().0;
     };
     if alone {
         state.waiting_alone -= 1;
@@ -180,7 +178,7 @@ fn register(
         Request {
             bytes,
             alone,
-            floor: reserve(available.unwrap_or(0)),
+            floor: host_memory_reserve(available.unwrap_or(0)),
             pid: None,
             stopped: None,
         },
@@ -206,14 +204,14 @@ fn slang_working_set(command: &std::process::Command) -> u64 {
         refraction |= arg == "-DVORK_RAY_REFRACTION";
     }
     if frontend {
-        return 512 * MIB;
+        return SLANG_DEFAULT_WORKING_SET;
     }
     match entry {
         // Racing Car's refractive evaluator reached 15 GiB of anonymous RSS
         // in Slang codegen. Preserve margin even when the source is compact.
-        Some("decoupled_programs") if refraction => 18 * GIB,
-        Some("gi_programs" | "reflections_programs") => 6 * GIB,
-        _ => 512 * MIB,
+        Some("decoupled_programs") if refraction => SLANG_REFRACTIVE_WORKING_SET,
+        Some("gi_programs" | "reflections_programs") => SLANG_SECONDARY_WORKING_SET,
+        _ => SLANG_DEFAULT_WORKING_SET,
     }
 }
 
@@ -228,31 +226,32 @@ pub(crate) fn slang(
 /// The pinned optimizer peaked at about 1 GiB on a Barbershop callable.
 /// Both optimizer uses share the admission gate with Slang and the driver.
 pub(crate) fn spirv_optimizer() -> Permit {
-    admit(2 * GIB, false)
+    admit(OPTIMIZER_WORKING_SET, false)
 }
 
 fn driver_working_set(code_bytes: usize, entry: Option<&str>) -> u64 {
+    let raster = (code_bytes as u64).saturating_mul(DRIVER_RASTER_BYTES_PER_CODE_BYTE);
     match entry {
         // Composition and small camera evaluators share this entry name with
         // large refractive evaluators. Scale the reservation for the small
         // modules; retain the Water Draft allowance at 4 MiB and above.
-        Some("decoupled_programs") => (code_bytes as u64)
-            .saturating_mul(4 * 1024)
-            .clamp(512 * MIB, 16 * GIB),
-        Some("gi_programs" | "reflections_programs") => 6 * GIB,
-        // On L4, a single 5.4–5.7 MB guarded Surface raygen reached
-        // 13.5–14.7 GiB RSS. Do not cap its reservation at 6 GiB.
-        Some("path_raygen") if code_bytes >= 4 * MIB as usize => (code_bytes as u64)
-            .saturating_mul(3 * 1024),
-        // Smaller native path builds and depth-only pipelines scale at about
+        Some("decoupled_programs") => raster.clamp(DRIVER_DEFAULT_WORKING_SET, DRIVER_CAMERA_WORKING_SET),
+        // Metal setup's fixed GI and reflection modules are under 600 KiB.
+        // Reserve by source size, keeping the full allowance for large modules.
+        // The Metal HAL independently limits the compiler service's memory.
+        Some("gi_programs" | "reflections_programs") if cfg!(target_os = "macos") => {
+            raster.clamp(DRIVER_DEFAULT_WORKING_SET, DRIVER_SECONDARY_WORKING_SET)
+        }
+        Some("gi_programs" | "reflections_programs") => DRIVER_SECONDARY_WORKING_SET,
+        // Native path builds and depth-only pipelines scale at about
         // 1.5 GiB per MiB of SPIR-V on a 595 L4.
         Some("path_raygen" | "path_material") | None => (code_bytes as u64)
-            .saturating_mul(1536)
-            .clamp(512 * MIB, PATH_DRIVER_WORKING_SET),
+            .saturating_mul(DRIVER_PATH_BYTES_PER_CODE_BYTE)
+            .clamp(DRIVER_DEFAULT_WORKING_SET, PATH_DRIVER_WORKING_SET),
         // Classroom's control shaders were part of a 4.4 GiB process-tree
         // peak. Use that envelope for the material-evaluating control passes.
-        Some("controls_fs" | "transparent_controls_fs") => 4 * GIB,
-        _ => 512 * MIB,
+        Some("controls_fs" | "transparent_controls_fs") => DRIVER_CONTROL_WORKING_SET,
+        _ => DRIVER_DEFAULT_WORKING_SET,
     }
 }
 
@@ -346,7 +345,7 @@ impl Drop for Idle {
 }
 
 pub(crate) fn retain(pid: u32) -> Option<Idle> {
-    if child_rss(pid)? >= RETAIN_AT_MOST {
+    if child_rss(pid)? >= IDLE_COMPILER_RSS_LIMIT {
         return None;
     }
     let admission = admission();
@@ -462,7 +461,7 @@ fn watch(admission: &'static Admission) {
                 }
             }
         }
-        state = admission.changed.wait_timeout(state, POLL).unwrap().0;
+        state = admission.changed.wait_timeout(state, MEMORY_POLL_INTERVAL).unwrap().0;
     }
 }
 
@@ -499,6 +498,24 @@ fn stop(_pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn unnamed_driver_work_reserves_by_code_size() {
+        assert_eq!(driver_working_set(4 * 1024, None), 512 * MIB);
+        assert_eq!(driver_working_set(MIB as usize, None), 1536 * MIB);
+        assert_eq!(driver_working_set(4_233_576, None), PATH_DRIVER_WORKING_SET);
+        // Two large pipelines and two smaller ones fit together
+        // where the fixed reservation admitted only the first two.
+        let mut state = State::default();
+        for (id, bytes) in [3_879_116usize, 4_233_576].into_iter().enumerate() {
+            state.running.insert(id as u64, Request { bytes: driver_working_set(bytes, None), alone: false,
+                floor: GIB, pid: None, stopped: None });
+        }
+        let ordinary = driver_working_set(650_000, None);
+        assert!(state.fits(2 * ordinary, false, Some(20 * GIB)));
+    }
+
     #[test]
     fn small_camera_modules_can_compile_together() {
         let entry = Some("decoupled_programs");
@@ -520,6 +537,24 @@ mod tests {
         assert_eq!(water, 16 * GIB);
         state.running.get_mut(&0).unwrap().bytes = water;
         assert!(!state.fits(water, false, Some(30 * GIB)));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn small_metal_hit_modules_can_compile_together() {
+        let gi = driver_working_set(587_059, Some("gi_programs"));
+        let reflections = driver_working_set(580_550, Some("reflections_programs"));
+        let mut state = State::default();
+        state.running.insert(0, Request {
+            bytes: gi,
+            alone: false,
+            floor: 0,
+            pid: None,
+            stopped: None,
+        });
+        assert!(state.fits(reflections, false, Some(6 * GIB)));
+        assert_eq!(driver_working_set(2 * MIB as usize, Some("gi_programs")), 6 * GIB);
+        assert_eq!(driver_working_set(2 * MIB as usize, Some("reflections_programs")), 6 * GIB);
     }
 
     #[test]
@@ -584,7 +619,7 @@ mod tests {
         let request = || Request {
             bytes: 512 * MIB,
             alone: false,
-            floor: reserve(0),
+            floor: host_memory_reserve(0),
             pid: None,
             stopped: None,
         };
@@ -646,7 +681,7 @@ mod tests {
                 Request {
                     bytes: 512 * MIB,
                     alone: false,
-                    floor: reserve(available.unwrap()),
+                    floor: host_memory_reserve(available.unwrap()),
                     pid: Some(1),
                     stopped: None,
                 },

@@ -62,6 +62,7 @@ pub(crate) enum ChangeKey {
     ComputedGeometry(usize),
     ComputedPositions(usize),
     MaterialAttributes,
+    MediumVacuum,
     MaterialColumn(usize),
     MaterialBuffer(usize),
     /// Source publication consumed by an installed shared field index.
@@ -309,7 +310,7 @@ impl OffsetValues {
     }
 }
 #[derive(Default)]
-struct OffsetGroup {
+pub(crate) struct OffsetGroup {
     offset: f32,
     objects: Vec<usize>,
     deforms: Vec<usize>,
@@ -317,6 +318,79 @@ struct OffsetGroup {
     world_order: Vec<usize>,
     tracks: Option<std::sync::Arc<animation::NodeTracks>>,
     assets: Vec<usize>,
+}
+impl OffsetGroup {
+    pub(crate) fn for_subjects(
+        s: &InstalledScene,
+        offset: f32,
+        nodes: Vec<usize>,
+        assets: Vec<usize>,
+    ) -> Self {
+        let mut group = Self { offset, nodes, assets, ..Self::default() };
+        group.prepare(s);
+        group.tracks = Some(std::sync::Arc::new(s.animation.node_tracks(&group.nodes, &group.assets)));
+        group
+    }
+
+    fn prepare(&mut self, s: &InstalledScene) {
+        let mut required = std::collections::BTreeSet::new();
+        let mut pending = std::mem::take(&mut self.nodes);
+        while let Some(index) = pending.pop() {
+            if !required.insert(index) {
+                continue;
+            }
+            pending.extend(s.targets.rig_dependencies[index].iter().copied());
+            if let Some(target) = s.targets.aims[index].and_then(crate::targets::Aim::node) { pending.push(target); }
+            if let Some(parent) = s.nodes[index].parent {
+                pending.push(parent);
+            }
+            if let Some((asset, _, root, _)) = s.nodes[index].embedded {
+                self.assets.push(asset);
+                pending.push(root);
+            }
+        }
+        self.nodes = required.into_iter().collect();
+        self.world_order = s.targets.order.iter().copied().filter(|i| self.nodes.binary_search(i).is_ok()).collect();
+        self.assets.sort_unstable();
+        self.assets.dedup();
+    }
+
+    pub(crate) fn sample(
+        &self,
+        s: &InstalledScene,
+        request: &vork_time::Request,
+        time: f32,
+        samples: &mut animation::Samples,
+        values: &mut [Option<EvalNode>],
+        worlds: &mut [Mat4],
+        poses: &mut std::collections::HashMap<usize, std::sync::Arc<animation::Pose>>,
+    ) -> Result<()> {
+        let tracks = self.tracks.as_deref().context("nonzero offset track selection missing")?;
+        s.animation.sample_selected_nodes_request(request, time, self.offset, samples, tracks)?;
+        s.targets.reset_rig(&s.nodes, values);
+        s.animation.apply_selected_nodes(samples, values, tracks);
+        let order = if self.world_order.is_empty() { &self.nodes } else { &self.world_order };
+        for &index in order {
+            if s.animation.absent(samples, index) {
+                continue;
+            }
+            s.targets.solve_native(index, &s.nodes, values, worlds, |node| s.animation.absent(samples, node), None);
+            let nodes = SampledNodes::new(&s.nodes, values);
+            let node = &nodes[index];
+            if let Some((asset, local, root, _)) = s.nodes[index].embedded {
+                let pose = poses.entry(asset).or_insert_with(|| {
+                    s.assets[asset].scene_pose(samples, &s.animation, worlds, &nodes[root].node)
+                });
+                worlds[index] = worlds[root] * pose.worlds[local];
+            } else {
+                let world = node_world(&node.node, node.parent.map_or(Mat4::IDENTITY, |parent| worlds[parent]))?;
+                worlds[index] = s.targets.aim(index, world, worlds, &node.node, |target| {
+                    s.animation.absent(samples, target)
+                }).map_err(|error| anyhow::anyhow!("{error} at sample time {}", time + self.offset))?;
+            }
+        }
+        Ok(())
+    }
 }
 pub(crate) fn offset_storage(s: &InstalledScene) -> OffsetValues {
     let mut groups = std::collections::BTreeMap::<u32, OffsetGroup>::new();
@@ -358,25 +432,7 @@ pub(crate) fn offset_storage(s: &InstalledScene) -> OffsetValues {
         }
     }
     for group in groups.values_mut() {
-        let mut required = std::collections::BTreeSet::new();
-        let mut pending = std::mem::take(&mut group.nodes);
-        while let Some(index) = pending.pop() {
-            if !required.insert(index) {
-                continue;
-            }
-            if let Some(target) = s.targets.aims[index].and_then(crate::targets::Aim::node) { pending.push(target); }
-            if let Some(parent) = s.nodes[index].parent {
-                pending.push(parent);
-            }
-            if let Some((asset, _, root, _)) = s.nodes[index].embedded {
-                group.assets.push(asset);
-                pending.push(root);
-            }
-        }
-        group.nodes = required.into_iter().collect();
-        group.world_order = s.targets.order.iter().copied().filter(|i| group.nodes.binary_search(i).is_ok()).collect();
-        group.assets.sort_unstable();
-        group.assets.dedup();
+        group.prepare(s);
     }
     {
         let mut selections = std::collections::HashMap::new();
@@ -412,27 +468,39 @@ pub(crate) fn sample_frame(
         // Rule 1: an absent camera's program state is not evaluated.
         if s.animation.absent(samples,index) {continue;}
         if let Some(camera)=&mut node.camera {
-            camera.time=Some(time);
-            for (binding,value) in s.animation.material_values(samples,0.) {
-                if binding.slot>=camera.offset && binding.slot<camera.offset+camera.words.len() {
-                    let words=programs::sample_words(value,binding);let start=binding.slot-camera.offset;
-                    camera.words[start..start+words.len()].copy_from_slice(&words);
-                }
-            }
-            let selected=std::iter::once(s.render.clone()).filter(|_|index==active_camera)
-                .chain(s.scene.images.values().filter(|image|image.render.as_ref().is_some_and(|render|
-                    render.camera.as_deref().map_or(index==s.camera,|name|name==node.node.name))).filter_map(|image|image.resolved_render(&s.render)));
-            for render in selected {
-                let calibration=camera.sampled_calibration(render.resolution[0] as f32/render.resolution[1] as f32)?;
-                if !render.settings.integrator.is_path() && calibration.is_none() {
+            sample_camera_inputs(camera, &s.animation, samples, time);
+            for [width, height] in crate::camera_program::view_resolutions(
+                &s.scene, &s.render, &s.image_order, &node.node.name, index == active_camera, index == s.camera,
+            ) {
+                let calibration=camera.sampled_calibration(width as f32/height as f32)?;
+                if !s.render.settings.integrator.is_path() && calibration.is_none() {
                     return Err(camera.diagnostic(anyhow::anyhow!(
                         "invalid projective camera calibration: clip.w = 0 (disabled), expected 1 for raster transport"
                     )));
                 }
+                crate::camera_program::admit_raster_range(&s.render.settings, camera, calibration,
+                    worlds[index].w_axis.truncate())?;
             }
         }
     }
     Ok(())
+}
+
+/// Apply the delivery-clock inputs before evaluating a camera's optics.
+pub(crate) fn sample_camera_inputs(
+    camera: &mut crate::camera_program::State,
+    animation: &animation::Plan,
+    samples: &animation::Samples,
+    time: f32,
+) {
+    camera.time = Some(time);
+    for (binding, value) in animation.material_values(samples, 0.) {
+        if binding.slot >= camera.offset && binding.slot < camera.offset + camera.words.len() {
+            let words = programs::sample_words(value, binding);
+            let start = binding.slot - camera.offset;
+            camera.words[start..start + words.len()].copy_from_slice(&words);
+        }
+    }
 }
 
 /// Shared installation and frame pose evaluation; authoring defaults stay untouched.
@@ -461,10 +529,26 @@ pub(crate) fn sample_pose_inputs(
     values: &mut [Option<EvalNode>],
     worlds: &mut [Mat4],
 ) -> Result<()> {
+    sample_pose_inputs_with_rig_misses(
+        originals, assets, animation, targets, request, samples, values, worlds, None,
+    )
+}
+
+pub(crate) fn sample_pose_inputs_with_rig_misses(
+    originals: &[EvalNode],
+    assets: &[Asset],
+    animation: &animation::Plan,
+    targets: &crate::targets::Plan,
+    request: impl Into<vork_time::Request>,
+    samples: &mut animation::Samples,
+    values: &mut [Option<EvalNode>],
+    worlds: &mut [Mat4],
+    misses: Option<&mut animation::ik::Misses>,
+) -> Result<()> {
     let request=request.into();
     let time=request.numeric()?;
     animation.sample_request_into(time, &request, samples)?;
-    apply_pose_samples(originals, assets, animation, targets, time, samples, values, worlds)
+    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, misses)
 }
 
 /// Apply an already sampled plan, including the frame evaluator's instance offsets.
@@ -478,17 +562,36 @@ pub(crate) fn apply_pose_samples(
     values: &mut [Option<EvalNode>],
     worlds: &mut [Mat4],
 ) -> Result<()> {
+    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, None)
+}
+
+fn apply_pose_with_rig_misses(
+    originals: &[EvalNode],
+    assets: &[Asset],
+    animation: &animation::Plan,
+    targets: &crate::targets::Plan,
+    time: f32,
+    samples: &animation::Samples,
+    values: &mut [Option<EvalNode>],
+    worlds: &mut [Mat4],
+    mut misses: Option<&mut animation::ik::Misses>,
+) -> Result<()> {
+    targets.reset_rig(originals,values);
     animation.apply_nodes(samples, values);
-    let nodes = SampledNodes::new(originals, values);
     let mut poses = std::collections::HashMap::new();
     for position in 0..originals.len() {
         let index = targets.order.get(position).copied().unwrap_or(position);
         let original = &originals[index];
-        let node = &nodes[index];
         // Rule 1: an absent node, an absent asset's imported nodes included, is not evaluated.
         if animation.absent(samples, index) { continue; }
+        targets.solve_native(index,originals,values,worlds,|node| animation.absent(samples, node), misses.as_deref_mut());
+        let nodes=SampledNodes::new(originals,values);
+        let node = &nodes[index];
         if let Some((asset, local, root, _)) = original.embedded {
-            let pose = poses.entry(asset).or_insert_with(|| assets[asset].pose_with_plan(samples, animation));
+            let pose = poses.entry(asset).or_insert_with(|| {
+                let rows = misses.as_deref_mut().and_then(|m| m.get_mut(&root)).map(Vec::as_mut_slice);
+                assets[asset].scene_pose_with_rig_misses(samples, animation, worlds, &nodes[root].node, rows)
+            });
             worlds[index] = worlds[root] * pose.worlds[local];
         } else if original.dynamic {
             let world = node_world(&node.node, node.parent.map_or(Mat4::IDENTITY, |p| worlds[p]))?;
@@ -515,7 +618,7 @@ pub(crate) fn apply_pose_samples(
     Ok(())
 }
 impl<'a> SampledNodes<'a> {
-    fn new(nodes: &'a [EvalNode], values: &'a [Option<EvalNode>]) -> Self {
+    pub(crate) fn new(nodes: &'a [EvalNode], values: &'a [Option<EvalNode>]) -> Self {
         Self { nodes, values }
     }
 }
@@ -524,6 +627,28 @@ impl std::ops::Index<usize> for SampledNodes<'_> {
     fn index(&self, id: usize) -> &EvalNode {
         self.values[id].as_ref().unwrap_or(&self.nodes[id])
     }
+}
+
+/// The host placement and shutter diagnostic use the same sampled collapse
+/// and imported mask. Compute-owned placements publish their own visibility.
+pub(crate) fn sampled_mesh_visibility(
+    s: &InstalledScene,
+    root: &crate::install::MeshRoot,
+    samples: &animation::Samples,
+    nodes: &SampledNodes<'_>,
+    worlds: &[Mat4],
+    poses: &mut std::collections::HashMap<usize, std::sync::Arc<animation::Pose>>,
+) -> (bool, u32) {
+    if s.animation.absent(samples, root.node) || buffers::node_collapsed(nodes, root.node) {
+        return (true, 0);
+    }
+    let Some((asset, local)) = root.imported_pose else {
+        return (false, root.imported_visibility);
+    };
+    let pose = poses.entry(asset).or_insert_with(|| {
+        s.assets[asset].scene_pose(samples, &s.animation, worlds, &nodes[s.assets[asset].owner].node)
+    });
+    (pose.collapsed[local], pose.visibility[local])
 }
 
 impl FrameSlot {
@@ -551,6 +676,15 @@ impl FrameSlot {
         shadow_changes.sample += 1;
         changes.bytes.clear();
         changes.uploads.clear();
+        // All path rays and captures in this sample use this clock for medium coefficients.
+        if s.pipelines.denoise && !s.medium_vacuum.is_empty()
+            && changes.changed(ChangeKey::MediumVacuum, &time.to_le_bytes())
+        {
+            let records = &self.materials.as_ref().expect("medium guide table").records;
+            for certificate in &s.medium_vacuum {
+                certificate.upload(&s.animation, time, records, changes);
+            }
+        }
         let camera_index = s.animation.camera_at_request(&self.sample_request,s.camera)?;
         let sample_key=[time.to_bits(),camera_index as u32,0,0];
         let mut animation_key=Vec::new();
@@ -585,10 +719,6 @@ impl FrameSlot {
         let cut=self.exposure_cut;
         let previous_time=self.previous_request.numeric()?;
         let next_time=time;
-        let next_changed=changes.changed(ChangeKey::SampleTime(2), bytemuck::cast_slice(&sample_key)) | animation_changed;
-        if next_changed {
-            sample_frame(s,&self.sample_request,&mut self.next_animation_values,&mut self.next_nodes,&mut self.next_worlds)?;
-        }
         // Spatial AA/aperture samples at one time reuse the evaluated pose and render values.
         let previous_key = [previous_time.to_bits(), u32::from(cut),s.animation.camera_at_request(&self.previous_request,s.camera)? as u32,
             0,0];
@@ -603,7 +733,7 @@ impl FrameSlot {
         let previous_changed=changes.changed(
             ChangeKey::SampleTime(1), bytemuck::cast_slice(&previous_key)) | previous_animation_changed;
         // Clamped middle times may repeat while either endpoint still changes.
-        self.reuse_values &= !next_changed && !previous_changed;
+        self.reuse_values &= !previous_changed;
         if let Some(compute)=&s.compute {
             let current=&self.sample_request;
             for (index,request) in [current,&self.previous_request].into_iter().enumerate() {
@@ -691,12 +821,7 @@ impl FrameSlot {
             camera_sample_count,
         );
         let previous_vp = previous_projection * previous_view;
-        let next_nodes=SampledNodes::new(&s.nodes,&self.next_nodes);
-        let next_camera=&next_nodes[camera_index];
-        let next_projection=crate::sampling::projection(camera_projection(next_camera,aspect),self.view.internal,self.view.sample_index,camera_sample_count);
-        let next_physical=physical_camera(next_camera,aspect);
-        let (next_projection,next_view)=crate::sampling::lens(next_projection,node_view(camera_index,&next_nodes,&self.next_worlds)?,next_physical.as_ref().filter(|_|sampled_lens),self.view.sample_index,camera_sample_count);
-        let next_vp=next_projection*next_view;
+        let next_vp = vp; // The next motion endpoint is the current shutter request.
         if self.view.nominal_sample || self.view.sample_index + 1 == self.view.sample_count {
             self.camera_data = crate::CameraRecord::new(
                 nominal_view,
@@ -735,7 +860,7 @@ impl FrameSlot {
         self.display_exposure_gain = s.display_program.prepare_frame_inputs(
             self.view.post.display_inputs.as_ref(), frame_time, changes,
         );
-        let uniform = Uniform {
+        let mut uniform = Uniform {
             vp,
             previous_vp,
             next_vp,
@@ -769,6 +894,10 @@ impl FrameSlot {
                         * constants::OUTPUT_FLOAT_NORMALS)
                     | (u32::from(controls && self.view.readback_outputs.float.motion)
                         * constants::OUTPUT_FLOAT_MOTION)
+                    | (u32::from(self.view.uses_studio_visibility_controls())
+                        * vork_slang::registry::OUTPUT_STUDIO_VISIBILITY_CONTROLS)
+                    | (u32::from(render.compositor.is_empty() && !s.nested_world)
+                        * vork_slang::registry::OUTPUT_CLAMP_SPECTRAL_BEAUTY)
                     | (crate::compositor::channel_flags(s, &render.compositor))) as f32,
             ],
             aperture: aperture_shape(camera, aspect),
@@ -822,7 +951,7 @@ impl FrameSlot {
             // The shadow and ray sequences cover the render's samples: decoupled slots take
             // map taps and emitter rays for their covered samples within one exposure sample.
             // The nominal controls pass traces geometry outside the colour exposure.
-            integrator: [u32::from(self.view.nominal_sample), candidate_allowance(r, s), if self.view.nominal_sample || !self.view.color_enabled {1} else {(self.view.sample_budget() * self.view.visibility_samples as usize) as u32}, integrator_flags(&render)],
+            integrator: [u32::from(self.view.nominal_sample), candidate_allowance(r, s), if self.view.nominal_sample || !self.view.color_enabled {1} else {(self.view.sample_budget() * self.view.visibility_samples as usize) as u32}, integrator_flags(&render, s.has_subsurface)],
             environment_links: [
                 environment_visibility
                     | if environment_links.is_none_or(|link| link.all) {
@@ -844,7 +973,7 @@ impl FrameSlot {
             ],
             medium: [s.medium_base,s.rays.as_ref().map_or(0,|r|r.emitters),s.environment_base,u32::from(environment_visibility & constants::RAY_VOLUME!=0) | (u32::from(s.has_interior_media)<<1)],
             display: [f32::from_bits(render.settings.seed),render.resolution[0] as f32,render.resolution[1] as f32,self.view.post.display_base.unwrap_or(0) as f32],
-            post: [if s.has_catchers {1.} else {post_mode(render)},
+            post: [post_mode(render, s.has_catchers),
                 frame_time,
                 // The display stage's dither switch: zero dithers; only tests turn it off (Render::dither).
                 if render.dither {0.} else {1.},
@@ -869,7 +998,8 @@ impl FrameSlot {
                 environment_constant[2],
                 0.,
             ],
-            params: [near, far, self.display_exposure_gain.recip(), 0.],
+            params: [near, far, self.display_exposure_gain.recip()],
+            photon_launch_distance: 0.,
             flags: [
                 if ortho_height.is_some() { 1. } else { 0. },
                 0.,
@@ -882,7 +1012,6 @@ impl FrameSlot {
             ],
         };
         self.view.post.compositor_inputs.upload(s, frame_time, changes)?;
-        changes.upload(&self.view.uniform, 0, bytemuck::bytes_of(&uniform));
         let placements = s.instance_poses.get().and_then(Option::as_ref);
         if !self.reuse_values {
         // Animated material inputs write this frame's copy of their records; instances
@@ -941,44 +1070,17 @@ impl FrameSlot {
                 crate::frame_profile::count("object_poses", (singles.len() + shared.len()) as u64);
                 if group.offset != 0. && (current || (pose == 1 && !cut)) {
                     profile_span!(_evaluation, "offset_node_evaluation");
-                    let tracks = group.tracks.as_deref().expect("nonzero offset track selection");
-                    s.animation.sample_selected_nodes_request(
-                        if pose==1 {&self.previous_request}else{&self.sample_request},
-                        pose_time, group.offset,
-                        offset_samples,
-                        tracks,
+                    group.sample(
+                        s, if pose == 1 { &self.previous_request } else { &self.sample_request },
+                        pose_time, offset_samples, offset_nodes, offset_worlds, &mut poses,
                     )?;
-                    s.animation.apply_selected_nodes(offset_samples, offset_nodes, tracks);
-                    let shifted_nodes = SampledNodes::new(&s.nodes, offset_nodes);
-                    let order = if group.world_order.is_empty() { &group.nodes } else { &group.world_order };
-                    for &index in order {
-                        let node = &shifted_nodes[index];
-                        if s.animation.absent(offset_samples, index) { continue; }
-                        if let Some((asset, local, root, _)) = s.nodes[index].embedded {
-                            let pose = poses
-                                .entry(asset)
-                                .or_insert_with(|| s.assets[asset].pose_sampled(offset_samples));
-                            offset_worlds[index] = offset_worlds[root] * pose.worlds[local];
-                        } else {
-                            let world = node_world(&node.node, node.parent.map_or(Mat4::IDENTITY, |p| offset_worlds[p]))?;
-                            offset_worlds[index] = s.targets.aim(index, world, offset_worlds, &node.node, |target| s.animation.absent(offset_samples, target)).map_err(|error| anyhow::anyhow!("{error} at sample time {}", pose_time + group.offset))?;
-                        }
-                    }
                 }
                 let (sampled, values, worlds) = if group.offset == 0. {
-                    if current {
-                        (
-                            &self.animation_values,
-                            self.sampled_nodes.as_slice(),
-                            self.worlds.as_slice(),
-                        )
-                    } else if pose==1 {
-                        (
-                            &self.previous_animation_values,
-                            self.previous_nodes.as_slice(),
-                            self.previous_worlds.as_slice(),
-                        )
-                    } else {(&self.next_animation_values,self.next_nodes.as_slice(),self.next_worlds.as_slice())}
+                    if pose == 1 {
+                        (&self.previous_animation_values, self.previous_nodes.as_slice(), self.previous_worlds.as_slice())
+                    } else {
+                        (&self.animation_values, self.sampled_nodes.as_slice(), self.worlds.as_slice())
+                    }
                 } else {
                     (
                         &*offset_samples,
@@ -992,24 +1094,17 @@ impl FrameSlot {
                     for (object, shared_pose) in singles.iter().map(|&i| (i, None))
                         .chain(shared.iter().map(|&(i, p)| (i, Some(p)))) {
                         let root = &s.roots[object];
-                        // Rule 1: an absent object is hidden without evaluating its asset's pose.
-                        let absent = s.animation.absent(sampled, root.node);
-                        let hidden_scale = absent || buffers::node_collapsed(&sampled_nodes, root.node)
-                            || root.imported_pose.is_some_and(|(asset, local)| {
-                                poses.entry(asset).or_insert_with(|| s.assets[asset].pose_sampled(sampled)).collapsed[local]
-                            });
+                        let (hidden_scale, imported) =
+                            sampled_mesh_visibility(s, root, sampled, &sampled_nodes, worlds, &mut poses);
                         let flags = if current {
                             let visibility = if hidden_scale { 0 } else {
-                                let imported = root.imported_pose.map_or(root.imported_visibility, |(asset, local)| {
-                                    poses.entry(asset).or_insert_with(|| s.assets[asset].pose_sampled(sampled)).visibility[local]
-                                });
                                 buffers::node_visibility_mask(&sampled_nodes, root.node) & imported
                             };
                             visibility | buffers::node_matte_flags(&sampled_nodes, root.node)
                         } else { 0 };
                         if let Some(index) = shared_pose {
                             let input = &mut self.instance_poses.as_mut().unwrap().values[index];
-                            input.worlds[pose] = worlds[root.node];
+                            input.worlds[pose] = worlds[root.frame()];
                             input.flags[pose + 1] = u32::from(hidden_scale);
                             if current { input.flags[0] = flags; }
                             continue;
@@ -1071,7 +1166,7 @@ impl FrameSlot {
                             let asset = deform.asset.expect("glTF deformation asset");
                             let pose = poses
                                 .entry(asset)
-                                .or_insert_with(|| s.assets[asset].pose_sampled(sampled));
+                                .or_insert_with(|| s.assets[asset].scene_pose(sampled,&s.animation,worlds,&sampled_nodes[s.assets[asset].owner].node));
                             (
                                 s.assets[asset].matrices(pose, deform.node, deform.skin),
                                 pose.weights[deform.node].clone(),
@@ -1174,12 +1269,25 @@ impl FrameSlot {
             self.view.lighting.upload_lights(changes, &mut main_lights)?;
         }
         }
-        if s.probes.is_some() || s.fibre.is_some() || !s.graph.views.images.is_empty()
+        if s.photon_bounds.is_some() || s.probes.is_some() || s.fibre.is_some() || !s.graph.views.images.is_empty()
             || self.view.camera_cull.reads_host_objects() || !self.view.transparent_order.is_empty() {
             if let (Some(plan), Some(slot)) = (placements, &mut self.instance_poses) {
                 plan.materialize(slot, s, &mut self.object_values);
             }
         }
+        if let Some([x,y,z,radius]) = s.photon_bounds {
+            let center = Vec3::new(x,y,z);
+            let mut span = radius;
+            for draw in &s.draws {
+                for object in draw.instances.clone() {
+                    let model = self.object_values[object as usize].model;
+                    let (lo,hi) = crate::shadow_envelope::transformed(model,draw.bounds);
+                    span = span.max((lo-center).abs().max((hi-center).abs()).length());
+                }
+            }
+            uniform.photon_launch_distance = span + radius;
+        }
+        changes.upload(&self.view.uniform, 0, bytemuck::bytes_of(&uniform));
         let mut light_uniform = uniform;
         self.main_lighting.write(&mut light_uniform);
         changes.upload(&self.view.lighting.uniform, 0, bytemuck::bytes_of(&light_uniform));
@@ -1317,7 +1425,7 @@ fn composite_camera(node: &EvalNode, aspect: f32, sampled: bool, samples: u32) -
     ([c[2][0],0.,c[2][1],1.], [c[0][0],c[0][1],f32::from(sampled),if sampled {samples.max(1) as f32} else {1.}])
 }
 fn samples_lens(render: &vork_scene::Render, nominal: bool) -> bool {
-    !nominal && !render.settings.pinhole_instant
+    !nominal && render.settings.integrator.is_path() && !render.settings.pinhole_instant
 }
 
 fn physical_camera(node: &EvalNode, aspect: f32) -> Option<crate::sampling::Lens> {
@@ -1331,6 +1439,15 @@ fn camera_clip(node: &EvalNode, aspect: f32) -> (f32,f32,Option<f32>) {
 }
 pub(crate) fn camera_projection(node: &EvalNode, aspect: f32) -> Mat4 {
     let Some(c)=calibration(node,aspect) else {return Mat4::IDENTITY;};
+    projection_from_certificate(c)
+}
+
+pub(crate) fn try_camera_projection(node: &EvalNode, aspect: f32) -> Result<Option<Mat4>> {
+    let Some(camera) = &node.camera else { return Ok(None) };
+    Ok(camera.calibration(aspect)?.map(projection_from_certificate))
+}
+
+fn projection_from_certificate(c: [[f32; 4]; 4]) -> Mat4 {
     let [near,far,ortho,_]=c[1];
     let mut p=if ortho!=0. {Mat4::orthographic_rh(-1./c[0][0],1./c[0][0],-1./c[0][1],1./c[0][1],near,far)}
         else {Mat4::perspective_rh(2.*(1./c[0][1]).atan(),c[0][1]/c[0][0],near,far)};
@@ -1424,12 +1541,13 @@ fn denoise_guide_word(integrator: &vork_scene::Integrator) -> f32 {
     }
 }
 
-fn integrator_flags(render: &vork_scene::Render) -> u32 {
+fn integrator_flags(render: &vork_scene::Render, has_subsurface: bool) -> u32 {
     use vork_slang::registry::*;
     let settings = &render.settings;
-    let thickness = settings.integrator.subsurface_method() == Some(vork_scene::v2::SubsurfaceMethod::Thickness);
+    let thickness = has_subsurface && settings.integrator.subsurface_method() == Some(vork_scene::v2::SubsurfaceMethod::Thickness);
     (u32::from(thickness) * INTEGRATOR_SUBSURFACE_THICKNESS)
         | (u32::from(settings.center_lighting) * INTEGRATOR_PREVIS_CENTER)
+        | (u32::from(settings.studio_contact_enabled()) * INTEGRATOR_STUDIO_CONTACT)
         | (u32::from(settings.studio_clay.is_some()) * INTEGRATOR_STUDIO_CLAY)
         | (u32::from(settings.object_grey) * INTEGRATOR_OBJECT_GREY)
         | (u32::from(settings.base_color_emission) * INTEGRATOR_BASE_COLOR_EMISSION)
@@ -1453,13 +1571,13 @@ pub(crate) fn capture_uniform(
     s: &InstalledScene,
     frame: &FrameSlot,
     image: &crate::render_images::InstalledImageRender,
-    view_state: &crate::view::View,
+    view_state: &crate::view::ViewState,
     lighting: ViewLightUniform,
     mut u: Uniform,
     sample: u32,
 ) -> Result<Uniform> {
     let samples = image.exposure_samples;
-    let visibility_samples = image.visibility_samples;
+    let visibility_samples = view_state.visibility_samples;
     // Rule 1: an absent camera has no view to render through.
     ensure!(!s.animation.absent(&frame.animation_values, image.camera),
         "images.{}.render.camera: camera {:?} is absent (active); a render image renders through a camera that exists at sample time {}",
@@ -1528,7 +1646,7 @@ pub(crate) fn capture_uniform(
     u.projection[1] = projection.x_axis.x;
     u.projection[2] = reflection_mode(render);
     u.projection[3] = (constants::OUTPUT_FLOAT_COLOR | (crate::compositor::channel_flags(s, &render.compositor))) as f32;
-    u.sampling = s.sampling.uniform(render.settings.samples as usize, visibility_samples as usize);
+    u.sampling = s.sampling.uniform(samples as usize * visibility_samples as usize, visibility_samples as usize);
     u.sampling[3] = if s.plan.decoupled { visibility_samples } else { 0 };
     u.environment_links[3] = transmission_word(render);
     u.post[2] = 0.;
@@ -1536,8 +1654,8 @@ pub(crate) fn capture_uniform(
         .map_or(0., |p| p.circle_scale(h as f32));
     u.integrator[0] = 0;
     u.integrator[1] = s.rays.as_ref().map_or(0, |r| r.candidate_allowance());
-    u.integrator[2] = render.settings.samples;
-    u.integrator[3] = integrator_flags(render);
+    u.integrator[2] = samples * visibility_samples;
+    u.integrator[3] = integrator_flags(render, s.has_subsurface);
     u.temporal = [sample as f32, samples as f32, samples as f32, denoise_guide_word(&render.settings.integrator)];
 
     let camera_world = u.environment_links[0] & constants::RAY_CAMERA != 0;
@@ -1562,7 +1680,7 @@ pub(crate) fn capture_uniform(
         _ => [0.; 3],
     }, |rig| rig.background);
     lighting.write(&mut u);
-    u.post[0] = if s.has_catchers {1.} else {post_mode(render)};
+    u.post[0] = post_mode(render, s.has_catchers);
     Ok(u)
 }
 
@@ -1607,9 +1725,11 @@ fn ao_uniform(enabled: bool) -> [f32; 4] {
     [constants::GI_RADIUS_M, if enabled {1.} else {0.}, constants::GI_RAYS_PER_SAMPLE as f32, constants::GI_RESOLUTION_DIVISOR as f32]
 }
 
-fn post_mode(render: &vork_scene::Render) -> f32 {
-    if !render.compositor.is_empty() || render.settings.integrator.denoiser().is_some() || render.settings.reconstruct {1.}
-    else {0.}
+fn post_mode(render: &vork_scene::Render, has_catchers: bool) -> f32 {
+    f32::from(has_catchers
+        || !render.compositor.is_empty()
+        || render.settings.integrator.denoiser().is_some()
+        || render.settings.reconstruct)
 }
 
 #[cfg(test)]

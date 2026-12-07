@@ -1,6 +1,7 @@
 //! Windows console callbacks only request cancellation; the render thread closes files.
 #[cfg(windows)]
 mod windows {
+    use std::io::Write as _;
     use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
     static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
     #[link(name = "Kernel32")]
@@ -12,7 +13,7 @@ mod windows {
         if event > 1 { return 0; }
         if let Some(stop) = STOP.get() {
             if !stop.swap(true, Ordering::Relaxed) {
-                eprintln!("Interrupt received: finishing submitted frames and closing output files...");
+                let _ = writeln!(std::io::stderr(), "Interrupt received: finishing submitted frames and closing output files...");
             }
         }
         1

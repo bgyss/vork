@@ -154,24 +154,45 @@ pub(crate) fn prepare(
     };
     prepare_composition(r, scene, composition, base, target, opened, floating)
 }
+pub(crate) const DISCRETE_INPUTS: bool = true;
+
+pub(crate) fn source(scene: &v2::Scene, base: &Path, program: &str) -> Result<(String, PathBuf)> {
+    match vork_scene::libraries::module(program) {
+        Some(module) => Ok((module.source.to_owned(), PathBuf::from(format!("{program}.slang")))),
+        None => programs::program_source(
+            base,
+            program,
+            scene.programs.get(program).with_context(|| format!("composition.view: unknown program {program}"))?,
+        ),
+    }
+}
+
+/// Resolve bundled data before opening companion files or decoding pixels. With
+/// no render destination, report the candidates allowed by the authored inputs.
+pub(crate) fn library_inputs<'a>(
+    material: &'a v2::Material,
+    input: &'a str,
+    target: Option<crate::output_device::Target>,
+) -> impl Iterator<Item = &'static vork_scene::libraries::ProgramData> + 'a {
+    vork_scene::libraries::LIBRARIES.iter().flat_map(|library| library.images).filter(move |data| {
+        data.program == material.program
+            && data.input == input
+            && !material.inputs.contains_key(input)
+            && data.instead_of.is_none_or(|other| !material.inputs.contains_key(other))
+            && target.is_none_or(|target| {
+                (data.displays.is_empty() || data.displays.contains(&target.display))
+                    && data.baked_for(target.peak, target.white)
+            })
+    })
+}
+
 fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2::Composition>, base: &Path,
     target: crate::output_device::Target, opened: &crate::footage::Opened, floating: bool) -> Result<Prepared> {
     let view = composition.map_or_else(|| scene.view(), v2::Composition::local_view);
     let (material, display) = scene.resolve_view(view)?;
     let material = material.as_deref();
     let name = &display.program;
-    let module = vork_scene::libraries::module(name);
-    let (source, origin) = match module {
-        Some(module) => (module.source.to_owned(), PathBuf::from(format!("{name}.slang"))),
-        None => programs::program_source(
-            base,
-            name,
-            scene
-                .programs
-                .get(name)
-                .with_context(|| format!("composition.view: unknown program {name}"))?,
-        )?,
-    };
+    let (source, origin) = source(scene, base, name)?;
     let abi = programs::abi();
     let key = program_key(&abi, &source, &origin)?;
     let tag = key.to_hex();
@@ -199,15 +220,7 @@ fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2:
         .iter()
         .filter(|f| f.ty == vork_slang::Type::Image)
     {
-        if values.contains_key(&field.name) {
-            continue;
-        }
-        if let Some(data) = vork_scene::libraries::program_image(name, &field.name, target.display) {
-            // Data that stands in for another input's library data yields to an author's binding of that
-            // input, and is the rendering only at the luminances it was baked for.
-            if data.instead_of.is_some_and(|input| display.inputs.contains_key(input)) || !data.baked_for(target.peak, target.white) {
-                continue;
-            }
+        if let Some(data) = library_inputs(&display, &field.name, Some(target)).next() {
             defaults.insert(field.name.clone(), data.image);
             values.insert(field.name.clone(), serde_json::Value::Null);
         }
@@ -243,17 +256,22 @@ fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2:
         Ok(sources.len() as u32 - 1)
     }).with_context(|| format!("composition.view: program {name}"))?;
     let animation = match material {
-        Some(name) => programs::InputAnimation::with_discrete(scene, base, name, &program.inputs, &mut words, true, opened)?,
+        Some(name) => programs::InputAnimation::with_discrete(scene, base, name, &program.inputs, &mut words, DISCRETE_INPUTS, opened)?,
         None => None,
     };
-    let exposure_word = exposure_word(&program.inputs, module.and_then(|module| module.exposure_input))
+    let exposure_word = exposure_word(&program.inputs, name)
         .with_context(|| format!("composition.view: program {name}"))?;
     normalize_exposure(&mut words, exposure_word);
     let mut prepared = Prepared::new(composition, target, floating, Some(program), words, animation, sources);
     prepared.exposure_word = exposure_word;
     Ok(prepared)
 }
-fn exposure_word(inputs: &vork_slang::InputLayout, input: Option<&str>) -> Result<Option<usize>> {
+pub(crate) fn exposure_word(inputs: &vork_slang::InputLayout, program: &str) -> Result<Option<usize>> {
+    let input = vork_scene::libraries::module(program).and_then(|module| module.exposure_input);
+    exposure_word_for_input(inputs, input)
+}
+
+fn exposure_word_for_input(inputs: &vork_slang::InputLayout, input: Option<&str>) -> Result<Option<usize>> {
     input.map(|name| {
         inputs.fields.iter().find(|field| field.name == name && field.ty == vork_slang::Type::Float)
             .map(|field| field.offset)
@@ -263,7 +281,7 @@ fn exposure_word(inputs: &vork_slang::InputLayout, input: Option<&str>) -> Resul
 
 // Bound the actual display input as well as the host gain, leaving headroom
 // for the reciprocal and the transport thresholds scaled by it.
-fn normalize_exposure(words: &mut [u32], offset: Option<usize>) {
+pub(crate) fn normalize_exposure(words: &mut [u32], offset: Option<usize>) {
     if let Some(offset) = offset {
         words[offset] = f32::from_bits(words[offset]).clamp(-120., 120.).to_bits();
     }
@@ -348,7 +366,7 @@ fn library_image_from(image: vork_scene::libraries::ProgramImage, executable: Op
         vork_scene::libraries::ProgramImage::Embedded(bytes) => Ok(ImageSource::Library(bytes)),
         vork_scene::libraries::ProgramImage::File(relative) => {
             let path = library_file(executable.context("locate executable for library image")?, relative, files)?;
-            let bytes = std::fs::read(files.get(&path).unwrap_or(&path))
+            let bytes = crate::asset_revision::SourceFiles::default().source(files.get(&path).unwrap_or(&path)).read()
                 .with_context(|| format!("read library image {}", path.display()))?;
             Ok(ImageSource::File { image: None, path, bytes, srgb: false, color_space: Some(v2::ColorSpace::NonColor) })
         }
@@ -405,15 +423,15 @@ mod tests {
         let mut layout = vork_slang::InputLayout {
             fields: vec![vork_slang::InputField {
                 name: "gain_in_stops".into(), ty: vork_slang::Type::Float,
-                offset: 1, enumeration: None, range: None,
+                offset: 1, enumeration: None, cases: None, range: None,
             }],
             words: 2,
         };
-        assert_eq!(exposure_word(&layout, Some("gain_in_stops"))?, Some(1));
-        assert!(exposure_word(&layout, Some("exposure")).is_err());
+        assert_eq!(exposure_word_for_input(&layout, Some("gain_in_stops"))?, Some(1));
+        assert!(exposure_word_for_input(&layout, Some("exposure")).is_err());
         layout.fields[0].ty = vork_slang::Type::Int;
-        assert!(exposure_word(&layout, Some("gain_in_stops")).is_err());
-        assert_eq!(exposure_word(&layout, None)?, None);
+        assert!(exposure_word_for_input(&layout, Some("gain_in_stops")).is_err());
+        assert_eq!(exposure_word_for_input(&layout, None)?, None);
         assert_eq!(exposure_gain(&[], None), 1.);
         Ok(())
     }
@@ -648,7 +666,7 @@ impl Prepared {
         let decoded = self
             .sources
             .iter()
-            .map(|source| source.install_data(d.limits().max_texture_dimension_2d, r.release_preparation))
+            .map(|source| source.install_data(d.limits().max_texture_dimension_2d, r.noop()))
             .collect::<Result<Vec<_>>>()
             .context("composition.view: display program image")?;
         let mut shader = self.program.as_ref().map(|program| program.wgsl.clone()).unwrap_or_default();
@@ -892,8 +910,8 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
                     &wgpu::TextureDescriptor {
                         label: Some("display program image"),
                         size: wgpu::Extent3d {
-                            width: if r.release_preparation { 1 } else { image.width },
-                            height: if r.release_preparation { 1 } else { image.height },
+                            width: if r.noop() { 1 } else { image.width },
+                            height: if r.noop() { 1 } else { image.height },
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
@@ -904,7 +922,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
                         view_formats: &[],
                     },
                 );
-                if !r.release_preparation {
+                if !r.noop() {
                     let pixels = image.texels.bytes()?;
                     r.uploads.write_texture(
                         texture.as_image_copy(),
@@ -1049,7 +1067,6 @@ pub(crate) struct PictureStage {
     /// A result that cannot be used is zeroed and recorded here, unless the picture is drawn for a frame that
     /// collects its own diagnostics (`encode`).
     errors: ErrorWord,
-    size: [u32; 2],
     seed: u32,
 }
 impl PictureStage {
@@ -1064,12 +1081,12 @@ impl PictureStage {
             else { prepare_composition(r, scene, composition, base, target, opened, floating)? };
         prepared.picture = true;
         let stage = prepared.install(r)?;
-        Ok(Self { stage: std::sync::Arc::new(stage), floating, errors: ErrorWord::new(r, "canvas view errors"), size: scene.render.resolution, seed: scene.render.settings.seed })
+        Ok(Self { stage: std::sync::Arc::new(stage), floating, errors: ErrorWord::new(r, "canvas view errors"), seed: scene.render.settings.seed })
     }
     /// Keep the installed pipeline, image views and animation, with an error
     /// word owned by this frame lane until its readback is recorded.
     pub(crate) fn replica(&self, r: &Renderer) -> Self {
-        Self { stage: self.stage.clone(), floating: self.floating, size: self.size, seed: self.seed,
+        Self { stage: self.stage.clone(), floating: self.floating, seed: self.seed,
             errors: ErrorWord::new(r, "canvas view errors") }
     }
 
@@ -1093,13 +1110,17 @@ impl PictureStage {
         ensure!(matches!(source.format(), wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8Unorm), "a canvas view reads the canvas's drawn picture");
         ensure!(destination.format() == self.format(r) && destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING),
             "the canvas frame cannot be written on this device");
+        // A retained view owns the program and its inputs. Each delivery supplies
+        // the textures, which also define the view's pixel grid and dispatch.
+        ensure!(source.size() == destination.size(), "canvas view input and output extents differ");
+        let size = [destination.width(), destination.height()];
         if errors.is_none() { encoder.clear_buffer(self.errors.buffer(), 0, None); }
         let errors = errors.unwrap_or(self.errors.buffer());
         let mut frame = Uniform::zeroed();
         // One finished sample, GPU colour only.
         frame.temporal = [0., 1., 0., 0.];
         frame.projection[3] = constants::OUTPUT_GPU_COLOR as f32;
-        frame.display = [f32::from_bits(self.seed), self.size[0] as f32, self.size[1] as f32, 0.];
+        frame.display = [f32::from_bits(self.seed), size[0] as f32, size[1] as f32, 0.];
         frame.post[1] = time;
         let uniform = init(&r.device, "canvas view context", bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM);
         let inputs = self.stage.animation.as_ref().map(|animation| -> Result<_> {
@@ -1113,7 +1134,7 @@ impl PictureStage {
             entries: &[entry(0, wgpu::BindingResource::TextureView(&destination.create_view(&Default::default())))],
         });
         let picture = source.create_view(&Default::default());
-        self.stage.dispatch(r, &uniform, inputs.as_ref(), wgpu::BindingResource::TextureView(&picture), errors, self.size)
+        self.stage.dispatch(r, &uniform, inputs.as_ref(), wgpu::BindingResource::TextureView(&picture), errors, size)
             .with_material(&output).encode_packet(encoder, false);
         Ok(())
     }

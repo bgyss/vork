@@ -36,12 +36,12 @@ pub(crate) fn upload(
     let vertices=if raster {u32::try_from(geometry.segments.len())?.checked_mul(432).context("curve raster vertex count overflow")?} else {0};
     import.draws.push(install::Draw {
         vertices:shape.controls.clone(), curves:Some(Arc::new(shape)), curve_attribute_stride:stride,
-        procedural_points: None, implicit:None, sort_order:0, attributes:attrs,
+        procedural_points: None, pulled_points: false, point_placement: None, implicit:None, sort_order:0, attributes:attrs,
         layout:geometry::VertexLayout {points:raster,deform:false,tangent:true,uv:[0,1],color:true,custom,stored_custom:custom},
-        uv_sets:3,exit_geometry:None,exit_bvh:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,
+        uv_sets:3,exit_geometry:None,exit_bvh:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,triangle_source:None,
         vertex_offset:0,index_offset:0,count:vertices,vertex_count:u32::try_from(count)?,ray_nonopaque:false,ray_corners:None,
         material:import.default,material_slot:Some(0),object:import.object,instances:import.object..import.object+1,sort_stride:1,
-        local:Mat4::IDENTITY,gltf_node:(0,String::new()),gltf_path:Vec::new(),primitive_start:0,center:(lo+hi)*0.5,
+        local:Mat4::IDENTITY,gltf_node:(0,String::new()),gltf_path:Default::default(),primitive_start:0,center:(lo+hi)*0.5,
         bounds:(lo,hi),generated_bounds:(lo,hi),computed:false,deform:None,displacement:None,final_stage:None,displacement_leader:None,
     });
     Ok(())
@@ -221,8 +221,11 @@ mod tests {
 
 // A circle's chord sagitta is r*(1-cos(pi/n)). Keep it below 1/8 pixel.
 fn radial_sides(projected_radius: f32) -> usize {
-    let angle = 2. * (0.125 / (2. * f64::from(projected_radius.max(0.125)))).sqrt().asin();
-    ((std::f64::consts::PI / angle).ceil() as usize).max(8)
+    use vork_limits::{MIN_RADIAL_SIDES, RADIAL_TESSELLATION_ERROR_PIXELS};
+    let error = RADIAL_TESSELLATION_ERROR_PIXELS;
+    let radius = f64::from(projected_radius.max(error));
+    let angle = 2. * (f64::from(error) / (2. * radius)).sqrt().asin();
+    ((std::f64::consts::PI / angle).ceil() as usize).max(MIN_RADIAL_SIDES)
 }
 
 /// One retained mesh per geometry, sized for every camera, image resolution and
@@ -344,20 +347,9 @@ pub(crate) fn project(
     }
     let nodes=&planned_nodes;
     let material_inputs = animation.material_inputs();
-    let animated_optics: std::collections::HashMap<_, _> = nodes.iter().enumerate()
-        .filter_map(|(index, node)| {
-            let NodeKind::Camera { material: Some(material), focus_object } = &node.node.kind else {
-                return None;
-            };
-            let inputs: Vec<_> = material_inputs.iter().filter(|(name, _)| name == material)
-                .map(|(_, input)| input.as_str()).collect();
-            if inputs.is_empty() {
-                return None;
-            }
-            Some((index, node.camera.as_ref().and_then(|state| {
-                state.aperture_envelope(animation, material, &inputs, focus_object.is_some())
-            })))
-        }).collect();
+    let projection_envelopes: Vec<_> = nodes.iter()
+        .map(|node| crate::camera_program::ProjectionEnvelope::new(node, animation, &material_inputs))
+        .collect::<Result<_>>()?;
     let mut dynamic = vec![false; nodes.len()];
     let mut linear_dynamic = vec![false; nodes.len()];
     let mut max_scale = vec![1.; nodes.len()];
@@ -421,7 +413,7 @@ pub(crate) fn project(
         let geometry = &scene.geometry[name];
         let computed = crate::compute::spatial_instances(scene, &mesh.node)
             || crate::computed_geometry::spatial(scene, geometry);
-        let computed_width = geometry.widths.as_ref().is_some_and(|name|crate::compute::writes_buffer(scene,name))
+        let computed_width = geometry.widths.as_ref().is_some_and(|name|scene.writes_buffer(name))
             || (width>0. && crate::compute::writes_instance_attributes(scene,&mesh.node,&["SCALE"]));
         let norm = |m: Mat4| {
             (m.x_axis.truncate().length_squared()
@@ -435,22 +427,21 @@ pub(crate) fn project(
             let Some(resolutions)=views.get(&camera.node.name) else {continue;};
             for &resolution in resolutions {
                 let [w,h]=resolution.map(|v|v as f32);
-                let Some(c)=camera.camera.as_ref().map(|c|c.calibration(w/h)).transpose()
+                let Some(envelope) = &projection_envelopes[camera_index] else {
+                    radius_pixels = radius_pixels.max(w.hypot(h));
+                    continue;
+                };
+                let Some(bounds) = envelope.bounds(resolution)
                     .with_context(|| format!("node {:?}, camera {:?}: cannot bound curve/point projection; check camera optics and focus depth, or use numeric material.inputs.focus_distance instead of object focus",
-                        mesh.node.name, camera.node.name))?.flatten() else {
+                        mesh.node.name, camera.node.name))? else {
                     radius_pixels=radius_pixels.max(w.hypot(h));continue;
                 };
-                let optics = animated_optics.get(&camera_index);
-                let bounded_optics = optics.and_then(|state| state.as_ref())
-                    .and_then(|state| state.calibration(w/h).ok().flatten());
-                // Unknown centres still have a finite projected bound when widths
-                // are authored: the near plane below bounds their approach.
+                // Unknown centres can use the near plane when widths are authored.
                 // Unknown widths, instance scales or optics need the screen-domain fallback.
-                if computed_width || (optics.is_some() && bounded_optics.is_none()) {
+                if computed_width || bounds.needs_screen_fallback {
                     radius_pixels=radius_pixels.max(w.hypot(h));
                 }
-                let c = bounded_optics.unwrap_or(c);
-                let near=c[1][0];let pixels_per_unit=h*c[0][1]*0.5;let ortho=c[1][2]!=0.;
+                let near = bounds.near;
                 // Focus uses world camera-axis metres, exactly as the evaluator,
                 // rather than camera-space Z (which includes inherited scale).
                 let focus = if let NodeKind::Camera {focus_object:Some(target),..} = &camera.node.kind {
@@ -458,16 +449,12 @@ pub(crate) fn project(
                         .with_context(|| format!("camera {:?}: unknown focus object {target:?}", camera.node.name))?;
                     if !pose_dynamic[camera_index] && !pose_dynamic[target_index] {
                         let depth = crate::targets::focus_distance(camera.world, nodes[target_index].world);
-                        ensure!(c[2][0] == 0. || depth > crate::constants::MIN_FOCUS_DISTANCE,
+                        ensure!(bounds.aperture_radius == 0. || depth > crate::constants::MIN_FOCUS_DISTANCE,
                             "node {:?}, camera {:?}: focus object {:?} is on the camera plane; use numeric material.inputs.focus_distance or move the focus object away from the camera plane",
                             mesh.node.name, camera.node.name, target);
-                        c[2][1]
+                        bounds.focus_depth
                     } else {
-                        let standard=match &camera.node.kind {
-                            NodeKind::Camera {material:Some(name),..} => scene.materials[name].program == "std/camera",
-                            _ => true,
-                        };
-                        ensure!(standard,
+                        ensure!(envelope.supports_animated_object_focus(),
                             "node {:?}, camera {:?}: animated object focus {:?} has no certified custom-camera projection bound; use numeric material.inputs.focus_distance or std/camera",
                             mesh.node.name, camera.node.name, target);
                         let axis = camera.world.z_axis.truncate().normalize();
@@ -516,27 +503,21 @@ pub(crate) fn project(
                                 - aim_radius - origin_radii[camera_index]).max(0.) * alignment
                                 - focus_offset).max(0.)
                         } else { 0. };
-                        ensure!(c[2][0] == 0. || lower > crate::constants::MIN_FOCUS_DISTANCE,
+                        ensure!(bounds.aperture_radius == 0. || lower > crate::constants::MIN_FOCUS_DISTANCE,
                             "node {:?}, camera {:?}: animated focus object {:?} has camera-axis depth lower bound {lower} m, expected > {} m; use numeric material.inputs.focus_distance, constrain the camera/target motion, or disable DOF",
                             mesh.node.name, camera.node.name, target, crate::constants::MIN_FOCUS_DISTANCE);
-                        if c[2][0] > 0. {
+                        if bounds.aperture_radius > 0. {
                             // A loose but positive envelope must not resurrect
                             // the near-zero-focus allocation blowup. Certify the
                             // lower endpoint against the camera's own optics.
-                            let mut bound=camera.camera.as_ref().unwrap().clone();
-                            bound.focus=lower;
-                            bound.calibration(w/h).with_context(|| format!(
+                            envelope.validate_object_focus(w/h, lower).with_context(|| format!(
                                 "node {:?}, camera {:?}: cannot certify animated focus object {:?} within valid camera optics; use numeric material.inputs.focus_distance or constrain the camera/target motion",
                                 mesh.node.name,camera.node.name,target))?;
                         }
                         lower.max(crate::constants::MIN_FOCUS_DISTANCE)
                     }
-                } else {c[2][1]};
-                let blur = if c[2][0]>0. {c[2][0]*(1./near+1./focus)} else {0.};
-                let perspective_bound=if ortho {1.} else {
-                    (1.+((1.+c[0][2].abs())/c[0][0]+blur).powi(2)
-                        +((1.+c[0][3].abs())/c[0][1]+blur).powi(2)).sqrt()
-                };
+                } else {bounds.focus_depth};
+                let perspective_bound = bounds.cone_secant(focus);
                 for instance in instances {
                     let camera_view = if crate::buffers::node_collapsed(nodes, camera_index) {
                         let worlds: Vec<_> = nodes.iter().map(|node| node.world).collect();
@@ -600,8 +581,8 @@ pub(crate) fn project(
                             .max(near)
                     };
                     radius_pixels = radius_pixels.max(
-                        radius * pixels_per_unit * perspective_bound
-                            / if ortho { 1. } else { depth },
+                        radius * bounds.pixels_per_unit * perspective_bound
+                            / if bounds.orthographic { 1. } else { depth },
                     );
                 }
             }
@@ -624,6 +605,98 @@ pub(crate) fn project(
 #[cfg(test)]
 mod projected_tests {
     use super::*;
+
+    fn point_camera_tessellation(check: impl FnOnce(&str, &dyn Fn(&str, &str) -> Result<usize>) -> Result<()>) -> Result<()> {
+        let scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "render":{"resolution":[1280,720],"fps":24,"duration":2},
+            "programs":{"zoom":{"file":"timed-zoom.slang"}},
+            "materials":{"lens":{"program":"zoom","inputs":{"magnification":12.}}},
+            "nodes":[
+                {"type":"camera","name":"camera","translation":[0,0,3],"material":"lens"},
+                {"type":"mesh","name":"points","geometry":"points"}
+            ],
+            "buffers":{
+                "positions":{"type":"vec3","data":[[-0.35,0,0]]},
+                "widths":{"type":"f32","data":[0.36]}
+            },
+            "geometry":{"points":{"topology":"points","widths":"widths","attributes":{"POSITION":"positions"}}}
+        }))?;
+        let source = r#"
+            import vork;
+            struct Inputs { float magnification = 12.; };
+            float zoom(float time, Inputs i) {
+                return 0.3 + (i.magnification - 0.3) * time;
+            }
+            CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+                let scale = zoom(time, i);
+                CameraCalibration c;
+                c.screen = float4(scale / aspect, scale, 0., 0.);
+                c.clip = float4(0.1, 100., 0., 1.);
+                return c;
+            }
+            CameraRay camera(CameraContext ctx, Inputs i) {
+                let c = camera_calibration(ctx.film_size.x / ctx.film_size.y, -1., ctx.time, i);
+                let film = (ctx.uv * float2(2., -2.) + float2(-1., 1.)) / c.screen.xy;
+                CameraRay ray;
+                ray.origin = ctx.origin;
+                ray.direction = normalize(ctx.forward + film.x * ctx.right + film.y * ctx.up);
+                let cosine = dot(ray.direction, ctx.forward);
+                ray.t_min = c.clip.x / cosine;
+                ray.t_max = c.clip.y / cosine;
+                return ray;
+            }
+        "#;
+        let plan = crate::animation::Plan::compile(&scene, Path::new("."))?;
+        assert!(plan.material_inputs().is_empty());
+        let buffers = crate::buffers::SceneBuffers::decode(&scene, Path::new("."))?;
+        let detail = |source: &str, tag: &str| -> Result<usize> {
+            let program = std::sync::Arc::new(vork_slang::Compiler::discover().compile_camera(
+                &crate::programs::abi(), source, Path::new("timed-zoom.slang"), tag,
+            )?);
+            let words = program.inputs.pack(
+                &serde_json::from_value(serde_json::json!({"magnification":12.}))?,
+                |_, _| unreachable!("numeric camera inputs"),
+            )?;
+            let nodes: Vec<_> = scene.nodes.iter().enumerate().map(|(index, node)| crate::install::EvalNode {
+                node: node.clone(), parent: None, world: node.transform.matrix(), dynamic: false, embedded: None,
+                camera: (index == 0).then(|| crate::camera_program::State {
+                    raster: None, node: node.name.as_str().into(),
+                    program: program.clone(), standard_camera: false, words: words.clone(),
+                    offset: 0, focus: -1., time: None, evaluated: Default::default(),
+                }),
+            }).collect();
+            let views = crate::camera_program::views(&scene, &nodes, &plan, 0., &[]);
+            Ok(projected_sides(&scene, &nodes, &buffers, &plan, &views)?["points"])
+        };
+        check(source, &detail)
+    }
+
+    #[test]
+    fn time_driven_zoom_bounds_retained_point_tessellation() -> Result<()> {
+        point_camera_tessellation(|source, detail| {
+            let early = detail(&source.replace("zoom(time, i)", "zoom(0., i)"), "fixedzoomstart")?;
+            let late = detail(&source.replace("zoom(time, i)", "zoom(1., i)"), "fixedzoomend")?;
+            let animated = detail(source, "timedzoom")?;
+            assert!(late > early, "late lens needs {late} sides, opening lens needs {early}");
+            assert!(animated >= late, "retained mesh has {animated} sides, late lens needs {late}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn time_driven_far_clip_preserves_retained_point_tessellation() -> Result<()> {
+        point_camera_tessellation(|source, detail| {
+            let fixed = source.replace("zoom(time, i)", "zoom(0., i)");
+            let timed = fixed.replace("100., 0., 1.", "100. + time, 0., 1.");
+            let fixed_sides = detail(&fixed, "fixedfarclip")?;
+            assert_eq!(detail(&timed, "timedfarclip")?, fixed_sides);
+
+            let enable = fixed.replace("100., 0., 1.", "100., 0., time < 1. ? 1. : 0.");
+            assert!(detail(&enable, "timedcertificate")? > fixed_sides);
+            Ok(())
+        })
+    }
 
     #[test]
     fn animated_aperture_bounds_curves_and_points() -> Result<()> {
@@ -671,6 +744,23 @@ mod projected_tests {
             projected_sides(scene, &nodes, &buffers, &plan, &views)
         };
         let initial = detail(&scene)?;
+        scene.animation = vork_scene::v2::from_test_value(serde_json::json!([{"tracks":[{
+            "path":["materials","lens","inputs","lens"],"keys":[[0,50.],[1,50.]]
+        }]}]))?;
+        assert_eq!(detail(&scene)?, initial, "keying a constant focal length must preserve point tessellation");
+        scene.animation.clear();
+        scene.animation = vork_scene::v2::from_test_value(serde_json::json!([{"tracks":[{
+            "path":["materials","lens","inputs","lens"],"keys":[[0,24.],[1,75.]]
+        }]}]))?;
+        let zoom = detail(&scene)?["pollen"];
+        scene.animation.clear();
+        for lens in [24., 50., 75.] {
+            scene.materials.get_mut("lens").unwrap().inputs
+                .insert("lens".into(), vork_scene::v2::Input::Number(lens));
+            assert!(zoom >= detail(&scene)?["pollen"], "zoom bound missed lens {lens}");
+        }
+        assert!(zoom < radial_sides(2. * 1920f32.hypot(1080.)), "zoom used the screen fallback");
+        scene.materials.get_mut("lens").unwrap().inputs.remove("lens");
         for (input, start, end) in [
             ("focus_distance", 1., 0.001),
             ("aperture_fstop", 8., 0.1),
@@ -718,7 +808,7 @@ mod projected_tests {
         }
         // No fixed angular ceiling, including widths beyond f64 acos precision.
         assert!(radial_sides(1e20) > radial_sides(1e10));
-        assert!(crate::points::triangles_per_point(usize::MAX).is_err());
+        assert!(crate::points::triangles_per_point(usize::MAX, vork_scene::v2::PointShape::Sphere).is_err());
         Ok(())
     }
 

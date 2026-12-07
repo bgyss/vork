@@ -1,0 +1,230 @@
+{
+  "schema_version": 15,
+  "comparison": "fframes CPU and Skia GPU vs Remotion + FFmpeg and Remotion + MediaBunny: complete H.264 MP4 export",
+  "encoding": {
+    "codec": "h264",
+    "target_bitrate": 8000000,
+    "cpu_encoder": "libx264 medium",
+    "macos_gpu_encoder": "h264_videotoolbox",
+    "remotion_ffmpeg_encoder": "h264_videotoolbox",
+    "remotion_mediabunny_encoder": "WebCodecs H.264, prefer-hardware",
+    "gop": 30,
+    "pixel_format": "yuv420p",
+    "native_codec_threads": 1,
+    "fps": 30,
+    "audio": false
+  },
+  "workload_revision": "100k-4k-circles-300-frames-v1",
+  "workload": "4K (3840×2160), 99,000 overlapping circles and 1,000 changing DM Sans text digits in 20 panels. Every circle moves and changes color; 10,000 radii animate between 16 and 28 SVG units. A 1000×1000 viewBox stretches to the output. No filters. Remotion uses 100,000 keyed components with useCurrentFrame and a memoized parent tree.",
+  "plan": {
+    "nodes": 100000,
+    "width": 3840,
+    "height": 2160,
+    "rounds": 1,
+    "frames": 300,
+    "warmup": 3,
+    "timeout": 600000,
+    "backends": [
+      "cpu",
+      "skia-gpu-if-available"
+    ],
+    "engines": [
+      "fframes",
+      "fframes-gpu",
+      "remotion-ffmpeg",
+      "remotion-mediabunny"
+    ]
+  },
+  "environment": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": "Apple M4",
+    "logical_cpus": 10,
+    "memory_bytes": 17179869184,
+    "node": "v24.22.0",
+    "remotion": "4.0.529",
+    "mediabunny": "1.56.1",
+    "react": "19.2.0",
+    "git": "32925901ed826010373cccf695355499585f57f8",
+    "dirty": false,
+    "font_sha256": "9ae2da663d64342031e59b5fa680dd355171d021b7ebf83774efc7c0330ae7b5",
+    "binary_sha256": "7e67f0003f126ba7a7d050dcd7a58db95c4ef9980bc715ce4960fe1ad86ce69a",
+    "mediabunny_bundle_sha256": "0abbe563ba4f087578dafd5d2a0dc9b5d4177511ecfb06f156a46faf32cfa37c",
+    "ffmpeg_bundle_sha256": "32e9b2a3343f65e7eed85ad15dd01cef2b550deb6cfa3a5d12a433f36fe4fedb"
+  },
+  "records": [
+    {
+      "nodes": 100000,
+      "engine": "fframes",
+      "round": 0,
+      "status": "ok",
+      "load_before": [
+        3.533203125,
+        4.71728515625,
+        5.61865234375
+      ],
+      "load_after": [
+        46.04736328125,
+        22.9775390625,
+        12.96630859375
+      ],
+      "code": 0,
+      "signal": null,
+      "audio": false,
+      "backend": "cpu",
+      "cache": {
+        "layer_capacity": 20,
+        "text_capacity": 100000
+      },
+      "concurrency": {
+        "render_threads": 10
+      },
+      "encoder": "libx264",
+      "export_ms": 152290.882583,
+      "ffmpeg": "4da002a",
+      "fps": 30,
+      "frames": 300,
+      "hardware_encoding": false,
+      "height": 2160,
+      "width": 3840,
+      "video": {
+        "frames": 300,
+        "fps": 30,
+        "duration_s": 10,
+        "width": 3840,
+        "height": 2160,
+        "codec": "h264",
+        "pixel_format": "yuv420p",
+        "color_range": "tv",
+        "bytes": 31446013
+      }
+    },
+    {
+      "nodes": 100000,
+      "engine": "fframes-gpu",
+      "round": 0,
+      "status": "ok",
+      "load_before": [
+        42.84033203125,
+        22.6953125,
+        12.92529296875
+      ],
+      "load_after": [
+        41.89208984375,
+        22.8330078125,
+        13.03076171875
+      ],
+      "code": 0,
+      "signal": null,
+      "audio": false,
+      "backend": "skia-metal",
+      "cache": {
+        "geometry_bytes": 51200000,
+        "geometry_capacity": 100000,
+        "text_capacity": 100000
+      },
+      "concurrency": {
+        "encoder_threads": 10,
+        "policy": "MaxPerformance"
+      },
+      "encoder": "h264_videotoolbox",
+      "export_ms": 5455.825416,
+      "ffmpeg": "4da002a",
+      "fps": 30,
+      "frames": 300,
+      "hardware_encoding": true,
+      "height": 2160,
+      "width": 3840,
+      "video": {
+        "frames": 300,
+        "fps": 30,
+        "duration_s": 10,
+        "width": 3840,
+        "height": 2160,
+        "codec": "h264",
+        "pixel_format": "yuv420p",
+        "color_range": "tv",
+        "bytes": 75869340
+      }
+    },
+    {
+      "nodes": 100000,
+      "engine": "remotion-ffmpeg",
+      "round": 0,
+      "status": "ok",
+      "load_before": [
+        38.349609375,
+        22.69189453125,
+        13.09423828125
+      ],
+      "load_after": [
+        81.44921875,
+        48.57763671875,
+        25.60595703125
+      ],
+      "code": 0,
+      "signal": null,
+      "export_ms": 172165.277292,
+      "encoder": "h264_videotoolbox",
+      "hardware_encoding": true,
+      "renderer": "@remotion/renderer renderMedia",
+      "concurrency": 10,
+      "browser": "Google Chrome for Testing 158.0.8127.88",
+      "chromium_options": {
+        "disableWebSecurity": false
+      },
+      "video": {
+        "frames": 300,
+        "fps": 30,
+        "duration_s": 10,
+        "width": 3840,
+        "height": 2160,
+        "codec": "h264",
+        "pixel_format": "yuvj420p",
+        "color_range": "pc",
+        "bytes": 73282949
+      }
+    },
+    {
+      "nodes": 100000,
+      "engine": "remotion-mediabunny",
+      "round": 0,
+      "status": "failed",
+      "load_before": [
+        75.3271484375,
+        47.85400390625,
+        25.48486328125
+      ],
+      "load_after": [
+        75.3271484375,
+        47.85400390625,
+        25.48486328125
+      ],
+      "code": 1,
+      "signal": null,
+      "error": "WebCodecs H.264 with prefer-hardware was unavailable in the pinned headless browser"
+    }
+  ],
+  "summary": {
+    "status": "incomplete",
+    "pipelines": {
+      "fframes": {
+        "status": "complete",
+        "export_ms": 152290.882583
+      },
+      "fframes-gpu": {
+        "status": "complete",
+        "export_ms": 5455.825416
+      },
+      "remotion-ffmpeg": {
+        "status": "complete",
+        "export_ms": 172165.277292
+      },
+      "remotion-mediabunny": {
+        "status": "incomplete",
+        "export_ms": null
+      }
+    }
+  },
+  "store_record_id": "ee78968417c4c000665eb43b0da93d907337a412be6bd0f39755792018f64481"
+}

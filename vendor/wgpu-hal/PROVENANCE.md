@@ -244,3 +244,21 @@ Other backends default to explicit transitions. Used by wgpu-core's lazy
 pre-pass recording. Remove with the corresponding upstream pre-pass change.
 
 The Metal completion latch retains the native command-buffer code and serializes failure publication with commit. Submissions stop on the first failed buffer. A native observer receives every completion error, including a timeout that follows a logical-device OOM.
+
+Local allocation hint: Vulkan uses an individual VkDeviceMemory allocation for
+textures marked PREFER_DEDICATED whose requirements exceed half a shared
+block and fit within one. This avoids whole-block waste on large material
+textures while retaining existing allocation policy for other resources.
+
+Local patch: `src/vulkan/{mod,adapter,command}.rs` adds
+`Workarounds::QUERY_COPY_COMPUTE_BARRIER` for AMD's PAL/AMDVLK Vulkan drivers
+(`vk::DriverId::AMD_PROPRIETARY` and `vk::DriverId::AMD_OPEN_SOURCE`). Those
+drivers execute `vkCmdCopyQueryPoolResults` on the compute stage rather than
+the transfer stage, so wgpu-core's `TRANSFER_WRITE -> TRANSFER_READ` barrier
+before a following `vkCmdCopyBuffer` can read stale recycled VRAM on
+multi-command-buffer submissions. Immediately after `cmd_copy_query_pool_results`
+(`copy_query_results` and `read_acceleration_structure_compact_size`), emit a
+`VkBufferMemoryBarrier` on the resolved byte range from `COMPUTE_SHADER |
+TRANSFER` (`SHADER_WRITE | TRANSFER_WRITE`) to `TRANSFER` (`TRANSFER_READ |
+TRANSFER_WRITE`). Remove when upstream wgpu-hal or AMD's PAL driver orders
+`vkCmdCopyQueryPoolResults` against `TRANSFER` barriers.

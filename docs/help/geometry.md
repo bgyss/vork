@@ -8,6 +8,11 @@ only imported glTF materials multiply base colour by COLOR_0 automatically.
 Attribute values use the same linear Rec.709 space as constant material colours;
 an sRGB picker value must be converted to linear before storing it.
 
+Points draw spheres unless the geometry sets point_shape: "disc": then each row is
+an open circular sheet, diameter widths, facing its attributes.NORMAL (one finite
+nonzero local vec3 per row). Discs glint and vanish edge-on; material double_sided,
+alpha and thin_walled transmission apply as on any open sheet; displace moves the centre.
+
 Bevels, normal maps, sweep elbows, implicit surfaces and stage order: vork help geometry --all.
 <!-- all -->
 Std extrude rounds inward with bevel_depth (metres) and bevel_resolution
@@ -16,6 +21,7 @@ Missing NORMAL attributes use face normals; authored NORMAL values control smoot
 Std builders emit UVs but no TANGENT attribute.
 Anisotropy uses TANGENT or material geometry_tangent; without either it uses a
 fallback frame, not the UV direction.
+Use bundled Aileron Bold (Aileron-Bold.otf) from the vork install's examples/2d/assets/ or your own font file.
 Text size is metres per font em. Small strokes/bevel highlights can be undersampled;
 try more camera samples. Shutter sampling matters for moving detail. Extra bevel
 segments and denoising cannot guarantee recovery. Samples cannot recover missing geometry.
@@ -30,7 +36,6 @@ For a rounded pipe elbow, replace the corner in std/sweep's path with samples
 of a tangent arc. For an XY quarter-turn from +X to +Y around (cx, cy), use
 [cx + r*sin(t), cy - r*cos(t), z] for t from 0 to pi/2. Connect the straight
 legs to the arc endpoints. Profile resolution controls the cross-section.
-  vork render examples/recipes/rounded-elbow.json --profile std/path --out elbow.png
 
 IMPLICIT SURFACE REFERENCE
 Implicit geometry uses `topology: "implicit"` and exactly one attribute naming

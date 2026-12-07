@@ -1,4 +1,5 @@
 //! GPU-time feedback for independent raster workgroups.
+use std::io::Write as _;
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}};
 
 use crate::{Renderer, timing};
@@ -54,12 +55,23 @@ impl Budget {
 
 type Costs = Vec<(Budget, f64)>;
 
+struct FrameSpan {
+    queries: wgpu::QuerySet,
+    sample: usize,
+    name: &'static str,
+    replace_begin: bool,
+}
+
+type SpanReadback = (FrameSpan, mpsc::Receiver<(u64, u64)>);
+type MeasuredSpans = HashMap<(usize, &'static str), Option<(Option<u64>, u64)>>;
+
 /// Readbacks can finish before collection discovers that an exposure must be
 /// retried. Keep their costs private to the attempt until collection accepts it.
 #[derive(Default)]
 pub(crate) struct Feedback {
     pending: Mutex<Vec<mpsc::Receiver<Costs>>>,
     observed: HashMap<usize, (Budget, f64)>,
+    spans: Mutex<Vec<SpanReadback>>,
 }
 
 impl Feedback {
@@ -67,6 +79,33 @@ impl Feedback {
         let (send, receive) = mpsc::channel();
         self.pending.get_mut().unwrap().push(receive);
         send
+    }
+
+    fn record_span(&mut self, span: FrameSpan) -> mpsc::Sender<(u64, u64)> {
+        let (send, receive) = mpsc::channel();
+        self.spans.get_mut().unwrap().push((span, receive));
+        send
+    }
+
+    /// The frame fence covers these readbacks. A registered span with any
+    /// missing dispatch timing stays missing, even if another part measured it.
+    pub(crate) fn measured_spans(&mut self, queries: &wgpu::QuerySet) -> MeasuredSpans {
+        let mut measured = HashMap::new();
+        for (span, receive) in self.spans.get_mut().unwrap().drain(..) {
+            if span.queries != *queries { continue; }
+            let interval = measured.entry((span.sample, span.name)).or_insert(Some((None, 0)));
+            let Ok((begin, end)) = receive.try_recv() else {
+                *interval = None;
+                continue;
+            };
+            if let Some((earliest, latest)) = interval {
+                if span.replace_begin {
+                    *earliest = Some(earliest.map_or(begin, |value: u64| value.min(begin)));
+                }
+                *latest = (*latest).max(end);
+            }
+        }
+        measured
     }
 
     pub(crate) fn observe(&mut self, budget: &Budget, rate: f64) {
@@ -205,11 +244,20 @@ pub(crate) struct Measurements {
     full: bool,
     counts: Option<wgpu::Buffer>,
     count_bytes: u64,
+    frame_span: Option<FrameSpan>,
 }
 
 impl Measurements {
     pub(crate) fn new(label: &'static str) -> Self {
-        Self { label, sets: Vec::new(), full: false, counts: None, count_bytes: 0 }
+        Self { label, sets: Vec::new(), full: false, counts: None, count_bytes: 0, frame_span: None }
+    }
+
+    /// Metal can run an independent timestamp marker before a preceding
+    /// dispatch finishes. Reuse counters attached to the measured work.
+    pub(crate) fn report_span(&mut self, r: &Renderer, view: &crate::view::ViewState, name: &'static str, replace_begin: bool) {
+        if view.reports_frame_timing && r.adapter_info.backend == wgpu::Backend::Metal {
+            self.frame_span = Some(FrameSpan { queries: view.queries.clone(), sample: view.sample_index, name, replace_begin });
+        }
     }
 
     /// Save the classified bin headers before another band can replace them.
@@ -263,7 +311,14 @@ impl Measurements {
         self, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         segments: &mut crate::command_finish::Segments,
     ) {
+        // An empty stage needs no correction. A failed first allocation is
+        // different: work ran without a dispatch timestamp.
+        if self.sets.is_empty() && (!self.full || self.frame_span.is_none()) { return; }
+        let feedback = segments.raster_feedback.get_or_insert_with(Feedback::default);
+        let span = self.frame_span.map(|span| feedback.record_span(span));
+        let span = span.filter(|_| !self.full);
         if self.sets.is_empty() { return; }
+        let send = feedback.record();
         let size = self.sets.iter().map(|q| q.groups.len() as u64 * 16).sum();
         let buffer = |size, usage| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some(self.label), size, usage, mapped_at_creation: false,
@@ -289,7 +344,6 @@ impl Measurements {
         let result = read.clone();
         let period = r.queue.get_timestamp_period();
         let trace = std::env::var_os("VORK_TRACE_RASTER_DISPATCHES").is_some();
-        let send = segments.raster_feedback.get_or_insert_with(Feedback::default).record();
         encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |status| {
             if status.is_err() { return; }
             for page in pages { page.recycle(); }
@@ -299,13 +353,23 @@ impl Measurements {
             let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(timestamps);
             let counts: Vec<u32> = bytemuck::pod_collect_to_vec(counts);
             let counts: &[u32] = &counts;
+            if let Some(send) = span {
+                let mut begin = u64::MAX;
+                let mut end = 0;
+                let valid = ticks.chunks_exact(2).all(|pair| {
+                    begin = begin.min(pair[0]);
+                    end = end.max(pair[1]);
+                    timing::elapsed_ms(pair[0], pair[1], period).is_some()
+                });
+                if valid && end >= begin { let _ = send.send((begin, end)); }
+            }
             let mut costs = Vec::new();
             let mut pilot = PilotCost::default();
             for (pair, (budget, dispatch)) in ticks.chunks_exact(2).zip(groups) {
                 let ms = timing::elapsed_ms(pair[0], pair[1], period);
                 let groups = dispatch.resolve(counts);
                 if trace && let Some(ms) = ms {
-                    eprintln!("raster dispatch: {} groups={groups} gpu_ms={ms:.6}", self.label);
+                    let _ = writeln!(std::io::stderr(), "raster dispatch: {} groups={groups} gpu_ms={ms:.6}", self.label);
                 }
                 let rate = match dispatch {
                     DispatchGroups::Pilot { last, .. } => pilot.add(groups, ms, last),
@@ -479,6 +543,86 @@ pub(crate) fn end_dispatch(pass: &mut wgpu::ComputePass<'_>, writes: &wgpu::Comp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Metal and pinned Slang"]
+    #[cfg(vork_private_tests)] // Uses the private multi-capture monitor scene.
+    fn metal_camera_timing_excludes_capture_dispatches() -> anyhow::Result<()> {
+        let r = crate::test_renderer()?;
+        assert_eq!(r.adapter_info.backend, wgpu::Backend::Metal);
+        let mut doc: serde_json::Value = vork_scene::v2::from_test_str(include_str!(
+            "../../../scenes/render-image-monitor.json" // export-fixture-private: cfg(vork_private_tests)
+        ))?;
+        doc["animation"] = serde_json::json!([]);
+        doc["render"]["resolution"] = serde_json::json!([32, 32]);
+        for image in doc["images"].as_object_mut().unwrap().values_mut() {
+            image["render"]["resolution"] = serde_json::json!([16, 16]);
+        }
+        let root = std::path::Path::new(".");
+        let installed = r.install(crate::test_scene(doc, root)?, root)?;
+        let frame = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        let capture = &frame.image_views.first().expect("image capture").view;
+        assert_eq!(capture.queries, frame.view.queries);
+        assert_eq!(capture.sample_index, frame.view.sample_index);
+        let marker = timing::Marker::new(&r);
+        let mut main_segments = crate::command_finish::Segments::default();
+        let mut capture_segments = crate::command_finish::Segments::default();
+        let mut encoder = main_segments.encoder(&r, None);
+        let capture_budget = Budget::default();
+        for (view, segments, budget) in [
+            (capture, &mut capture_segments, capture_budget.clone()),
+            (&frame.view, &mut main_segments, Budget::default()),
+        ] {
+            let mut measurements = Measurements::new("camera composition");
+            measurements.report_span(&r, view, "material compose", true);
+            marker.encode_timestamps(&mut encoder, measurements.writes(&r, &budget, 1).unwrap());
+            measurements.finish(&r, &mut encoder, segments);
+        }
+        let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
+        r.wait(Some(submission))?;
+        let main = main_segments.raster_feedback.take().unwrap().measured_spans(&frame.view.queries);
+        assert!(main.contains_key(&(0, "material compose")), "main dispatch timing is readable");
+        let mut feedback = capture_segments.raster_feedback.take().unwrap();
+        assert!(feedback.measured_spans(&frame.view.queries).is_empty(),
+            "capture dispatch would change the main camera's composition interval");
+        feedback.accept();
+        assert!(capture_budget.measured(), "capture still contributes budget feedback");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and pinned Slang"]
+    fn metal_camera_timing_omits_composition_when_pages_are_refused() -> anyhow::Result<()> {
+        let r = crate::test_renderer()?;
+        assert_eq!(r.adapter_info.backend, wgpu::Backend::Metal);
+        let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/closed-glass-slab.json"
+        ))?;
+        doc["nodes"].as_array_mut().unwrap().remove(1);
+        doc["materials"].as_object_mut().unwrap().remove("emitter");
+        doc["materials"]["glass"]["inputs"]["transmission_weight"] = 0.into();
+        doc["render"]["resolution"] = serde_json::json!([32, 32]);
+        doc["render"]["settings"] = serde_json::json!({"integrator":"raster","samples":1,"fast_gi":null});
+        doc["render"]["aovs"] = serde_json::json!([{"name":"unwritten","type":"value"}]);
+        let root = std::path::Path::new(".");
+        let mut installed = r.install(crate::test_scene(doc, root)?, root)?;
+        let mut frame = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        frame.profile = true;
+        let composition_ms = |readback: &crate::FrameOutput| readback.timing.gpu_spans_ms.iter()
+            .find(|(name, _)| *name == "material compose").map(|(_, ms)| *ms);
+        let measured = installed.render_frame(&r, &mut frame, 0.)?;
+        assert!(composition_ms(&measured).is_some_and(|ms| ms.is_finite() && ms > 0.),
+            "fixture must report a real composition span");
+
+        let available = std::mem::replace(&mut *r.raster_query_pool.lock().unwrap(),
+            QueryPool { allocated: METAL_DISPATCH_PAGES, idle: Vec::new() });
+        let refused = installed.render_frame(&r, &mut frame, 0.);
+        *r.raster_query_pool.lock().unwrap() = available;
+        let refused = refused?;
+        assert_eq!(composition_ms(&refused), None, "refused dispatch timing must be missing");
+        crate::test_linear::assert_linear_eq(measured.linear_rgba.as_ref().unwrap(), refused.linear_rgba.as_ref().unwrap());
+        Ok(())
+    }
 
     #[test]
     fn cold_bin_pilots_measure_the_whole_workload() {

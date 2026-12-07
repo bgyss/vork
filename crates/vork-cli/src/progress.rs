@@ -12,13 +12,25 @@ fn line(start: Instant) -> String {
     if s.total > 0 {
         line.push_str(&format!(" {done}/{} ({:.0}%)", s.total, 100. * done as f64 / s.total as f64));
     }
+    if let Some((current, target)) = s.simulation {
+        line.push_str(&format!(" — simulating t={current:.3} of {target:.3} s"));
+    }
     if let Some(stage) = install_stage {
         line.push_str(" — ");
         line.push_str(stage);
     }
-    if s.samples_total > 0 && !s.phase.starts_with("Setup:") {
+    let show_samples = s.samples_total > 0 && matches!(s.phase, progress::Phase::Render(_));
+    if show_samples {
         line.push_str(&format!("; sample passes recorded {}/{}, GPU completed {}/{}{}", s.samples_recorded, s.samples_total, s.samples_done.load(std::sync::atomic::Ordering::Relaxed).min(s.samples_total), s.samples_total,
             if s.samples_recorded == s.samples_total { "; waiting for GPU/output" } else { "" }));
+    }
+    if show_samples && !s.medium_majorants.is_empty() {
+        let mut media = s.medium_majorants.iter().collect::<Vec<_>>();
+        media.sort_by(|a, b| b.1.total_cmp(a.1));
+        let listed = media.iter().take(3).map(|(name, value)| format!("{name:?} {}", progress::significant(**value)))
+            .collect::<Vec<_>>().join(", ");
+        let more = if media.len() > 3 { format!(" and {} more", media.len() - 3) } else { String::new() };
+        line.push_str(&format!("; medium extinction majorant per world metre: {listed}{more}"));
     }
     let compiling = s.shaders_started > s.shaders_done || s.pipelines_started > s.pipelines_done;
     if (s.shaders_started > 0 || s.pipelines_started > 0) && (compiling || s.total == 0) {
@@ -28,7 +40,7 @@ fn line(start: Instant) -> String {
     line
 }
 impl Monitor {
-    pub fn start(phase: &'static str) -> Self {
+    pub fn start(phase: progress::Phase) -> Self {
         progress::enable(phase);
         let (stop, receive) = mpsc::channel();
         let start = Instant::now();

@@ -1,3 +1,4 @@
+import loop_bound;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
 #endif
@@ -29,7 +30,7 @@ struct PathShadows<V:IVariant,P:IProgram> : IShadows {
 #ifdef VORK_MEDIUM_WORK_LIMIT
         PathMediumWork medium_work={VORK_MEDIUM_WORK_LIMIT,false};
 #endif
-        let attenuation=participating_transmittance(world,direction,distance,rng VORK_WORK_ARGUMENT);
+        let attenuation=participating_transmittance(world,direction,distance,rng VORK_WORK_ARGUMENT,true);
 #ifndef VORK_PROPAGATION
         if ((flags&REG_LIGHT_RAY_SHADOWED)==0u) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
@@ -125,10 +126,14 @@ float mesh_pdf<V:IVariant>(DielectricHit hit, float3 from, float3 point, float3 
     let geometry=PathGeometry(path_words,path_hit_buffers);
     let record=instance_hit_record(geometry,hit.instance);
     float area;
-    if(hit_geometry_kind(geometry,record)==REG_HIT_KIND_SPHERE) {
+    let kind=hit_geometry_kind(geometry,record);
+    if(kind==REG_HIT_KIND_SPHERE) {
         let pose=point_pose(geometry,record,hit.primitive);
         let local=mul(hit.world_to_object,float4(point,1.));
         area=sphere_emitter_area(pose.w,normalize(local-pose.xyz),(float3x3)object_model(hit.object),(float3x3)hit.world_to_object);
+    } else if(kind==REG_HIT_KIND_DISC) {
+        area=disc_emitter_area(point_pose(geometry,record,hit.primitive).w,point_disc_normal(geometry,record,hit.primitive),
+            (float3x3)object_model(hit.object),(float3x3)hit.world_to_object);
     } else {
         let triangle=hit_triangle<PathGeometry>(geometry,hit.instance,hit.primitive,hit.object,hit.world_to_object);
         if(unclamped) {
@@ -179,9 +184,11 @@ PathSourceSample implicit_source<V:IVariant,P:IProgram>(float3 world,float3 erro
     // before looking for a source, just as for the visibility connection.
     let origin=surface_ray_origin(world,error,geometric,direction);
     var minimum=0.;
-    for(;;) {
+    let limit=field_root_limit(PathGeometry(path_words,path_hit_buffers),selected.descriptor);
+    for(uint crossing=0u;;crossing++) {
         let root=field_intersection<PathGeometry>(PathGeometry(path_words,path_hit_buffers),selected.descriptor,selected.object,origin,direction,minimum,REG_FP32_MAX);
         if(!root.found) {return result;}
+        if(loop_exhausted(crossing,limit,REG_LOOP_SITE_EMITTER_FIELD)) return result;
         let source=field_surface<V,P>(selected.object,root,direction,float2(0.),Lobe(0u,0.));
         if(!source.s.discarded && source.s.closure.geometry_opacity>0.) {
             if(root.t<=0. || !material_covers_side<V>(source.v,source.entering)) {return result;}
@@ -252,17 +259,17 @@ float3 segment_analytic<V:IVariant,P:IProgram>(float3 origin,float3 direction,ui
     let shadowed=(flags&REG_LIGHT_RAY_SHADOWED)!=0u;
     var escaped=false;var previous_distance=0.;var throughput=float3(1.);
     PropagationCycle cycle={};
-    for(;;) {
+    for(uint steps=0u;;steps++) {
+        if(loop_exhausted(steps,REG_FLIGHT_DISPATCH_STEPS,REG_LOOP_SITE_ANALYTIC_FLIGHT)) return float3(0.);
         if(!escaped && flight_repeats(cycle,origin,direction,previous_distance,0.,throughput,rng)) return float3(0.);
         float limit;float3 transfer;
         if(!propagation_segment(origin,direction,escaped,previous_distance,limit,transfer)) return float3(0.);
         throughput*=transfer;
-        let source=emitter_eval_li<V>(l,origin,direction);
-        let found=source.pdf>0. && source.distance<=limit;
-        let distance=found ? source.distance : limit;
-        throughput*=straight_participating_transmittance(origin,direction,distance,rng VORK_WORK_ARGUMENT,optical.object)*segment_attenuation(optical,distance);
+        var distance=limit;float3 radiance;
+        let found=emitter_segment_hit<V>(l,origin,direction,distance,radiance);
+        throughput*=straight_participating_transmittance(origin,direction,distance,rng VORK_WORK_ARGUMENT,optical.object,true)*segment_attenuation(optical,distance);
         if(shadowed) throughput*=straight_shadow_transmittance<V,P>(origin,direction,distance,lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,transparent,optical VORK_GAUSSIAN_SOURCE_ARGUMENT(launch_point) VORK_WORK_ARGUMENT);
-        if(found) return throughput*path_spectrum(source.radiance,true)*connection_arrival(optical_length,distance,optical.ior);
+        if(found) return throughput*path_spectrum(radiance,true)*connection_arrival(optical_length,distance,optical.ior);
         if(limit==REG_FP32_MAX || !any(throughput>float3(0.))) return float3(0.);
         origin+=direction*limit;optical_length+=limit*optical.ior;
     }

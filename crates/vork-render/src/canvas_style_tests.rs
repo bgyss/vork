@@ -55,7 +55,7 @@
                 let expected=doc(expected,json!([{"path":["nodes","n",unit,1,"opacity"],"keys":[[0,0.25]]}]));
                 for time in [-1.,0.,0.75] {assert_eq!(drawing(&animated,time),drawing(&expected,time), "{unit}, owned={owned}");}
                 let error=animated.snapshot(&vork_time::Request::Numeric(1.)).err().expect("sampled short text must refuse").to_string();
-                assert!(error.contains("index 1 is past the end"), "{error}");
+                assert_eq!(error, format!(r#"track ["nodes","n","{unit}","1","opacity"]: node "n" has 1 {unit}; index 1 is past the end"#));
                 let mut restored = drawing(&animated,0.);
                 let mut reference = drawing(&expected,0.);
                 // A seek rebuilds text and advances its cache revision; that identity is not picture content.

@@ -14,13 +14,19 @@ mod gpu_diagnostics;
 mod progress;
 mod interrupt;
 mod setup;
+mod component_source;
+mod setup_component;
 mod setup_vdb;
+mod setup_usd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod setup_seed;
 mod supervise;
 mod help;
 mod std_command;
+mod scene_writer;
 mod session;
 mod ask;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{io::Write, path::PathBuf};
 use vork_render::shot::{Output, Shot};
@@ -48,6 +54,7 @@ enum Take {
 #[derive(Subcommand)]
 enum Command {
     /// Publish evaluated simulation outputs.
+    #[command(after_help = help_text(help::TAKE))]
     Take { #[command(subcommand)] command: Take },
     /// Create a small offline project ready to render.
     Init(init::Args),
@@ -56,13 +63,19 @@ enum Command {
     Skills(skills::Args),
     /// Install OpenVDB support, check GPU and tools, and warm common pipelines.
     ///
-    /// An OpenVDB download failure warns and setup continues.
+    /// Setup may download a matching pipeline cache from the release.
+    /// An OpenVDB download failure warns and setup continues. --all installs
+    /// the OpenUSD reader after GPU setup and only warns if that fails;
+    /// --usd alone installs just the reader and fails if it cannot.
     /// Required checks and warmup failures exit nonzero. The default hardware
     /// warmup can defer compilation at its time limit and still exit successfully.
     Setup {
         /// Also warm every bundled program/profile and built-in descriptor.
         #[arg(long)]
         all: bool,
+        /// Install the prebuilt OpenUSD reader.
+        #[arg(long)]
+        usd: bool,
         /// Check tools without warming shaders; renders compile on demand.
         #[arg(long, conflicts_with = "all")]
         skip_warmup: bool,
@@ -71,9 +84,15 @@ enum Command {
         verbose: bool,
         #[arg(long, hide = true)]
         warmup_worker: bool,
+        /// Record catalogue coverage while preparing a release donor.
+        #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage", "medium_first_outputs"])]
+        record_seed_coverage: bool,
         /// Warm only the selected built-in path stages.
         #[arg(long, hide = true, conflicts_with_all = ["all", "skip_warmup"])]
         path_stage: Vec<u32>,
+        /// Warm the medium first-output family for release donors.
+        #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage"])]
+        medium_first_outputs: bool,
         /// Hardware GPU index in PCI bus order, or cpu for software rendering; default the high-performance GPU. Also VORK_GPU.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
@@ -88,17 +107,52 @@ enum Command {
     #[command(hide = true)]
     ProbePipelineSeeds {
         #[arg(long)]
+        fetch: bool,
+        #[arg(long)]
         require_pair: bool,
+        #[arg(long, hide = true)]
+        gpu_memory_mib: Option<std::num::NonZeroU32>,
         #[arg(long)]
         gpu: Option<vork_render::GpuSelection>,
     },
     /// List the external inputs declared by bundled library programs.
     #[command(hide = true)]
     ReleaseLibraryInputs,
+    /// Print content identities for release catalogue and donor preparation.
+    #[command(hide = true)]
+    ReleaseCacheInputs {
+        #[arg(long, requires = "target")]
+        receipt: Option<PathBuf>,
+        #[arg(long, requires = "receipt")]
+        target: Option<String>,
+        #[arg(long, conflicts_with_all = ["receipt", "target"])]
+        capture: bool,
+    },
     /// Standard-library JSON fragments.
     Std(std_command::Args),
+    /// Add a fixed-tick simulation to a scene.
+    Sim {
+        builder: String,
+        /// The whole request as inline JSON, a file path, or - for stdin. Its scene field is a JSON object.
+        argument: String,
+        /// Write the {result, scene} reply and any buffer sidecars beside it. Save scene as its own JSON file in the same directory to render.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, hide = true, conflicts_with = "output")]
+        inline: bool,
+    },
+    /// Write scene JSON with relative resources and packed binary buffers.
+    WriteScene {
+        argument: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+    },
     #[command(hide = true)]
     Geo(std_command::GeoArgs),
+    #[command(hide = true)]
+    Meshcheck { fragment: PathBuf, geometry: Option<String> },
     /// Read scene values without rendering.
     Ask(ask::Args),
     /// Topic reference.
@@ -115,6 +169,11 @@ enum Command {
         /// Hardware GPU index in PCI bus order, or cpu for software rendering; default the high-performance GPU. Also VORK_GPU.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
+        /// GPU memory vork plans within, in MiB (default: device headroom). Driver-internal and third-party scratch memory can exceed this budget.
+        /// In 0.9.0 the limit does not cover static geometry page uploads.
+        /// If the geometry exceeds available GPU memory, vork can run out of memory instead of refusing the scene up front.
+        #[arg(long, value_name = "MIB")]
+        gpu_memory_mib: Option<std::num::NonZeroU32>,
     },
     /// Validate scene installation without opening a GPU or rendering.
     Check {
@@ -195,6 +254,9 @@ enum Command {
         /// Keep pixels on GPU; no PNG output or pixel readback.
         #[arg(long, hide = true, requires = "diagnostics")]
         gpu_only: bool,
+        /// Write the completion report for this invocation to a new file.
+        #[arg(long, hide = true)]
+        report_file: Option<PathBuf>,
         /// Memory snapshots and non-finite pixel counts beside the timings every written render reports; default false.
         #[arg(long)]
         diagnostics: bool,
@@ -203,6 +265,11 @@ enum Command {
         /// folder unless two would write the same frame or sidecar.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
+        /// GPU memory vork plans within, in MiB (default: device headroom). Driver-internal and third-party scratch memory can exceed this budget.
+        /// In 0.9.0 the limit does not cover static geometry page uploads.
+        /// If the geometry exceeds available GPU memory, vork can run out of memory instead of refusing the scene up front.
+        #[arg(long, value_name = "MIB")]
+        gpu_memory_mib: Option<std::num::NonZeroU32>,
     },
 }
 fn channel(value: &str) -> Result<String, String> {
@@ -240,9 +307,9 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) if output::broken_pipe(&error) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {}", output::diagnostic(&error, "--profile std/path"));
+            let _ = writeln!(std::io::stderr(), "Error: {}", output::diagnostic(&error));
             if error.is::<vork_render::failure::GpuLost>() { vork_render::shot::exit_gpu_lost(); }
-            if vork_render::failure::suggests_setup(&error) { eprintln!("Run `vork setup` for this machine’s GPU and tools report."); }
+            if vork_render::failure::suggests_setup(&error) { let _ = writeln!(std::io::stderr(), "Run `vork setup` for this machine’s GPU and tools report."); }
             std::process::ExitCode::from(vork_render::failure::exit_code(&error))
         }
     }
@@ -252,40 +319,106 @@ fn main() -> std::process::ExitCode {
 const NO_PACKAGED_PIPELINE_CACHE: i32 = 42;
 
 #[cfg(target_os = "linux")]
-fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>) {
+const SETUP_PIPELINE_CACHE_PROBED: &str = "--setup-pipeline-cache-probed";
+
+#[cfg(target_os = "linux")]
+fn setup_probe_restart(command: &mut std::process::Command) {
+    command.arg(SETUP_PIPELINE_CACHE_PROBED);
+}
+
+#[cfg(target_os = "linux")]
+fn take_setup_probe_marker(args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>) -> bool {
+    args.next_if(|arg| arg == SETUP_PIPELINE_CACHE_PROBED).is_some()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn setup_probe_marker_is_not_inherited_by_children() {
+    let mut restart = std::process::Command::new("vork");
+    setup_probe_restart(&mut restart);
+    assert_eq!(restart.get_envs().count(), 0);
+    restart.arg("setup");
+    let mut args = restart.get_args().map(std::ffi::OsStr::to_owned).peekable();
+    assert!(take_setup_probe_marker(&mut args));
+    assert_eq!(args.next().unwrap(), "setup");
+    assert!(args.next().is_none());
+}
+
+#[cfg(target_os = "linux")]
+fn should_probe_packaged_pipeline_cache(fetch: bool, driver_cache_explicit: bool, setup_restarted: bool) -> bool {
+    !driver_cache_explicit || (fetch && !setup_restarted)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn setup_probes_even_with_an_explicit_driver_cache() {
+    assert!(should_probe_packaged_pipeline_cache(true, true, false));
+    assert!(!should_probe_packaged_pipeline_cache(false, true, false));
+    assert!(should_probe_packaged_pipeline_cache(false, false, false));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn successful_setup_probes_once_across_restart() {
+    let setup_probe_count = |driver_explicit| {
+        usize::from(should_probe_packaged_pipeline_cache(true, driver_explicit, false))
+            + usize::from(!driver_explicit && should_probe_packaged_pipeline_cache(true, true, true))
+    };
+    assert_eq!(setup_probe_count(false), 1);
+    assert_eq!(setup_probe_count(true), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_memory_mib: Option<std::num::NonZeroU32>, fetch: bool, setup_restarted: bool) {
     use std::{env, os::unix::process::CommandExt, process::{Command, Stdio}};
 
     const DRIVER_CACHE: &str = "__GL_SHADER_DISK_CACHE";
     // The proprietary NVIDIA Vulkan driver requires its control device.
     // Skip probing on hosts without it, including AMD-only installations.
-    if env::var_os(DRIVER_CACHE).is_some()
+    let driver_cache_explicit = env::var_os(DRIVER_CACHE).is_some();
+    if !should_probe_packaged_pipeline_cache(fetch, driver_cache_explicit, setup_restarted)
         || std::fs::metadata("/dev/nvidiactl").is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return;
     }
     let Ok(binary) = env::current_exe().and_then(|path| path.canonicalize()) else { return; };
-    if !binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir()) {
+    if !binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir() || root.join("shaders/pipeline-seed-index.json").is_file()) {
         return;
     }
     // Probe with the same adapter selection and writable-cache view as the
-    // worker. The probe must leave the donor available for the restarted worker.
+    // worker. The probe checks driver admission before restarting the worker.
     let mut probe = Command::new(&binary);
     supervise::tie_to_parent(&mut probe);
     probe.arg("probe-pipeline-seeds").stdin(Stdio::null()).stdout(Stdio::null());
     if let Some(gpu) = gpu { probe.args(["--gpu", &gpu.to_string()]); }
-    match probe.output() {
-        Ok(result) if result.status.success() => {}
-        Ok(result) if result.status.code() == Some(NO_PACKAGED_PIPELINE_CACHE) => return,
+    if let Some(mib) = gpu_memory_mib { probe.arg("--gpu-memory-mib").arg(mib.to_string()); }
+    if fetch { probe.arg("--fetch"); }
+    let mut run = || match probe.output() {
+        Ok(result) if result.status.success() => {
+            let _ = write!(std::io::stderr(), "{}", String::from_utf8_lossy(&result.stderr));
+            Some(true)
+        }
+        Ok(result) if result.status.code() == Some(NO_PACKAGED_PIPELINE_CACHE) => {
+            let _ = write!(std::io::stderr(), "{}", String::from_utf8_lossy(&result.stderr));
+            Some(false)
+        }
         Ok(result) => {
-            eprintln!("warning: NVIDIA pipeline cache probe exited with {}: {}",
+            let _ = writeln!(std::io::stderr(), "warning: NVIDIA pipeline cache probe exited with {}: {}",
                 result.status, String::from_utf8_lossy(&result.stderr).trim());
-            return;
+            None
         }
         Err(error) => {
-            eprintln!("warning: could not start the NVIDIA pipeline cache probe: {error}");
-            return;
+            let _ = writeln!(std::io::stderr(), "warning: could not start the NVIDIA pipeline cache probe: {error}");
+            None
         }
-    }
+    };
+    let memo = (!fetch).then(|| setup_seed::ProbeMemo::new(&binary, gpu, gpu_memory_mib)).flatten();
+    let admitted = match memo {
+        Some(memo) => memo.admit(run),
+        None => run(),
+    };
+    if admitted != Some(true) { return; }
+    if driver_cache_explicit { return; }
     // The NVIDIA driver misses compiled entries when it opens the prepared
     // Vulkan cache with its implicit disk cache enabled. Set the environment
     // before the loader starts, keeping this process's PID and output streams.
@@ -293,8 +426,13 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>) {
     // prepared entries on the supported NVIDIA release drivers.
     let mut args = env::args_os();
     let invoked_as = args.next().unwrap_or_else(|| binary.clone().into_os_string());
-    let error = Command::new(&binary).arg0(invoked_as).args(args).env(DRIVER_CACHE, "0").exec();
-    eprintln!("warning: could not prefer the packaged Vulkan pipeline cache: {error}");
+    let mut restart = Command::new(&binary);
+    restart.arg0(invoked_as).env(DRIVER_CACHE, "0");
+    if fetch {
+        setup_probe_restart(&mut restart);
+    }
+    let error = restart.args(args).exec();
+    let _ = writeln!(std::io::stderr(), "warning: could not prefer the packaged Vulkan pipeline cache: {error}");
 }
 
 #[cfg(target_os = "linux")]
@@ -315,7 +453,17 @@ fn run() -> Result<()> {
     if supervise::worker() { supervise::lifetime::bind()?; }
     let entry = std::time::SystemTime::now();
     let start = std::time::Instant::now();
-    let Args { command } = match Args::try_parse() {
+    #[cfg(target_os = "linux")]
+    let (parsed, setup_restarted) = {
+        let mut args = std::env::args_os().peekable();
+        let invoked_as = args.next();
+        // The private first argument belongs to this exec only.
+        let setup_restarted = take_setup_probe_marker(&mut args);
+        (Args::try_parse_from(invoked_as.into_iter().chain(args)), setup_restarted)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let parsed = Args::try_parse();
+    let Args { command } = match parsed {
         Ok(args) => args,
         Err(error) => {
             let code = error.exit_code();
@@ -324,12 +472,31 @@ fn run() -> Result<()> {
             std::process::exit(code);
         }
     };
+    let gpu_memory_mib = match &command {
+        Command::Render { gpu_memory_mib, .. } | Command::Session { gpu_memory_mib, .. } => *gpu_memory_mib,
+        #[cfg(target_os = "linux")]
+        Command::ProbePipelineSeeds { gpu_memory_mib, .. } => *gpu_memory_mib,
+        _ => None,
+    };
+    if let Some(mib) = gpu_memory_mib { vork_render::set_gpu_memory_budget(mib); }
     #[cfg(target_os = "linux")]
-    if let Command::ProbePipelineSeeds { gpu, require_pair } = command {
+    if let Command::ProbePipelineSeeds { gpu, require_pair, fetch, .. } = command {
         if let Some(gpu) = gpu { vork_render::select_gpu(gpu); }
-        return match vork_render::Renderer::probe_packaged_pipeline_seeds(require_pair)? {
-            Some(reason) => {
-                println!("NVIDIA pipeline cache admitted: {reason}");
+        let mut downloaded = None;
+        let prepare = |key: &str, dir: &std::path::Path| {
+            downloaded = setup_seed::prepare(key, dir);
+        };
+        return match vork_render::Renderer::probe_packaged_pipeline_seeds(require_pair, fetch.then_some(prepare))? {
+            Some(admission) => {
+                use vork_render::PipelineSeedAdmission::*;
+                let reason = match admission {
+                    GeneralDonor | QueuedPathDonor => "packaged donor",
+                    LocalCoveringDonor => "local cache covering packaged donor",
+                };
+                output!("NVIDIA pipeline cache admitted: {reason}");
+                if let Some(record) = setup_seed::admission_record(downloaded, admission) {
+                    let _ = writeln!(std::io::stderr(), "vork-setup: {record}");
+                }
                 Ok(())
             }
             None => std::process::exit(NO_PACKAGED_PIPELINE_CACHE),
@@ -338,7 +505,7 @@ fn run() -> Result<()> {
     #[cfg(target_os = "linux")]
     if supervise::worker() || matches!(command, Command::Setup { warmup_worker: true, .. }) {
         let gpu = match &command {
-            Command::Setup { warmup_worker: true, gpu, .. } | Command::Session { gpu } => Some(*gpu),
+            Command::Setup { warmup_worker: true, gpu, .. } | Command::Session { gpu, .. } => Some(*gpu),
             Command::Render { gpu, out, .. } if out.iter().any(|destination| {
                 let file = &destination.file;
                 file.as_os_str().as_encoded_bytes().ends_with(b"/")
@@ -349,11 +516,12 @@ fn run() -> Result<()> {
         if let Some(gpu) = gpu
             && gpu.or_else(|| vork_render::selected_gpu().ok().flatten()) != Some(vork_render::GpuSelection::Cpu)
         {
-            gpu_diagnostics::retry_with_egl()?;
-            prefer_packaged_pipeline_cache(gpu);
+            let setup = matches!(command, Command::Setup { .. });
+            gpu_diagnostics::retry_with_egl(setup)?;
+            prefer_packaged_pipeline_cache(gpu, gpu_memory_mib, setup, setup_restarted);
         }
     }
-    let notify = !matches!(command, Command::Skills(_) | Command::Ask(_) | Command::ReleaseLibraryInputs);
+    let notify = !matches!(command, Command::Skills(_) | Command::Ask(_) | Command::WriteScene { .. } | Command::ReleaseCacheInputs { .. } | Command::ReleaseLibraryInputs);
     let result = run_command(command, entry, start);
     if notify { update_notice::after_command(); }
     result
@@ -364,9 +532,10 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     }
     if let Command::Take { command: Take::Publish { scene, output } } = &command {
         #[cfg(target_os = "linux")]
-        prefer_packaged_pipeline_cache(None);
-        let generation = vork_render::Renderer::new()?.publish_take(scene, output)?;
-        output!("{}", serde_json::json!({"generation": generation}));
+        prefer_packaged_pipeline_cache(None, None, false, false);
+        vork_take::Writer::check_destination(output)?;
+        let result = vork_render::Renderer::new()?.publish_take_with_result(scene, output)?;
+        output!("{}", serde_json::to_value(result)?);
         return Ok(());
     }
     if let Command::Skills(args) = &command {
@@ -390,24 +559,40 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         let [raster, path] = settings;
         return vork_render::Renderer::prepare_release_shaders(scenes, &[raster?, path?]);
     }
+    if let Command::ReleaseCacheInputs { capture, receipt, target } = &command {
+        if *capture {
+            output!("{}", vork_render::disk_cache::capture_release_capabilities()?);
+            return Ok(());
+        }
+        let (path, target) = receipt.as_deref().zip(target.as_deref())
+            .context("native catalogue pending target capability receipt; submit for worker admission")?;
+        output!("{}", vork_render::disk_cache::release_cache_inputs(path, target)?);
+        return Ok(());
+    }
     if let Command::ReleaseLibraryInputs = &command {
         use vork_scene::libraries::{LIBRARIES, ProgramImage};
+        let source = std::env::var_os("VORK_RELEASE_LIBRARY_SOURCE").map(PathBuf::from);
         let inputs: std::collections::BTreeSet<_> = LIBRARIES.iter()
             .flat_map(|library| library.images)
             .filter_map(|data| match data.image {
-                ProgramImage::File(path) => Some(path),
+                ProgramImage::File(path) => Some(path.to_owned()),
                 ProgramImage::Embedded(_) => None,
             })
+            .chain(vork_scene::libraries::std_json_inputs(source.as_deref())?)
             .collect();
         output!("{}", serde_json::to_string(&inputs)?);
         return Ok(());
     }
-    if let Command::Setup { all, skip_warmup, verbose, warmup_worker, gpu, path_stage } = &command {
-        // Supervise required checks even when warming is skipped. Only time
-        // spent warming shaders may expire successfully.
+    if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, medium_first_outputs, record_seed_coverage } = &command {
+        // Supervise required checks even when warming is skipped.
         if !warmup_worker {
+            if *usd && !*all { return setup_usd::install(); }
             setup_vdb::install_for_setup()?;
-            return setup::bounded(*all, *skip_warmup, *verbose, *gpu, path_stage);
+            setup::bounded(*all, *skip_warmup, *verbose, *gpu, path_stage)?;
+            // GPU setup never waits on the optional USD reader. An explicit
+            // --usd still fails the command; --all alone only warns.
+            if *usd { setup_usd::install()?; } else if *all { setup_usd::install_for_setup(); }
+            return Ok(());
         }
         output!("vork {}", env!("VORK_VERSION"));
         output!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
@@ -420,17 +605,21 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             }
             _ => output!("FFmpeg version: unavailable"),
         }
-        let progress = progress::Monitor::start("Setup: opening GPU and checking tools");
+        let progress = progress::Monitor::start(vork_slang::progress::Phase::Setup("opening GPU and checking tools"));
         setup::stage("opening GPU")?;
         let _creation_events = supervise::events(false)?;
-        let renderer=vork_render::Renderer::new().map_err(|error| {
+        #[cfg(target_os = "macos")]
+        let prepare_seed: Option<fn(&str, &std::path::Path)> = Some(|key, dir| { setup_seed::prepare(key, dir); });
+        #[cfg(not(target_os = "macos"))]
+        let prepare_seed = None;
+        let renderer=vork_render::Renderer::new_for_setup(prepare_seed).map_err(|error| {
             // Prefer concrete loader failures to the renderer's generic container hint.
             let error = match gpu_diagnostics::report() {
                 Some(problems) => error.context(format!("GPU initialization failed. {problems}")),
                 None => error,
             };
-            eprintln!("GPU: {error:#}");
-            eprintln!("Rendering requires ray queries and storage buffer arrays; see the platform-specific device diagnostic above. A container needs host graphics-driver libraries and device access; Docker does not provide a GPU on its own. On your own NVIDIA Linux machine, use the Docker runtime: docs/REMOTE-GPU.md. Scene authoring and `vork help` work without a GPU.");
+            let _ = writeln!(std::io::stderr(), "GPU: {error:#}");
+            let _ = writeln!(std::io::stderr(), "See the platform-specific device diagnostic above for the features this adapter lacks. A container needs host graphics-driver libraries and device access; Docker does not provide a GPU on its own. On your own NVIDIA Linux machine, use the Docker runtime: docs/REMOTE-GPU.md. Scene authoring and `vork help` work without a GPU.");
             error.context(vork_render::failure::FailureKind::Device)
         })?;
         let device_s = start.elapsed().as_secs_f64();
@@ -452,8 +641,12 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         setup::stage("warming shaders")?;
 
         let warm_start = std::time::Instant::now();
-        vork_slang::progress::phase("Setup: warming shaders and driver pipelines", 0);
-        if path_stage.is_empty() {
+        vork_slang::progress::phase(vork_slang::progress::Phase::Setup("warming shaders and driver pipelines"), 0);
+        if *medium_first_outputs {
+            renderer.warm_medium_first_outputs()?;
+        } else if *record_seed_coverage {
+            renderer.install_release_seed()?;
+        } else if path_stage.is_empty() {
             renderer.install_setup(if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })?;
         } else {
             renderer.warm_path_stages(path_stage)?;
@@ -469,6 +662,30 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Init(args) = &command {
         return args.run();
     }
+    if let Command::Sim { builder, argument, output, inline } = &command {
+        let response = std_command::evaluate_argument("sim", builder, argument, |input| {
+            vork_std::sim::evaluate(builder, input)
+        }).map_err(vork_render::failure::scene)?;
+        if builder == "rigid" {
+            vork_render::validate_rigid_builder(&response, &std::env::current_dir()?)
+                .map_err(vork_render::failure::scene)?;
+        }
+        std_command::write_builder(response, output.as_deref(), *inline, true)?;
+        return Ok(());
+    }
+    if let Command::WriteScene { argument, output, base_dir } = &command {
+        let scene = std_command::evaluate_argument("write-scene", "", argument, |input| {
+            Ok(serde_json::from_str(input)?)
+        }).map_err(vork_render::failure::scene)?;
+        let base = base_dir.as_deref().unwrap_or(std::path::Path::new("."));
+        scene_writer::write(scene, Some(output), &std::path::absolute(base)?, false)
+            .map_err(vork_render::failure::scene)?;
+        return Ok(());
+    }
+    if let Command::Meshcheck { fragment, geometry } = &command {
+        output!("{}", serde_json::to_string(&vork_render::meshcheck::check_fragment(fragment, geometry.as_deref())?)?);
+        return Ok(());
+    }
     if let Command::Geo(args) = &command { return args.run(); }
     if let Command::Std(args) = &command {
         return args.run();
@@ -476,7 +693,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Ask(args) = &command {
         return args.run();
     }
-    if let Command::Session { gpu } = command {
+    if let Command::Session { gpu, .. } = command {
         return session::run(gpu);
     }
     if let Command::Check { scene, profile, shaders, set } = &command {
@@ -491,18 +708,18 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Export { scene, out, root, at, frame_start, frame_end, allow_losses } = &command {
         let report = vork_render::export::Export {scene:scene.clone(),out:out.clone(),root:root.clone(),at:at.clone(),frame_start:*frame_start,frame_end:*frame_end,allow_losses:allow_losses.clone(),vork_version:env!("VORK_VERSION").to_owned()}.run()?;
         output!("Exported {} meshes to {}; report: {}", report["counts"]["meshes"], out.display(), out.with_extension("export.json").display());
-        for issue in report["issues"].as_array().into_iter().flatten() {eprintln!("WARNING {} at {}: {}; {}",issue["code"],issue["source"],issue["dropped"],issue["remediation"]);}
+        for issue in report["issues"].as_array().into_iter().flatten() {let _ = writeln!(std::io::stderr(), "WARNING {} at {}: {}; {}",issue["code"],issue["source"],issue["dropped"],issue["remediation"]);}
         return Ok(());
     }
-    let progress = progress::Monitor::start("Render: loading scene");
+    let progress = progress::Monitor::start(vork_slang::progress::Phase::Render("Render: loading scene"));
     let diagnostics = matches!(command, Command::Render { diagnostics: true, .. });
     // This command owns the process and its stderr: with --diagnostics every
     // shader compile and driver pipeline is queued there as it begins and ends.
     let _creation_events = supervise::events(diagnostics)?;
-    let (rendered, out) = match command {
+    let (rendered, out, report_file) = match command {
         Command::Render {
             scene: scene_path, outputs, out, exr_codec, png_depth, at, frame_start, frame_end,
-            profile, set, no_audio, export_identity, no_write, gpu_only, diagnostics, ..
+            profile, set, no_audio, export_identity, no_write, gpu_only, diagnostics, report_file, ..
         } => {
             let outputs = render_channels(outputs, &out)?;
             let stop = interrupt::install()?;
@@ -512,16 +729,14 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
                 outputs,
                 out: out.clone(),
                 resolution: None,
-                profile: Some(vork_scene::Profile::load(profile.as_deref().unwrap_or(vork_scene::DEFAULT_PROFILE))
-                    .map_err(|error| error.context(vork_render::failure::FailureKind::Usage))?),
                 settings: set.into_iter().collect(),
                 at, frame_start, frame_end, no_audio, no_write, gpu_only, diagnostics, exr_codec, png_depth,
                 export_identity,
                 build_version: Some(env!("VORK_VERSION")),
                 edit: None,
                 ..Default::default()
-            }.render()?;
-            (rendered, out)
+            }.render_cli_with_profile(profile.as_deref().unwrap_or(vork_scene::DEFAULT_PROFILE))?;
+            (rendered, out, report_file)
         }
         _ => unreachable!(),
     };
@@ -533,6 +748,12 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     }
     progress.finish();
     let report = &rendered.report;
+    if let Some(path) = report_file {
+        let mut file = std::fs::File::create_new(&path)
+            .with_context(|| format!("create render invocation report {}", path.display()))?;
+        serde_json::to_writer(&mut file, report)
+            .with_context(|| format!("write render invocation report {}", path.display()))?;
+    }
     output!(
         "Rendered {} frames in {:.3}s; outputs: {}",
         report["frames"],
@@ -543,22 +764,27 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             .join(", ")
     );
     if let Some(sidecars) = report["sidecars"].as_array().filter(|paths| !paths.is_empty()) {
-        output!("Sidecars: {}", sidecars.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", "));
+        output!("Sidecars: {}", sidecar_paths(sidecars));
     }
     let exposures = report["exposure"].as_array().map_or(&[][..], Vec::as_slice);
     for row in exposures {
         let line = exposure_line(&row["exposure"]);
         if exposures.len() == 1 { output!("{line}"); } else { output!("{}: {line}", row["output"].as_str().unwrap_or_default()); }
     }
+    for warning in report["warnings"].as_array().into_iter().flatten() {
+        if warning["code"].as_str().is_some_and(vork_render::warning_receipt_line) {
+            if let Some(reason) = warning["dropped"].as_str() { output!("WARNING: {reason}"); }
+        }
+    }
     // These warnings already carry their complete guidance in one visible line.
     let warnings: Vec<_> = report["warnings"].as_array().into_iter().flatten()
         .filter(|warning| warning["code"].as_str().is_none_or(vork_render::warning_in_summary))
         .collect();
     if !warnings.is_empty() {
-        eprintln!("\nWARNING: {} RENDER WARNING(S): {}. Review the detailed warnings above and in render metadata before accepting this render.",
+        let _ = writeln!(std::io::stderr(), "\nWARNING: {} RENDER WARNING(S): {}. Review the detailed warnings above and in render metadata before accepting this render.",
             warnings.len(), warnings.iter().filter_map(|warning| warning["code"].as_str()).collect::<Vec<_>>().join(", "));
     }
-    if let Some(line) = interruption_line(report, &out.iter().map(|d|d.file.clone()).collect::<Vec<_>>()) { eprintln!("{line}"); }
+    if let Some(line) = interruption_line(report, &out.iter().map(|d|d.file.clone()).collect::<Vec<_>>()) { let _ = writeln!(std::io::stderr(), "{line}"); }
     // Shot::render has joined file writers, finished muxing and written reports.
     // Process exit reaps input decoders and finishes the pipeline-cache save
     // before reclaiming GPU resources without driver teardown.
@@ -569,6 +795,14 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
 
 fn parse_destination(value: &str) -> Result<vork_scene::v2::OutputDestination, String> {
     value.parse()
+}
+
+fn sidecar_paths(paths: &[serde_json::Value]) -> String {
+    let paths = paths.iter().filter_map(serde_json::Value::as_str);
+    // Windows joins can preserve forward slashes from the user-supplied parent.
+    #[cfg(windows)]
+    let paths = paths.map(|path| path.replace('/', "\\"));
+    paths.collect::<Vec<_>>().join(", ")
 }
 
 fn interruption_line(report: &serde_json::Value, paths: &[PathBuf]) -> Option<String> {
@@ -594,8 +828,10 @@ fn exposure_line(e: &serde_json::Value) -> String {
     fn percent(share: f64) -> String {
         match share * 100. {
             0. => "0%".into(),
+            100. => "100%".into(),
             p if p < 0.1 => "<0.1%".into(),
-            p if p < 10. => format!("{p:.1}%"),
+            p if p > 99.9 => ">99.9%".into(),
+            p if p < 10. || p >= 99.5 => format!("{p:.1}%"),
             p => format!("{p:.0}%"),
         }
     }
@@ -611,20 +847,47 @@ fn exposure_line(e: &serde_json::Value) -> String {
     };
     let covered = if e["coverage"].as_f64().is_some_and(|a| a < 1.) { " of covered pixels" } else { "" };
     let clipped = if e["clipped"].is_null() { String::new() } else { part("clipped", "clipped") + ", " };
-    format!("exposure: {clipped}{}, mean {:.2}{covered}", part("near_black", "near-black"), share("mean"))
+    let mean = share("mean");
+    let mean = if mean > 0. && mean < 0.01 { "<0.01".into() } else { format!("{mean:.2}") };
+    format!("exposure: {clipped}{}, mean {mean}{covered}", part("near_black", "near-black"))
 }
 
 fn help_text(document: &str) -> String {
+    let example_markers = std::env::var_os("VORK_HELP_EXAMPLE_MARKERS").is_some_and(|value| value == "1");
+    let mut visible = true;
     document
         .lines()
-        .filter(|line| !line.starts_with("<!--"))
+        .filter(|line| {
+            if let Some(member) = line.strip_prefix("<!-- member ").and_then(|s| s.strip_suffix(" -->")) {
+                visible = vork_scene::v2::experimental::visible(member);
+                return false;
+            }
+            if *line == "<!-- /member -->" {
+                visible = true;
+                return false;
+            }
+            visible
+        })
+        .filter(|line| {
+            !line.starts_with("<!--")
+                || (example_markers
+                    && ["<!-- help-example ", "<!-- /help-example -->", "<!-- help-reference -->",
+                        "<!-- /help-reference -->"].iter().any(|marker| line.starts_with(marker)))
+        })
         .map(|line| format!("{line}\n"))
         .collect()
 }
 fn root_help(all: bool) -> String {
     let text = include_str!("../../../docs/help/index.md");
     let summary = text.split_once("<!-- all -->").map_or(text, |(summary, _)| summary);
-    help_text(if all { text } else { summary })
+    let document = if all { text } else { summary };
+    if let Some((api, _)) = help::full_reference()
+        && let Some((before, rest)) = document.split_once("<!-- generated-api:start -->")
+        && let Some((_, after)) = rest.split_once("<!-- generated-api:end -->")
+    {
+        return help_text(&format!("{before}{api}{after}"));
+    }
+    help_text(document)
 }
 fn topic_for_line(line: &str) -> Option<&'static str> {
     // Tagged camera/light fields live directly on the node. Their discriminator,
@@ -635,6 +898,9 @@ fn topic_for_line(line: &str) -> Option<&'static str> {
     }
     if name.ends_with(" (light)") || line.starts_with("node [type=\"light\"]:") {
         return Some("lights");
+    }
+    if name.strip_prefix(help::TERRAIN_TOPIC).is_some_and(|path| path.starts_with('.')) {
+        return Some(help::TERRAIN_TOPIC);
     }
     if let Some((library, _)) = name.split_once('/') {
         if let Some(library) = vork_scene::libraries::library(library) { return Some(library.name); }
@@ -662,6 +928,38 @@ fn topic_for_line(line: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod help_tests {
     use super::*;
+
+    #[test]
+    fn command_help_hides_document_markers() {
+        use clap::CommandFactory;
+
+        fn check(command: &clap::Command) {
+            let help = command.clone().render_long_help().to_string();
+            assert!(!help.contains("<!--"), "raw help marker in {}", command.get_name());
+            for subcommand in command.get_subcommands() {
+                check(subcommand);
+            }
+        }
+
+        if std::env::var_os("VORK_HELP_EXAMPLE_MARKERS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            check(&Args::command());
+        }
+    }
+
+    #[test]
+    fn medium_first_output_warmup_is_a_worker_only_selector() {
+        let args = ["vork", "setup", "--warmup-worker", "--medium-first-outputs"];
+        assert!(matches!(Args::try_parse_from(args).unwrap().command,
+                         Command::Setup { medium_first_outputs: true, .. }));
+        assert!(Args::try_parse_from(["vork", "setup", "--medium-first-outputs"]).is_err());
+        assert!(Args::try_parse_from(["vork", "setup", "--record-seed-coverage"]).is_err());
+        assert!(matches!(Args::try_parse_from(["vork", "setup", "--warmup-worker", "--record-seed-coverage"]).unwrap().command,
+            Command::Setup { record_seed_coverage: true, .. }));
+        assert!(Args::try_parse_from(args.into_iter().chain(["--record-seed-coverage"])).is_err());
+        for conflicting in [&["--all"][..], &["--skip-warmup"], &["--path-stage", "55"]] {
+            assert!(Args::try_parse_from(args.into_iter().chain(conflicting.iter().copied())).is_err());
+        }
+    }
 
     #[test]
     fn destination_json_uses_fallible_parser_not_path_conversion() {
@@ -857,7 +1155,10 @@ mod help_tests {
         {
             let topic =
                 topic_for_line(line).unwrap_or_else(|| panic!("unassigned help line: {line}"));
-            assert!(constants::HELP_TOPICS.contains(&topic), "{line}");
+            assert!(
+                constants::HELP_TOPICS.contains(&topic) || topic == help::TERRAIN_TOPIC,
+                "{line}"
+            );
         }
     }
 }
@@ -876,11 +1177,38 @@ mod exposure_tests {
         e["coverage"] = serde_json::json!(0.);
         assert_eq!(exposure_line(&e), "exposure: undefined (no covered pixels)");
     }
+
+    #[test]
+    fn sparse_white_text_is_distinct_from_a_black_frame() {
+        // Exposure receipts from small white text on an opaque black canvas.
+        let mut e = serde_json::json!({"coverage": 1., "clipped": null,
+            "near_black": 0.9962323506673177, "mean": 0.0029322605507046567});
+        assert_eq!(exposure_line(&e), "exposure: 99.6% near-black, mean <0.01");
+        e["near_black"] = serde_json::json!(0.9994430541992188);
+        e["mean"] = serde_json::json!(0.00035903033088235297);
+        assert_eq!(exposure_line(&e), "exposure: >99.9% near-black, mean <0.01");
+        e["near_black"] = serde_json::json!(1.);
+        e["mean"] = serde_json::json!(0.);
+        assert_eq!(exposure_line(&e), "exposure: 100% near-black, mean 0.00");
+    }
 }
 
 #[cfg(test)]
 mod interruption_tests {
     use super::*;
+    #[test]
+    fn sidecars_use_native_display_separators() {
+        let paths = [
+            serde_json::json!(r"C:/relqual/with space\still.png.meta.json"),
+            serde_json::json!(r"\\server\share/out\000000-000047.timings.json"),
+        ];
+        #[cfg(windows)]
+        let expected = r"C:\relqual\with space\still.png.meta.json, \\server\share\out\000000-000047.timings.json";
+        #[cfg(not(windows))]
+        let expected = r"C:/relqual/with space\still.png.meta.json, \\server\share/out\000000-000047.timings.json";
+        assert_eq!(sidecar_paths(&paths), expected);
+    }
+
     #[test]
     fn interruption_reports_saved_files_without_claiming_no_write_outputs() {
         let paths = [PathBuf::from("my shot/frames")];

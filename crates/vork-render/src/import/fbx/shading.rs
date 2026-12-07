@@ -158,6 +158,7 @@ pub(super) fn external_image(texture: &ufbx::Texture) -> Option<(String, &'stati
     {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "exr" => "image/x-exr",
         _ => return None,
     };
     Some((name, mime))
@@ -181,7 +182,7 @@ impl Textures<'_> {
                 file,
                 path,
                 field,
-                "Using the source socket value. Bake this map to a local PNG or JPEG, or override the material.",
+                "Using the source socket value. Bake this map to a local PNG, JPEG or OpenEXR, or override the material.",
             )
         };
         if texture.type_ != ufbx::TextureType::File {
@@ -226,7 +227,7 @@ impl Textures<'_> {
                 let result = if let Some(sources) = self.sources {
                     sources.source(&path).read().map(Some)
                 } else {
-                    crate::source_file(&path).map(|_| None)
+                    crate::asset_revision::SourceFiles::default().source(&path).open_regular().map(|_| None)
                 };
                 match result {
                     Ok(Some(bytes)) => {
@@ -267,6 +268,8 @@ impl Textures<'_> {
                     "image/png"
                 } else if data.starts_with(&[255, 216]) {
                     "image/jpeg"
+                } else if data.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+                    "image/x-exr"
                 } else {
                     unsupported();
                     return None;
@@ -646,8 +649,7 @@ pub(crate) fn bind_surface(
     installer: &mut crate::materials::TextureInstaller,
     doc: &gltf::Document,
     source: &gltf::Material,
-    images: &[crate::materials::Image],
-    keys: &[blake3::Hash],
+    images: &crate::materials::ImportedImages,
     buffers: &[gltf::buffer::Data],
     file: &Path,
     clay: bool,
@@ -660,7 +662,8 @@ pub(crate) fn bind_surface(
     let extra: Value = serde_json::from_str(raw.get())?;
     if let Some(values) = extra["values"].as_object() {
         for (name, value) in values {
-            if clay && name != "geometry_opacity" {
+            // Retain optical scalars for validation before the caller strips clay optics.
+            if clay && !matches!(name.as_str(), "geometry_opacity" | "transmission_weight" | "geometry_thin_walled") {
                 continue;
             }
             let v: Vec<f32> = serde_json::from_value(value.clone())?;
@@ -679,45 +682,45 @@ pub(crate) fn bind_surface(
                 .textures()
                 .nth(info["index"].as_u64().context("FBX texture index")? as usize)
                 .context("FBX texture")?;
-            let index = texture.source().index();
+            let (image, key) = images.get(texture.source().index())?;
             let srgb = binding["srgb"] == true;
             let view = if let Some(space) = serde_json::from_value::<
                 Option<vork_scene::v2::ColorSpace>,
             >(binding["space"].clone())?
             {
-                let (encoded, _) =
-                    crate::materials::encoded_image(&texture.source(), buffers, file.parent())?;
-                let format = image::guess_format(&encoded)?;
-                let filename = file.with_extension(
-                    format
-                        .extensions_str()
-                        .first()
-                        .context("missing image suffix")?,
-                );
-                let pixels = crate::texture_source::decode_color(
-                    &filename,
-                    &encoded,
-                    installer.r.device.limits().max_texture_dimension_2d,
-                    Some(space),
-                    crate::texture_source::upload(false),
-                )?;
-                let data = crate::materials::Image::from(crate::materials::decoded_data(pixels)?);
                 let mut hash = blake3::Hasher::new();
-                hash.update(keys[index].as_bytes());
+                hash.update(key.as_bytes());
                 hash.update(&serde_json::to_vec(&space)?);
-                installer.upload(Some((&data, hash.finalize())), false, false)?
+                let key = hash.finalize();
+                if image.integer16() {
+                    installer.upload_declared_integer16(image, key, space)?
+                } else {
+                    let location = || format!("read FBX texture {} ({name}) from {}", texture.index(), file.display());
+                    let (encoded, _) =
+                        crate::materials::encoded_image(&texture.source(), buffers, file.parent()).with_context(location)?;
+                    let format = image::guess_format(&encoded).with_context(location)?;
+                    let pixels = crate::texture_source::decode_color_format(
+                        format,
+                        &encoded,
+                        installer.r.device.limits().max_texture_dimension_2d,
+                        Some(space),
+                        crate::texture_source::upload(false),
+                    ).with_context(location)?;
+                    let data = crate::materials::Image::from(crate::materials::decoded_data(pixels)?);
+                    installer.upload(Some((&data, key)), false, false)?
+                }
             } else {
-                installer.upload(Some((&images[index], keys[index])), srgb, false)?
+                installer.upload(Some((image, key)), srgb && !image.float(), false)?
             };
             let sampler = crate::materials::material_sampler(&installer.r.device, Some(texture));
             let xf = &info["extensions"]["KHR_texture_transform"];
-            let tap = crate::materials::Tap {
-                word: installer.slot(view, sampler),
+            let tap = crate::materials::Tap::from_srt(
+                installer.slot(view, sampler),
                 uv,
-                scale: serde_json::from_value(xf["scale"].clone()).unwrap_or([1.; 2]),
-                rotation: xf["rotation"].as_f64().unwrap_or(0.) as f32,
-                offset: serde_json::from_value(xf["offset"].clone()).unwrap_or([0.; 2]),
-            };
+                serde_json::from_value(xf["scale"].clone()).unwrap_or([1.; 2]),
+                xf["rotation"].as_f64().unwrap_or(0.) as f32,
+                serde_json::from_value(xf["offset"].clone()).unwrap_or([0.; 2]),
+            );
             builder.bind(name, tap, if binding["rgb"] == true { 4 } else { 0 })?;
         }
     }

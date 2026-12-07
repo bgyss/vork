@@ -287,6 +287,40 @@ pub enum MediumInputRange {
     Float([f32; 2]),
     Int([i32; 2]),
     Uint([u32; 2]),
+    /// Per-publication enclosure for dense samples inside a local spatial box.
+    /// Keyed by the private grid descriptor, beyond reflected material words.
+    GridTile { position: [[f32; 2]; 3], values: [f32; 2] },
+}
+
+pub struct MediumBoundsEvaluator {
+    module: naga::Module,
+    entry: String,
+}
+
+impl MediumBoundsEvaluator {
+    pub fn shell_bound(&self, words:&[Option<u32>], ranges:&BTreeMap<usize,MediumInputRange>,
+        position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2], radius:[f64;2]) -> Result<f32> {
+        effects::shell_majorant(&self.module,&self.entry,words,ranges,position,world,times,radius)
+    }
+    pub fn extinction_bound(&self, words:&[Option<u32>], ranges:&BTreeMap<usize,MediumInputRange>,
+        position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2]) -> Result<f32> {
+        effects::medium_majorant(&self.module,&self.entry,words,ranges,position,world,times)
+    }
+    pub fn emission_bound(&self, words:&[Option<u32>], ranges:&BTreeMap<usize,MediumInputRange>,
+        position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2]) -> Result<f32> {
+        effects::medium_emission_bound(&self.module,&self.entry,words,ranges,position,world,times)
+    }
+
+    pub fn proves_vacuum(
+        &self, words: &[Option<u32>], ranges: &BTreeMap<usize, MediumInputRange>,
+        position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
+        emission_free: bool,
+    ) -> bool {
+        effects::medium_majorant(&self.module, &self.entry, words, ranges, position, world, times)
+            .is_ok_and(|bound| bound == 0.)
+            && (emission_free || self.emission_bound(words, ranges, position, world, times)
+                .is_ok_and(|bound| bound == 0.))
+    }
 }
 
 impl MediumProgram {
@@ -307,6 +341,78 @@ impl MediumProgram {
     ) -> Result<f32> {
         let module = validated_module(&self.wgsl, abi)?;
         effects::medium_majorant(&module, &self.coefficient_entry, words, ranges, position, world, times)
+    }
+
+    /// Extinction at fixed sample points of a
+    /// certification domain: carrier positions and times, with each grid and
+    /// animated float input at one value inside its published range. A
+    /// measurement to compare a proven majorant against, never a bound.
+    /// Empty when no sample has a finite value, or a grid has no finite range.
+    pub fn extinction_samples(
+        &self, abi: &Abi, words: &[Option<u32>], ranges: &BTreeMap<usize, MediumInputRange>,
+        position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
+    ) -> Result<Vec<([f32; 3], Option<[f32; 3]>, f32)>> {
+        const SAMPLES: usize = 32;
+        let module = validated_module(&self.wgsl, abi)?;
+        let mut grids = Vec::new();
+        for field in &self.inputs.fields {
+            if !matches!(field.ty, crate::Type::FloatGrid | crate::Type::VectorGrid) { continue; }
+            let Some(Some(slot)) = words.get(field.offset) else { return Ok(Vec::new()) };
+            let slot = *slot as usize;
+            let range = |i: usize| words.get(slot + i).copied().flatten().map(f32::from_bits);
+            match (range(4), range(5)) {
+                (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => grids.push((slot, [lo, hi])),
+                _ => return Ok(Vec::new()),
+            }
+        }
+        // Radical inverses in distinct prime bases; the first sample is the
+        // domain's centre with every sampled input at its largest value.
+        const PRIMES: [u32; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+        let fraction = |index: usize, dimension: usize| -> f32 {
+            if index == 0 { return if dimension < 4 { 0.5 } else { 1. }; }
+            let base = PRIMES[dimension % PRIMES.len()];
+            let (mut n, mut scale, mut value) = ((index + dimension / PRIMES.len()) as u32, 1. / base as f32, 0.);
+            while n > 0 { value += (n % base) as f32 * scale; n /= base; scale /= base as f32; }
+            value
+        };
+        let at = |[lo, hi]: [f32; 2], f: f32| (lo + (hi - lo) * f).clamp(lo, hi);
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for index in 0..SAMPLES {
+            let point = |box_: [[f32; 2]; 3]| std::array::from_fn(|axis| { let v = at(box_[axis], fraction(index, axis)); [v, v] });
+            let time = at(times, fraction(index, 3));
+            let mut sample = words.to_vec();
+            for (g, (slot, range)) in grids.iter().enumerate() {
+                let v = at(*range, fraction(index, 4 + g)).to_bits();
+                sample[slot + 4] = Some(v);
+                sample[slot + 5] = Some(v);
+            }
+            let sampled = ranges.iter().enumerate().map(|(r, (&key, range))| {
+                let f = fraction(index, 4 + grids.len() + r);
+                (key, match *range {
+                    MediumInputRange::Float(range) => { let v = at(range, f); MediumInputRange::Float([v, v]) }
+                    MediumInputRange::GridTile { position, values } => { let v = at(values, f); MediumInputRange::GridTile { position, values: [v, v] } }
+                    other => other,
+                })
+            }).collect();
+            if let Ok(value) = effects::medium_majorant(&module, &self.coefficient_entry, &sample, &sampled,
+                point(position), world.map(point), [time, time]) {
+                samples.push((point(position).map(|v| v[0]), world.map(|w| point(w).map(|v| v[0])), value));
+            }
+        }
+        Ok(samples)
+    }
+
+    pub fn bounds_evaluator(&self, abi:&Abi) -> Result<MediumBoundsEvaluator> {
+        Ok(MediumBoundsEvaluator {module:validated_module(&self.wgsl,abi)?,entry:self.coefficient_entry.clone()})
+    }
+
+    /// Bound every RGB emission component throughout the supplied domain. Grid
+    /// input ranges must cover every lookup the program can make there.
+    pub fn carrier_emission_bound_with_inputs(
+        &self, abi: &Abi, words: &[Option<u32>], ranges: &BTreeMap<usize, MediumInputRange>,
+        position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
+    ) -> Result<f32> {
+        self.bounds_evaluator(abi)?.emission_bound(words,ranges,position,world,times)
     }
 }
 
@@ -384,6 +490,86 @@ mod certificate_tests {
             &abi, &words, &ranges, [[-1., 1.]; 3], None, [0., 1.],
         )?;
         assert!((25. .. 25.0001).contains(&bound), "{bound}");
+        Ok(())
+    }
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn axis_falloff_with_supplied_inputs_certifies_in_a_world_carrier()->Result<()> {
+        // Sizzle n-robot's sun-shaft dust: Gaussian falloff from an axis.
+        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let source="struct Inputs {float density=0.2; float3 origin=float3(2.2,0.96,0.); float3 dir=float3(-0.877,-0.408,-0.252); float radius=0.35; float3 color=float3(1.,0.97,0.92);};
+            MediumCoefficients medium(MediumContext ctx,Inputs i) {
+                float3 p=ctx.world_position-i.origin;
+                float a=dot(p,i.dir);
+                float3 perp=p-a*i.dir;
+                float k=i.density*exp(-dot(perp,perp)/(i.radius*i.radius));
+                MediumCoefficients m={};
+                m.scattering=k*i.color;
+                m.absorption=k*float3(0.04,0.05,0.07);
+                return m;
+            }";
+        let p=Compiler::discover().compile_medium(&abi,source,Path::new("axis-falloff.slang"),"axisfalloff")?;
+        let values=BTreeMap::from([("density".into(),serde_json::json!(0.12)),("radius".into(),serde_json::json!(0.26)),
+            ("dir".into(),serde_json::json!([-0.889092,-0.380188,-0.254896]))]);
+        let words=p.inputs.pack(&values,|_,_|unreachable!())?.into_iter().map(Some).collect::<Vec<_>>();
+        let world=Some([[0.,4.],[0.,3.],[-2.,2.]]);
+        let bound=p.carrier_extinction_majorant(&abi,&words,[[-1.,1.];3],world,[0.,1.])?;
+        // Channel 0 peaks at 0.12*(1+0.04) on the axis.
+        let peak=0.12f32*1.04;
+        assert!(bound>=peak && bound<peak*1.001,"{bound} vs {peak}");
+        // A radius that is not a nonzero constant leaves the Gaussian unbounded.
+        let animated=p.inputs.varying_words(&p.inputs.pack(&values,|_,_|unreachable!())?,&["radius".to_owned()].into_iter().collect());
+        let error=p.carrier_extinction_majorant(&abi,&animated,[[-1.,1.];3],world,[0.,1.]).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot prove finite extinction"),"{error:#}");
+        Ok(())
+    }
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn normalising_divide_certifies_like_its_divide_free_form()->Result<()> {
+        // Sizzle n-ink's repro: a colour normalised by its own density.
+        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let program=|tag:&str,mix:&str| {
+            let source=format!("struct Inputs {{ float r = 0.5; float3 indigo = float3(0.10, 0.16, 0.85); float3 vermilion = float3(0.92, 0.22, 0.06); }};
+                float crisp(float c, float knee) {{ return c * c / (c + knee); }}
+                MediumCoefficients medium(MediumContext ctx, Inputs i) {{
+                    float d = saturate(1.0 - dot(ctx.position, ctx.position) / (i.r * i.r));
+                    MediumCoefficients m = {{}};
+                    {mix}
+                    return m;
+                }}");
+            Compiler::discover().compile_medium(&abi,&source,Path::new("ink.slang"),tag)
+        };
+        let bound=|p:&MediumProgram| {
+            let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?.into_iter().map(Some).collect::<Vec<_>>();
+            p.carrier_extinction_majorant(&abi,&words,[[-0.5,0.5];3],None,[0.,1.]).with_context(|| p.wgsl.clone())
+        };
+        let divide=bound(&program("divide","float3 col = (d * float3(0.1,0.2,0.9)) / max(d, 1e-6);
+            m.scattering = 200.0 * d * col; m.absorption = 200.0 * d * (1.0 - col);")?)?;
+        let plain=bound(&program("nodivide","float3 col = d * float3(0.1,0.2,0.9);
+            m.scattering = 200.0 * col; m.absorption = 200.0 * (d - col);")?)?;
+        // True peak 200 at the centre; the interval sum of the two halves is 380 in both forms.
+        assert!(plain>=380. && plain<380.001 && divide>=380. && divide<plain*1.0001,"{divide} vs {plain}");
+        // Two concentrations mixed by their total, which Slang splits into
+        // single-store locals; one passes through a ratio helper.
+        let mixed=bound(&program("mix","float a = d; float b = crisp(saturate(ctx.position.x + 0.5), 0.04);
+            float total = a + b;
+            m.scattering = 900.0 * (a * i.indigo + b * i.vermilion) / max(total, 1e-6);")?)?;
+        assert!(mixed>=900.*0.92 && mixed<900.*0.92*1.0001,"{mixed}");
+        Ok(())
+    }
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn sampled_peak_measures_a_loose_proof()->Result<()> {
+        // x*1000*(1-x) peaks at 250 for x = 1/2; intervals prove 1000.
+        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let source="struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i) {
+            float x=saturate(c.position.x);
+            MediumCoefficients m={}; m.absorption=float3(x*1000.*(1.-x)); return m;}";
+        let p=Compiler::discover().compile_medium(&abi,source,Path::new("loose.slang"),"loose")?;
+        let domain=[[-1.,1.];3];
+        let proven=p.carrier_extinction_majorant(&abi,&[],domain,None,[0.,1.])?;
+        let peak=p.extinction_samples(&abi,&[],&BTreeMap::new(),domain,None,[0.,1.])?.into_iter().map(|(_,_,v)|v).reduce(f32::max).context("no sample")?;
+        assert!(proven>=1000. && (249.9..250.1).contains(&peak),"{proven} vs {peak}");
         Ok(())
     }
     #[test]
@@ -501,6 +687,24 @@ mod identity_and_grid_tests {
 #[cfg(test)]
 mod dense_certificate_tests {
     use super::*;
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn warped_grid_lookup_keeps_global_emission_support()->Result<()> {
+        let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
+        let tile=[[-1.,-0.5];3];
+        for (tag,pos,expected) in [("local","c.position",2.),("warped","-c.position",10.)] {
+            let source=format!("import std.grid; struct Inputs {{FloatGrid heat;}}; MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m; m.emission=float3(sample_grid(i.heat,{pos})); return m;}}");
+            let p=Compiler::discover().compile_medium(&abi,&source,Path::new("emission-range.slang"),tag)?;
+            let slot=p.inputs.words;
+            let mut words=p.inputs.pack(&BTreeMap::from([("heat".into(),serde_json::json!({"grid":"h"}))]),|_,_|Ok(slot as u32))?;
+            words.extend([u32::MAX,16,16,16,0,10f32.to_bits()]);
+            let proof=words.into_iter().map(Some).collect::<Vec<_>>();
+            let ranges=BTreeMap::from([(slot,MediumInputRange::GridTile {position:tile,values:[0.,2.]})]);
+            let result=p.carrier_emission_bound_with_inputs(&abi,&proof,&ranges,tile,None,[0.,1.])?;
+            assert_eq!(result,expected,"{tag}");
+        }
+        Ok(())
+    }
     #[test]
     #[ignore="requires pinned Slang"]
     fn dense_interpolation_encloses_complete_nonlinear_expression()->Result<()> {

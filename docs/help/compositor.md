@@ -1,11 +1,19 @@
 COMPOSITOR
+For a first motion-graphics clip, see vork help 2d.
 composition.compositor is ordered material-name|{material,name?,resolution?};
 material may be inline. The last image is output. Use images.<name>.composition.compositor
 for a capture. Worlds and canvases run their graphs before their views.
-For bloom, use this composition on a 3D scene.
-    "composition":{"compositor":[{"material":{"program":"std/bloom","inputs":{"source":{"channel":"color"},"original":{"channel":"color"}}}}]}
-See `vork help std --all` for `std/bloom` (compositor bloom) and `std.procedurals` (noise and patterns).
 Groups, bindings, channel encodings and shader functions: vork help compositor --all.
+
+<!-- help-example bloom -->
+The bloom recipe comes from `examples/compositor-bloom.json`.
+<!-- /help-example -->
+Prepare thresholds beauty at half size. Downsample builds the pyramid. Upsample blurs each coarser
+image and adds the matching finer image. The final pass uses the default combine
+stage to add the glow to the original beauty. Set levels to the number of pyramid
+images, including prepare. See `vork help std/bloom` for threshold and strength.
+See `vork help std --all` for `std/bloom` (compositor bloom) and `std.procedurals` (noise and patterns).
+
 <!-- all -->
 On a named group, "composition":{"space":"2d","compositor":["outline"]} draws
 the children over transparent black on a local grid the size of render.resolution.
@@ -17,7 +25,6 @@ the group's local clock. Scene-owned material keys follow scene time. Use an alp
 read a group's effected pixels. A vector clip needs shape geometry.
 The group resolves antialiasing before parent blending. Overlapping edges can
 change with an identity graph, and rotating the result resamples its pixels.
-See examples/motion-graphics/group-outline/scene.json for an exterior outline.
 resolution: [width,height] or positive output scale (floor, min 1); default output
 size. Last image is resampled to output size.
 Bindings: {step:earlier-name}, {image:name}, {channel:color|depth|view_normal|object_index|motion|shadow_catcher}, {aov:name}.
@@ -38,3 +45,19 @@ compositor_sample(uv) reads the previous result (first: beauty or canvas picture
 compositor_sample(image,uv): clamped bilinear; compositor_load(image,int2):
 clamped pixel; compositor_size(image): pixels; compositor_size(): previous size.
 UV origin is top-left; ctx.size is working extent.
+
+## Antialiased object and ink masks
+
+Raster compositor programs can bind an Image to `{"coverage":{"object_index":[12,13]}}`.
+Its first component is the fraction of camera sample weight belonging to either object.
+Transparent layers contribute in front-to-back order. Misses count toward the total
+sample weight. The selection includes IDs even when more than four objects cover a pixel.
+Use `{"aov":"ink","resolve":"coverage"}` for a scalar material AOV. Read either mask
+with `compositor_load` or filter it with `compositor_sample`.
+
+For a selection made in the compositor, bind `{"channel":"object_index_coverage"}`
+and call `compositor_coverage(image, pixel, rank)` at integer pixel coordinates.
+Its `id` is uint and its `coverage` is float. Ranks 0 through 3 use descending weight
+and ascending object ID for ties. Background has ID zero. Empty ranks return zero for
+both fields. Sum selected weights before filtering the matte. Lower ranks are discarded
+without rescaling the weights that remain.

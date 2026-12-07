@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -20,11 +20,14 @@ pub enum Scalar {
     I32,
 }
 
+// The index types below declare serialized fields in ascending key order so
+// publication can stream the canonical JSON. Dynamic maps use BTreeMap or
+// the shared sorted-value adapter.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Array {
-    pub scalar: Scalar,
     pub components: u8,
     pub count: u64,
+    pub scalar: Scalar,
     pub semantic: String,
 }
 impl Array {
@@ -43,10 +46,73 @@ impl Array {
 pub enum Topology {
     Triangles,
     Points,
+    /// Instance rows with stable identities, a mesh origin, a rotation and a centre of mass.
+    /// The interval receipt says whether the advance ending at this sample was certified.
+    Instances { certified: bool },
+    /// Each array is a complete NanoVDB grid, stored as little-endian u32 words.
+    SparseVolume {
+        ambient_kelvin: Option<f32>,
+        dimensions: [u32;3],
+        grid_to_world: [f64;16],
+    },
     Grid {
         dimensions: [u32; 3],
         grid_to_world: [f64; 16],
     },
+}
+
+/// A runtime simulation callback notice, with its authored context.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimulationNotice {
+    pub code: String,
+    #[serde(serialize_with = "serialize_notice_details")]
+    pub details: serde_json::Value,
+    pub message: String,
+}
+
+fn serialize_notice_details<S: serde::Serializer>(
+    value: &serde_json::Value,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serde_json::SortedValue(value).serialize(serializer)
+}
+
+/// An interval whose two end poses do not certify interpolation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RigidInterval {
+    pub islands: Vec<RigidIsland>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<RigidNotice>,
+    pub outputs: Vec<String>,
+    pub solver: String,
+    pub sweeps: u32,
+    /// The committed tick at the end of this interval.
+    pub tick: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RigidIsland {
+    pub bodies: Vec<u32>,
+    /// The solver row of the island's root body.
+    pub id: u32,
+    /// The witness rows can include a prescribed collider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limiting_elements: Vec<u32>,
+    pub sweeps: u32,
+    /// Seconds the island advanced past its last certificate after it spent
+    /// its sweep budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncertified_seconds: Option<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum RigidNotice {
+    RigidSweepsExhausted { island: u32 },
+    /// Written by takes captured before the degrade policy, when a held island
+    /// could leave a prescribed collider's impact unresolved. Capture no longer
+    /// writes it; it stays readable so those takes still open.
+    RigidUnresolvedImpact { elements: [u32; 2], island: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,10 +122,10 @@ struct Span {
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Sample {
+    columns: Vec<Span>,
     #[serde(with = "timestamp")]
     time: Time,
     topology: Topology,
-    columns: Vec<Span>,
 }
 mod timestamp {
     use super::Time;
@@ -74,20 +140,115 @@ mod timestamp {
         Time::new(num, den).map_err(serde::de::Error::custom)
     }
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UncertifiedSummary {
+    bodies: std::collections::BTreeSet<u32>,
+    // Simultaneous uncertified tails end together. Count their union once per tick.
+    seconds: f64,
+    ticks: u64,
+}
+
+/// The solver clock an output holds on. The take recorded every tick from the
+/// output's first sample through its last, and the output changes only at ticks,
+/// so a held tick is exact at any shutter or frame rate. Outputs without a clock
+/// are exact only at their recorded times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clock {
+    #[serde(with = "timestamp")]
+    pub dt: Time,
+    #[serde(with = "timestamp")]
+    pub t0: Time,
+}
+
+impl Clock {
+    fn check(&self) -> Result<()> {
+        ensure!(self.dt > Time::ZERO, "take clock dt must be positive");
+        Ok(())
+    }
+}
+
+/// Whether a held sample is what the producer showed at the requested time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Faithful,
+    /// The request follows the output's coverage: the end of its last tick, or its
+    /// last sample when it has no clock or playback interpolates toward the next tick.
+    PastEnd { last: Time },
+    /// An output without a clock is exact only at its recorded times.
+    Unrecorded { held: Time },
+}
+
+/// Rigid instances interpolate toward the next tick, so their clock covers only
+/// through the last sample. Outputs that hold their state cover one tick more.
+fn hold<T>(samples: &[T], clock: Option<&Clock>, at: &Germ, sample: impl Fn(&T) -> (Time, &Topology)) -> Hold {
+    let time = |s: &T| sample(s).0;
+    let held = time(&samples[held_index(samples, at, time)]);
+    let (last, topology) = sample(samples.last().expect("take outputs have samples"));
+    let interpolates = matches!(topology, Topology::Instances { .. });
+    let past_end = match clock {
+        Some(_) if interpolates => at.compare_point(&last.exact()).is_gt(),
+        Some(clock) => {
+            let (t0, dt) = (clock.t0.exact(), clock.dt.exact());
+            let tick = ((last.exact() - &t0) / &dt).floor();
+            let end = t0 + (tick + vork_time::exact::Rational::from_integer(1.into())) * dt;
+            !at.compare_point(&end).is_lt()
+        }
+        None if at.compare_point(&held.exact()).is_eq() => return Hold::Faithful,
+        None => at.compare_point(&last.exact()).is_gt(),
+    };
+    match (past_end, clock) {
+        (true, _) => Hold::PastEnd { last },
+        (false, Some(_)) => Hold::Faithful,
+        (false, None) => Hold::Unrecorded { held },
+    }
+}
+
+impl UncertifiedSummary {
+    pub fn seconds(&self) -> f64 {
+        self.seconds
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Index {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clocks: BTreeMap<String, Clock>,
     generation: String,
     outputs: BTreeMap<String, Vec<Sample>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_restart")]
     restart: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rigid_intervals: Vec<RigidInterval>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rigid_uncertified: BTreeMap<String, UncertifiedSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    simulation_notices: Vec<SimulationNotice>,
+}
+
+fn serialize_restart<S: serde::Serializer>(
+    value: &Option<serde_json::Value>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value.as_ref().map(serde_json::SortedValue).serialize(serializer)
 }
 
 pub struct Writer {
     archive: NamedTempFile,
     index: Index,
+    rollback_failed: bool,
 }
 
 impl Writer {
+    /// Refuse an occupied destination before evaluating a take. Publication
+    /// still checks atomically in case the destination appears in the meantime.
+    pub fn check_destination(path: &Path) -> Result<()> {
+        match path.symlink_metadata() {
+            Ok(_) => Err(occupied_destination(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("check take destination {}", path.display())),
+        }
+    }
+
     pub fn new(directory: &Path, generation: String) -> Result<Self> {
         ensure!(!generation.is_empty(), "missing take generation");
         let mut archive = NamedTempFile::new_in(directory)?;
@@ -95,10 +256,15 @@ impl Writer {
         Ok(Self {
             archive,
             index: Index {
+                clocks: BTreeMap::new(),
                 generation,
                 outputs: BTreeMap::new(),
+                rigid_intervals: Vec::new(),
+                rigid_uncertified: BTreeMap::new(),
+                simulation_notices: Vec::new(),
                 restart: None,
             },
+            rollback_failed: false,
         })
     }
 
@@ -109,15 +275,24 @@ impl Writer {
         topology: Topology,
         arrays: &[(Array, &[u8])],
     ) -> Result<()> {
+        let sample = self.write_sample(name, time, topology, arrays)?;
+        self.index.outputs.entry(name.to_owned()).or_default().push(sample);
+        Ok(())
+    }
+
+    fn write_sample(
+        &mut self,
+        name: &str,
+        time: Time,
+        topology: Topology,
+        arrays: &[(Array, &[u8])],
+    ) -> Result<Sample> {
         ensure!(
             !name.is_empty() && !arrays.is_empty(),
             "sample needs an output name and arrays"
         );
         if let Some(last) = self.index.outputs.get(name).and_then(|s| s.last()) {
-            ensure!(
-                last.time < time,
-                "sample times must increase within an output"
-            );
+            ensure!(last.time < time, "sample times must increase within an output");
         }
         let mut columns = Vec::with_capacity(arrays.len());
         for (array, data) in arrays {
@@ -131,74 +306,146 @@ impl Writer {
             });
             self.archive.write_all(data)?;
         }
-        self.index
-            .outputs
-            .entry(name.to_owned())
-            .or_default()
-            .push(Sample {
-                time,
-                topology,
-                columns,
-            });
+        Ok(Sample { time, topology, columns })
+    }
+
+    /// Stream one timestamp into the temporary archive. Its index entries become
+    /// visible together, after capture and validation of every output succeeds.
+    /// Returns whether the interval wrote any samples.
+    pub fn interval(
+        &mut self,
+        time: Time,
+        capture: impl FnOnce(&mut Interval<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        ensure!(!self.rollback_failed, "cannot write take after failed rollback");
+        let start = self.archive.stream_position()?;
+        let mut interval = Interval { writer: self, time, samples: BTreeMap::new() };
+        match capture(&mut interval) {
+            Ok(()) => {
+                let wrote_samples = !interval.samples.is_empty();
+                for (name, sample) in interval.samples {
+                    self.index.outputs.entry(name).or_default().push(sample);
+                }
+                Ok(wrote_samples)
+            }
+            Err(error) => {
+                // The previous index is still intact. Drop the rejected bytes
+                // before writing the footer or starting another interval.
+                let rollback = self.archive.as_file().set_len(start)
+                    .and_then(|()| self.archive.seek(SeekFrom::Start(start)));
+                self.rollback_failed = rollback.is_err();
+                rollback.with_context(|| format!("rollback rejected take interval: {error:#}"))?;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn record_diagnostics(
+        &mut self,
+        intervals: Vec<RigidInterval>,
+        notices: Vec<SimulationNotice>,
+    ) {
+        for interval in &intervals {
+            let mut longest = 0.0_f32;
+            for island in &interval.islands {
+                if let Some(seconds) = island.uncertified_seconds {
+                    let summary = self.index.rigid_uncertified.entry(interval.solver.clone()).or_default();
+                    summary.bodies.extend(island.bodies.iter().copied());
+                    longest = longest.max(seconds);
+                }
+            }
+            if longest > 0. {
+                let summary = self.index.rigid_uncertified.get_mut(&interval.solver).unwrap();
+                summary.ticks += 1;
+                summary.seconds += f64::from(longest);
+            }
+        }
+        self.index.rigid_intervals.extend(intervals);
+        self.index.simulation_notices.extend(notices);
+    }
+
+    pub fn rigid_uncertified(&self) -> &BTreeMap<String, UncertifiedSummary> {
+        &self.index.rigid_uncertified
+    }
+
+    /// Declare that the output changes only at this clock's ticks and that every
+    /// tick from its first sample through its last is recorded.
+    pub fn set_clock(&mut self, name: &str, clock: Clock) -> Result<()> {
+        clock.check()?;
+        self.index.clocks.insert(name.to_owned(), clock);
         Ok(())
+    }
+
+    pub fn output_count(&self) -> usize {
+        self.index.outputs.len()
     }
 
     pub fn publish(mut self, path: &Path) -> Result<()> {
+        ensure!(!self.rollback_failed, "cannot publish take after failed rollback");
+        let outputs = &self.index.outputs;
+        self.index.clocks.retain(|name, _| outputs.contains_key(name));
         let offset = self.archive.stream_position()?;
-        serde_json::to_writer(&mut self.archive, &self.index)?;
+        {
+            let mut index_writer = BufWriter::new(&mut self.archive);
+            serde_json::to_writer_ordered(&mut index_writer, &self.index)?;
+            index_writer.flush()?;
+        }
         self.archive.write_all(&offset.to_le_bytes())?;
         self.archive.write_all(MAGIC)?;
         self.archive.as_file().sync_all()?;
-        self.archive.persist_noclobber(path)?;
+        self.archive.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                occupied_destination(path)
+            } else {
+                error.into()
+            }
+        })?;
         Ok(())
     }
 }
 
-/// Transfers ownership of completed readbacks to a bounded disk writer.
-/// Dropping an unfinished queue discards its unpublished generation.
-pub struct PublicationQueue {
-    sender: std::sync::mpsc::SyncSender<(String, Snapshot)>,
-    worker: std::thread::JoinHandle<Result<Writer>>,
+fn occupied_destination(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("take destination {} already exists; remove it or choose another path", path.display())
 }
 
-impl PublicationQueue {
-    pub fn new(directory: &Path, generation: String, capacity: usize) -> Result<Self> {
-        let mut writer = Writer::new(directory, generation)?;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<(String, Snapshot)>(capacity);
-        let worker = std::thread::Builder::new()
-            .name("take-writer".into())
-            .spawn(move || {
-                for (name, sample) in receiver {
-                    let arrays: Vec<_> = sample
-                        .arrays
-                        .iter()
-                        .map(|(array, data)| (array.clone(), data.as_slice()))
-                        .collect();
-                    writer.append(&name, sample.time, sample.topology, &arrays)?;
-                }
-                Ok(writer)
-            })?;
-        Ok(Self { sender, worker })
-    }
+pub struct Interval<'a> {
+    writer: &'a mut Writer,
+    time: Time,
+    samples: BTreeMap<String, Sample>,
+}
 
-    pub fn enqueue(&self, name: String, sample: Snapshot) -> Result<()> {
-        self.sender
-            .send((name, sample))
-            .map_err(|_| anyhow::anyhow!("take writer stopped"))
-    }
-
-    pub fn publish(self, path: &Path) -> Result<()> {
-        drop(self.sender);
-        self.worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("take writer panicked"))??
-            .publish(path)
+impl Interval<'_> {
+    pub fn append(&mut self, name: &str, topology: Topology, arrays: &[(Array, &[u8])]) -> Result<()> {
+        ensure!(!self.samples.contains_key(name), "duplicate take output {name:?}");
+        let sample = self.writer.write_sample(name, self.time, topology, arrays)?;
+        self.samples.insert(name.to_owned(), sample);
+        Ok(())
     }
 }
 
+/// First invalid live floating-point element and its zero-based component.
+pub fn invalid_component(bytes: &[u8], width: usize, nonnegative: bool) -> Option<(usize, usize, f32)> {
+    bytes.chunks_exact(4).enumerate().find_map(|(index, word)| {
+        let value = f32::from_le_bytes(word.try_into().unwrap());
+        (!value.is_finite() || (nonnegative && value < 0.))
+            .then(|| (index / width, index % width, value))
+    })
+}
+
+impl Array {
+    /// Integer columns, including opaque packed grids, are checked by their producer.
+    pub fn invalid_component(&self, bytes: &[u8]) -> Option<(usize, usize, f32)> {
+        if self.scalar != Scalar::F32 || self.components == 0 { return None; }
+        invalid_component(bytes, usize::from(self.components), self.semantic == "widths")
+    }
+}
+
+/// One parsed index over one open archive. Clones share both: payload reads are
+/// positional, so clones never contend for a file offset.
+#[derive(Clone)]
 pub struct Reader {
-    archive: File,
-    index: Index,
+    archive: std::sync::Arc<File>,
+    index: std::sync::Arc<Index>,
 }
 pub struct Snapshot {
     pub time: Time,
@@ -219,41 +466,26 @@ impl Reader {
     /// Open the archive selected for export, retaining the same file handle
     /// for the index and every subsequent payload read.
     pub fn open_archive(path: &Path) -> Result<Self> {
-        let mut archive = File::open(path)?;
-        let mut magic = [0; 8];
-        archive.read_exact(&mut magic)?;
-        ensure!(&magic == MAGIC, "unsupported take version");
-        let footer = archive.seek(SeekFrom::End(-16))?;
-        let mut offset = [0; 8];
-        archive.read_exact(&mut offset)?;
-        archive.read_exact(&mut magic)?;
-        let offset = u64::from_le_bytes(offset);
-        ensure!(
-            &magic == MAGIC && (8..footer).contains(&offset),
-            "invalid take footer"
-        );
-        archive.seek(SeekFrom::Start(offset))?;
-        let index: Index = serde_json::from_reader((&mut archive).take(footer - offset))?;
-        ensure!(!index.generation.is_empty(), "missing take generation");
-        for samples in index.outputs.values() {
-            ensure!(
-                !samples.is_empty() && samples.windows(2).all(|s| s[0].time < s[1].time),
-                "invalid sample times"
-            );
-            for span in samples.iter().flat_map(|s| &s.columns) {
-                ensure!(
-                    span.offset >= 8
-                        && span.offset <= offset
-                        && span.array.bytes()? <= offset - span.offset,
-                    "array outside take payload"
-                );
-            }
-        }
-        Ok(Self { archive, index })
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Read the index and payload from the archive pinned during export admission.
+    pub fn from_file(archive: File) -> Result<Self> {
+        let index = read_index(&archive, archive.metadata()?.len())?;
+        Ok(Self { archive: archive.into(), index: index.into() })
     }
 
     pub fn generation(&self) -> &str {
         &self.index.generation
+    }
+
+    /// Per-solver diagnostics for the uncertified intervals in this archive.
+    pub fn rigid_intervals(&self) -> &[RigidInterval] {
+        &self.index.rigid_intervals
+    }
+
+    pub fn simulation_notices(&self) -> &[SimulationNotice] {
+        &self.index.simulation_notices
     }
 
     pub fn outputs(&self) -> impl Iterator<Item = &str> {
@@ -279,26 +511,162 @@ impl Reader {
         Ok(samples[held_index(samples, time, |s| s.time)].time)
     }
 
-    pub fn read(&mut self, name: &str, time: &Germ) -> Result<Snapshot> {
-        let samples = self
-            .index
-            .outputs
-            .get(name)
-            .context("unknown take output")?;
-        let sample = &samples[held_index(samples, time, |s| s.time)];
-        let mut arrays = Vec::with_capacity(sample.columns.len());
-        for span in &sample.columns {
-            self.archive.seek(SeekFrom::Start(span.offset))?;
-            let mut data = vec![0; usize::try_from(span.array.bytes()?)?];
-            self.archive.read_exact(&mut data)?;
-            arrays.push((span.array.clone(), data));
+    pub fn clocks(&self) -> &BTreeMap<String, Clock> {
+        &self.index.clocks
+    }
+
+    pub fn hold(&self, name: &str, at: &Germ) -> Result<Hold> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        Ok(hold(samples, self.index.clocks.get(name), at, |s| (s.time, &s.topology)))
+    }
+
+    pub fn topology(&self, name: &str, at: &Germ) -> Result<&Topology> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        Ok(&samples[held_index(samples, at, |sample| sample.time)].topology)
+    }
+
+    /// Check the held sample's index without reading its payload.
+    pub fn has_column(&self, name: &str, at: &Germ, column: &str) -> Result<bool> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        let sample = &samples[held_index(samples, at, |s| s.time)];
+        Ok(sample.columns.iter().any(|span| span.array.semantic == column))
+    }
+
+    /// The strictly following sample and fractional offset from the held
+    /// sample. Exact points use the committed sample as their left endpoint.
+    pub fn interval(&self, name: &str, at: &Germ) -> Result<Option<(Time, f32)>> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        let lower = held_index(samples, at, |sample| sample.time);
+        let Some(next) = samples.get(lower + 1) else { return Ok(None); };
+        let left = samples[lower].time.exact();
+        let elapsed = at.value() - &left;
+        if elapsed <= Default::default() {
+            return Ok(None);
         }
+        let weight = Germ::point(elapsed / (next.time.exact() - left)).numeric()?;
+        Ok(Some((next.time, weight)))
+    }
+
+    /// Read one named column at the held sample without opening the other payloads.
+    pub fn read_column(&self, name: &str, at: &Germ, column: &str) -> Result<(Array, Vec<u8>)> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        let sample = &samples[held_index(samples, at, |s| s.time)];
+        let span = sample.columns.iter().find(|span| span.array.semantic == column)
+            .with_context(|| format!("take output {name:?} has no {column} column"))?;
+        read_span(&*self.archive, span)
+    }
+
+    /// Inspect the held sample before requesting any of its payloads.
+    pub fn sample(&self, name: &str, time: &Germ) -> Result<SampleReader<'_>> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        let sample = &samples[held_index(samples, time, |s| s.time)];
+        Ok(SampleReader { sample, archive: &*self.archive })
+    }
+
+    pub fn read(&self, name: &str, time: &Germ) -> Result<Snapshot> {
+        let mut sample = self.sample(name, time)?;
         Ok(Snapshot {
-            time: sample.time,
-            topology: sample.topology.clone(),
-            arrays,
+            time: sample.time(),
+            topology: sample.topology().clone(),
+            arrays: sample.read_columns().collect::<Result<_>>()?,
         })
     }
+}
+
+pub struct SampleReader<'a> {
+    sample: &'a Sample,
+    archive: &'a File,
+}
+
+impl SampleReader<'_> {
+    pub fn time(&self) -> Time {
+        self.sample.time
+    }
+
+    pub fn topology(&self) -> &Topology {
+        &self.sample.topology
+    }
+
+    pub fn columns(&self) -> impl ExactSizeIterator<Item = &Array> + Clone {
+        self.sample.columns.iter().map(|span| &span.array)
+    }
+
+    pub fn read_columns(&mut self) -> impl ExactSizeIterator<Item = Result<(Array, Vec<u8>)>> + '_ {
+        self.sample.columns.iter().map(|span| read_span(self.archive, span))
+    }
+}
+
+fn read_span(archive: &impl ReadAt, span: &Span) -> Result<(Array, Vec<u8>)> {
+    let mut data = vec![0; usize::try_from(span.array.bytes()?)?];
+    archive.read_exact_at(&mut data, span.offset)?;
+    Ok((span.array.clone(), data))
+}
+
+/// Positional reads leave no shared cursor between clones of one reader.
+trait ReadAt {
+    fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> std::io::Result<()>;
+}
+impl ReadAt for File {
+    #[cfg(unix)]
+    fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(self, bytes, offset)
+    }
+    #[cfg(windows)]
+    fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            match std::os::windows::fs::FileExt::seek_read(self, bytes, offset) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => { bytes = &mut bytes[count..]; offset += count as u64; }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The index is read with one read of its exact extent, then parsed from memory.
+fn read_index(archive: &impl ReadAt, length: u64) -> Result<Index> {
+    ensure!(length >= 24, "invalid take footer");
+    let mut magic = [0; 8];
+    archive.read_exact_at(&mut magic, 0)?;
+    ensure!(&magic == MAGIC, "unsupported take version");
+    let footer = length - 16;
+    let mut tail = [0; 16];
+    archive.read_exact_at(&mut tail, footer)?;
+    let offset = u64::from_le_bytes(tail[..8].try_into().unwrap());
+    ensure!(
+        &tail[8..] == MAGIC && (8..footer).contains(&offset),
+        "invalid take footer"
+    );
+    let mut bytes = vec![0; usize::try_from(footer - offset)?];
+    archive.read_exact_at(&mut bytes, offset)?;
+    let index: Index = serde_json::from_slice(&bytes)?;
+    ensure!(!index.generation.is_empty(), "missing take generation");
+    check_clocks(&index.clocks, &index.outputs)?;
+    for samples in index.outputs.values() {
+        ensure!(
+            !samples.is_empty() && samples.windows(2).all(|s| s[0].time < s[1].time),
+            "invalid sample times"
+        );
+        for span in samples.iter().flat_map(|s| &s.columns) {
+            ensure!(
+                span.offset >= 8
+                    && span.offset <= offset
+                    && span.array.bytes()? <= offset - span.offset,
+                "array outside take payload"
+            );
+        }
+    }
+    Ok(index)
+}
+
+fn check_clocks<T>(clocks: &BTreeMap<String, Clock>, outputs: &BTreeMap<String, T>) -> Result<()> {
+    for (name, clock) in clocks {
+        ensure!(outputs.contains_key(name), "take clock for unknown output {name:?}");
+        clock.check()?;
+    }
+    Ok(())
 }
 
 fn held_index<T>(samples: &[T], time: &Germ, at: impl Fn(&T) -> Time) -> usize {
@@ -329,6 +697,13 @@ impl Playback {
         }
     }
 
+    pub fn hold(&self, name: &str, at: &Germ) -> Result<Hold> {
+        match self {
+            Self::Native(r) => r.hold(name, at),
+            Self::Interchange(r) => r.hold(name, at),
+        }
+    }
+
     pub fn read(&mut self, name: &str, time: &Germ) -> Result<Snapshot> {
         match self {
             Self::Native(r) => r.read(name, time),
@@ -341,11 +716,297 @@ impl Playback {
 mod tests {
     use super::*;
 
+    fn quarter(n: i64) -> Time {
+        Time::new(n, 4).unwrap()
+    }
+
+    /// Five quarter ticks of "phi" and of rigid "bodies"; `clocked` outputs get a quarter clock.
+    fn publish_ticks(dir: &Path, name: &str, clocked: &[&str]) -> Result<std::path::PathBuf> {
+        let phi = Array { scalar: Scalar::F32, components: 1, count: 1, semantic: "phi".into() };
+        let mut writer = Writer::new(dir, "g".into())?;
+        for tick in 0..=4 {
+            let value = (tick as f32).to_le_bytes();
+            writer.append("phi", quarter(tick), Topology::Points, &[(phi.clone(), &value)])?;
+            writer.append("bodies", quarter(tick), Topology::Instances { certified: true }, &[(phi.clone(), &value)])?;
+        }
+        for output in clocked {
+            writer.set_clock(output, Clock { t0: Time::ZERO, dt: quarter(1) })?;
+        }
+        let path = dir.join(name);
+        writer.publish(&path)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn clocked_outputs_hold_ticks_and_say_when_a_request_passes_their_end() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let point = |t: Time| Germ::point(t.exact());
+        let between = Time::new(3, 8)?;
+        let clocked = Reader::open(&publish_ticks(dir.path(), "clocked.vtake", &["phi", "bodies"])?, "g")?;
+        assert_eq!(clocked.clocks().len(), 2);
+        // Every tick is recorded, so a hold between ticks or before t0 is the solver's own state.
+        for at in [point(Time::new(-1, 8)?), point(between), point(Time::new(9, 8)?), Germ::left(quarter(5).exact())] {
+            assert_eq!(clocked.hold("phi", &at)?, Hold::Faithful, "{at:?}");
+        }
+        assert_eq!(clocked.hold("phi", &point(quarter(5)))?, Hold::PastEnd { last: quarter(4) });
+        // Rigid instances interpolate toward the next tick, which the take does not have after its last.
+        assert_eq!(clocked.hold("bodies", &point(between))?, Hold::Faithful);
+        assert_eq!(clocked.hold("bodies", &point(quarter(4)))?, Hold::Faithful);
+        assert_eq!(clocked.hold("bodies", &point(Time::new(9, 8)?))?, Hold::PastEnd { last: quarter(4) });
+        // An output without a clock, such as one a per-frame producer writes, is exact only at its samples.
+        let mixed = Reader::open(&publish_ticks(dir.path(), "mixed.vtake", &["bodies"])?, "g")?;
+        assert_eq!(mixed.clocks().keys().collect::<Vec<_>>(), ["bodies"]);
+        assert_eq!(mixed.hold("bodies", &point(between))?, Hold::Faithful);
+        assert_eq!(mixed.hold("phi", &point(quarter(2)))?, Hold::Faithful);
+        assert_eq!(mixed.hold("phi", &point(between))?, Hold::Unrecorded { held: quarter(1) });
+        assert_eq!(mixed.hold("phi", &point(Time::new(9, 8)?))?, Hold::PastEnd { last: quarter(4) });
+        Ok(())
+    }
+
+    #[test]
+    fn takes_with_a_zero_or_negative_clock_step_are_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::new(dir.path(), "g".into())?;
+        for dt in [Time::ZERO, quarter(-1)] {
+            let error = writer.set_clock("phi", Clock { t0: Time::ZERO, dt }).unwrap_err();
+            assert!(format!("{error:#}").contains("dt must be positive"));
+        }
+        // An index edited in place to a zero step keeps every payload offset.
+        let path = publish_ticks(dir.path(), "take.vtake", &["phi"])?;
+        let bytes = std::fs::read(&path)?;
+        let (from, to) = (br#""dt":[1,4]"#, br#""dt":[0,4]"#);
+        let at = bytes.windows(from.len()).position(|w| w == from).context("clock in index")?;
+        let mut edited = bytes.clone();
+        edited[at..at + to.len()].copy_from_slice(to);
+        std::fs::write(&path, &edited)?;
+        assert!(format!("{:#}", Reader::open(&path, "g").err().context("zero clock accepted")?).contains("dt must be positive"));
+        // The interchange manifest is checked the same way.
+        let manifest = dir.path().join("export");
+        std::fs::create_dir(&manifest)?;
+        let index = serde_json::json!({
+            "clocks": {"phi": {"dt": [0, 4], "t0": [0, 1]}}, "version": 1, "generation": "g",
+            "outputs": {"phi": [{"time": [0, 1], "topology": "Points", "arrays": [], "file": 0}]},
+        });
+        std::fs::write(manifest.join("index.json"), serde_json::to_vec(&index)?)?;
+        let error = interchange::Interchange::open(&manifest, "g").err().context("zero clock accepted")?;
+        assert!(format!("{error:#}").contains("dt must be positive"));
+        Ok(())
+    }
+
+    /// A malformed manifest is refused at its first byte, not read whole first:
+    /// a sparse terabyte manifest would otherwise fail to allocate.
+    #[cfg(unix)]
+    #[test]
+    fn interchange_manifest_is_refused_at_its_first_bad_byte() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = File::create(dir.path().join("index.json"))?;
+        (&index).write_all(b"x")?;
+        index.set_len(1 << 40)?;
+        let error = interchange::Interchange::open(dir.path(), "g").err().context("garbage accepted")?;
+        assert!(error.is::<serde_json::Error>(), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn published_index_matches_canonical_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("take.vtake");
+        let mut writer = Writer::new(dir.path(), "génération 😀".into())?;
+        let column = Array {
+            scalar: Scalar::F32,
+            components: 1,
+            count: 1,
+            semantic: "濃度".into(),
+        };
+        let time = Time::new(9_007_199_254_740_993, 7)?;
+        let mut grid_to_world = [0.; 16];
+        grid_to_world[0] = -0.0;
+        grid_to_world[1] = 1e100;
+        writer.append(
+            "الدخان",
+            time,
+            Topology::SparseVolume { dimensions: [1; 3], grid_to_world, ambient_kelvin: Some(0.1) },
+            &[(column, &1f32.to_le_bytes())],
+        )?;
+        writer.record_diagnostics(vec![RigidInterval {
+            islands: vec![RigidIsland {
+                bodies: vec![1], id: 1, limiting_elements: vec![2], sweeps: 8, uncertified_seconds: Some(0.1),
+            }],
+            notices: vec![
+                RigidNotice::RigidSweepsExhausted { island: 1 },
+                RigidNotice::RigidUnresolvedImpact { elements: [1, 2], island: 1 },
+            ],
+            outputs: vec!["الدخان".into()],
+            solver: "مُحاكاة".into(),
+            sweeps: 8,
+            tick: 4,
+        }], vec![SimulationNotice {
+            code: "warning".into(),
+            details: serde_json::from_str(r#"{"木":1.2300,"a":{"z":1e-1000,"b":0}}"#)?,
+            message: "café".into(),
+        }]);
+        writer.index.restart = Some(serde_json::from_str(r#"{"z":["😀"],"a":123456789012345678901234567890}"#)?);
+
+        let expected = serde_json::to_vec(&writer.index)?;
+        let offset = writer.archive.stream_position()? as usize;
+        writer.publish(&path)?;
+        let bytes = std::fs::read(&path)?;
+        let index = &bytes[offset..bytes.len() - 16];
+        assert!(index.is_ascii());
+        assert_eq!(std::str::from_utf8(index)?, std::str::from_utf8(&expected)?);
+        Ok(())
+    }
+
+    /// A take published before the degrade policy carries `lost_seconds`,
+    /// `rigid_holds` and `rigid_unresolved_impact` in its index. It must still
+    /// open and serve its samples.
+    #[test]
+    fn take_with_held_island_notices_still_opens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let current = dir.path().join("current.vtake");
+        let mut writer = Writer::new(dir.path(), "held".into())?;
+        let column = Array { semantic: "id".into(), scalar: Scalar::U32, count: 1, components: 1 };
+        writer.append("crates", Time::ZERO, Topology::Instances { certified: true },
+            &[(column, &7u32.to_le_bytes())])?;
+        let offset = writer.archive.stream_position()?;
+        writer.publish(&current)?;
+
+        let bytes = std::fs::read(&current)?;
+        let mut index: serde_json::Value = serde_json::from_slice(&bytes[offset as usize..bytes.len() - 16])?;
+        index["rigid_holds"] = serde_json::json!({"rigid": {"bodies": [0], "seconds": 0.25, "ticks": 1}});
+        index["rigid_intervals"] = serde_json::json!([{
+            "islands": [{"bodies": [0], "id": 0, "limiting_elements": [3], "lost_seconds": 0.25, "sweeps": 32}],
+            "notices": [
+                {"code": "rigid_sweeps_exhausted", "island": 0},
+                {"code": "rigid_unresolved_impact", "elements": [0, 3], "island": 0},
+            ],
+            "outputs": ["crates"],
+            "solver": "rigid",
+            "sweeps": 32,
+            "tick": 1,
+        }]);
+        let mut held = bytes[..offset as usize].to_vec();
+        serde_json::to_writer(&mut held, &index)?;
+        held.extend_from_slice(&offset.to_le_bytes());
+        held.extend_from_slice(MAGIC);
+        let path = dir.path().join("held.vtake");
+        std::fs::write(&path, held)?;
+
+        let reader = Reader::open(&path, "held")?;
+        assert!(matches!(&reader.rigid_intervals()[0].notices[..], [
+            RigidNotice::RigidSweepsExhausted { island: 0 },
+            RigidNotice::RigidUnresolvedImpact { elements: [0, 3], island: 0 },
+        ]));
+        let (_, ids) = reader.read_column("crates", &Germ::point(Time::ZERO.exact()), "id")?;
+        assert_eq!(ids, 7u32.to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_uncertified_islands_count_their_common_tail_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::new(dir.path(), "test".into())?;
+        let island = |id, uncertified_seconds| RigidIsland {
+            id, bodies: vec![id], sweeps: 8, uncertified_seconds, limiting_elements: vec![],
+        };
+        let interval = |tick, islands| RigidInterval {
+            tick, solver: "stack".into(), outputs: vec![], sweeps: 8, islands, notices: vec![],
+        };
+        writer.record_diagnostics(vec![
+            interval(1, vec![island(2, Some(0.125)), island(5, Some(0.25))]),
+            interval(2, vec![island(2, Some(0.125)), island(8, None)]),
+        ], vec![]);
+        let path = dir.path().join("stack.vtake");
+        writer.publish(&path)?;
+        let reader = Reader::open(&path, "test")?;
+        let uncertified = &reader.index.rigid_uncertified["stack"];
+        assert_eq!(uncertified.ticks, 2);
+        assert!((uncertified.seconds - 0.375).abs() < 1e-7);
+        assert_eq!(uncertified.bodies.iter().copied().collect::<Vec<_>>(), [2, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_interval_seeks_at_exact_and_approached_tick_boundaries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rigid.vtake");
+        let mut writer = Writer::new(directory.path(), "generation".into())?;
+        let column = Array { semantic: "id".into(), scalar: Scalar::U32, count: 1, components: 1 };
+        let seconds = 100_000_000;
+        let left = Time::integer(seconds);
+        let right = Time::new(seconds * 480 + 1, 480)?;
+        let middle = Time::new(seconds * 960 + 1, 960)?;
+        for (time, certified) in [(left, false), (right, true)] {
+            writer.append("pieces", time, Topology::Instances { certified }, &[(column.clone(), &[3, 0, 0, 0])])?;
+        }
+        writer.publish(&path)?;
+        let reader = Reader::open(&path, "generation")?;
+        assert!(reader.interval("pieces", &Germ::point(right.exact()))?.is_none());
+        let at = Germ::point(middle.exact());
+        let (end, weight) = reader.interval("pieces", &at)?.context("missing next tick")?;
+        assert_eq!(end, right);
+        assert!((weight - 0.5).abs() < 1e-6);
+        assert!(matches!(reader.read("pieces", &Germ::point(end.exact()))?.topology,
+            Topology::Instances { certified: true }));
+        let (end, weight) = reader.interval("pieces", &Germ::left(right.exact()))?.context("missing approached tick")?;
+        assert_eq!(end, right);
+        assert!((weight - 1.).abs() < 1e-6);
+        assert_eq!(reader.held_time("pieces", &Germ::point(left.exact()))?, left);
+        Ok(())
+    }
+
+    /// Counts the reads an open makes; the index is one read whatever its size.
+    struct Counted(Vec<u8>, std::cell::Cell<usize>);
+    impl ReadAt for Counted {
+        fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.1.set(self.1.get() + 1);
+            let start = usize::try_from(offset).unwrap();
+            bytes.copy_from_slice(self.0.get(start..start + bytes.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn index_of_many_uncertified_ticks_is_one_read_and_shared_by_clones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wall.vtake");
+        let mut writer = Writer::new(dir.path(), "wall".into())?;
+        let column = Array { scalar: Scalar::F32, components: 1, count: 1, semantic: "distance".into() };
+        let grid = Topology::Grid { dimensions: [1; 3], grid_to_world: [0.; 16] };
+        for tick in 0..2 {
+            writer.interval(Time::new(tick, 240)?, |interval|
+                interval.append("wall", grid.clone(), &[(column.clone(), &(tick as f32).to_le_bytes())]))?;
+        }
+        // Thousands of islands in hundreds of uncertified ticks: an index of megabytes.
+        writer.record_diagnostics((0..400).map(|tick| RigidInterval {
+            tick, solver: "rigid".into(), outputs: vec!["wall".into()], sweeps: 32,
+            islands: (0..50).map(|id| RigidIsland {
+                id, bodies: (id * 100..id * 100 + 100).collect(), sweeps: 32, uncertified_seconds: None,
+                limiting_elements: Vec::new(),
+            }).collect(),
+            notices: Vec::new(),
+        }).collect(), Vec::new());
+        writer.publish(&path)?;
+        let bytes = std::fs::read(&path)?;
+        assert!(bytes.len() > 4 << 20, "{}", bytes.len());
+        let counted = Counted(bytes, Default::default());
+        let index = read_index(&counted, counted.0.len() as u64)?;
+        assert_eq!((counted.1.get(), index.rigid_intervals.len()), (3, 400));
+
+        let reader = Reader::open(&path, "wall")?;
+        let clone = reader.clone();
+        assert!(std::sync::Arc::ptr_eq(&reader.index, &clone.index));
+        let late = Germ::point(Time::new(1, 240)?.exact());
+        assert_eq!(clone.read("wall", &late)?.arrays[0].1, 1f32.to_le_bytes());
+        assert_eq!(reader.read_column("wall", &Germ::point(Time::ZERO.exact()), "distance")?.1, 0f32.to_le_bytes());
+        Ok(())
+    }
+
     #[test]
     fn immutable_archive_holds_in_resource_clock_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("water.vtake");
-        let writer = PublicationQueue::new(dir.path(), "first".into(), 1)?;
+        let mut writer = Writer::new(dir.path(), "first".into())?;
         let subframe = Time::new(1001, 48000)?;
         for (time, value) in [(Time::ZERO, 1f32), (subframe, 2f32)] {
             let column = Array {
@@ -354,28 +1015,24 @@ mod tests {
                 count: 1,
                 semantic: "distance".into(),
             };
-            writer.enqueue(
-                "water_display".into(),
-                Snapshot {
-                    time,
-                    topology: Topology::Grid {
-                        dimensions: [1; 3],
-                        grid_to_world: [
-                            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-                        ],
-                    },
-                    arrays: vec![(column, value.to_le_bytes().to_vec())],
+            writer.interval(time, |interval| interval.append(
+                "water_display",
+                Topology::Grid {
+                    dimensions: [1; 3],
+                    grid_to_world: [
+                        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                    ],
                 },
-            )?;
+                &[(column, &value.to_le_bytes())],
+            ))?;
         }
         writer.publish(&path)?;
-        assert!(
-            Writer::new(dir.path(), "second".into())?
-                .publish(&path)
-                .is_err()
-        );
+        let message = format!("take destination {} already exists; remove it or choose another path", path.display());
+        assert_eq!(Writer::check_destination(&path).unwrap_err().to_string(), message);
+        assert_eq!(Writer::new(dir.path(), "second".into())?
+            .publish(&path).unwrap_err().to_string(), message);
         assert!(Reader::open(&path, "second").is_err());
-        let mut reader = Reader::open(&path, "first")?;
+        let reader = Reader::open(&path, "first")?;
         let export = Reader::open_archive(&path)?;
         assert_eq!(export.generation(), "first");
         assert_eq!(export.outputs().collect::<Vec<_>>(), ["water_display"]);

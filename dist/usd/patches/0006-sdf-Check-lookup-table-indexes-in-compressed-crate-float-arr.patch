@@ -1,0 +1,45 @@
+sdf: Check lookup table indexes in compressed crate float arrays
+
+_ReadPossiblyCompressedArray for GfHalf, float and double arrays
+stored with a lookup table used each index read from the file to index
+the table without checking it against the table size.  A crafted .usdc
+file could make the reader read past the end of the table's heap buffer
+and copy that memory into the array value.
+
+Check each index against the table size.  On a bad index, post a
+runtime error and return an empty array, as the existing corrupt-code
+case does.
+
+testSdfUsdcMalformed now writes a float[] that is stored with a lookup
+table, checks that it reads back cleanly, then rewrites its indexes so
+the last one is far past the end of the table and expects an error.
+Without the fix this case crashes with SIGSEGV in the internal
+(safety-off) build.
+
+(Internal change: 2436572)
+
+(cherry picked from commit 58a064ef2a20dba1fbe5404c465f83b48437778a; tests omitted)
+---
+
+diff --git a/pxr/usd/sdf/crateFile.cpp b/pxr/usd/sdf/crateFile.cpp
+index fd62bfed27..a8b9508518 100644
+--- a/pxr/usd/sdf/crateFile.cpp
++++ b/pxr/usd/sdf/crateFile.cpp
+@@ -2257,6 +2257,17 @@ _ReadPossiblyCompressedArray(
+         _ReadCompressedInts(reader, indexes.data(), indexes.size());
+         auto o = odata;
+         for (auto index: indexes) {
++            // The indexes come from the file, so check them.  We do so
++            // unconditionally, regardless of PXR_SAFETY_OVER_SPEED, since it's
++            // relatively inexpensive here.
++            if (ARCH_UNLIKELY(index >= lutSize)) {
++                TF_RUNTIME_ERROR("Corrupt data stream detected reading "
++                                 "compressed array in <%s>: lookup table "
++                                 "index %u out of range for table size %u",
++                                 reader.crate->GetAssetPath().c_str(),
++                                 index, lutSize);
++                return;
++            }
+             *o++ = lut[index];
+         }
+     } else {

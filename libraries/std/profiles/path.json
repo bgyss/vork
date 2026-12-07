@@ -1,40 +1,20 @@
 {
-  "version": 2,
-  "base": "std/path",
-  "settings": {
-    "seed": 0,
-    "denoise": true,
-    "samples": 64
+  "version": 3,
+  "description": "Estimates physical transport with finite depth, an indirect contribution clamp and finite sampling error.",
+  "primary": "ray",
+  "secondary": {
+    "bounces": 12,
+    "diffuse": {
+      "bounces": 4
+    },
+    "glossy": {
+      "bounces": 4
+    },
+    "indirect_clamp": 10
   },
-  "description": "Path rendering strategy.",
-  "path": {
-    "bounces": {
-      "total": 12,
-      "diffuse": 4,
-      "glossy": 4,
-      "transmission": 12,
-      "volume": 12,
-      "transparent": 8
-    },
-    "sample_clamp": {
-      "direct": 0,
-      "indirect": 10
-    },
-    "caustics": {
-      "reflective": true,
-      "refractive": true
-    },
-    "adaptive": {
-      "enabled": true,
-      "noise_threshold": 0.01
-    },
-    "light_sampling_threshold": 0.01,
-    "specular_antialiasing": true,
-    "animated_seed": false,
-    "subsurface": "random_walk",
-    "film_filter": {
-      "method": "blackman_harris",
-      "width": 1.5
-    }
-  }
+  "sampling": {
+    "samples": 64,
+    "noise_target": 0.01
+  },
+  "reconstruct": "auto"
 }

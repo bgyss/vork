@@ -6,6 +6,7 @@
 //! compiles the pass order; frame.rs owns FrameSlot and walks it; values.rs
 //! prepares per-frame values;
 //! passes/ encodes each GPU pass.
+use std::io::Write as _;
 // Expand to a binding in the caller's scope: an extra block would end the span early.
 macro_rules! profile_span {
     ($guard:ident, $name:expr) => {
@@ -25,11 +26,12 @@ pub use vulkan_runtime::{explicit_driver_selection, legacy_vulkan_failure};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod path_trace;
 mod warnings;
-pub use warnings::{RenderWarning, warning_in_summary};
+pub use warnings::{RenderWarning, warning_in_summary, warning_receipt_line};
 #[cfg(feature = "test-support")]
 pub use warnings::capture_render_warnings;
 mod polygon;
 mod subdivision;
+mod modelling;
 mod displacement;
 use geometry::EvaluatedGeometry;
 mod animation;
@@ -39,13 +41,17 @@ mod attributes;
 mod splats;
 mod procedural_points;
 mod buffers;
+mod buffers_storage_planner;
 mod vdb;
 #[doc(hidden)]
-pub use vdb::{vdb_development_build, vdb_helper_path, vdb_setup_error_path};
+pub use import::usd::{usd_component, validate_reader as validate_usd_reader};
+pub use vdb::{VdbSetupState, vdb_helper_path, vdb_managed_helper, vdb_setup_platform, vdb_setup_state_path};
 mod dense;
+mod sparse_volume;
+mod volume_emission;
 mod bundles;
 mod camera;
-mod camera_obstruction;
+mod mesh_obstruction;
 pub use camera::{CameraRecord, Orthographic};
 mod compressed_textures;
 mod gpu_bc7;
@@ -77,6 +83,8 @@ mod frame;
 mod command_finish;
 mod denoise;
 mod geometry;
+#[doc(hidden)]
+pub mod meshcheck;
 mod geometry_chain;
 mod geometry_sampling;
 mod geometry_reference;
@@ -89,10 +97,15 @@ pub use gltf;
 pub fn open_gltf(path: &Path) -> Result<gltf::Gltf> { import::open(path) }
 mod identity;
 mod install;
+mod rigid_publication;
+mod rigid_setup;
 mod take_capture;
 mod take_playback;
 pub use take_capture::PendingField;
 mod std_warm;
+mod terrain_erosion;
+#[doc(hidden)]
+pub use terrain_erosion::bake_terrain;
 mod setup_audit;
 #[doc(hidden)]
 
@@ -103,10 +116,16 @@ mod binding_abi;
 mod forward_variant;
 mod surface_native;
 mod native;
+#[cfg(target_os = "macos")]
+mod metal_libraries;
 mod resolve_native;
 mod slang_forward;
 mod passes;
 mod pipelines;
+pub use pipelines::{
+    Admission as PipelineCacheAdmission, CacheSource as PipelineCacheSource,
+    UnsupportedReason as PipelineCacheUnsupportedReason,
+};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod compile_idle;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -114,6 +133,7 @@ pub use compile_idle::after_compile_reply;
 mod plan;
 mod probes;
 mod output_run;
+pub use output_run::publish_immutable;
 mod asset_revision;
 mod audio;
 mod audio_output;
@@ -135,6 +155,7 @@ mod rt;
 mod gpu_tlas;
 mod instance_poses;
 mod sampling;
+mod shutter_warning;
 mod shadow_envelope;
 mod shadow_containment;
 mod shadows;
@@ -152,6 +173,7 @@ mod footage_nvidia;
 mod catcher;
 mod raster_admission;
 mod timing;
+mod json_eq;
 #[cfg(feature = "frame-profile")]
 mod frame_profile;
 mod mesh_exit;
@@ -206,7 +228,6 @@ mod canvas_world;
 
 use lights::{LightPlan, Light};
 
-const RESOLVE: &str = include_str!("../shaders/resolve.slang");
 pub use constants::FRAMES_IN_FLIGHT;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
@@ -317,7 +338,8 @@ struct Uniform {
     background: [f32; 3],
     light_count: f32,
     radiance: [f32; 4],
-    params: [f32; 4],
+    params: [f32; 3],
+    photon_launch_distance: f32,
     flags: [f32; 4],
     previous_vp: Mat4,
     next_vp: Mat4,
@@ -382,7 +404,11 @@ struct Uniform {
     clay_surface: [f32; 4],
 }
 pub struct Renderer {
+    recipe_capture: Option<Arc<disk_cache::setup_recipes::Recorder>>,
+    probe_placement: Mutex<probes::placement::PlacementCache>,
     path_unavailable: Option<String>,
+    radv_aco_scratch_wrap: bool,
+    setup_backend: SetupBackend,
     canvas_sample_counts: moda_engine::device::SampleCounts,
     canvas_pipelines: Option<moda_text_draw::device::PipelineDevice>,
     denoiser: Mutex<Option<denoise::Engine>>,
@@ -398,6 +424,14 @@ pub struct Renderer {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub reference_transparent_bounces: Option<u32>,
+    /// Smaller path settings pages, so a test can put every tile on its own page.
+    #[cfg(test)]
+    pub(crate) path_settings_page_bytes: Option<u64>,
+    /// A smaller largest dielectric interior arena (materials::boundary_arena::limit).
+    #[cfg(test)]
+    pub(crate) dielectric_arena_cap: Option<u64>,
+    #[cfg(test)]
+    pub(crate) test_compute_fault_frames: Mutex<Vec<u32>>,
     /// Synchronous qualification-only timestamps, never a renderer setting.
     #[cfg(test)]
     pub(crate) test_gpu_segment_times: Option<Mutex<Vec<(usize,usize,f64,&'static str)>>>,
@@ -429,24 +463,19 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     uploads: std::sync::Arc<upload::Uploads>,
+    adapter: wgpu::Adapter,
     pub adapter_info: wgpu::AdapterInfo,
-    release_preparation: bool,
-    /// Collect portable staged shader units during offline packaging.
-    prepare_path_units: bool,
-    check_scene_shaders: bool,
-    /// Only the private no-op check renderer may omit native code generation.
-    check_only: bool,
+    mode: DeviceMode,
     /// What this device was opened to provide (`Renderer::providing`).
     needs: DeviceNeeds,
     pub startup: Duration,
     pub startup_stages_ms: [(&'static str, f64); 4],
-    pub pipeline_cache_status: &'static str,
-    pub pipeline_cache_input_bytes: usize,
-    pub pipeline_cache_rejection: Option<String>,
     disk_cache: disk_cache::Store,
     /// Owned pipeline-creation handle shared with background variant workers. It also saves the
     /// driver's pipeline cache and known-key ledger to the disk store.
     pub(crate) compiler: pipelines::Compiler,
+    #[cfg(target_os = "macos")]
+    metal_path: OnceLock<pipelines::CacheLoad<Option<pipelines::Compiler>>>,
     pipelines: pipelines::Registry,
     #[cfg(any(target_os="linux",target_os="windows"))]
     path_libraries: std::sync::Arc<path_trace::LibraryCache>,
@@ -454,8 +483,39 @@ pub struct Renderer {
     program_pipelines:
         Mutex<std::collections::HashMap<blake3::Hash, std::sync::Arc<CachedPipelines>>>,
     brdf: Mutex<Option<wgpu::TextureView>>,
-    ltc: OnceLock<wgpu::TextureView>,
+    scattering_fits: OnceLock<wgpu::TextureView>,
+    coated_scattering_fits: OnceLock<wgpu::TextureView>,
 }
+#[derive(Clone, Copy)]
+enum DeviceMode {
+    Hardware,
+    Setup(Option<fn(&str, &Path)>),
+    Noop(NoopWork),
+}
+
+#[derive(Clone, Copy)]
+enum NoopWork {
+    Compile,
+    ReleaseUnits,
+    Recipes,
+    Check { shaders: bool },
+}
+
+impl DeviceMode {
+    fn noop(self) -> bool {
+        matches!(self, Self::Noop(_))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DevicePurpose {
+    Render,
+    #[cfg(target_os = "linux")]
+    ProbeExistingSeed,
+    #[cfg(target_os = "linux")]
+    ProbeDownloadableSeed,
+}
+
 struct OpenedDevice {
     adapter: wgpu::Adapter,
     info: wgpu::AdapterInfo,
@@ -463,6 +523,7 @@ struct OpenedDevice {
     queue: wgpu::Queue,
     errors: gpu_memory::Errors,
     path_unavailable: Option<String>,
+    radv_aco_scratch_wrap: bool,
     max_texture_allocation: u64,
     device_memory: u64,
     instance_ms: f64,
@@ -499,7 +560,7 @@ impl Drop for Renderer {
         // The CLI exits after delivering its terminal reply. Keep native owners alive
         // until then: their last drops drain the queue and join pipeline workers.
         if self.errors.health().session.is_lost() {
-            if !self.release_preparation { std::mem::forget(self.queue.clone()); }
+            if !self.noop() { std::mem::forget(self.queue.clone()); }
             drop(self.canvas_pipelines.take());
             crate::timing::forget(&self.device);
             return;
@@ -507,11 +568,20 @@ impl Drop for Renderer {
         // Canvas workers can request a save as they finish compiling.
         drop(self.canvas_pipelines.take());
         let _ = self.compiler.settle();
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
+            let _ = path.settle();
+        }
         if self.errors.health().session.is_lost() {
-            if !self.release_preparation { std::mem::forget(self.queue.clone()); }
+            if !self.noop() { std::mem::forget(self.queue.clone()); }
         } else {
             let _ = self.compiler.save();
             self.compiler.close_saves();
+            #[cfg(target_os = "macos")]
+            if let Some(path) = self.opened_metal_path_archive() {
+                path.finish_save();
+                path.close_saves();
+            }
             #[cfg(any(target_os="linux",target_os="windows"))]
             if let Some(path) = self.path_libraries.opened_cache() {
                 path.finish_save();
@@ -534,6 +604,11 @@ impl std::fmt::Display for NoPackagedPipelineSeed {
 
 #[cfg(target_os = "linux")]
 impl std::error::Error for NoPackagedPipelineSeed {}
+
+/// Set the render worker memory allowance before opening its device.
+pub fn set_gpu_memory_budget(mib: std::num::NonZeroU32) {
+    wgpu::hal::worker_memory::set_limit(mib);
+}
 
 /// The GPU a process renders on: `vork render --gpu N` / `vork setup --gpu N` (through `select_gpu`) or
 /// `VORK_GPU=N`, the Nth hardware GPU in PCI bus order (nvidia-smi's index). Unset, wgpu's high-performance
@@ -570,6 +645,19 @@ fn gpu_index(env: Option<&str>) -> Result<Option<GpuSelection>> {
         Some(value) => value.parse().map(Some),
     }
 }
+/// Discovery found no adapter or the adapter lacks a required capability.
+/// Optional GPU work can use its host implementation on this outcome.
+#[derive(Debug)]
+pub(crate) struct NoEligibleAdapter(pub String);
+
+impl std::fmt::Display for NoEligibleAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoEligibleAdapter {}
+
 /// Hardware adapters in PCI bus order (software adapters such as lavapipe excluded); a stable sort, so
 /// adapters that report no bus address keep the driver's order.
 fn gpu_order(adapters: &[wgpu::AdapterInfo]) -> Vec<usize> {
@@ -591,12 +679,284 @@ fn hardware_adapter_index(adapters: &[wgpu::AdapterInfo], index: usize) -> Resul
     ))
 }
 
+fn material_table_features() -> wgpu::Features {
+    // The scene material table indexes texture and sampler arrays per fragment.
+    wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+        | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+}
+
+#[derive(Clone, Copy)]
+struct AdapterRequirements {
+    required: wgpu::Features,
+    requested_rays: wgpu::Features,
+    allow_cpu: bool,
+}
+
+impl AdapterRequirements {
+    fn new(setup: bool, requested_rays: wgpu::Features, selected: Option<GpuSelection>) -> Self {
+        // Setup can warm the raster catalogue without ray queries. Rendering
+        // retains its adapter requirement even for rayless scenes.
+        let required = if setup { wgpu::Features::empty() } else { wgpu::Features::EXPERIMENTAL_RAY_QUERY };
+        Self {
+            required: rt::HIT_BUFFER_FEATURES | required,
+            requested_rays,
+            allow_cpu: cfg!(any(test, feature = "test-support")) || selected == Some(GpuSelection::Cpu),
+        }
+    }
+
+    fn enabled_rays(self, features: wgpu::Features) -> wgpu::Features {
+        self.requested_rays & features
+    }
+
+    fn check_driver<D: Default>(
+        self, info: &wgpu::AdapterInfo, features: wgpu::Features, integer_msaa: bool,
+        nvidia_ray_driver: impl FnOnce() -> Result<D>,
+    ) -> Result<D> {
+        rt::check_adapter_requirements(info, features, self.required, self.allow_cpu)?;
+        check_render_features(&info.name, features, integer_msaa)?;
+        if cfg!(target_os = "linux")
+            && !self.enabled_rays(features).is_empty()
+            && info.backend == wgpu::Backend::Vulkan
+            && info.vendor == constants::NVIDIA_VENDOR_ID
+        {
+            return nvidia_ray_driver();
+        }
+        Ok(D::default())
+    }
+}
+
+fn check_adapter(
+    adapter: &wgpu::Adapter, requirements: AdapterRequirements, _loss: &failure::SessionLoss,
+) -> Result<Option<libloading::Library>> {
+    let integer_msaa = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
+        .flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    let info = adapter.get_info();
+    requirements.check_driver(&info, adapter.features(), integer_msaa, || {
+        #[cfg(target_os = "linux")]
+        {
+            let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan adapter unavailable")?;
+            vulkan_runtime::nvidia_ray_driver(&hal, &info.name, _loss)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
+    })
+}
+
+fn check_render_features(name: &str, features: wgpu::Features, integer_msaa: bool) -> Result<()> {
+    ensure!(
+        features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            && integer_msaa,
+        NoEligibleAdapter("4x integer object ID target unsupported".into())
+    );
+    ensure!(
+        features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
+        NoEligibleAdapter(format!(
+            "the renderer's Slang shaders need passthrough shader modules; adapter {} lacks them",
+            name
+        ))
+    );
+    ensure!(
+        features.contains(wgpu::Features::TIMESTAMP_QUERY),
+        NoEligibleAdapter("GPU timestamp queries are required".into())
+    );
+    ensure!(
+        features.contains(material_table_features()),
+        NoEligibleAdapter(format!(
+            "the material table needs {:?}; adapter {} lacks it",
+            material_table_features() - features,
+            name
+        ))
+    );
+    Ok(())
+}
+
+// Enumerate only after the normal high-performance request returned an ineligible device.
+async fn eligible_adapter<T, D>(
+    preferred: T,
+    alternatives: impl Future<Output = Vec<T>>,
+    inspect: impl Fn(&T) -> (String, Result<D>),
+    rank: impl Fn(&T) -> (u8, u64, String),
+) -> Result<(T, D)> {
+    let (name, rejection) = inspect(&preferred);
+    let error = match rejection {
+        Ok(driver) => return Ok((preferred, driver)),
+        Err(error) if error.is::<failure::GpuLost>() => return Err(error),
+        Err(error) => error,
+    };
+    let mut reasons = vec![format!("{name}: {error:#}")];
+    let _ = writeln!(std::io::stderr(), "Skipping GPU {}", reasons[0]);
+    let mut best = None;
+    for adapter in alternatives.await {
+        let (name, result) = inspect(&adapter);
+        match result {
+            Ok(driver) => {
+                let score = rank(&adapter);
+                if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
+                    best = Some((score, (adapter, driver)));
+                }
+            }
+            Err(error) if error.is::<failure::GpuLost>() => return Err(error),
+            Err(error) => {
+                let reason = format!("{name}: {error:#}");
+                if !reasons.contains(&reason) {
+                    let _ = writeln!(std::io::stderr(), "Skipping GPU {reason}");
+                    reasons.push(reason);
+                }
+            }
+        }
+    }
+    if let Some((_, adapter)) = best { return Ok(adapter); }
+    Err(anyhow::Error::new(NoEligibleAdapter(format!("No eligible adapter: {}", reasons.join("; ")))).context(rt::NoSupportedGpu))
+}
+
+fn fallback_rank(kind: wgpu::DeviceType, memory: u64, identity: String) -> (u8, u64, String) {
+    let priority = match kind {
+        wgpu::DeviceType::DiscreteGpu => 2,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        _ => 0,
+    };
+    (priority, memory, identity)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn vulkan_memory_properties(hal: &wgpu::hal::vulkan::Adapter) -> ash::vk::PhysicalDeviceMemoryProperties {
+    unsafe { hal.shared_instance().raw_instance().get_physical_device_memory_properties(hal.raw_physical_device()) }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn device_local_heaps(memory: &ash::vk::PhysicalDeviceMemoryProperties) -> impl Iterator<Item = u64> {
+    memory.memory_heaps_as_slice().iter()
+        .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|heap| heap.size)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn fallback_memory(memory: &ash::vk::PhysicalDeviceMemoryProperties) -> u64 {
+    device_local_heaps(memory).sum()
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn fallback_memory_counts_all_device_local_heaps_but_excludes_host_memory() {
+    use ash::vk::{MemoryHeap, MemoryHeapFlags, PhysicalDeviceMemoryProperties};
+    let local = MemoryHeapFlags::DEVICE_LOCAL;
+    let mut memory = PhysicalDeviceMemoryProperties { memory_heap_count: 3, ..Default::default() };
+    memory.memory_heaps[..3].copy_from_slice(&[
+        MemoryHeap::default().size(8 << 30).flags(local),
+        MemoryHeap::default().size(64 << 30),
+        MemoryHeap::default().size(4 << 30).flags(local),
+    ]);
+    assert_eq!(fallback_memory(&memory), 12 << 30);
+}
+
+async fn default_render_adapter(
+    instance: &wgpu::Instance, backends: wgpu::Backends, preferred: wgpu::Adapter, requirements: AdapterRequirements, loss: &failure::SessionLoss,
+) -> Result<(wgpu::Adapter, Option<libloading::Library>)> {
+    eligible_adapter(preferred, async { instance.enumerate_adapters(backends).await }, |adapter| {
+        (adapter.get_info().name, check_adapter(adapter, requirements, loss))
+    }, |adapter| {
+        let info = adapter.get_info();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let memory = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }
+            .map(|hal| fallback_memory(&vulkan_memory_properties(&hal))).unwrap_or_default();
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let memory = 0;
+        fallback_rank(info.device_type, memory, format!("{} {}", info.device_pci_bus_id, info.name))
+    }).await
+}
+
+#[test]
+fn eligibility_skips_rejected_adapters_and_reports_each_reason() {
+    let full = wgpu::Features::all();
+    let preferred = ("integrated", full - wgpu::Features::TIMESTAMP_QUERY, true);
+    let discrete = ("discrete", full, true);
+    let inspect = |&(name, features, msaa): &(&str, _, _)| {
+        (name.to_owned(), check_render_features(name, features, msaa))
+    };
+    let choose = |first, rest| pollster::block_on(eligible_adapter(first, std::future::ready(rest), inspect, |_| (0, 0, String::new())));
+    assert_eq!(choose(preferred, vec![preferred, discrete]).unwrap().0, discrete);
+    assert_eq!(choose(discrete, vec![preferred]).unwrap().0, discrete);
+    let error = choose(preferred, vec![("external", full, false)]).unwrap_err();
+    assert!(error.is::<NoEligibleAdapter>());
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("integrated: GPU timestamp queries are required"), "{diagnostic}");
+    assert!(diagnostic.contains("external: 4x integer object ID target unsupported"), "{diagnostic}");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn vulkan_setup_checks_cuda_only_when_ray_queries_are_enabled() {
+    let mut info = wgpu::AdapterInfo {
+        name: "Vulkan test adapter".into(), vendor: constants::NVIDIA_VENDOR_ID, device: 0,
+        device_type: wgpu::DeviceType::DiscreteGpu, device_pci_bus_id: String::new(),
+        driver: "NVIDIA".into(), driver_info: String::new(), backend: wgpu::Backend::Vulkan,
+        subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false,
+    };
+    let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let raster = wgpu::Features::all() - rays;
+    let setup = AdapterRequirements { allow_cpu: false, ..AdapterRequirements::new(true, rays, None) };
+    let cuda_unavailable = || -> Result<()> { anyhow::bail!("GPU hidden from CUDA") };
+    assert!(setup.check_driver(&info, raster, true, cuda_unavailable).is_ok());
+    let error = setup.check_driver(&info, raster | rays, true, cuda_unavailable).unwrap_err();
+    assert_eq!(error.to_string(), "GPU hidden from CUDA");
+    let no_rays = AdapterRequirements { requested_rays: wgpu::Features::empty(), ..setup };
+    assert!(no_rays.check_driver(&info, raster | rays, true, cuda_unavailable).is_ok());
+    info.vendor = 0x8086;
+    assert!(setup.check_driver(&info, raster, true, cuda_unavailable).is_ok());
+    info.device_type = wgpu::DeviceType::Cpu;
+    assert!(setup.check_driver(&info, raster, true, cuda_unavailable).unwrap_err().is::<rt::NoSupportedGpu>());
+    let cpu = AdapterRequirements { allow_cpu: true, ..setup };
+    assert!(cpu.check_driver(&info, raster, true, cuda_unavailable).is_ok());
+}
+
+#[test]
+fn automatic_selection_retains_the_driver_of_a_usable_candidate() {
+    // Both devices pass the Vulkan feature checks. Their driver admissions differ.
+    for reason in ["missing libcuda.so.1", "GPU hidden from CUDA"] {
+        let inspect = |&name: &&str| {
+            let driver = if name == "preferred" { Err(anyhow::anyhow!("{reason}")) } else { Ok("loaded driver") };
+            (name.to_owned(), driver)
+        };
+        let choose = |rest| pollster::block_on(eligible_adapter(
+            "preferred", std::future::ready(rest), inspect, |_| (0, 0, String::new()),
+        ));
+        assert_eq!(choose(vec!["preferred", "second"]).unwrap(), ("second", "loaded driver"));
+        let error = choose(vec!["preferred"]).unwrap_err();
+        assert!(format!("{error:#}").contains(&format!("preferred: {reason}")));
+    }
+}
+
+#[test]
+fn fallback_ranks_eligible_adapters_in_both_orders() {
+    use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+    let missing = ("missing timestamp", DiscreteGpu, 64, false);
+    let integrated = ("integrated", IntegratedGpu, 32, true);
+    let small = ("discrete", DiscreteGpu, 8, true);
+    let large = ("Intel discrete", DiscreteGpu, 16, true);
+    for rest in [vec![small, integrated, large], vec![integrated, large, small]] {
+        let selected = pollster::block_on(eligible_adapter(missing, std::future::ready(rest), |&(name, _, _, ok)| {
+            (name.to_owned(), if ok { Ok(()) } else { Err(anyhow::anyhow!("missing timestamp")) })
+        }, |&(name, kind, memory, _)| fallback_rank(kind, memory, name.into()))).unwrap();
+        assert_eq!(selected.0, large);
+    }
+}
+
 const CPU_ADAPTER_UNAVAILABLE: &str = "No CPU Vulkan adapter with ray queries and storage buffer arrays. To select a hardware GPU, use --gpu 0 or VORK_GPU=0.";
 
-fn cpu_adapter_index(adapters: impl IntoIterator<Item = (wgpu::DeviceType, wgpu::Features)>) -> Result<usize> {
-    let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY | rt::HIT_BUFFER_FEATURES;
-    adapters.into_iter().position(|(kind, features)| kind == wgpu::DeviceType::Cpu && features.contains(required))
-        .context(CPU_ADAPTER_UNAVAILABLE)
+const CPU_SETUP_ADAPTER_UNAVAILABLE: &str = "No CPU Vulkan adapter with storage buffer arrays. To select a hardware GPU, use --gpu 0 or VORK_GPU=0.";
+
+fn cpu_adapter_index(
+    adapters: impl IntoIterator<Item = (wgpu::AdapterInfo, wgpu::Features)>, requirements: AdapterRequirements,
+) -> Result<usize> {
+    adapters.into_iter().position(|(info, features)| {
+        info.device_type == wgpu::DeviceType::Cpu
+            && rt::check_adapter_requirements(&info, features, requirements.required, requirements.allow_cpu).is_ok()
+    }).context(if requirements.required.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        CPU_ADAPTER_UNAVAILABLE
+    } else {
+        CPU_SETUP_ADAPTER_UNAVAILABLE
+    })
 }
 
 #[test]
@@ -623,16 +983,27 @@ fn explicit_hardware_selection_reports_no_gpu_or_invalid_index() {
 #[test]
 fn explicit_cpu_selection_reports_the_requested_backend() {
     let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY | rt::HIT_BUFFER_FEATURES;
-    let hardware = (wgpu::DeviceType::DiscreteGpu, required);
-    let unsuitable = (wgpu::DeviceType::Cpu, wgpu::Features::empty());
-    for adapters in [&[hardware][..], &[hardware, unsuitable]] {
-        let error = cpu_adapter_index(adapters.iter().copied()).unwrap_err();
+    let render = AdapterRequirements { required, requested_rays: wgpu::Features::EXPERIMENTAL_RAY_QUERY, allow_cpu: true };
+    let setup = AdapterRequirements { required: rt::HIT_BUFFER_FEATURES, ..render };
+    let candidate = |device_type, features| (wgpu::AdapterInfo {
+        name: "synthetic".into(), vendor: 0, device: 0, device_type, device_pci_bus_id: String::new(),
+        driver: String::new(), driver_info: String::new(), backend: wgpu::Backend::Vulkan,
+        subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false,
+    }, features);
+    let hardware = candidate(wgpu::DeviceType::DiscreteGpu, required);
+    let unsuitable = candidate(wgpu::DeviceType::Cpu, wgpu::Features::empty());
+    for adapters in [&[hardware.clone()][..], &[hardware.clone(), unsuitable.clone()]] {
+        let error = cpu_adapter_index(adapters.iter().cloned(), render).unwrap_err();
         let diagnostic = failure::diagnostic(&error);
         assert!(!error.is::<rt::NoSupportedGpu>(), "{diagnostic}");
         assert!(diagnostic.contains("No CPU Vulkan adapter") && diagnostic.contains("--gpu 0"), "{diagnostic}");
         assert!(!diagnostic.contains("https://voyager.so/cloud/vork"), "{diagnostic}");
     }
-    assert_eq!(cpu_adapter_index([hardware, unsuitable, (wgpu::DeviceType::Cpu, required)]).unwrap(), 2);
+    let raster = candidate(wgpu::DeviceType::Cpu, rt::HIT_BUFFER_FEATURES);
+    let path = candidate(wgpu::DeviceType::Cpu, required);
+    let adapters = [hardware, unsuitable, raster, path];
+    assert_eq!(cpu_adapter_index(adapters.iter().cloned(), render).unwrap(), 3);
+    assert_eq!(cpu_adapter_index(adapters, setup).unwrap(), 2);
 }
 
 // Adapter limits can exceed wgpu-core's fixed-capacity descriptor storage (the
@@ -650,12 +1021,16 @@ fn adapter_limits_respect_fixed_descriptor_capacities() {
         max_bind_groups: u32::MAX,
         max_vertex_buffers: u32::MAX,
         max_color_attachments: u32::MAX,
+        max_bindings_per_bind_group: u32::MAX,
+        max_non_sampler_bindings: u32::MAX,
+        max_uniform_buffer_binding_size: u32::MAX.into(),
         ..Default::default()
     });
     // max_bind_groups also bounds bind groups in each pipeline layout.
     assert_eq!(limits.max_bind_groups, wgpu::hal::MAX_BIND_GROUPS as u32);
     assert_eq!(limits.max_vertex_buffers, wgpu::hal::MAX_VERTEX_BUFFERS as u32);
     assert_eq!(limits.max_color_attachments, wgpu::hal::MAX_COLOR_ATTACHMENTS as u32);
+    assert!(limits.check_limits(&wgpu::hal::noop::CAPABILITIES.limits));
     let defaults = wgpu::Limits::default();
     assert_eq!(bounded_device_limits(defaults.clone()), defaults);
 }
@@ -682,17 +1057,24 @@ fn gpu_selection_follows_pci_bus_order_and_skips_software_adapters() {
 /// The backends this build can run. Each build embeds its platform's shaders
 /// only (native.rs): Metal source on Apple, SPIR-V everywhere else.
 fn supported_backends(selection: Option<&str>) -> Result<wgpu::Backends> {
-    let apple = cfg!(target_vendor = "apple");
-    let Some(selection) = selection else {
-        return Ok(if apple { wgpu::Backends::METAL } else { wgpu::Backends::METAL | wgpu::Backends::VULKAN });
+    use wgpu::Backends;
+    let (required, allowed, diagnostic) = if cfg!(target_vendor = "apple") {
+        (Backends::METAL, Backends::METAL, "vork on macOS renders with Metal only, and this build carries no Vulkan shaders; unset WGPU_BACKEND or select metal")
+    } else {
+        (Backends::VULKAN, Backends::VULKAN | Backends::METAL, "this build renders with Vulkan only; unset WGPU_BACKEND or select vulkan")
     };
-    anyhow::ensure!(selection.split(',').all(|token|
-        matches!(token.trim().to_ascii_lowercase().as_str(), "vulkan" | "vk" | "metal" | "mtl")),
-        "unsupported WGPU_BACKEND={selection:?}: vork supports only Vulkan and Metal; unset WGPU_BACKEND or select vulkan or metal");
-    anyhow::ensure!(!apple || selection.split(',').all(|token|
-        matches!(token.trim().to_ascii_lowercase().as_str(), "metal" | "mtl")),
-        "unsupported WGPU_BACKEND={selection:?}: vork on macOS renders with Metal only, and this build carries no Vulkan shaders; unset WGPU_BACKEND or select metal");
-    Ok(wgpu::Backends::from_comma_list(selection))
+    let Some(selection) = selection else { return Ok(allowed) };
+    let mut requested = Backends::empty();
+    for token in selection.split(',') {
+        requested |= match token.trim().to_ascii_lowercase().as_str() {
+            "vk" | "vulkan" => Backends::VULKAN,
+            "mtl" | "metal" => Backends::METAL,
+            _ => anyhow::bail!("unsupported WGPU_BACKEND={selection:?}: vork supports only Vulkan and Metal; unset WGPU_BACKEND or select vulkan or metal"),
+        };
+    }
+    ensure!(requested.contains(required) && allowed.contains(requested),
+        "unsupported WGPU_BACKEND={selection:?}: {diagnostic}");
+    Ok(requested)
 }
 
 #[test]
@@ -710,6 +1092,10 @@ fn backend_selection_refuses_unsupported_and_unknown_tokens() {
         }
     } else {
         assert_eq!(supported_backends(None).unwrap(), wgpu::Backends::VULKAN | wgpu::Backends::METAL);
+        for selection in ["metal", " MTL "] {
+            let error = supported_backends(Some(selection)).unwrap_err().to_string();
+            assert!(error.contains("Vulkan only") && error.contains("select vulkan"), "{error}");
+        }
         assert_eq!(supported_backends(Some("VK, Metal")).unwrap(), supported_backends(None).unwrap());
     }
 }
@@ -732,7 +1118,70 @@ pub enum SetupTier {
     All,
 }
 
+/// The backend and whether the opened device can build its path catalogue.
+#[derive(Clone, Copy)]
+enum SetupBackend {
+    Vulkan { path: bool },
+    Metal { path: bool },
+    Other,
+}
+
+impl SetupBackend {
+    fn for_device(backend: wgpu::Backend, path: bool) -> Self {
+        match backend {
+            wgpu::Backend::Vulkan => Self::Vulkan { path },
+            wgpu::Backend::Metal => Self::Metal { path },
+            _ => Self::Other,
+        }
+    }
+
+    fn common_vulkan(self, tier: SetupTier) -> Option<bool> {
+        match (tier, self) {
+            (SetupTier::Common, Self::Vulkan { path }) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn path(self) -> Option<wgpu::Backend> {
+        match self {
+            Self::Vulkan { path: true } => Some(wgpu::Backend::Vulkan),
+            Self::Metal { path: true } => Some(wgpu::Backend::Metal),
+            _ => None,
+        }
+    }
+}
+
+enum RasterWarmup<'a> {
+    Common(passes::decoupled::CameraWarmup<'a>),
+    All,
+}
+
+impl<'a> RasterWarmup<'a> {
+    fn plan(renderer: &'a Renderer, tier: SetupTier) -> Result<Self> {
+        match tier {
+            SetupTier::Common => Ok(Self::Common(passes::decoupled::CameraWarmup::plan(renderer, tier)?)),
+            SetupTier::All => Ok(Self::All),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PipelineSeedAdmission {
+    GeneralDonor,
+    QueuedPathDonor,
+    LocalCoveringDonor,
+}
+
 impl Renderer {
+    /// Preserve a planner's native policy on an unrestricted worker. On a
+    /// budgeted worker also account for allocations since device creation.
+    pub(crate) fn planning_memory(&self, native: u64) -> u64 {
+        if wgpu::hal::worker_memory::limit().is_none() { return native; }
+        native.min(residency::gpu_headroom(&self.device).unwrap_or(0))
+    }
+
     /// Wait for GPU work, reporting a lost or hung device as an error (gpu_memory::wait).
     pub(crate) fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
         gpu_memory::wait(&self.device, &self.queue, &self.errors, submission)
@@ -750,20 +1199,103 @@ impl Renderer {
         }
     }
 
-    /// Start queued path cache admission before path pipeline creation.
+    #[cfg(target_os = "macos")]
+    fn load_metal_path_archive(&self) -> Option<&pipelines::CacheLoad<Option<pipelines::Compiler>>> {
+        if !matches!(pipelines::Mode::for_device(self.mode, self.adapter_info.device_type,
+            self.adapter_info.backend, &self.device), pipelines::Mode::Native) {
+            return None;
+        }
+        Some(self.metal_path.get_or_init(|| {
+            let compiler = self.compiler.clone();
+            let store = self.disk_cache.clone();
+            let adapter = self.adapter_info.clone();
+            pipelines::CacheLoad::start("path", move || compiler.metal_path_archive(store, &adapter))
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn opened_metal_path_archive(&self) -> Option<&pipelines::Compiler> {
+        self.metal_path.get()?.opened()?.as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_path_archive(&self) -> Option<&pipelines::Compiler> {
+        self.load_metal_path_archive()?.get().as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_path_compiler(&self) -> &pipelines::Compiler {
+        self.metal_path_archive().unwrap_or(&self.compiler)
+    }
+
+    fn setup_path_backend(&self) -> Option<wgpu::Backend> {
+        if self.noop() { None } else { self.setup_backend.path() }
+    }
+
+    /// Start loading the Path archive before installing Path stages.
     #[doc(hidden)]
     pub fn prepare_path_cache(&self) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if self.path_unavailable.is_none() {
+        if self.setup_path_backend() == Some(wgpu::Backend::Vulkan) {
             self.path_libraries.start_cache(&self.device);
         }
+        #[cfg(target_os = "macos")]
+        if self.setup_path_backend() == Some(wgpu::Backend::Metal) {
+            let _ = self.load_metal_path_archive();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn begin_vulkan_setup_batch(&self) -> [Option<pipelines::SetupBatch<'_>>; 2] {
+        if !matches!(self.setup_backend, SetupBackend::Vulkan { .. }) {
+            return [None, None];
+        }
+        self.prepare_path_cache();
+        [
+            self.compiler.begin_setup_batch(),
+            self.path_libraries.compiler(&self.device).and_then(pipelines::Compiler::begin_setup_batch),
+        ]
     }
 
     /// Bake the install cache through the same reopen boundary as a render.
     pub fn install_setup(self, tier: SetupTier) -> Result<()> {
-        self.warm_compute_programs()?;
-        let backend = self.adapter_info.backend;
-        if backend == wgpu::Backend::Metal {
+        self.install_setup_for(tier, false)
+    }
+
+    /// Warm a release donor and record the catalogue it completed.
+    #[doc(hidden)]
+    pub fn install_release_seed(self) -> Result<()> {
+        self.install_setup_for(SetupTier::Common, true)
+    }
+
+    fn install_setup_for(self, tier: SetupTier, record_seed_coverage: bool) -> Result<()> {
+        let mode = self.mode;
+        let reopen = || pollster::block_on(Self::create(DeviceNeeds::ALL, mode));
+        if self.setup_backend.common_vulkan(tier).is_some() {
+            return self.warm_setup_catalogue(tier, false, record_seed_coverage);
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let SetupBackend::Vulkan { path } = self.setup_backend {
+            {
+                let _batch = self.begin_vulkan_setup_batch();
+                self.warm_compute_programs(tier)?;
+                if !path {
+                    return self.warm_setup(tier);
+                }
+                // Keep the medium first-output family in its own generation.
+                self.warm_path_stages(&[passes::path::MEDIUM_FIRST_OUTPUTS])?;
+            }
+            drop(self);
+            return reopen()?.warm_setup_catalogue(tier, true, false);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!((tier, self.setup_backend), (SetupTier::Common, SetupBackend::Metal { path: true }))
+            && self.metal_path_archive().is_some()
+        {
+            return self.warm_common_metal();
+        }
+        self.warm_compute_programs(tier)?;
+        if matches!(self.setup_backend, SetupBackend::Metal { .. }) {
             // A mixed writable archive can serve an entry on the live device
             // and miss it after serialization. Seal each transport's segment
             // before the next one starts recording into the same cache.
@@ -772,7 +1304,7 @@ impl Renderer {
             self.finish_shader_warmup()?;
             drop(self);
             let seal = |name, warm: &dyn Fn(&Self) -> Result<()>| -> Result<()> {
-                let renderer = Self::new()?;
+                let renderer = reopen()?;
                 if matches!(tier, SetupTier::All) { renderer.compiler.save_batch_at_finish(); }
                 warm(&renderer)?;
                 renderer.finish_shader_warmup().with_context(|| format!("saving {name} Metal pipelines"))
@@ -780,7 +1312,7 @@ impl Renderer {
             seal("path", &|r| passes::path::warm_engines(r, matches!(tier, SetupTier::All), &[]))?;
             match tier {
                 SetupTier::Common => seal("common raster", &|r| {
-                    r.warm_raster_setup(tier)?;
+                    r.warm_raster_setup(tier, false)?;
                     std_warm::warm_startup(r, pipelines::VariantCompile::Fallback)
                 })?,
                 SetupTier::All => {
@@ -797,7 +1329,7 @@ impl Renderer {
                     ffmpeg_cache::warm();
                 }
             }
-            let reopened = Self::new()?;
+            let reopened = reopen()?;
             if matches!(tier, SetupTier::All) {
                 reopened.compiler.save_batch_at_finish();
                 std_warm::warm_canvas_world(&reopened)?;
@@ -805,86 +1337,226 @@ impl Renderer {
             std_warm::warm_startup(&reopened, pipelines::VariantCompile::Fallback)?;
             return reopened.finish_shader_warmup();
         }
-        if backend == wgpu::Backend::Vulkan && self.path_unavailable.is_none() {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        if matches!(self.setup_backend, SetupBackend::Vulkan { path: true }) {
             // Keep the large medium first-output library in a separate native
             // cache generation. Its ledger entry in a combined generation can
             // still miss when the next process opens the driver cache.
-            if matches!(tier, SetupTier::Common) {
-                return self.warm_setup(tier);
-            }
             self.warm_path_stages(&[passes::path::MEDIUM_FIRST_OUTPUTS])?;
             drop(self);
-            return Self::new()?.warm_setup_catalogue(tier, true);
+            return reopen()?.warm_setup_catalogue(tier, true, false);
         }
         self.warm_setup(tier)
     }
 
-    fn warm_compute_programs(&self) -> Result<()> {
-        for recipe in vork_scene::libraries::LIBRARIES.iter().filter_map(|library| library.compute_scene) {
-            let scene=Scene::from_json_for_export(recipe.as_bytes(),recipe.as_bytes(),None)?;
-            let base=Path::new(".");
-            let decoded=buffers::SceneBuffers::decode(&scene,base)?;
-            let buffers=buffers::ProgramBuffers::install(self,&scene,&decoded)?;
-            compute::prepare_with_packed(self,&scene,base,Some(&buffers),&[],&Default::default())?;
+    #[cfg(target_os = "macos")]
+    fn warm_common_metal(self) -> Result<()> {
+        self.compiler.save_batch_at_finish();
+        self.warm_common_metal_segment()?;
+        self.finish_shader_warmup()?;
+        let mode = self.mode;
+        drop(self);
+        let reopened = pollster::block_on(Self::create(DeviceNeeds::ALL, mode))?;
+        reopened.compiler.save_batch_at_finish();
+        std_warm::warm_startup(&reopened, pipelines::VariantCompile::Fallback)?;
+        reopened.finish_shader_warmup()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn warm_common_metal_segment(&self) -> Result<()> {
+        let raster_plan = RasterWarmup::plan(self, SetupTier::Common)?;
+        std::thread::scope(|scope| -> Result<()> {
+            // The path engine and raster catalogue have separate writable
+            // archives. Metal can drop a descriptor when both are recorded
+            // into the same segment.
+            let path = scope.spawn(|| passes::path::warm_engines(&self, false, &[]));
+            let common = scope.spawn(|| pipelines::warm_common_stages(&self));
+            let raster = scope.spawn(|| self.warm_raster_plan(raster_plan, true));
+            self.warm_compute_programs(SetupTier::Common)?;
+            pipelines::join(common)?;
+            pipelines::join(raster)?;
+            // The starter must select from the recipes that survived the
+            // checkpoint, exactly like the first render after setup.
+            self.compiler.save()?;
+            std_warm::warm_startup_views(&self, pipelines::VariantCompile::Fallback)?;
+            pipelines::join(path)
+        })
+    }
+
+    fn warm_compute_recipe(&self, recipe: &str) -> Result<()> {
+        if recipe == vork_scene::libraries::RIGID_RECIPE {
+            for prescribed_primitives in [true, false] {
+                self.warm_compute_layout(&vork_std::sim::rigid_setup_scene(prescribed_primitives)?, true)?;
+            }
+        }
+        self.warm_compute_layout(recipe, recipe == vork_scene::libraries::RIGID_RECIPE)
+    }
+
+    fn warm_compute_layout(&self, recipe: &str, warm_pipelines: bool) -> Result<()> {
+        let scene = Scene::from_json_for_export(recipe.as_bytes(), recipe.as_bytes(), None)?;
+        let base = Path::new(".");
+        let decoded = buffers::SceneBuffers::decode(&scene, base)?;
+        let mut buffers = buffers::ProgramBuffers::seed(self, &scene, &decoded)?;
+        let (prepared, ()) = compute::admit_seed(self, &scene, base, &mut buffers, &[], &Default::default(), |_| Ok(()))?;
+        if warm_pipelines {
+            compute::warm_rigid_pipelines(self, &prepared)?;
+        }
+        Ok(())
+    }
+
+    fn warm_compute_programs(&self, tier: SetupTier) -> Result<()> {
+        terrain_erosion::TerrainPipelines::new(self)?;
+        let callbacks = matches!(tier, SetupTier::All).then(vork_std::sim::smoke_callback_setup_scene).transpose()?;
+        for recipe in vork_scene::libraries::LIBRARIES.iter()
+            .filter(|library| matches!(tier, SetupTier::All) || library.name == "std")
+            .flat_map(|library| library.compute_scenes.iter().copied()).chain(callbacks.as_deref()) {
+            self.warm_compute_recipe(recipe)?;
+        }
+        // The common Vulkan catalogue seals rigid separately at its first-picture checkpoint.
+        if matches!(tier, SetupTier::Common) && self.adapter_info.backend != wgpu::Backend::Vulkan {
+            self.warm_compute_recipe(vork_scene::libraries::RIGID_RECIPE)?;
         }
         Ok(())
     }
 
     /// Install the common raster, path and canvas pipelines, or the full bundled catalogue.
     pub fn warm_setup(&self, tier: SetupTier) -> Result<()> {
-        self.warm_setup_catalogue(tier, false)
+        self.warm_setup_catalogue(tier, false, false)
     }
 
-    fn warm_setup_catalogue(&self, tier: SetupTier, medium_prepared: bool) -> Result<()> {
-        self.prepare_path_cache();
-        if self.adapter_info.backend == wgpu::Backend::Vulkan && matches!(tier, SetupTier::Common) {
+    fn warm_setup_catalogue(&self, tier: SetupTier, medium_prepared: bool, _record_seed_coverage: bool) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _batch = self.begin_vulkan_setup_batch();
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if let Some(path) = self.setup_backend.common_vulkan(tier) {
+            let (first_pictures, remaining) = if self.setup_path_backend().is_some() {
+                passes::path::common_vulkan_jobs(self)?
+            } else {
+                Default::default()
+            };
+            let trace = std::env::var_os("VORK_TRACE_OPEN").is_some();
+            if trace {
+                vork_slang::progress::line(format!("setup path catalogue: {} first-picture jobs, {} remaining", first_pictures.len(), remaining.len()));
+            }
             std::thread::scope(|scope| -> Result<()> {
-                let engines = scope.spawn(|| passes::path::warm_engines(self, false, &[]));
-                let starter = scope.spawn(|| -> Result<()> {
-                    std_warm::warm_startup(self, pipelines::VariantCompile::Fallback)?;
-                    self.compiler.save()
-                });
-                pipelines::warm_common_stages(self)?;
-                self.warm_raster_setup(tier)?;
-                pipelines::join(starter)?;
+                let engines = scope.spawn(|| passes::path::warm_engine_jobs(self, &first_pictures, true));
+                let common = scope.spawn(|| pipelines::warm_common_stages(self));
+                let warm_views = || std_warm::warm_startup_views(self, pipelines::VariantCompile::Fallback);
+                // With a driver-accepted cache, ordinary setup can select each
+                // current variant as it becomes available, just like a render.
+                // A producer or recorder needs a reproducible catalogue and
+                // selects those variants after the tables finish publishing.
+                let overlap = !_record_seed_coverage && self.recipe_capture.is_none()
+                    && matches!(self.compiler.cache_report().admission, pipelines::Admission::Accepted { .. });
+                let starter = overlap.then(|| scope.spawn(warm_views));
+                self.warm_raster_setup(tier, true)?;
+                pipelines::join(common)?;
+                match starter {
+                    Some(job) => pipelines::join(job)?,
+                    None => warm_views()?,
+                }
+                // The raster compiler can publish while the separate queued
+                // path cache is still compiling. A cutoff during path work
+                // must leave any completed starter pipelines on disk.
+                self.compiler.settle()?;
+                self.compiler.checkpoint_setup_cache()?;
+                if trace { vork_slang::progress::line("setup first-picture raster checkpoint saved".into()); }
+                self.warm_compute_recipe(vork_scene::libraries::RIGID_RECIPE)?;
+                self.compiler.settle()?;
+                self.compiler.save()?;
                 pipelines::join(engines)
             })?;
+            // Publish both caches before admitting the rest of the catalogue.
+            // The supervisor may stop warmup while any later job is in flight.
+            self.errors.check()?;
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(path) = self.path_libraries.opened_cache() {
+                path.settle()?;
+                path.checkpoint_setup_cache()?;
+            }
+            if trace { vork_slang::progress::line("setup first-picture checkpoint saved".into()); }
+            std::thread::scope(|scope| -> Result<()> {
+                let engines = scope.spawn(|| passes::path::warm_engine_jobs(self, &remaining, true));
+                self.warm_compute_programs(tier)?;
+                pipelines::join(engines)
+            })?;
+            #[cfg(target_os = "linux")]
+            if _record_seed_coverage && self.pipeline_cache_supported() {
+                let queued = if path {
+                    Some(self.path_libraries.opened_cache().context("missing queued-path donor")?)
+                } else {
+                    None
+                };
+                let recipe = disk_cache::setup_recipe(&self.device, &self.adapter, path)?;
+                self.compiler.remember(recipe);
+                if let Some(queued) = queued { queued.remember(recipe); }
+            }
             return self.finish_shader_warmup();
         }
         pipelines::warm_common_stages(self)?;
         if matches!(tier, SetupTier::Common) {
+            if self.recipe_capture.is_some() { self.warm_compute_programs(tier)?; }
             std::thread::scope(|scope| -> Result<()> {
                 let engines = scope.spawn(|| passes::path::warm_engines(self, false, &[]));
-                self.warm_raster_setup(tier)?;
+                self.warm_raster_setup(tier, false)?;
                 pipelines::join(engines)
             })?;
             // Select fallback choices after both catalogues have published.
             std_warm::warm_startup(self, pipelines::VariantCompile::Fallback)?;
         } else {
-            passes::decoupled::warm_shaders(self)?;
-            self.warm_raster_setup(tier)?;
-            std_warm::warm_canvas_world(self)?;
+            // Prepare the exhaustive path inputs while the raster catalogue installs. Their native
+            // builds follow it: overlapped, their driver reservations starve
+            // the raster catalogue's largest Slang jobs on 32 GB hosts.
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| -> Result<()> {
+                let inputs = scope.spawn(|| passes::path::prepare_exhaustive_until(self, &finished));
+                let raster = (|| -> Result<()> {
+                    passes::decoupled::warm_shaders(self)?;
+                    self.warm_raster_setup(tier, false)?;
+                    std_warm::warm_canvas_world(self)
+                })();
+                finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                raster?;
+                pipelines::join(inputs)
+            })?;
             passes::path::warm_engine_catalogue(self, true, &[], medium_prepared)?;
         }
         self.finish_shader_warmup()
     }
 
-    fn warm_raster_setup(&self, tier: SetupTier) -> Result<()> {
+    pub(crate) fn common_raster_recipes(caps: &disk_cache::RasterCapabilities, path: bool) -> Result<blake3::Hash> {
+        let renderer = pollster::block_on(Self::create_device(DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Recipes), Default::default(), Some((caps, path))))?;
+        let capture = renderer.recipe_capture.clone().context("missing setup recorder")?;
+        #[cfg(target_os = "macos")]
+        {
+            renderer.warm_common_metal_segment()?;
+            std_warm::warm_startup(&renderer, pipelines::VariantCompile::Fallback)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        renderer.warm_setup(SetupTier::Common)?;
+        capture.catalogue()
+    }
+
+    fn warm_raster_setup(&self, tier: SetupTier, include_startup_clay: bool) -> Result<()> {
+        self.warm_raster_plan(RasterWarmup::plan(self, tier)?, include_startup_clay)
+    }
+
+    fn warm_raster_plan(&self, plan: RasterWarmup<'_>, include_startup_clay: bool) -> Result<()> {
         std::thread::scope(|scope| -> Result<()> {
             let layered = scope.spawn(|| std_warm::warm_layered_table(self));
-            match tier {
-                SetupTier::Common => std::thread::scope(|scope| -> Result<()> {
-                    let raster = scope.spawn(|| passes::decoupled::warm_startup(self));
+            match plan {
+                RasterWarmup::Common(camera) => std::thread::scope(|scope| -> Result<()> {
+                    let raster = scope.spawn(|| camera.execute());
                     std_warm::warm_environment_map(self)?;
-                    std_warm::warm_raster_tables(self, tier)?;
+                    std_warm::warm_raster_tables(self, SetupTier::Common, include_startup_clay)?;
                     std_warm::warm_startup_canvas(self)?;
-                    if !self.release_preparation { ffmpeg_cache::warm(); }
+                    if !self.noop() { ffmpeg_cache::warm(); }
                     pipelines::join(raster)
                 })?,
-                SetupTier::All => {
+                RasterWarmup::All => {
                     pipelines::warm_builtin(self)?;
                     std_warm::warm(self)?;
-                    if !self.release_preparation { ffmpeg_cache::warm(); }
+                    if !self.noop() { ffmpeg_cache::warm(); }
                 }
             }
             pipelines::join(layered)
@@ -895,19 +1567,41 @@ impl Renderer {
     /// The CLI setup supervisor owns the native failure boundary.
     pub fn warm_path_stages(&self, stages: &[u32]) -> Result<()> {
         if stages.is_empty() { return Ok(()); }
-        self.prepare_path_cache();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _batch = self.begin_vulkan_setup_batch();
         passes::path::warm_engines(self, false, stages)?;
         self.finish_shader_warmup()
     }
 
+    fn affected_radv(&self) -> Option<&str> {
+        self.radv_aco_scratch_wrap.then_some(&self.adapter_info.driver_info)
+    }
+
+    /// Warm the medium first-output family omitted by common Vulkan setup.
+    pub fn warm_medium_first_outputs(&self) -> Result<()> {
+        let stages = passes::path::MediumFirstOutputs::VARIANTS.map(|variant| variant as u32);
+        self.warm_path_stages(&stages)
+    }
+
     fn finish_shader_warmup(&self) -> Result<()> {
-        vork_slang::progress::phase("Setup: finishing driver pipelines and saving cache", 0);
+        vork_slang::progress::phase(vork_slang::progress::Phase::Setup("finishing driver pipelines and saving cache"), 0);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if matches!(self.setup_backend, SetupBackend::Vulkan { .. }) {
+            self.compiler.settle()?;
+            self.errors.check()?;
+            self.compiler.checkpoint_setup_cache()?;
+            if let Some(path) = self.path_libraries.opened_cache() {
+                path.settle()?;
+                path.checkpoint_setup_cache()?;
+            }
+            return Ok(());
+        }
         self.settle_pipelines()?;
         if self.pipeline_cache_supported() {
             self.compiler.verify_saved(&self.compiler.cache_report().path)?;
         }
-        #[cfg(any(target_os="linux",target_os="windows"))]
-        if let Some(path) = self.path_libraries.opened_cache() {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
             path.verify_saved(&path.cache_report().path)?;
         }
         Ok(())
@@ -989,12 +1683,14 @@ impl Renderer {
         let cache = self.compiler.cache_report();
         self.errors.check()?;
         report!("Cache: {}", cache.path.parent().unwrap_or(&cache.path).display());
-        match cache.status {
-            "unsupported" if self.adapter_info.device_type == wgpu::DeviceType::Cpu => report!("Pipeline cache: disabled on software adapters to avoid a lavapipe compiler crash. Portable shader artifacts and Mesa's own shader disk cache remain available."),
-            "unsupported" if self.adapter_info.backend == wgpu::Backend::Metal => report!("Pipeline cache: this Metal GPU has no binary archives; Apple's shared shader cache may keep what setup compiles but evicts large pipelines. Compiled shader assets use the cache above."),
-            "unsupported" => report!("Pipeline cache: driver does not expose persistent pipeline caching; compiled shader assets still use the cache above."),
-            "empty" => report!("Pipeline cache: empty for this build and GPU driver. Pipelines will compile locally."),
-            status => report!("Pipeline cache: {status} for this build and GPU driver"),
+        use PipelineCacheUnsupportedReason::{Driver, MetalWithoutArchives, NoopDevice, SoftwareAdapter, VulkanWithoutCacheControl};
+        match &cache.admission {
+            PipelineCacheAdmission::Unsupported(SoftwareAdapter) => report!("Pipeline cache: disabled on software adapters to avoid a lavapipe compiler crash. Portable shader artifacts and Mesa's own shader disk cache remain available."),
+            PipelineCacheAdmission::Unsupported(MetalWithoutArchives) => report!("Pipeline cache: this Metal GPU has no binary archives; Apple's shared shader cache may keep what setup compiles but evicts large pipelines. Compiled shader assets use the cache above."),
+            PipelineCacheAdmission::Unsupported(VulkanWithoutCacheControl) => report!("Pipeline cache: disabled because the Vulkan driver lacks pipelineCreationCacheControl."),
+            PipelineCacheAdmission::Unsupported(Driver | NoopDevice) => report!("Pipeline cache: driver does not expose persistent pipeline caching; compiled shader assets still use the cache above."),
+            PipelineCacheAdmission::Empty => report!("Pipeline cache: empty for this build and GPU driver. Pipelines will compile locally."),
+            admission => report!("Pipeline cache: {} for this build and GPU driver", admission.as_str()),
         }
         anyhow::ensure!(failures.is_empty(), "setup tools failed: {}; follow the fixes above", failures.join(", "));
         Ok(())
@@ -1004,33 +1700,70 @@ impl Renderer {
     /// qualification requires both families to be accepted directly from the package.
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
-    pub fn probe_packaged_pipeline_seeds(require_pair: bool) -> Result<Option<&'static str>> {
-        let needs = if require_pair { DeviceNeeds::ALL } else { DeviceNeeds::default() };
-        let opened = match pollster::block_on(Self::open_device(needs, false, Default::default(), true, Instant::now())) {
+    pub fn probe_packaged_pipeline_seeds(
+        require_pair: bool,
+        prepare: Option<impl FnOnce(&str, &Path)>,
+    ) -> Result<Option<PipelineSeedAdmission>> {
+        let needs = DeviceNeeds::ALL;
+        let purpose = if prepare.is_some() {
+            DevicePurpose::ProbeDownloadableSeed
+        } else {
+            DevicePurpose::ProbeExistingSeed
+        };
+        let opened = match pollster::block_on(Self::open_device(needs, DeviceMode::Hardware, Default::default(), purpose, Instant::now(), None)) {
             Err(error) if !require_pair && error.is::<NoPackagedPipelineSeed>() => return Ok(None),
             result => result?,
         };
         let info = &opened.info;
-        let mut store = disk_cache::Store::new(info);
-        let mut admitted = |family| {
-            if !opened.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        let mut store = disk_cache::Store::new(info, &opened.device);
+        let supported = matches!(pipelines::Mode::for_device(DeviceMode::Hardware, info.device_type, info.backend, &opened.device), pipelines::Mode::Native);
+        let prepare = prepare.and_then(|prepare| {
+            if !supported {
                 return None;
             }
-            let cache = pipelines::NativeCache::open(&mut store, &opened.device, info, family, true)?;
-            if cache.donor {
-                Some("packaged donor")
-            } else if !require_pair && cache.covers_packaged_seed {
-                Some("local cache covering packaged donor")
-            } else {
-                None
+            let (key, dir) = disk_cache::pending_seed_download(&opened.device, info)?;
+            Some(move || prepare(&key, &dir))
+        });
+        let required = std::cell::OnceCell::new();
+        let current_recipe = || *required.get_or_init(|| {
+            match disk_cache::setup_recipe(&opened.device, &opened.adapter, opened.path_unavailable.is_none()) {
+                Ok(recipe) => Some(recipe),
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "could not verify native setup coverage: {error:#}");
+                    None
+                }
+            }
+        });
+        // A driver-admitted partial donor still accelerates its unchanged stages.
+        // Ordinary setup warms the current catalogue and independently checks
+        // each recipe. Only release qualification certifies full coverage.
+        let accepts = |input: &disk_cache::PipelineInput| {
+            !require_pair || current_recipe().is_some_and(|key| input.covers_current_setup(key))
+        };
+        let mut admitted = |family| {
+            if !supported {
+                return None;
+            }
+            let cache = pipelines::NativeCache::open(&mut store, &opened.device, info, family, Some(&accepts))?;
+            match cache.report.admission {
+                PipelineCacheAdmission::Accepted { source: PipelineCacheSource::Donor { populated: true }, .. } => {
+                    Some(match family {
+                        disk_cache::PipelineFamily::General => PipelineSeedAdmission::GeneralDonor,
+                        disk_cache::PipelineFamily::QueuedPath => PipelineSeedAdmission::QueuedPathDonor,
+                    })
+                }
+                PipelineCacheAdmission::Accepted { source: PipelineCacheSource::Local { covers_seed: true }, .. }
+                    if !require_pair => Some(PipelineSeedAdmission::LocalCoveringDonor),
+                _ => None,
             }
         };
-        let general = admitted(disk_cache::PipelineFamily::General);
         if !require_pair {
-            let source = general.or_else(|| admitted(disk_cache::PipelineFamily::QueuedPath));
+            let source = disk_cache::probe_seed_families(prepare, admitted);
             opened.errors.check()?;
             return Ok(source);
         }
+        if let Some(prepare) = prepare { prepare(); }
+        let general = admitted(disk_cache::PipelineFamily::General);
         let queued = opened.path_unavailable.is_none()
             && admitted(disk_cache::PipelineFamily::QueuedPath).is_some();
         opened.errors.check()?;
@@ -1044,6 +1777,12 @@ impl Renderer {
     pub fn new() -> Result<Self> {
         Self::providing(None, DeviceNeeds::ALL)
     }
+    /// Open an adapter for setup, including Vulkan adapters with raster only.
+    #[doc(hidden)]
+    pub fn new_for_setup(prepare_seed: Option<fn(&str, &Path)>) -> Result<Self> {
+        pollster::block_on(Self::create(DeviceNeeds::ALL, DeviceMode::Setup(prepare_seed)))
+    }
+
     /// Whether this renderer's device provides `needs`.
     pub(crate) fn provides(&self, needs: DeviceNeeds) -> bool {
         self.needs.covers(needs)
@@ -1069,22 +1808,21 @@ impl Renderer {
             None => needs,
         };
         loss.check()?;
-        pollster::block_on(Self::create_in(needs, false, loss))
+        pollster::block_on(Self::create_in(needs, DeviceMode::Hardware, loss))
     }
     /// The device `providing` would replace this one with, opened while this one and what is installed on it
     /// stay: a session proves a candidate on it and only then lets this one go. This renderer's pipelines are
     /// saved first, so the new device reads them from the disk pipeline cache.
     pub(crate) fn beside(&self, needs: DeviceNeeds) -> Result<Self> {
         self.settle_pipelines()?;
-        pollster::block_on(Self::create_in(self.needs.with(needs), false, self.errors.health().session.clone()))
+        pollster::block_on(Self::create_in(self.needs.with(needs), DeviceMode::Hardware, self.errors.health().session.clone()))
     }
     /// Compile release assets without a GPU or any native driver execution. The
     /// no-op device retains normal scene planning and Slang/cache paths. This
     /// entry point never renders and is separate from production device admission.
     #[doc(hidden)]
     pub fn prepare_release_shaders(scenes: &[PathBuf], settings: &[vork_scene::Settings]) -> Result<()> {
-        let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, true))?;
-        renderer.prepare_path_units = true;
+        let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::ReleaseUnits)))?;
         #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
         {
             if programs::preparation_workers() > 1 {
@@ -1100,6 +1838,8 @@ impl Renderer {
     }
 
     fn prepare_release_scenes(&self, scenes: &[PathBuf], settings: &[vork_scene::Settings]) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _batch = self.begin_vulkan_setup_batch();
         // Common selects first-picture fallbacks that exhaustive scene
         // installation can bypass in favor of exact variants.
         self.warm_setup(SetupTier::Common)?;
@@ -1144,18 +1884,12 @@ impl Renderer {
         let settings = profile.resolve(&call.settings).map_err(|error| error.context(failure::FailureKind::Usage))?;
         let opened = footage::Opened::default();
         let base = path.parent().unwrap_or(Path::new("."));
-        let mut scene = load_scene_document(path).with_context(|| format!("load scene {}", path.display()))?;
-        camera_program::apply_selection(&mut scene, base, call.camera.as_deref())?;
-        scene.render.settings = settings;
-        let effective = profile.delivery_defaults().resolve(call, scene.omitted_delivery());
-        if let Some(resolution) = effective.resolution { shot::set_output_resolution(&mut scene, resolution); }
-        if let Some(fps) = effective.fps { scene.render.fps = fps; }
-        let (scene, _) = admit_scene(Arc::new(scene), path, &profile.name, None::<shot::SceneEdit>, InputIdentity::Reuse, &opened, validate)?;
+        let (scene, _) = shot::admit_picture(shot::load_document(path, None, None)?, path, profile, settings,
+            call, None, None, false, false, true, InputIdentity::Reuse, &opened)?;
         let scene = Arc::unwrap_or_clone(scene);
         if audio::may_have_audio(&scene) { audio::Mix::new_in(&scene, base, &opened).map_err(failure::scene)?; }
-        let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, true)).map_err(failure::setup)?;
-        renderer.check_only = !shaders;
-        renderer.check_scene_shaders = shaders;
+        let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Check { shaders })))
+            .map_err(failure::setup)?;
         // A 2D canvas: its fonts load and its text lays out (Moda's text engine, CPU side).
         if scene.is_canvas() {
             return canvas::check(&scene, base, &renderer, &opened).with_context(|| format!("check scene {}", path.display())).map_err(failure::scene);
@@ -1165,30 +1899,35 @@ impl Renderer {
             .with_context(|| format!("install scene {}", path.display()))?;
         shot::check_timeline(&installed)?;
         camera_program::check_samples(&installed).map_err(failure::scene)?;
+        let frames = shot::clip_frame_count(installed.render())?;
+        installed.warn_shutter_copies(&profile.name, shot::shutter_probe_indices(frames)
+            .map(|index| vork_time::Request::Frame(index as u32, installed.render().fps)));
         installed.warn_enclosing_lights(&vork_time::Request::Numeric(0.));
         if let Some(obstruction) = installed.obstruction_at(&vork_time::Request::Numeric(0.)) { obstruction.warn_inside(); }
         Ok(())
     }
 
-    async fn create(needs: DeviceNeeds, prepare_release: bool) -> Result<Self> {
-        Self::create_in(needs, prepare_release, Default::default()).await
+    async fn create(needs: DeviceNeeds, mode: DeviceMode) -> Result<Self> {
+        Self::create_in(needs, mode, Default::default()).await
     }
 
-    async fn create_in(needs: DeviceNeeds, prepare_release: bool, loss: failure::SessionLoss) -> Result<Self> {
+    async fn create_in(needs: DeviceNeeds, mode: DeviceMode, loss: failure::SessionLoss) -> Result<Self> {
         loss.check()?;
         let health = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
-        health.checked(Self::create_device(needs, prepare_release, loss).await)
+        health.checked(Self::create_device(needs, mode, loss, None).await)
     }
 
     async fn open_device(
-        needs: DeviceNeeds, prepare_release: bool, loss: failure::SessionLoss, probe: bool, start: Instant,
+        needs: DeviceNeeds, mode: DeviceMode, loss: failure::SessionLoss, purpose: DevicePurpose, start: Instant, caps: Option<&disk_cache::RasterCapabilities>,
     ) -> Result<OpenedDevice> {
+        let noop = mode.noop();
+        let setup = matches!(mode, DeviceMode::Setup(_)) && !cfg!(target_vendor = "apple");
         // One process-wide instance: wgpu-core numbers devices per instance, so
         // separate instances would give every Renderer the same device id and
         // mix their timing receipts (one Renderer's drop forgot another's).
         static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
         static INSTANCE_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let backends = if prepare_release { wgpu::Backends::NOOP }
+        let backends = if noop { wgpu::Backends::NOOP }
             else { supported_backends(std::env::var("WGPU_BACKEND").ok().as_deref())? };
         let make_instance = || -> Result<wgpu::Instance> {
             let mut flags = wgpu::InstanceFlags::default();
@@ -1205,13 +1944,13 @@ impl Renderer {
                     for_resource_creation: Some(100),
                     for_device_loss: None,
                 },
-                flags: if prepare_release { flags } else { flags.with_env() },
-                backend_options: if prepare_release {
+                flags: if noop { flags } else { flags.with_env() },
+                backend_options: if noop {
                     wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true }, ..Default::default() }
                 } else { Default::default() },
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             };
-            if prepare_release {
+            if noop {
                 // The CPU-only backend numbers devices per instance too. Independent
                 // preparation sessions must have distinct live device identities.
                 static NOOP: OnceLock<wgpu::Instance> = OnceLock::new();
@@ -1222,9 +1961,9 @@ impl Renderer {
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             Ok(wgpu::Instance::new(descriptor))
         };
-        let selected = if prepare_release { None } else { selected_gpu()? };
+        let selected = if noop { None } else { selected_gpu()? };
         let preparation_instance;
-        let instance = if prepare_release {
+        let instance = if noop {
             preparation_instance = make_instance()?;
             &preparation_instance
         } else {
@@ -1243,20 +1982,30 @@ impl Renderer {
         };
         let instance_ms = start.elapsed().as_secs_f64() * 1000.;
         let adapter_start = Instant::now();
-        let adapter = if let Some(selection) = selected {
+        let capability_features = caps.map(|caps| {
+            wgpu::Features::from_bits(caps.features).context("invalid adapter capability flags")
+        }).transpose()?;
+        let ray_query = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        let requested_rays = if needs.ray_queries {
+            capability_features.unwrap_or(ray_query) & ray_query
+        } else {
+            wgpu::Features::empty()
+        };
+        let requirements = AdapterRequirements::new(setup, requested_rays, selected);
+        let (adapter, mut _driver) = if let Some(selection) = selected {
             let adapters = instance.enumerate_adapters(backends).await;
             let chosen = match selection {
                 GpuSelection::Cpu => cpu_adapter_index(adapters.iter().map(|adapter| {
-                    (adapter.get_info().device_type, adapter.features())
-                }))?,
+                    (adapter.get_info(), adapter.features())
+                }), requirements)?,
                 GpuSelection::Hardware(index) => {
                     let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
                     hardware_adapter_index(&infos, index)?
                 }
             };
-            adapters.into_iter().nth(chosen).expect("index from the same enumeration")
+            (adapters.into_iter().nth(chosen).expect("index from the same enumeration"), None)
         } else {
-            instance
+            let preferred = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     ..Default::default()
@@ -1265,24 +2014,40 @@ impl Renderer {
                     #[cfg(any(target_os = "linux", target_os = "windows"))]
                     {
                         let diagnostic = vulkan_runtime::adapter_failure(instance, &error);
-                        return match diagnostic { Ok(message) => anyhow::Error::new(error).context(message), Err(native) => native };
+                        return match diagnostic {
+                            Ok((message, true)) => anyhow::Error::new(error).context(NoEligibleAdapter(message)),
+                            Ok((message, false)) => anyhow::Error::new(error).context(message),
+                            Err(native) => native,
+                        };
                     }
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                    anyhow::Error::new(error).context("No usable GPU adapter exposed by the platform driver; check the graphics driver and device access (Metal requires Apple Silicon)")
-                }).context(rt::NoSupportedGpu)?
+                    anyhow::Error::new(error).context(NoEligibleAdapter(
+                        "No usable GPU adapter exposed by the platform driver; check the graphics driver and device access (Metal requires Apple Silicon)".into(),
+                    ))
+                }).context(rt::NoSupportedGpu)?;
+            if noop || !matches!(purpose, DevicePurpose::Render) { (preferred, None) }
+            else { default_render_adapter(instance, backends, preferred, requirements, &loss).await? }
         };
         let adapter_ms = adapter_start.elapsed().as_secs_f64() * 1000.;
         let mut info = adapter.get_info();
         #[cfg(target_os = "linux")]
-        if probe && (info.vendor != constants::NVIDIA_VENDOR_ID || !disk_cache::has_packaged_seed(&adapter)) {
+        if !matches!(purpose, DevicePurpose::Render)
+            && (info.vendor != constants::NVIDIA_VENDOR_ID
+                || !disk_cache::has_pipeline_seed_candidate(
+                    &adapter, matches!(purpose, DevicePurpose::ProbeDownloadableSeed),
+                ))
+        {
             return Err(NoPackagedPipelineSeed(info.name, info.driver_info).into());
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = probe;
-        if !prepare_release { rt::require_adapter(&info, adapter.features())?; }
-        if !prepare_release && info.device_type == wgpu::DeviceType::Cpu {
-            eprintln!("GPU: software rendering on the CPU; expect slow renders.");
-            eprintln!("First-run CPU shader compilation can take several minutes. vork's pipeline cache is disabled due to a lavapipe compiler crash; Mesa's own shader disk cache can still speed later runs.");
+        let _ = purpose;
+
+        if !noop && (selected.is_some() || !matches!(purpose, DevicePurpose::Render)) {
+            _driver = check_adapter(&adapter, requirements, &loss)?;
+        }
+        if !noop && info.device_type == wgpu::DeviceType::Cpu {
+            let _ = writeln!(std::io::stderr(), "GPU: software rendering on the CPU; expect slow renders.");
+            let _ = writeln!(std::io::stderr(), "First-run CPU shader compilation can take several minutes. vork's pipeline cache is disabled due to a lavapipe compiler crash; Mesa's own shader disk cache can still speed later runs.");
         }
         let device_start = Instant::now();
         // Vulkan exposes the actual single-allocation limit; it is independent
@@ -1293,34 +2058,37 @@ impl Renderer {
         let mut device_memory = u64::MAX;
         #[allow(unused_mut)]
         let mut vulkan_driver_version = None;
+        #[allow(unused_mut)]
+        let mut radv_aco_scratch_wrap = false;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
             let mut maintenance = ash::vk::PhysicalDeviceMaintenance3Properties::default();
-            let mut properties = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
+            let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
+            let mut properties = ash::vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut maintenance).push_next(&mut driver);
             unsafe { hal.shared_instance().raw_instance().get_physical_device_properties2(hal.raw_physical_device(), &mut properties); }
-            vulkan_driver_version = Some(properties.properties.driver_version);
+            let version = properties.properties.driver_version;
+            vulkan_driver_version = Some(version);
+            radv_aco_scratch_wrap = vulkan_runtime::radv_aco_scratch_wrap(driver.driver_id, &info.driver_info, version);
             max_texture_allocation = maintenance.max_memory_allocation_size;
-            let memory = unsafe { hal.shared_instance().raw_instance().get_physical_device_memory_properties(hal.raw_physical_device()) };
-            device_memory = memory.memory_heaps_as_slice().iter()
-                .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|heap| heap.size).max().unwrap_or(u64::MAX);
+            device_memory = device_local_heaps(&vulkan_memory_properties(&hal)).max().unwrap_or(u64::MAX);
         }
 
-        if prepare_release {
+        if noop {
             info.backend = if cfg!(target_os = "macos") { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan };
             info.device_type = wgpu::DeviceType::DiscreteGpu;
             device_memory = 8 << 30;
         }
-        if !prepare_release && vork_slang::progress::journaling() {
+        if !noop && vork_slang::progress::journaling() {
             let radv = info.backend == wgpu::Backend::Vulkan && info.vendor == 0x1002
                 && info.driver.to_ascii_lowercase().contains("radv");
             vork_slang::progress::adapter(&compile_adapter(&info), radv);
         }
-        // The scene material table indexes texture and sampler arrays per fragment.
-        let material_table = wgpu::Features::TEXTURE_BINDING_ARRAY
-            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
-            | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
-        let features = adapter.features()
+        let material_table = material_table_features();
+        let supported = capability_features.unwrap_or_else(|| adapter.features());
+        // Even without any ray pipeline, enabling ray queries initializes
+        // the Vulkan driver's ray runtime.
+        let features = requirements.enabled_rays(supported) | (supported
             & (wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
@@ -1329,56 +2097,28 @@ impl Renderer {
                 | wgpu::Features::DUAL_SOURCE_BLENDING
                 | wgpu::Features::INDIRECT_FIRST_INSTANCE
                 // Slang uses BaseVertex for draw-relative SV_VertexID in visibility and depth.
+                | wgpu::Features::SHADER_FLOAT32_ATOMIC
                 | wgpu::Features::SHADER_DRAW_INDEX
                 | wgpu::Features::PIPELINE_CACHE
                 | wgpu::Features::PASSTHROUGH_SHADERS
                 | wgpu::Features::PRIMITIVE_INDEX
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
                 | wgpu::Features::TEXTURE_COMPRESSION_BC
                 | wgpu::Features::TEXTURE_COMPRESSION_ASTC
-                // Opening a ray-capable Vulkan device initializes the driver's
-                // ray runtime even when no ray pipeline is ever created.
-                | if needs.ray_queries {
-                    wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                } else {
-                    wgpu::Features::empty()
-                }
                 // Ray-hit surfaces read raster geometry through a buffer array.
                 | crate::rt::HIT_BUFFER_FEATURES
                 // Encoder/compositor surfaces may use BGRA storage whenever
                 // the adapter advertises it, independently of its backend.
-                | wgpu::Features::BGRA8UNORM_STORAGE);
-        ensure!(
-            features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                && adapter
-                    .get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
-                    .flags
-                    .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4),
-            "4x integer object ID target unsupported"
-        );
-        ensure!(
-            features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
-            "the renderer's Slang shaders need passthrough shader modules; adapter {} lacks them",
-            info.name
-        );
-        ensure!(
-            features.contains(wgpu::Features::TIMESTAMP_QUERY),
-            "GPU timestamp queries are required"
-        );
-        ensure!(
-            features.contains(crate::rt::HIT_BUFFER_FEATURES),
-            "camera and ray hits read geometry through buffer arrays; adapter {} lacks {:?}",
-            info.name,
-            crate::rt::HIT_BUFFER_FEATURES - features
-        );
-        ensure!(
-            features.contains(material_table),
-            "the material table needs {:?}; adapter {} lacks it",
-            material_table - features,
-            info.name
-        );
-        let mut limits = bounded_device_limits(adapter.limits());
-        if prepare_release {
+                | wgpu::Features::BGRA8UNORM_STORAGE));
+        if noop {
+            let integer_msaa = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
+                .flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+            rt::check_adapter_requirements(&info, features, rt::HIT_BUFFER_FEATURES, true)?;
+            check_render_features(&info.name, features, integer_msaa)?;
+        }
+        let mut limits = bounded_device_limits(caps.map_or_else(|| adapter.limits(), |caps| caps.limits.clone()));
+        if noop && caps.is_none() {
             // Offline checks cover the largest storage binding exposed by our
             // backends. Hardware admission happens on the rendering adapter.
             limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size
@@ -1390,17 +2130,27 @@ impl Renderer {
         let callables = wgpu::Features::EXPERIMENTAL_PATH_CALLABLES;
         let mut missing: Option<&str> = None;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if !prepare_release {
+        if !noop {
             let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan adapter unavailable")?;
-            missing = hal.get_physical_device_features().missing_path_requirement(hal.physical_device_capabilities());
+            missing = if setup && !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                Some("ray queries (VK_KHR_ray_query)")
+            } else {
+                hal.get_physical_device_features().missing_path_requirement(hal.physical_device_capabilities())
+            };
             #[cfg(any(test, feature = "test-support"))]
             if std::env::var_os("VORK_TEST_NO_PATH_PIPELINES").is_some_and(|mode| mode != "fail-open") {
                 missing = Some("ray-tracing pipelines (VK_KHR_ray_tracing_pipeline)");
             }
         }
-        let requested = if missing.is_none() && features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-            features | (adapter.features() & callables)
+        let enable_callables = caps.is_none_or(|caps| {
+            wgpu::Features::from_bits(caps.enabled_features).is_some_and(|features| features.contains(callables))
+        });
+        let requested = if enable_callables && missing.is_none() && features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            features | (supported & callables)
         } else { features };
+        if let Some(caps) = caps {
+            ensure!(requested.bits() == caps.enabled_features, "target receipt lacks current device feature selection");
+        }
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("vork"),
             required_features: requested,
@@ -1414,17 +2164,13 @@ impl Renderer {
             ..Default::default()
         };
         #[cfg(target_os = "linux")]
-        let (external_semaphore, _cuda) = if info.backend == wgpu::Backend::Vulkan && info.vendor == constants::NVIDIA_VENDOR_ID {
+        let external_semaphore = if info.backend == wgpu::Backend::Vulkan && info.vendor == constants::NVIDIA_VENDOR_ID {
             let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan adapter unavailable")?;
             let extensions = unsafe { hal.shared_instance().raw_instance().enumerate_device_extension_properties(hal.raw_physical_device())? };
-            let cuda = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                .then(|| vulkan_runtime::nvidia_ray_driver(&hal, &info.name, &loss))
-                .transpose()?;
-            let supported = extensions.iter().any(|ext| unsafe {
+            extensions.iter().any(|ext| unsafe {
                 std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) == ash::khr::external_semaphore_fd::NAME
-            });
-            (supported, cuda)
-        } else { (false, None) };
+            })
+        } else { false };
         let admission = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
         let open = async |descriptor: wgpu::DeviceDescriptor<'_>| -> Result<(wgpu::Device, wgpu::Queue)> {
             admission.check()?;
@@ -1455,7 +2201,7 @@ impl Renderer {
             }.await;
             admission.checked(result)
         };
-        let raster = (!prepare_release && requested.contains(callables)).then(|| wgpu::DeviceDescriptor {
+        let raster = (!noop && requested.contains(callables)).then(|| wgpu::DeviceDescriptor {
             required_features: features,
             ..descriptor.clone()
         });
@@ -1472,12 +2218,12 @@ impl Renderer {
             } else if !hal.raw_device().supportsRaytracing() {
                 missing = Some("Metal ray tracing (supportsRaytracing)");
             }
-        } else if !prepare_release {
+        } else if !noop {
             missing = Some("a native Metal device");
         }
         let mut missing = missing.map(str::to_owned);
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        if !prepare_release && path_open_failure.is_none() && missing.is_none() {
+        if !noop && path_open_failure.is_none() && missing.is_none() {
             missing = passes::path::missing_layout_requirement(&device);
         }
         let path_unavailable = path_open_failure.or_else(|| {
@@ -1493,35 +2239,60 @@ impl Renderer {
             hal.observe_command_buffer_errors(move |error| health.observe_source(error));
         }
         Ok(OpenedDevice {
-            adapter, info, device, queue, errors, path_unavailable,
+            adapter, info, device, queue, errors, path_unavailable, radv_aco_scratch_wrap,
             max_texture_allocation, device_memory, instance_ms, adapter_ms, device_start,
         })
     }
 
-    async fn create_device(needs: DeviceNeeds, prepare_release: bool, loss: failure::SessionLoss) -> Result<Self> {
+    async fn create_device(
+        needs: DeviceNeeds, mode: DeviceMode, loss: failure::SessionLoss,
+        target: Option<(&disk_cache::RasterCapabilities, bool)>,
+    ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        crate::metal_libraries::install();
+        let caps = target.map(|(caps, _)| caps);
         let start = Instant::now();
         let OpenedDevice {
-            adapter, info, device, queue, errors, path_unavailable,
+            adapter, info, mut device, queue, errors, path_unavailable, radv_aco_scratch_wrap,
             max_texture_allocation, device_memory, instance_ms, adapter_ms, device_start,
-        } = Self::open_device(needs, prepare_release, loss, false, start).await?;
+        } = Self::open_device(needs, mode, loss, DevicePurpose::Render, start, caps).await?;
+        let info = caps.map_or(info, |caps| caps.adapter.clone());
+        let setup_backend = SetupBackend::for_device(info.backend, target.map_or(path_unavailable.is_none(), |(_, path)| path));
+        let recipe_capture = matches!(mode, DeviceMode::Noop(NoopWork::Recipes)).then(|| {
+            let capture = Arc::new(disk_cache::setup_recipes::Recorder::default());
+            device.observe_pipeline_creation(capture.clone());
+            capture
+        });
         let uploads = upload::Uploads::register(&device, &queue, &errors);
         let residency = gpu_memory::ledger(&device);
         let device_ms = device_start.elapsed().as_secs_f64() * 1000.;
         let cache_start = Instant::now();
-        let disk_cache = disk_cache::Store::new(&info);
-        // With a pipeline cache, lavapipe can read a uniform storage descriptor
-        // before checking the active lane in decoupled_programs and segfault in
-        // sorted_glass_keeps_ray_boundary_identity. Remove the CPU exclusion once
-        // CI's Mesa fixes that Gallivm bug and the test passes with a warm cache.
-        let cache_capable = !prepare_release && device.features().contains(wgpu::Features::PIPELINE_CACHE)
-            && info.device_type != wgpu::DeviceType::Cpu;
-        let compiler = pipelines::Compiler::general(
-            &device, &disk_cache, &info, cache_capable, prepare_release,
-        );
+        let disk_cache = disk_cache::Store::new(&info, &device);
+        let cache_mode = pipelines::Mode::for_device(mode, info.device_type, info.backend, &device);
+        if matches!(cache_mode, pipelines::Mode::Unsaved(PipelineCacheUnsupportedReason::VulkanWithoutCacheControl)) {
+            static WARN_CACHE_DISABLED: std::sync::Once = std::sync::Once::new();
+            WARN_CACHE_DISABLED.call_once(|| eprintln!(
+                "WARNING: Vulkan pipeline cache persistence disabled on {} because the driver lacks pipelineCreationCacheControl.", info.name,
+            ));
+        }
         #[cfg(any(target_os="linux",target_os="windows"))]
         let path_libraries = path_trace::LibraryCache::new(
-            disk_cache.clone(), info.clone(), cache_capable && info.backend == wgpu::Backend::Vulkan,
+            disk_cache.clone(), info.clone(),
+            matches!(cache_mode, pipelines::Mode::Native) && info.backend == wgpu::Backend::Vulkan,
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let DeviceMode::Setup(Some(prepare)) = mode
+            && matches!(cache_mode, pipelines::Mode::Native)
+            && let Some((key, directory)) = disk_cache::pending_seed_download(&device, &info)
+        {
+            prepare(&key, &directory);
+        }
+        let compiler = pipelines::Compiler::general(&device, &disk_cache, &info, cache_mode);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if matches!(mode, DeviceMode::Setup(_)) && matches!(setup_backend, SetupBackend::Vulkan { .. }) {
+            // The setup archive also covers capture pipelines created during device opening.
+            compiler.save_batch_at_finish();
+        }
         let pipelines = pipelines::Registry::default();
         errors.check()?;
         // Qualification can lower the startup headroom on a larger device. It
@@ -1535,17 +2306,18 @@ impl Renderer {
             residency::camera_budget(&device, device_memory, camera_memory_override);
         // Moda's 2D engine creates its pipelines on this device through the same compiler and cache.
         let canvas_pipelines = moda_text_draw::device::PipelineDevice::register(&device, Some(queue.clone()), Some(std::sync::Arc::new(compiler.clone())));
-        let canvas_sample_counts = moda_engine::device::SampleCounts::query(&adapter, &device);
+        let canvas_sample_counts = match caps {
+            Some(caps) => caps.sample_counts(device.features())?,
+            None => moda_engine::device::SampleCounts::query(&adapter, &device),
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        if needs.prefer_layered_captures && !prepare_release { moda_engine::frame::prepare_capture_pipelines(&device, canvas_sample_counts); }
-        // Public fields carry the complete admission result at construction.
-        let cache_report = compiler.cache_report();
-        let pipeline_cache_status = cache_report.status;
-        let pipeline_cache_input_bytes = cache_report.input_bytes;
-        let pipeline_cache_rejection = cache_report.rejection.clone();
+        if needs.prefer_layered_captures && !mode.noop() { moda_engine::frame::prepare_capture_pipelines(&device, canvas_sample_counts); }
         errors.check()?;
         Ok(Self {
+            probe_placement: Default::default(),
             path_unavailable,
+            radv_aco_scratch_wrap,
+            setup_backend,
             canvas_sample_counts,
             canvas_pipelines: Some(canvas_pipelines),
             denoiser: Mutex::new(None),
@@ -1558,6 +2330,12 @@ impl Renderer {
             #[cfg(any(test, feature = "test-support"))]
             reference_transparent_bounces: None,
             #[cfg(test)]
+            path_settings_page_bytes: None,
+            #[cfg(test)]
+            dielectric_arena_cap: None,
+            #[cfg(test)]
+            test_compute_fault_frames: Default::default(),
+            #[cfg(test)]
             test_gpu_segment_times: None,
             #[cfg(test)]
             test_candidate_allowance: None,
@@ -1567,15 +2345,14 @@ impl Renderer {
             evaluation_estimate: None,
             #[cfg(test)]
             evaluation_memory: None,
+            recipe_capture,
             errors,
             device,
             queue,
             uploads,
+            adapter,
             adapter_info: info,
-            release_preparation: prepare_release,
-            prepare_path_units: false,
-            check_scene_shaders: false,
-            check_only: false,
+            mode,
             needs,
             max_texture_allocation,
             device_memory,
@@ -1590,33 +2367,32 @@ impl Renderer {
                 ("device", device_ms),
                 ("cache", cache_start.elapsed().as_secs_f64() * 1000.),
             ],
-            pipeline_cache_status,
-            pipeline_cache_input_bytes,
-            pipeline_cache_rejection,
             disk_cache,
             compiler,
+            #[cfg(target_os = "macos")]
+            metal_path: OnceLock::new(),
             #[cfg(any(target_os="linux",target_os="windows"))]
             path_libraries: std::sync::Arc::new(path_libraries),
             path_pool: Default::default(),
             program_pipelines: Mutex::new(Default::default()),
             pipelines,
             brdf: Mutex::new(None),
-            ltc: OnceLock::new(),
+            scattering_fits: OnceLock::new(),
+            coated_scattering_fits: OnceLock::new(),
         })
     }
     /// Pipelines for a scene shader variant with material programs, kept for
     /// the process lifetime per variant (the driver pipeline cache persists them).
     fn program_pipelines(
         &self,
-        resolve:&str,
         raster_samples:u32,
         ray_shadows:bool,
         slang:slang_forward::SlangScene,
         geometry:&std::collections::HashSet<pipelines::GeometryKey>,
         kernels:&[pipelines::ProgramKernel],
-    )->Result<std::sync::Arc<CachedPipelines>> {
+    ) -> Result<(std::sync::Arc<CachedPipelines>, pipelines::KernelInputs)> {
         let scope=self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let candidate=std::sync::Arc::new(CachedPipelines::with_sources(self,resolve,raster_samples,ray_shadows,slang));
+        let candidate=std::sync::Arc::new(CachedPipelines::with_sources(self,raster_samples,ray_shadows,slang));
         if let Some(error)=pollster::block_on(scope.pop()) {
             self.errors.health().observe_source(&error);
             // Slang accepted the program, so its own diagnostics are past: what the device's
@@ -1626,12 +2402,12 @@ impl Renderer {
         }
         // A check-only install never executes pipelines or reuses their registry.
         // In particular, it must not capture native compiler inputs or receipts.
-        if self.check_only {return Ok(candidate);}
+        if self.check_only() { return Ok((candidate, Default::default())); }
         // Requested kernels are scene inputs. Fallback selection and background
         // compilation are slot state and must not change the registry identity.
-        let key=candidate.identity(resolve,geometry,kernels)?;
+        let (key, kernel_inputs) = candidate.prepare_identity(&self.pipelines, geometry, kernels)?;
         let mut registries=self.program_pipelines.lock().unwrap();
-        Ok(registries.entry(key).or_insert(candidate).clone())
+        Ok((registries.entry(key).or_insert(candidate).clone(), kernel_inputs))
     }
     /// The shared built-in pipelines for one raster coverage sample count.
     fn cached_pipelines(
@@ -1642,7 +2418,6 @@ impl Renderer {
         .get_or_init(|| {
             std::sync::Arc::new(CachedPipelines::with_sources(
                 self,
-                RESOLVE,
                 raster_samples,
                 false,
                 Default::default(),
@@ -1652,13 +2427,7 @@ impl Renderer {
     }
     /// Wall time per driver pipeline creation call; concurrent times overlap.
     pub fn pipeline_timings(&self) -> Vec<(String, f64)> {
-        self.compiler
-            .timings
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(name, ms)| (name.clone(), *ms))
-            .collect()
+        self.compiler.pipeline_timings()
     }
     fn create_compute_pipeline(
         &self,
@@ -1672,6 +2441,27 @@ impl Renderer {
     ) -> wgpu::RenderPipeline {
         self.compiler.render(descriptor)
     }
+    fn noop(&self) -> bool {
+        self.mode.noop()
+    }
+
+    fn check_only(&self) -> bool {
+        matches!(self.mode, DeviceMode::Noop(NoopWork::Check { shaders: false } | NoopWork::Recipes))
+    }
+
+    fn check_scene_shaders(&self) -> bool {
+        matches!(self.mode, DeviceMode::Noop(NoopWork::Check { shaders: true }))
+    }
+
+    fn prepare_path_units(&self) -> bool {
+        matches!(self.mode, DeviceMode::Noop(NoopWork::ReleaseUnits))
+    }
+
+    /// Report what the driver accepted, waiting for background cache opening if needed.
+    pub fn pipeline_cache_admission(&self) -> &PipelineCacheAdmission {
+        &self.compiler.cache_report().admission
+    }
+
     pub fn pipeline_cache_supported(&self) -> bool {
         self.compiler.cache().is_some()
     }
@@ -1690,6 +2480,10 @@ impl Renderer {
     /// variants and save synchronously.
     pub(crate) fn save_pipelines_soon(&self) {
         self.compiler.save_soon();
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
+            path.save_soon();
+        }
         #[cfg(any(target_os="linux",target_os="windows"))]
         if let Some(path) = self.path_libraries.opened_cache() {
             path.save_soon();
@@ -1702,6 +2496,10 @@ impl Renderer {
     #[doc(hidden)]
     pub fn finish_pipeline_save(&self) {
         self.compiler.finish_save();
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
+            path.finish_save();
+        }
         #[cfg(any(target_os="linux",target_os="windows"))]
         if let Some(path) = self.path_libraries.opened_cache() {
             path.finish_save();
@@ -1713,6 +2511,11 @@ impl Renderer {
     /// GPU owners alive instead of waiting for unused variants.
     pub fn settle_pipelines(&self) -> Result<()> {
         self.compiler.settle()?;
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
+            path.settle()?;
+            path.save()?;
+        }
         self.errors.check()?;
         self.compiler.save()?;
         #[cfg(any(target_os="linux",target_os="windows"))]
@@ -1772,9 +2575,20 @@ impl Renderer {
         options.initial_time.numeric().context("initial scene time must be finite")?;
         self.errors.check()?;
         let start = Instant::now();
-        let mut timing = timing::InstallStages::new(start, "validate typed world");
-        let mut scene = scene;
+        let mut timing = timing::InstallStages::new(start, "admit simulation storage");
+        compute::admit_tiled_volume_seeds(self, &scene)?;
+        timing.begin("admit recorded solvers");
         let mut options = options;
+        // The scene as installed, however it was built or edited. The words
+        // admission checked are the words installation uploads.
+        options.admitted = admit_solvers(&scene, base)?;
+        timing.begin("validate typed world");
+        let mut scene = scene;
+        scene.solver_ownership = options.admitted.ownership.clone();
+        // What the simulation's buffers are written by is known now, with solver ownership.
+        let mut scene = if options.simulation_outputs_only {
+            install::simulation_outputs(scene, base, options.simulation_state_reads.as_ref())?
+        } else { scene };
         if let Some(render) = options.render.take() {
             scene.render = render;
         }
@@ -1784,8 +2598,7 @@ impl Renderer {
         #[cfg(not(any(test, feature = "test-support")))]
         let experimental_media = false;
         scene.validate()?;
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if scene.render.settings.integrator.is_path() && !self.check_only {
+        if scene.render.settings.integrator.is_path() && !self.check_only() {
             self.prepare_path_cache();
         }
         raster_admission::authored(&mut scene)?;
@@ -1838,7 +2651,7 @@ impl Renderer {
         timing.begin("prepare camera, outputs and device requirements");
         let raster = !scene.render.settings.integrator.is_path();
         let outputs = compositor::output_plan(self, &scene, base, &options)?;
-        let camera = camera_program::transport(self,&scene,base,&options.initial_time,&opened,&outputs.image_order)?;
+        let camera = camera_program::transport(self,&scene,base,&options.initial_time,&opened,&outputs.image_order,options.suppress_camera_cuts)?;
         let camera_controls = camera.uncalibrated;
         // The one raster admission decision for facts known only after stage and
         // camera analysis; document-visible features were refused above.
@@ -1862,19 +2675,6 @@ impl Renderer {
                 } else {
                     for node in &transport_facts.computed_meshes { unsupported.add(feature, &node.label()); }
                 }
-            }
-            if scene.render.settings.scalar_coverage_only {
-                rt::scan_material_queries(&scene, transport_facts.bound_materials.iter().map(String::as_str), |name, record, inputs| {
-                    if record.is_some_and(|r| r.previs_requires_path(inputs)) {
-                        let feature = "previs coverage that is bound, animated or combined with transmission";
-                        if scene.render.settings.approximate_path_looks {
-                            for node in transport_facts.material_nodes.get(name).into_iter().flatten() {
-                                raster_admission::warn_node(feature, node, &format!("material `{name}` drawn with raster coverage"));
-                            }
-                        } else { unsupported.add(feature, format!("material `{name}`")); }
-                    }
-                    false
-                })?;
             }
             for material in camera_program::spectral_materials(self,&scene,base,&stages,&transport_facts.bound_materials)? {
                 if scene.render.settings.approximate_path_looks {
@@ -1903,6 +2703,10 @@ impl Renderer {
             base
         };
         let mut effects = EffectPlan::for_scene(&scene);
+        #[cfg(test)]
+        {
+            effects.force_standalone_controls = options.test_standalone_controls;
+        }
         effects.implicit |= camera_controls;
         // Program variants own their validated compiler path; do not create an
         // unused built-in registry for those shots (including filtered roots).
@@ -1955,6 +2759,9 @@ impl Renderer {
         installed.install_time = end - start;
         installed.install_stages_ms = timing.finish(end);
         self.errors.check()?;
+        if !options.defer_sealed_glass {
+            installed.warn_sealed_glass(&options.initial_time);
+        }
         Ok(installed)
     }
     /// Exercise retained participating-media transport in internal GPU fixtures.
@@ -1998,6 +2805,11 @@ pub fn validate(scene: &Scene) -> Result<()> {
     validate_renderer_support(scene)
 }
 
+fn validate_revision(scene: &Scene) -> Result<()> {
+    scene.validate_for_session_open()?;
+    validate_renderer_support(scene)
+}
+
 fn validate_renderer_support(scene: &Scene) -> Result<()> {
     if scene.has_composition_parts() {
         validate_renderer_support(scene.without_compositions()?.as_ref())?;
@@ -2031,47 +2843,146 @@ fn validate_renderer_support(scene: &Scene) -> Result<()> {
 }
 /// Load and validate a scene file; its directory is the install base.
 fn load_scene_document(path: &Path) -> Result<Scene> {
+    load_scene_document_with_erosion(path, None)
+}
+
+fn load_scene_document_with_erosion(path: &Path, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<Scene> {
     let bytes = if path == Path::new("-") {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
         bytes
+    } else if let Some(files) = vork_inputs::ExportBytes::current() {
+        return decode_scene_document_with_erosion(&files.parsed_document(path)?, path, erosion);
     } else { std::fs::read(path)? };
-    decode_scene_document(&bytes, path)
+    decode_scene_document_with_erosion(&bytes, path, erosion)
 }
 /// The ordinary expansion/parser path, also used for in-memory session documents.
 fn decode_scene_document(bytes: &[u8], path: &Path) -> Result<Scene> {
-    decode_scene_value(bytes, path, || vork_scene::v2::diagnostics::read_document(bytes))
+    decode_scene_document_with_erosion(bytes, path, None)
+}
+
+fn decode_scene_document_with_erosion(bytes: &[u8], path: &Path, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<Scene> {
+    decode_scene_value(bytes, path, || vork_scene::v2::diagnostics::read_document(bytes), erosion)
 }
 
 /// Expand from a fresh value on each attempt. A session already owns the authored value.
-fn decode_scene_value(bytes: &[u8], path: &Path, read: impl Fn() -> Result<serde_json::Value>) -> Result<Scene> {
+fn decode_scene_value(bytes: &[u8], path: &Path, read: impl Fn() -> Result<serde_json::Value>, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<Scene> {
+    let mut scene = parse_scene_value(bytes, path, read, erosion)?;
     let base = path.parent().unwrap_or(Path::new("."));
-    let expansion_files = std::cell::RefCell::default();
-    let expanded = || -> Result<serde_json::Value> {
-        let mut document = read()?;
-        expansion_files.replace(expand_standard_geometry(&mut document, base)?);
-        Ok(document)
-    };
-    // The expanded document is read into the scene and gone; a decode error makes it again to explain itself.
-    let mut scene = expanded().and_then(|document| Scene::parse_value_with_source(document, bytes, Some(path), expanded)).map_err(failure::scene)?;
-    scene.expansion_files = expansion_files.into_inner();
+    // Refuse a solver that differs from its record at load. An identified
+    // export admits it at installation instead, from the words it captured.
+    if vork_inputs::ExportBytes::current().is_none() {
+        scene.solver_ownership = admit_solvers(&scene, base)?.ownership;
+    }
+    programs::validate_fixed_triangle_materials(&scene, base)
+        .map_err(|error| failure::scene(scene.authored_error(error)))?;
     compositor::resolve_media_reads(&mut scene, base).map_err(|error| scene.authored_error(error))?;
     Ok(scene)
 }
 
-/// Setup and scene loading share the pure builders' ordinary JSON results.
-/// Validation still consumes the expanded scene before any device is opened.
-fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Result<std::collections::BTreeMap<PathBuf, vork_scene::v2::ExpansionFile>> {
+/// Validate the rewritten graph with the scene loader's expansion and parser.
+/// A builder can run before the author adds a camera.
+pub fn validate_rigid_builder(response: &serde_json::Value, base: &Path) -> Result<()> {
+    let scene = parse_scene_value(b"", &base.join("scene.json"), || Ok(response["scene"].clone()), None)?;
+    scene.validate_content(false).map_err(|error| scene.authored_error(error))?;
+    geometry_reference::validate_rigid_colliders(&scene)?;
+    if let Some(pieces) = response["result"]["added"]["pieces"].as_array()
+        && let Err(error) = rigid_setup::warn(&scene, pieces, base)
+    {
+        let _ = writeln!(std::io::stderr(), "WARNING: rigid setup: could not check initial overlaps: {error:#}");
+    }
+    Ok(())
+}
+
+fn parse_scene_value(bytes: &[u8], path: &Path, read: impl Fn() -> Result<serde_json::Value>, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<Scene> {
+    let base = path.parent().unwrap_or(Path::new("."));
+    let expansion = std::cell::RefCell::new(modelling::Expansion::default());
+    let mode = if vork_inputs::ExportBytes::current().is_some() {
+        GeometryExpansion::Complete
+    } else {
+        GeometryExpansion::Load
+    };
+    let expanded = || -> Result<serde_json::Value> {
+        let mut document = read()?;
+        vork_scene::v2::experimental::admit(&document, Some(path))?;
+        expansion.replace(expand_geometry(&mut document, base, mode, erosion)?);
+        Ok(document)
+    };
+    // The expanded document is read into the scene and gone; a decode error makes it again to explain itself.
+    let mut scene = expanded().and_then(|document| {
+        let deferred = std::mem::take(&mut expansion.borrow_mut().deferred);
+        let deferred = deferred.into_iter().map(|(name, definition)| (name, Arc::new(definition))).collect();
+        Scene::parse_loaded(document, deferred, bytes, Some(path), expanded)
+    }).map_err(failure::scene)?;
+    let modelling::Expansion { files, columns, deferred: _ } = expansion.into_inner();
+    scene.expansion_files = files;
+    scene.generated_buffer_words = columns;
+    Ok(scene)
+}
+
+/// The one solver admission: every recorded solver's expansion equals its
+/// regeneration, and nothing else writes it. Loading runs it to refuse early;
+/// installation runs it on the scene it installs and uploads the words it
+/// returns.
+fn admit_solvers(scene: &Scene, base: &Path) -> Result<programs::solvers::Admitted> {
+    programs::solvers::admit(scene, base).map_err(|error| failure::scene(scene.authored_error(error)))
+}
+
+/// Publish a CLI bevel directly from its admitted mesh, including cache hits.
+pub fn publish_bevel_fragment(
+    document: &mut serde_json::Value, base: &Path, key: &str,
+    sidecar: Option<(&str, usize)>,
+    mut write: impl FnMut(&[u8], Option<(&str, &[u8])>) -> Result<()>,
+) -> Result<()> {
+    let erosion = terrain_erosion::ErosionDevice::new(None, DeviceNeeds::default(), Default::default());
+    modelling::expand_for(document, base,
+        |document, base, _| expand_leaf_geometry(document, base, vork_std::Expansion::Complete, Some(&erosion)),
+        subdivision::host_budget, disk_cache::Store::host,
+        Some((key, &mut |mesh, budget| modelling::publication::fragment(key, mesh, budget, sidecar, &mut write))),
+    )?;
+    Ok(())
+}
+
+/// Explicit expansion publishes all geometry as ordinary JSON.
+pub fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Result<std::collections::BTreeMap<PathBuf, vork_scene::v2::ExpansionFile>> {
+    let erosion = terrain_erosion::ErosionDevice::new(None, DeviceNeeds::default(), Default::default());
+    Ok(expand_geometry(document, base, GeometryExpansion::Complete, Some(&erosion))?.files)
+}
+
+#[derive(Clone, Copy)]
+enum GeometryExpansion {
+    Complete,
+    Load,
+}
+
+fn expand_geometry(document: &mut serde_json::Value, base: &Path, mode: GeometryExpansion, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<modelling::Expansion> {
+    let erode = |bake: &mut vork_std::terrain::Bake, grid: &vork_std::terrain::Grid,
+                 storm: &vork_scene::libraries::terrain::Erode, beds: Option<&vork_std::terrain::Bedding>| {
+        terrain_erosion::erode_cached(erosion, bake, grid, storm, beds)
+    };
+    modelling::expand(document, base, |document, base, operands| {
+        let mode = match mode {
+            GeometryExpansion::Complete => vork_std::Expansion::Complete,
+            GeometryExpansion::Load => vork_std::Expansion::Load { operands, erosion: &erode },
+        };
+        expand_leaf_geometry(document, base, mode, erosion)
+    })
+}
+
+fn expand_leaf_geometry(document: &mut serde_json::Value, base: &Path, mode: vork_std::Expansion<'_>, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<modelling::Expansion> {
     use vork_scene::v2::ExpansionFile;
     let sources = std::cell::RefCell::new(std::collections::BTreeMap::<PathBuf, ExpansionFile>::new());
     let cache = std::cell::OnceCell::new();
-    vork_std::expand_scene_with(document, base, &|owner, options, function, argument| {
+    let vork_std::Packed { columns, deferred } = vork_std::expand_geometry_with(document, base, mode, &|owner, options, function, argument| {
         let mut key = blake3::Hasher::new();
         // Conservatively bind every builder source and the target/build options.
         key.update(env!("VORK_BUILD_ID").as_bytes());
         key.update(&(function.len() as u64).to_le_bytes());
         key.update(function.as_bytes());
         key.update(argument.as_bytes());
+        if function == "geo/terrain" {
+            return terrain_erosion::bake_cached(erosion, argument, cache.get_or_init(disk_cache::Store::host), key);
+        }
         let key = key.finalize();
         // Expanded-buffer scenes and file-dependent native builders never open the store.
         let path = || cache.get_or_init(disk_cache::Store::host).path("std-geometry", 1, key);
@@ -2092,7 +3003,81 @@ fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Re
             || String::from_utf8(disk_cache::read(&path())?).ok(),
             |result| { let _ = disk_cache::write(&path(), result.as_bytes()); })
     })?;
-    Ok(sources.into_inner())
+    Ok(modelling::Expansion { files: sources.into_inner(), columns, deferred })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deferred geometry entries this thread built.
+    pub(crate) static DEFERRED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Terrain a load deferred, built as that load would have built it had a node
+/// drawn it. Apply it to every view of the scene that must hold it.
+pub(crate) struct DeferredGeometry {
+    geometry: Vec<(String, vork_scene::v2::Geometry)>,
+    buffers: Vec<(String, vork_scene::v2::Buffer)>,
+    words: vork_std::PackedColumns,
+}
+
+impl DeferredGeometry {
+    /// Build the deferred entries `only` names, or every one: for callers that
+    /// read or rewrite geometry after loading (a shot's edit, an answer that
+    /// reads it). None when that selects nothing.
+    pub(crate) fn build(scene: &Scene, only: Option<&std::collections::BTreeSet<String>>, erosion: Option<&terrain_erosion::ErosionDevice<'_>>) -> Result<Option<Self>> {
+        let selected = scene.deferred_geometry.iter().filter(|(name, _)| only.is_none_or(|only| only.contains(*name))).collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let erode = |bake: &mut vork_std::terrain::Bake, grid: &vork_std::terrain::Grid,
+                     storm: &vork_scene::libraries::terrain::Erode, beds: Option<&vork_std::terrain::Bedding>| {
+            terrain_erosion::erode_cached(erosion, bake, grid, storm, beds)
+        };
+        let reserved = scene.buffers.keys().filter(|name| !scene.generated_buffer_words.contains_key(*name)).cloned().collect();
+        let mut built = Self { geometry: Vec::new(), buffers: Vec::new(), words: Default::default() };
+        for (name, definition) in selected {
+            #[cfg(test)]
+            DEFERRED_BUILDS.with(|count| count.set(count.get() + 1));
+            (|| -> Result<()> {
+                let packed = vork_std::pack_terrain((**definition).clone(), &reserved, &erode)?;
+                built.geometry.push((name.clone(), serde_json::from_value(packed.geometry)?));
+                for (buffer, descriptor) in packed.buffers {
+                    built.buffers.push((buffer, serde_json::from_value(descriptor)?));
+                }
+                built.words.extend(packed.words);
+                Ok(())
+            })().with_context(|| format!("geometry {name:?}")).map_err(|error| scene.authored_error(error))?;
+        }
+        Ok(Some(built))
+    }
+
+    pub(crate) fn apply(&self, scene: &mut Scene) {
+        let fields = scene.fields_mut();
+        for (name, buffer) in &self.buffers {
+            fields.buffers.entry(name.clone()).or_insert_with(|| buffer.clone());
+        }
+        for (name, words) in &self.words {
+            fields.generated_buffer_words.entry(name.clone()).or_insert_with(|| words.clone());
+        }
+        for (name, geometry) in &self.geometry {
+            fields.deferred_geometry.remove(name);
+            fields.geometry.insert(name.clone(), geometry.clone());
+        }
+    }
+
+    /// Add what `apply` added to `scene` to buffers already decoded from it:
+    /// only the built columns are decoded and only the built geometry checked.
+    pub(crate) fn decode_into(&self, scene: &Scene, decoded: &mut buffers::SceneBuffers, base: &Path) -> Result<()> {
+        for (name, _) in &self.buffers {
+            if !decoded.data.contains_key(name) {
+                decoded.data.insert(name.clone(), buffers::AttributeData::decode_for_scene(scene, name, base)?);
+            }
+        }
+        for (name, geometry) in &self.geometry {
+            buffers::validate_geometry_buffers(scene, name, geometry, &decoded.data)?;
+        }
+        Ok(())
+    }
 }
 fn check_expansion_digest(source: &vork_scene::v2::ExpansionFile, found: blake3::Hash) -> Result<()> {
     let expected = blake3::Hash::from_bytes(source.digest);
@@ -2113,7 +3098,7 @@ fn load_authored_inner(path: &Path) -> Result<Scene> {
     let sibling = path.with_file_name(format!("{}.profile.json", path.file_stem().unwrap_or_default().to_string_lossy()));
     if sibling.exists() {
         let profile = vork_scene::Profile::load(&sibling.to_string_lossy())?;
-        scene.apply_settings(profile.resolve(&Default::default())?, &profile.name)
+        scene.apply_settings(profile.resolve(&Default::default())?)
             .with_context(|| format!("load scene {} with profile {}", path.display(), profile.name))?;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -2144,34 +3129,137 @@ pub fn test_scene(mut document: serde_json::Value, base: &Path) -> Result<Scene>
 pub fn load_test_fixture(path: &Path, techniques: &str) -> Result<Scene> {
     (|| {
         let mut scene = load_scene_document(path)?;
-        scene.apply_settings(serde_json::from_str(techniques)?, "test fixture")?;
+        scene.apply_settings(serde_json::from_str(techniques)?)?;
         validate(&scene).with_context(|| format!("load test fixture {}", path.display()))?;
         Ok(scene)
     })().map_err(failure::scene)
 }
 #[cfg(test)]
-pub(crate) fn load_with_settings(path: &Path, settings: vork_scene::Settings, profile: &str, edit: Option<shot::SceneEdit>) -> Result<Scene> {
-    load_with_settings_in(path, settings, profile, edit, &Default::default())
+pub(crate) fn load_with_settings(path: &Path, settings: vork_scene::Settings, edit: Option<shot::SceneEdit>) -> Result<Scene> {
+    load_with_settings_in(path, settings, edit, &Default::default())
 }
 #[cfg(test)]
 /// Load content and resolved settings, apply the optional rewrite, then validate renderer support.
-fn load_with_settings_in(path: &Path, settings: vork_scene::Settings, profile: &str, edit: Option<shot::SceneEdit>, opened: &footage::Opened) -> Result<Scene> {
+fn load_with_settings_in(path: &Path, settings: vork_scene::Settings, edit: Option<shot::SceneEdit>, opened: &footage::Opened) -> Result<Scene> {
     let mut scene = load_scene_document(path).with_context(|| format!("load scene {}", path.display()))?;
     scene.render.settings = settings;
-    admit_scene(Arc::new(scene), path, profile, edit, InputIdentity::Reuse, opened, validate).map(|(scene, _)| Arc::unwrap_or_clone(scene))
+    admit_scene(Arc::new(scene), path, edit, InputIdentity::Reuse, opened, validate).map(|(scene, _)| Arc::unwrap_or_clone(scene))
 }
 
-fn admit_scene(mut scene: Arc<Scene>, path: &Path, profile: &str, edit: Option<impl FnOnce(&mut Scene, &Path) -> Result<()>>,
+fn admit_scene(mut scene: Arc<Scene>, path: &Path, edit: Option<impl FnOnce(&mut Scene) -> Result<()>>,
     identity: InputIdentity, opened: &footage::Opened, check: fn(&Scene) -> Result<()>) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>)> {
     let base = path.parent().unwrap_or(Path::new("."));
     let mut files = validate_sources(&scene, base, identity, opened, check)
-        .with_context(|| format!("load scene {} with profile {profile}", path.display()))?.into_identity();
+        .with_context(|| format!("load scene {}", path.display()))?.into_identity();
     if let Some(edit) = edit {
-        edit(Arc::make_mut(&mut scene), base).with_context(|| format!("edit scene {}", path.display())).map_err(failure::scene)?;
+        // An edit can draw or read any geometry, so it sees all of it.
+        if let Some(deferred) = DeferredGeometry::build(&scene, None, None).map_err(failure::scene)? {
+            deferred.apply(Arc::make_mut(&mut scene));
+        }
+        edit(Arc::make_mut(&mut scene)).with_context(|| format!("edit scene {}", path.display())).map_err(failure::scene)?;
         compositor::resolve_media_reads(Arc::make_mut(&mut scene), base).map_err(|error| scene.authored_error(error))?;
         files = validate_inputs_for(&scene, base, identity, opened)?;
     }
     Ok((scene, files))
+}
+
+/// Capture the file-backed views that the admitted export will replay.
+fn capture_export_inputs(scene: &mut Arc<Scene>, base: &Path, inputs: &vork_inputs::ExportBytes, assets: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
+    shot::export_identity::pin_shared_sound(scene, base, inputs)?;
+
+    use std::collections::BTreeMap;
+    use vork_scene::v2::{ExportFile, ExportSnapshot, diagnostics};
+
+    let (paths, mut errors) = buffer_files(scene, base);
+    let mut files = BTreeMap::new();
+    let mut columns = BTreeMap::new();
+    for (path, names) in paths {
+        // A capture expansion made (and keeps) serves admission; any other
+        // file is streamed once and released after it is identified.
+        let capture = match inputs.captured::<vdb::Snapshot>(&path) {
+            Ok(Some(capture)) => Ok(capture),
+            Ok(None) => inputs.stream(&path, |reader, size| read_buffer_file(scene, &path, &names, reader, size)).map(Arc::new),
+            Err(error) => Err(error.into()),
+        };
+        let capture = match capture {
+            Ok(capture) => capture,
+            Err(error) => {
+                errors.push(error.context(diagnostics::buffer_file_problem(scene, &names, &path)));
+                continue;
+            }
+        };
+        let (snapshot, digest) = (&capture.value, *capture.digest.as_bytes());
+        let mut grids = BTreeMap::new();
+        for name in names {
+            let buffer = &scene.buffers[name];
+            let result = if buffer.grid.is_some() {
+                vdb::Grid::capture(buffer, &path, snapshot, &mut grids)
+            } else if scene.generated_buffer_words.contains_key(name) {
+                Ok(())
+            } else {
+                snapshot.numeric_words(buffer, &path).map(|words| { columns.insert(name.to_owned(), Arc::new(words)); })
+            };
+            if let Err(error) = result {
+                let reference = diagnostics::scene_buffer_reference(scene, name);
+                errors.push(error.context(format!("{reference}: capture from {}", path.display())));
+            }
+        }
+        let whole_asset = inputs.uses_whole_asset(&path);
+        files.insert(path, ExportFile { digest, whole_asset, grids });
+    }
+    for path in assets {
+        let key = std::path::absolute(path)?;
+        if files.contains_key(&key) { continue; }
+        let capture = || -> Result<_> {
+            let digest = *inputs.digest(path)?.as_bytes();
+            Ok(ExportFile { digest, whole_asset: true, grids: Default::default() })
+        };
+        match capture() {
+            Ok(file) => { files.insert(key, file); }
+            Err(error) => errors.push(error.context(format!("capture input {}", path.display()))),
+        }
+    }
+    diagnostics::joined(errors)?;
+
+    let scene = Arc::make_mut(scene);
+    scene.export_snapshot = Some(Arc::new(ExportSnapshot { inputs: inputs.clone(), files, numeric: columns }));
+    Ok(())
+}
+
+/// The scene's buffers by the absolute path of their file, and the buffers
+/// whose file cannot be named.
+fn buffer_files<'a>(scene: &'a Scene, base: &Path) -> (std::collections::BTreeMap<PathBuf, Vec<&'a str>>, Vec<anyhow::Error>) {
+    #[cfg(test)]
+    BUFFER_FILE_GROUPINGS.with(|count| count.set(count.get() + 1));
+    let mut paths = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut errors = Vec::new();
+    for (name, buffer) in &scene.buffers {
+        let Some(file) = &buffer.file else {
+            if buffer.grid.is_some() {
+                errors.push(buffers::buffer_source_error(scene, name, base, anyhow::anyhow!("grid file required")));
+            }
+            continue;
+        };
+        match std::path::absolute(base.join(file)) {
+            Ok(path) => paths.entry(path).or_default().push(name.as_str()),
+            Err(error) => errors.push(buffers::buffer_source_error(scene, name, base, error.into())),
+        }
+    }
+    (paths, errors)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUFFER_FILE_GROUPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every view the scene takes from one stream of a buffer file during an
+/// identified export; the stream's owner hashes the file.
+fn read_buffer_file(scene: &Scene, path: &Path, names: &[&str], reader: &mut dyn std::io::Read, size: u64) -> Result<vdb::Snapshot> {
+    let has_grid = names.iter().any(|name| scene.buffers[*name].grid.is_some());
+    let numeric = names.iter().filter(|name| !scene.generated_buffer_words.contains_key(**name))
+        .map(|name| &scene.buffers[*name]);
+    vdb::Snapshot::read(path, reader, size, has_grid, numeric)
 }
 
 #[cfg(test)]
@@ -2215,11 +3303,14 @@ fn validate_inspected_sources(scene: &Scene, base: &Path, checked: Result<()>,
 /// File::open happens to accept on Unix.
 fn source_file(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     let path = path.as_ref();
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file; restore a readable regular file or correct its path", path.display())));
+    if vork_inputs::ExportBytes::current().is_some() {
+        return Err(std::io::Error::other(format!("live file reader reached during export: {}", path.display())));
     }
-    std::fs::File::open(path)
+    open_regular_file(path)
+}
+
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    vork_inputs::open_regular_file(path)
 }
 
 /// Replace an existing open/read context when the file was absent. Keep
@@ -2253,6 +3344,7 @@ fn validate_files(scene: &Scene, base: &Path) -> Result<Option<std::collections:
 /// Independent sources are all visited even when another source cannot be opened.
 /// Install reuse may fall back when its input set is incomplete. Chunk export
 /// requires a complete set so the first range can refuse unprovable inputs.
+#[cfg(test)]
 fn inspect_files(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened) -> Result<Option<std::collections::BTreeSet<PathBuf>>> {
     Ok(inspect_sources(scene, base, identity, opened)?.into_identity())
 }
@@ -2286,11 +3378,32 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
     let compiler_tracked = identity == InputIdentity::Reuse && (scene.is_canvas() || !scene.has_composition_parts())
         && programs::session_inputs::current().is_some();
     let for_export = identity == InputIdentity::Export;
-    if for_export && scene.simulation.is_some() {
-        errors.push(anyhow::anyhow!("cannot establish export identity for a scene with a simulation"));
+    if for_export {
+        if scene.simulation.is_some() && (scene.is_canvas() || scene.has_composition_parts()) {
+            errors.push(anyhow::anyhow!("cannot establish export identity: simulation replay inputs of composed worlds are not captured"));
+        }
+        let geometry = scene.geometry.iter().filter_map(|(name, g)|
+            Some(("geometry", name.as_str(), g.take.as_ref()?, &g.generation, &g.output)));
+        let instances = scene.instance_takes().filter_map(|(name, inst)|
+            Some(("node", name, inst.take.as_ref()?, &inst.generation, &inst.output)));
+        for (kind, name, file, generation, output) in geometry.chain(instances) {
+            let path = base.join(file);
+            let capture = (|| -> Result<()> {
+                anyhow::ensure!(!path.is_dir(), "interchange take payloads are not captured; supply a published .vtake archive");
+                let archive = opened.take(&path)?;
+                anyhow::ensure!(Some(archive.generation()) == generation.as_deref(), "take generation mismatch");
+                archive.held_time(output.as_deref().context("missing take output")?,
+                    &vork_time::exact::Germ::point(vork_time::Time::ZERO.exact()))?;
+                files.insert(path);
+                Ok(())
+            })();
+            if let Err(error) = capture {
+                errors.push(error.context(format!("cannot capture {kind} {name:?} take {file:?}")));
+            }
+        }
     }
     let mut complete = (for_export || scene.programs.is_empty() || compiler_tracked)
-        && (scene.simulation.is_none() || (compiler_tracked && !scene.has_composition_parts() && !scene.is_canvas()));
+        && (for_export || scene.simulation.is_none() || (compiler_tracked && !scene.has_composition_parts() && !scene.is_canvas()));
     fn audio_files<'a>(nodes: &'a [vork_scene::v2::Node], audio: &mut std::collections::BTreeMap<&'a str, &'a str>) {
         for node in nodes {
             if let Some(file) = node.audio.as_ref().and_then(|audio| audio.file.as_deref()) {
@@ -2300,7 +3413,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
         }
     }
     let mut audio = std::collections::BTreeMap::new();
-    audio_files(&scene.nodes, &mut audio);
+    if !for_export { audio_files(&scene.nodes, &mut audio); }
     for (file, node) in audio {
         let path = base.join(file);
         files.insert(path.clone());
@@ -2325,6 +3438,8 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
     }
     for names in buffer_files.into_values() {
         let path = base.join(scene.buffers[names[0]].file.as_ref().unwrap());
+        // Capture checks every exported range against the handle it streams.
+        if for_export { continue; }
         files.insert(path.clone());
         let file_size = match source_file(&path).and_then(|file| Ok(file.metadata()?.len())) {
             Ok(size) => size,
@@ -2337,7 +3452,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
         for name in names {
             let buffer = &scene.buffers[name];
             if buffer.grid.is_some() { continue; }
-            if let Err(error) = buffers::AttributeData::file_range(buffer, file_size) {
+            if let Err(error) = buffer.file_length(file_size) {
                 errors.push(buffers::buffer_source_error(scene, name, base, error)
                     .context("restore the buffer file or correct its offset/count"));
             }
@@ -2374,9 +3489,9 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                 materials.extend(composition.compositor.iter().map(|entry| entry.material().as_str()));
             }
             match &node.kind {
-                NodeKind::Asset {file,materials:bindings,..} => {
+                NodeKind::Asset {file,materials:bindings,nodes} => {
                     paths.entry(file).or_insert_with(|| format!("asset node {:?}.file", node.name));
-                    materials.extend(bindings.values().map(String::as_str));
+                    materials.extend(vork_scene::AssetNodeOverrides::material_names(bindings, nodes).map(String::as_str));
                 }
                 NodeKind::Mesh {materials:bindings,..} => materials.extend(bindings.iter().map(String::as_str)),
                 NodeKind::Camera {material:Some(material),..} => materials.push(material),
@@ -2465,7 +3580,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
             let path = base.join(file);
             // Export hashes the root together with Slang's captured imports.
             if !for_export { files.insert(path.clone()); }
-            if !vork_slang::RevisionFiles::contains_source(&path) && let Err(error) = source_file(&path) {
+            if !vork_slang::RevisionFiles::contains_source(&path) && let Err(error) = opened.files.source(&path).open_regular() {
                 errors.push(source_error(error.into(),
                     || format!("{}: restore the source file or correct its path", file_reference(&format!("{}.file", member("programs", name)), file, &path)),
                     |error| error.context(format!("program {name} ({file}): restore the source file or correct its path"))));
@@ -2480,7 +3595,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                     let result = (|| -> Result<()> {
                         let executable = std::env::current_exe()?.canonicalize()?;
                         let path = display_program::library_file(&executable, relative, &scene.library_files)?;
-                        source_file(scene.library_files.get(&path).unwrap_or(&path)).with_context(|| format!("library image {}", path.display()))?;
+                        opened.files.source(scene.library_files.get(&path).unwrap_or(&path)).open_regular().with_context(|| format!("library image {}", path.display()))?;
                         files.insert(path);
                         Ok(())
                     })();
@@ -2501,9 +3616,17 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                 complete &= identity == InputIdentity::Export;
                 base.join(file)
             }
-            texture_source::TextureSource::Render(_) | texture_source::TextureSource::Canvas(_) => {
+            // A rendered image is drawn from this document at the frame's time: its definition is in the scene
+            // the export identity digests, and the files it reads are this walk's (its world's sources and image
+            // graph) and its canvas's paints, read below. Session reuse does not prove it unchanged.
+            texture_source::TextureSource::Render(_) => {
+                complete &= for_export;
+                continue;
+            }
+            // A picture of a canvas this document no longer holds: the canvas's inputs are not here to read.
+            texture_source::TextureSource::Canvas(_) => {
                 if for_export {
-                    errors.push(anyhow::anyhow!("cannot establish export identity for rendered image {name:?}"));
+                    errors.push(anyhow::anyhow!("cannot establish export identity for rendered image {name:?}: its canvas is not in this document"));
                 }
                 complete = false;
                 continue;
@@ -2541,8 +3664,11 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
     for (file, field) in paths {
         let path = base.join(file);
         files.insert(path.clone());
-        let result=if splats::is_file(&path) {splats::inspect(&path).map(|_|Default::default())}
-            else {import::validate_file(&path,path.parent().unwrap_or(base), &mut open_container)};
+        let result = if splats::is_file(&path) {
+            splats::inspect_in(&path, &opened.files).map(|_| Default::default())
+        } else {
+            import::asset_dependencies(&path, import::ImageUse::Render, &opened.files, &mut open_container)
+        };
         match result {
             Ok(dependencies) => {
                 files.extend(dependencies.required.iter().cloned());
@@ -2552,7 +3678,8 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
             }
             Err(error) => {
                 let fix = "restore a valid asset and its referenced files";
-                if vork_scene::v2::diagnostics::primary(&error).downcast_ref::<gltf::Error>().is_some_and(|error|
+                if import::usd::is_file(&path)
+                    || vork_scene::v2::diagnostics::primary(&error).downcast_ref::<gltf::Error>().is_some_and(|error|
                     matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)) {
                     errors.push(error.context(format!("{}: {fix}", file_reference(&field, file, &path))));
                 } else {
@@ -2564,11 +3691,30 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
         }
     }
     // A 2D canvas reads its fonts and painted images itself (canvas::Document reports their errors); they are
-    // part of what a session must see unchanged before it reuses the document.
+    // part of what a session must see unchanged before it reuses the document. A canvas in a world is a
+    // document of its own, which the 2D engine draws from its part of this one: its pictures read what that
+    // part reads.
     let mut inputs = InputSources { paths: files, optional_stills, complete, painted_sequences: Default::default() };
-    if scene.is_canvas() || (for_export && scene.has_composition_parts()) {
-        if let Err(error) = canvas::sources(scene, base, &mut inputs, opened) {
-            if for_export { errors.push(error.context("cannot establish export identity")); }
+    let mut canvases = Vec::new();
+    if scene.is_canvas() {
+        canvases.push((None, Ok(std::borrow::Cow::Borrowed(scene))));
+    } else if for_export {
+        let mut roots = std::collections::BTreeSet::new();
+        for (image, root) in scene.canvas_pictures() {
+            if !roots.insert(root) { continue; }
+            let resolution = scene.images[image].render.as_ref().expect("a picture renders").resolution;
+            canvases.push((Some(image), scene.composition_scene(root, resolution).map(std::borrow::Cow::Owned)));
+        }
+    }
+    for (image, canvas) in canvases {
+        if let Err(error) = canvas.and_then(|canvas| canvas::sources(&canvas, base, &mut inputs, opened)) {
+            if for_export {
+                let error = match image {
+                    Some(image) => error.context(format!("cannot establish export identity for rendered image {image:?}")),
+                    None => error.context("cannot establish export identity"),
+                };
+                errors.push(error);
+            }
             inputs.complete = false;
         }
     }
@@ -2579,6 +3725,17 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                 Err(error) => errors.push(error.context(format!("cannot establish export identity for image sequence {}", pattern.display()))),
             }
         }
+    }
+    if for_export {
+        // Capture non-buffer roles before reducing a shared backing to ranges.
+        if let Some(snapshot) = &opened.files.export {
+            for path in &inputs.paths {
+                if let Err(error) = snapshot.admit_asset(path, false) {
+                    errors.push(anyhow::Error::new(error).context(format!("cannot establish export identity for {}", path.display())));
+                }
+            }
+        }
+        inputs.paths.extend(scene.buffers.values().filter_map(|buffer| buffer.file.as_ref()).map(|file| base.join(file)));
     }
     vork_scene::v2::diagnostics::joined(errors).map_err(failure::scene)?;
     for path in container_dependencies { inputs.optional_stills.remove(&path); }
@@ -2696,22 +3853,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_identity_only_refuses_reachable_rendered_images() -> Result<()> {
+    fn export_identity_of_a_rendered_image_is_its_worlds_inputs() -> Result<()> {
         let mut authored = serde_json::json!({
             "version":2, "composition":{"space":"3d"},
-            "images":{"capture":{"render":{"camera":"camera","resolution":[8,8]}}},
+            "images":{"capture":{"render":{"camera":"camera","resolution":[8,8]}}, "tile":{"file":"tile.png"}},
             "geometry":{"triangle":{"attributes":{"POSITION":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]}}}},
-            "materials":{"surface":{}},
+            "materials":{"surface":{}, "backdrop":{"inputs":{"base_color":{"image":"tile"}}}},
             "nodes":[{"type":"camera","name":"camera","translation":[0,0,4]},
-                     {"type":"mesh","geometry":"triangle","materials":["surface"]}]
+                     {"type":"mesh","geometry":"triangle","materials":["surface"]},
+                     {"type":"mesh","geometry":"triangle","materials":["backdrop"],"translation":[0,0,-1]}]
         });
         let inspect = |value| inspect_files(&v2::from_test_value(value)?, Path::new("."),
             InputIdentity::Export, &Default::default());
-        let unused = inspect(authored.clone());
+        let unused = inspect(authored.clone())?.expect("an unused capture leaves a complete source identity");
         authored["materials"]["surface"]["inputs"]["base_color"] = serde_json::json!({"image":"capture"});
-        let used = inspect(authored).expect_err("reachable capture needs an export identity proof");
-        assert!(format!("{used:#}").contains("cannot establish export identity for rendered image \"capture\""));
-        assert!(unused?.is_some(), "unused capture leaves a complete source identity");
+        let used = inspect(authored)?.expect("a capture of this world reads this world's inputs");
+        assert_eq!(used, unused);
+        assert!(used.contains(Path::new("./tile.png")), "{used:?}");
+        Ok(())
+    }
+
+    /// A chunk export pins, copies and parses a take once however many
+    /// references play it, and installation reads that same parsed index.
+    #[test]
+    fn export_identity_parses_a_shared_take_once() -> Result<()> {
+        use vork_take::{Array, Scalar, Topology, Writer};
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::new(dir.path(), "wall".into())?;
+        let positions = [0f32; 3];
+        writer.append("bricks", vork_time::Time::ZERO, Topology::Points,
+            &[(Array { semantic: "POSITION".into(), scalar: Scalar::F32, components: 3, count: 1 },
+               bytemuck::cast_slice(&positions))])?;
+        writer.publish(&dir.path().join("wall.vtake"))?;
+        let mut scene = serde_json::json!({"version":2, "buffers":{"p":{"type":"vec3","data":[[0,0,0]]}},
+            "geometry":{}, "nodes":[{"type":"camera","name":"camera","translation":[0,0,4]}]});
+        for (name, file) in [("a", "wall.vtake"), ("b", "wall.vtake"), ("c", "./wall.vtake")] {
+            scene["geometry"][name] = serde_json::json!({"topology":"points","attributes":{"POSITION":"p"},
+                "take":file,"generation":"wall","output":"bricks"});
+            scene["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","name":name,"geometry":name}));
+        }
+        let scene: Scene = v2::from_test_value(scene)?;
+        let mut opened = footage::Opened::default();
+        opened.files.export = Some(vork_inputs::ExportBytes::default());
+        let files = inspect_files(&scene, dir.path(), InputIdentity::Export, &opened)?
+            .expect("a published take has a complete export identity");
+        assert!(files.contains(&dir.path().join("wall.vtake")), "{files:?}");
+        assert_eq!(opened.take_counts(), (1, 1));
+        // Installation asks the admission's pins for the same reader.
+        let installed = opened.pins();
+        assert_eq!(installed.take(&dir.path().join("./wall.vtake"))?.generation(), "wall");
+        assert_eq!(installed.take_counts(), (1, 1));
+        Ok(())
+    }
+
+    /// A canvas seen on a 3D screen is read as its own document: its fonts are inputs of the export, even when
+    /// its tracks key canvas-only fields the world's own tracks cannot.
+    #[test]
+    fn export_identity_of_a_canvas_picture_reads_its_fonts() -> Result<()> {
+        let mut authored = serde_json::json!({
+            "version":2,
+            "nodes":[
+                {"name":"ui","composition":{"space":"2d"},"children":[
+                    {"type":"text","name":"label","content":"A","font":"face.ttf","font-size":24}]},
+                {"type":"mesh","name":"panel","geometry":"triangle","materials":["screen"]},
+                {"type":"camera","name":"cam","translation":[0,0,2]}],
+            "geometry":{"triangle":{"attributes":{"POSITION":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]},
+                "TEXCOORD_0":{"type":"vec2","data":[[0,1],[1,1],[0.5,0]]}}}},
+            "images":{"ui":{"render":{"root":"ui","resolution":[64,32]}}},
+            "materials":{"screen":{"inputs":{"emission_color":{"image":"ui"},"emission_luminance":1}}},
+            "animation":[{"tracks":[
+                {"path":["nodes","label","content"],"keys":[[0,"A"],[0.5,"AB"]],"interpolation":"STEP"}]}]
+        });
+        let inspect = |value: &serde_json::Value| inspect_files(&v2::from_test_value(value.clone())?, Path::new("."),
+            InputIdentity::Export, &Default::default());
+        let files = inspect(&authored)?.expect("a canvas picture has a complete source identity");
+        assert!(files.contains(Path::new("./face.ttf")), "{files:?}");
+        authored["nodes"][0]["children"][0]["font"] = "other.ttf".into();
+        let files = inspect(&authored)?.expect("a canvas picture has a complete source identity");
+        assert!(files.contains(Path::new("./other.ttf")) && !files.contains(Path::new("./face.ttf")), "{files:?}");
         Ok(())
     }
 
@@ -2745,6 +3964,282 @@ mod tests {
     }
 
     #[test]
+    fn terrain_load_packs_drawn_columns_and_skips_unreferenced_terrain() -> Result<()> {
+        use serde_json::json;
+        let terrain = json!({"geo":"terrain", "spacing":1.25, "origin":[-0.75, 1.125],
+            "height":[[0.1,1.2,0.3],[0.4,-0.5,0.7]], "height_mask":[0., 2.]});
+        let mut authored = json!({"version":2, "geometry":{"drawn":terrain,"unused":terrain},
+            "nodes":[{"type":"node","children":[{"type":"mesh","geometry":"drawn"},
+                {"type":"mesh","geometry":terrain}]}]});
+        let path = Path::new("terrain-load.json");
+        let bytes = serde_json::value_to_vec(&authored)?;
+        let loaded = decode_scene_document(&bytes, path)?;
+        loaded.validate_content(false)?;
+        assert!(!loaded.geometry.contains_key("unused") && loaded.deferred_geometry.contains_key("unused"));
+        let v2::NodeKind::Mesh { geometry: inline, .. } = &loaded.nodes[0].children[1].kind else { panic!() };
+        let packed = &loaded.geometry["drawn"];
+        assert_eq!(loaded.geometry[inline].attributes, packed.attributes);
+
+        expand_standard_geometry(&mut authored, Path::new("."))?;
+        let explicit = Scene::parse_value_with_source(authored.clone(), &bytes, Some(path), || Ok(authored))?;
+        assert!(explicit.geometry["unused"].attributes.contains_key("POSITION"));
+        assert!(explicit.generated_buffer_words.is_empty());
+        let original = &explicit.geometry["drawn"];
+        let numeric = buffers::SceneBuffers::decode(&loaded, Path::new("."))?;
+        for (semantic, packed_name) in &packed.attributes {
+            let buffer = &numeric.data[packed_name];
+            let expected = &explicit.buffers[&original.attributes[semantic]];
+            let words = expected.inline_words(expected.data.as_ref().unwrap())?;
+            assert!(std::sync::Arc::ptr_eq(&buffer.words.shared(), &loaded.generated_buffer_words[packed_name]));
+            assert_eq!(buffer.words.len(), words.len());
+            for (&actual, expected) in buffer.words.iter().zip(words) {
+                assert!((f32::from_bits(actual) - f32::from_bits(expected)).abs() <= 1e-6, "{semantic}");
+            }
+        }
+        let original = &explicit.buffers[original.indices.as_ref().unwrap()];
+        let actual = &numeric.data[packed.indices.as_ref().unwrap()].words;
+        assert_eq!(actual.len(), 12);
+        assert_eq!(actual.as_slice(), original.inline_words(original.data.as_ref().unwrap())?);
+        Ok(())
+    }
+
+    /// Two named terrains: one a node draws, one that nothing draws.
+    fn drawn_and_unused_terrain() -> serde_json::Value {
+        serde_json::json!({"version":2, "render":{"resolution":[16,12]},
+            "geometry":{
+                "drawn":{"geo":"terrain","spacing":1,"height":[[0,0.5],[0.5,1]]},
+                "unused":{"geo":"terrain","spacing":0.5,"origin":[-1,-1],
+                    "height":[[0,1,0],[1,2,1],[0,1,0]],"height_mask":[0,2]}},
+            "nodes":[{"type":"camera","translation":[0,3,6]},{"type":"mesh","name":"ground","geometry":"drawn"}]})
+    }
+
+    /// The words of each column of a named geometry, by semantic.
+    fn geometry_words(scene: &Scene, name: &str) -> Result<std::collections::BTreeMap<String, Vec<u32>>> {
+        let numeric = buffers::SceneBuffers::decode(scene, Path::new("."))?;
+        let geometry = scene.geometry.get(name).with_context(|| format!("no geometry {name:?}"))?;
+        Ok(geometry.attributes.iter().map(|(semantic, buffer)| (semantic.clone(), buffer))
+            .chain(geometry.indices.iter().map(|buffer| ("indices".to_owned(), buffer)))
+            .map(|(semantic, buffer)| (semantic, numeric.data[buffer].words.to_vec())).collect())
+    }
+
+    /// The columns explicit expansion publishes for a named geometry.
+    fn expanded_words(document: &serde_json::Value, name: &str) -> Result<std::collections::BTreeMap<String, Vec<u32>>> {
+        let mut document = document.clone();
+        expand_standard_geometry(&mut document, Path::new("."))?;
+        geometry_words(&Scene::from_json(&serde_json::to_vec(&document)?)?, name)
+    }
+
+    /// Same columns, floats within 1e-6 (both builders write f32 from the same
+    /// f64 arithmetic; only the JSON route rounds through decimal text).
+    fn assert_same_columns(actual: &std::collections::BTreeMap<String, Vec<u32>>, expected: &std::collections::BTreeMap<String, Vec<u32>>) {
+        assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+        for (semantic, words) in expected {
+            assert_eq!(actual[semantic].len(), words.len(), "{semantic}");
+            if semantic == "indices" {
+                assert_eq!(&actual[semantic], words);
+                continue;
+            }
+            for (&found, &wanted) in actual[semantic].iter().zip(words) {
+                assert!((f32::from_bits(found) - f32::from_bits(wanted)).abs() <= 1e-6, "{semantic}");
+            }
+        }
+        assert!(!expected["POSITION"].is_empty());
+    }
+
+    #[test]
+    fn an_edit_that_draws_unused_terrain_sees_and_draws_its_mesh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        let document = drawn_and_unused_terrain();
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let settings = vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?.resolve(&Default::default())?;
+        let edited = load_with_settings(&path, settings, Some(|scene: &mut Scene| {
+            let v2::NodeKind::Mesh { geometry, .. } = &mut scene.nodes[1].kind else { anyhow::bail!("expected the mesh node") };
+            *geometry = "unused".into();
+            Ok(())
+        }))?;
+        assert_same_columns(&geometry_words(&edited, "unused")?, &expanded_words(&document, "unused")?);
+        Ok(())
+    }
+
+    #[test]
+    fn ask_reads_unused_terrain_as_explicit_expansion_publishes_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        let document = drawn_and_unused_terrain();
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let mut expanded = document.clone();
+        expand_standard_geometry(&mut expanded, Path::new("."))?;
+        let expected = &expanded["geometry"]["unused"]["attributes"];
+        let answers = ask::run(&path, &serde_json::json!([{"field":"geometry.unused.attributes"}]), None)?;
+        let attributes = answers[0].as_object().context("attributes answer")?;
+        let names = |table: &serde_json::Map<String, serde_json::Value>| table.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names(attributes), names(expected.as_object().unwrap()));
+        let position = attributes["POSITION"].as_str().context("POSITION names a buffer")?;
+        let rows = ask::run(&path, &serde_json::json!([{"field":format!("buffers.{position}.data")}]), None)?;
+        let rows = rows[0].as_array().context("rows")?;
+        let wanted = expected["POSITION"]["data"].as_array().unwrap();
+        assert_eq!(rows.len(), wanted.len());
+        for (row, wanted) in rows.iter().zip(wanted) {
+            for axis in 0..3 {
+                assert!((row[axis].as_f64().unwrap() - wanted[axis].as_f64().unwrap()).abs() <= 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn answers_about_other_geometry_and_buffers_build_no_unused_terrain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        std::fs::write(&path, serde_json::to_vec(&drawn_and_unused_terrain())?)?;
+        let builds = || DEFERRED_BUILDS.with(std::cell::Cell::get);
+        let before = builds();
+        let answers = ask::run(&path, &serde_json::json!([{"field":"geometry.drawn.attributes.POSITION"}]), None)?;
+        let position = answers[0].as_str().context("POSITION names a buffer")?;
+        let answers = ask::run(&path, &serde_json::json!([{"field":format!("buffers.{position}.data")}, {"buffer":position}]), None)?;
+        assert_eq!(answers[0].as_array().context("rows")?.len(), 4);
+        assert_eq!(answers[1], answers[0]);
+        assert_eq!(builds() - before, 0, "answers about other geometry and admitted buffers build no unused terrain");
+        // An answer that reads the unused terrain builds it.
+        let answers = ask::run(&path, &serde_json::json!([{"field":"geometry.unused.attributes.POSITION"}]), None)?;
+        assert!(answers[0].is_string(), "{}", answers[0]);
+        assert_eq!(builds() - before, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_loaded_terrain_scene_serializes_to_a_document_that_loads_the_same_meshes() -> Result<()> {
+        let document = drawn_and_unused_terrain();
+        let path = Path::new("terrain-serialize.json");
+        let loaded = decode_scene_document(&serde_json::value_to_vec(&document)?, path)?;
+        // Resolved settings serialize for in-memory round trips; they are not scene content.
+        let mut written = serde_json::to_value(&loaded)?;
+        written["render"].as_object_mut().context("render")?.remove("settings");
+        let written = serde_json::value_to_vec(&written)?;
+        let reloaded = decode_scene_document(&written, path).context("reload the serialized scene")?;
+        reloaded.validate_content(false)?;
+        assert_same_columns(&geometry_words(&reloaded, "drawn")?, &geometry_words(&loaded, "drawn")?);
+        // Explicit expansion of the written document publishes both meshes.
+        let written = serde_json::from_slice(&written)?;
+        for name in ["drawn", "unused"] {
+            assert_same_columns(&expanded_words(&written, name)?, &expanded_words(&document, name)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unused_terrain_under_an_inline_meshs_content_name_never_replaces_that_mesh() -> Result<()> {
+        // The name loading gives this inline triangle, authored as an unused terrain's key.
+        let triangle = serde_json::json!({"attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}});
+        let mut document = serde_json::json!({"version":2, "render":{"resolution":[16,12]},
+            "nodes":[{"type":"camera","translation":[0,0,4]},{"type":"mesh","name":"triangle","geometry":triangle}]});
+        let alone = decode_scene_document(&serde_json::value_to_vec(&document)?, Path::new("inline.json"))?;
+        let v2::NodeKind::Mesh { geometry: generated, .. } = &alone.nodes[1].kind else { panic!() };
+        document["geometry"] = serde_json::json!({generated.clone(): {"geo":"terrain","spacing":1,"height":[[0,1,0],[1,3,1],[0,1,0]]}});
+        let triangle = geometry_words(&alone, generated)?;
+        let drawn = |scene: &Scene| -> Result<_> {
+            let v2::NodeKind::Mesh { geometry, .. } = &scene.nodes[1].kind else { anyhow::bail!("expected the mesh node") };
+            geometry_words(scene, geometry)
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        std::fs::write(&path, serde_json::to_vec(&document)?)?;
+        let loaded = decode_scene_document(&std::fs::read(&path)?, &path)?;
+        assert!(loaded.deferred_geometry.contains_key(generated));
+        assert_eq!(drawn(&loaded)?, triangle);
+        // An edit sees every geometry, the deferred terrain built under its own key.
+        let settings = vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?.resolve(&Default::default())?;
+        let edited = load_with_settings(&path, settings, Some(|_: &mut Scene| Ok(())))?;
+        assert_eq!(drawn(&edited)?, triangle);
+        assert_same_columns(&geometry_words(&edited, generated)?, &expanded_words(&document, generated)?);
+        // The saved document loads back drawing the same triangle.
+        let mut written = serde_json::to_value(&loaded)?;
+        written["render"].as_object_mut().context("render")?.remove("settings");
+        let reloaded = decode_scene_document(&serde_json::value_to_vec(&written)?, &path)?;
+        assert_eq!(drawn(&reloaded)?, triangle);
+        assert!(reloaded.deferred_geometry.contains_key(generated));
+        Ok(())
+    }
+
+    #[test]
+    fn loading_an_unchanged_wet_terrain_again_restores_its_whole_erosion() -> Result<()> {
+        // A spacing no other run uses, so the first load misses the host cache.
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let spacing = 1. + (unique % 1_000_000) as f64 * 1e-9 + f64::from(std::process::id() % 1000) * 1e-3;
+        // Rain makes the erosion incise rivers: 40 steps are three incision epochs.
+        let document = serde_json::json!({"version":2,
+            "geometry":{"ground":{"geo":"terrain","spacing":spacing,
+                "height":[[0,2,4,2],[1,3,5,3],[0,2,4,2],[1,1,1,1]],"erode":{"steps":40,"rain":0.4}}},
+            "nodes":[{"type":"camera","translation":[2,4,8]},{"type":"mesh","name":"ground","geometry":"ground"}]});
+        let bytes = serde_json::value_to_vec(&document)?;
+        let path = Path::new("eroded-terrain.json");
+        let runs = || (terrain_erosion::EROSIONS.with(std::cell::Cell::get), vork_std::terrain::INCISIONS.with(std::cell::Cell::get));
+        let before = runs();
+        let first = decode_scene_document(&bytes, path)?;
+        let after_first = runs();
+        assert_eq!((after_first.0 - before.0, after_first.1 - before.1), (1, 3), "the first load erodes and incises");
+        let second = decode_scene_document(&bytes, path)?;
+        assert_eq!(runs(), after_first, "a warm load restores the erosion and incises nothing");
+        assert_same_columns(&geometry_words(&second, "ground")?, &geometry_words(&first, "ground")?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_unused_terrain_is_refused_with_complete_expansions_words() -> Result<()> {
+        let mut document = drawn_and_unused_terrain();
+        document["geometry"]["unused"]["spacing"] = (-1).into();
+        let ordinary = decode_scene_document(&serde_json::value_to_vec(&document)?, Path::new("invalid-unused.json"))
+            .err().context("ordinary admission accepted an invalid unused terrain")?;
+        let complete = expand_standard_geometry(&mut document.clone(), Path::new("."))
+            .err().context("complete expansion accepted an invalid terrain")?;
+        let (ordinary, complete) = (format!("{ordinary:#}"), format!("{complete:#}"));
+        assert!(complete.contains("geometry unused") && complete.contains("positive spacing"), "{complete}");
+        assert!(ordinary.contains(&complete), "{ordinary}\n{complete}");
+        Ok(())
+    }
+
+    #[test]
+    fn ask_reads_a_generated_column_the_same_from_the_table_and_the_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        std::fs::write(&path, serde_json::to_vec(&drawn_and_unused_terrain())?)?;
+        let position = ask::run(&path, &serde_json::json!([{"field":"geometry.drawn.attributes.POSITION"}]), None)?;
+        let position = position[0].as_str().context("POSITION names a buffer")?;
+        let field = |tail: &str| serde_json::json!({"field":format!("buffers.{position}{tail}")});
+        let answers = ask::run(&path, &serde_json::json!([{"field":"buffers"}, field(".data"), field(".data.3"),
+            field(".data.3.1"), field(".count"), field(".type")]), None)?;
+        let entry = &answers[0][position];
+        assert_eq!((&entry["data"], &entry["count"], &entry["type"]), (&answers[1], &answers[4], &answers[5]));
+        assert_eq!(answers[1].as_array().map(Vec::len), Some(4));
+        assert_eq!((&answers[1][3], &answers[1][3][1]), (&answers[2], &answers[3]));
+        assert!(answers[4].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_load_keeps_modelling_operands_and_covers_their_column_content() -> Result<()> {
+        let mut document = serde_json::json!({"version":2,
+            "geometry":{"ground":{"geo":"terrain","spacing":1,"height":[[0,0],[0,0]]}},
+            "nodes":[{"type":"mesh","name":"ground","geometry":"ground"}]});
+        let base = Path::new(".");
+        let path = Path::new("terrain-load-identity.json");
+        let original = decode_scene_document(&serde_json::value_to_vec(&document)?, path)?;
+        document["geometry"]["ground"]["height"][0][0] = 1.into();
+        let changed = decode_scene_document(&serde_json::value_to_vec(&document)?, path)?;
+        assert_ne!(original.geometry["ground"].attributes["POSITION"], changed.geometry["ground"].attributes["POSITION"]);
+
+        // The terrain is only named by the modelling operation.
+        document["nodes"][0]["geometry"] = "result".into();
+        document["geometry"]["result"] = serde_json::json!({"geo":"bevel","width":0.1,"input":"ground"});
+        let error = expand_geometry(&mut document, base, GeometryExpansion::Load, None).err()
+            .context("open terrain must fail the bevel's closed-surface check")?;
+        assert!(format!("{error:#}").contains("close the boundary"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
     fn file_and_session_document_admission_match_expanded_bytes() -> Result<()> {
         let root = std::env::temp_dir().join(format!("vork-document-admission-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
@@ -2770,11 +4265,11 @@ mod tests {
     #[test]
     fn drop_saves_queued_pipeline_keys_after_variant_failure_but_skips_a_lost_device() -> Result<()> {
         for failure in ["variant", "device", "healthy"] {
-            let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+            let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
             let root = tempfile::tempdir()?;
             let path = root.path().join("keys.entry");
             renderer.compiler = pipelines::Compiler::new(
-                &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::ledger_only(),
+                &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::LedgerOnly,
             );
             if failure == "variant" {
                 renderer.compiler.spawn_variant(pipelines::VariantCompile::Background, || anyhow::bail!("test variant failed"));
@@ -2804,7 +4299,7 @@ mod tests {
 
     #[test]
     fn shader_cache_retries_failed_key_publication() -> Result<()> {
-        let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         // Use the no-op device to exercise normal publication without a GPU. CPU-only
         // preparation deliberately skips publication; the compiler below publishes its ledger.
         let root = std::env::temp_dir().join(format!("vork-cache-retry-{}", std::process::id()));
@@ -2812,7 +4307,7 @@ mod tests {
         let path = root.join("keys.entry");
         renderer.disk_cache = disk_cache::Store::for_test(root.clone());
         renderer.compiler = pipelines::Compiler::new(
-            &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::ledger_only(),
+            &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::LedgerOnly,
         );
         let key = blake3::hash(b"unsaved pipeline");
         renderer.compiler.remember(key);
@@ -2827,8 +4322,9 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+    #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "requires a Vulkan device or Metal binary archives (a persistent pipeline cache)"]
+    #[ignore = "requires a Metal GPU with binary archives"]
     fn shader_cache_retries_failed_driver_publication() -> Result<()> {
         let mut renderer = Renderer::new()?;
         if renderer.adapter_info.device_type == wgpu::DeviceType::Cpu
@@ -2844,7 +4340,7 @@ mod tests {
         renderer.disk_cache = disk_cache::Store::for_test(root.clone());
         renderer.compiler = pipelines::Compiler::new(
             &renderer.device, renderer.compiler.cache(), pipelines::Known::load(path.clone(), false),
-            pipelines::Blob { target: cache_path.clone().into(), marker: None, loaded: None, save: true },
+            pipelines::Blob::Native { target: cache_path.clone().into(), loaded: None },
         );
         let module = renderer.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cache retry"),
@@ -2863,7 +4359,7 @@ mod tests {
         disk_cache::wait_persistence()?;
         assert!(disk_cache::read_pipeline(&cache_path).is_none());
         assert_eq!(renderer.compiler.saved().0, 0);
-        assert!(!renderer.compiler.is_known(&key) || cfg!(not(target_os = "macos")));
+        assert!(!renderer.compiler.is_known(&key));
         std::fs::remove_dir(&cache_path)?;
         let _pipeline = renderer.compiler.compute_with_recipe(&descriptor, false, Some(key));
         disk_cache::wait_persistence()?;
@@ -2916,17 +4412,19 @@ mod tests {
         corrupt.extend(std::iter::repeat_n(0xA5, saved.len() - header));
         anyhow::ensure!(disk_cache::write_entry(&path, &corrupt)?, "corrupt entry not written");
         let second = metal_contract_renderer()?;
-        assert_eq!(second.pipeline_cache_status, "rejected");
-        assert_eq!(second.pipeline_cache_input_bytes, corrupt.len());
-        let reason = second.pipeline_cache_rejection.as_deref().unwrap_or_default();
+        let admission = second.pipeline_cache_admission();
+        assert_eq!(admission.as_str(), "rejected");
+        assert_eq!(admission.input_bytes(), corrupt.len());
+        let reason = admission.rejection().unwrap_or_default();
         assert!(reason.contains("binary archive"), "{reason}");
         assert!(second.pipeline_cache_supported(), "a rejected archive recovers with an empty one");
         compile(&second)?;
         drop(second);
         let third = metal_contract_renderer()?;
-        assert_eq!(third.pipeline_cache_status, "accepted");
-        assert!(third.pipeline_cache_input_bytes > 0);
-        assert_eq!(third.pipeline_cache_rejection, None);
+        let admission = third.pipeline_cache_admission();
+        assert_eq!(admission.as_str(), "accepted");
+        assert!(admission.input_bytes() > 0);
+        assert_eq!(admission.rejection(), None);
         Ok(())
     }
     #[test]
@@ -2941,12 +4439,12 @@ mod tests {
             anyhow::ensure!(status.success(), "cache budget child failed");
             return Ok(());
         }
-        let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let root = PathBuf::from(std::env::var_os("VORK_CACHE_DIR").unwrap());
         let path = root.join("keys.entry");
         renderer.disk_cache = disk_cache::Store::for_test(root.clone());
         renderer.compiler = pipelines::Compiler::new(
-            &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::ledger_only(),
+            &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::LedgerOnly,
         );
         renderer.compiler.remember(blake3::hash(b"unsaved pipeline"));
         renderer.settle_pipelines()?;
@@ -2987,7 +4485,7 @@ mod tests {
             "render": {"resolution": [16,16]}
         }), dir.path())?;
         let profile = vork_scene::Profile::parse("file-texture-previs", br#"{"version":2,"base":"std/previs"}"#)?;
-        scene.apply_settings(profile.resolve(&Default::default())?, &profile.name)?;
+        scene.apply_settings(profile.resolve(&Default::default())?)?;
         let renderer = test_renderer()?;
         let installed = renderer.install(scene, dir.path())?;
         // This fixture creates the shared GPU bind group during installation.
@@ -3116,6 +4614,16 @@ fn test_renderer() -> Result<Renderer> {
     Renderer::new().context("GPU test requires a working renderer; adapter discovery and device creation must succeed")
 }
 
+#[cfg(all(test, vork_private_tests))]
+fn arm_hung_fence() -> Result<tempfile::TempPath> {
+    let path = std::env::var_os("VORK_TEST_HUNG_FENCE_MARKER")
+        .map(PathBuf::from)
+        .context("set VORK_TEST_HUNG_FENCE_MARKER with internal/gpu-test/oom-session/hang.py")?;
+    anyhow::ensure!(path.is_absolute(), "hung-fence test requires an absolute marker path");
+    std::fs::File::create_new(&path)?;
+    Ok(tempfile::TempPath::try_from_path(path)?)
+}
+
 #[cfg(test)]
 mod gpu_test_harness_tests {
     #[test]
@@ -3177,16 +4685,16 @@ mod scene_error_context_tests {
         }))?)?;
         let profile = vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?;
         let settings = vork_scene::test_settings(&profile.resolve(&Default::default())?, serde_json::json!({"refraction":"ray"}).as_object().unwrap())?;
-        let load = |edit| super::load_with_settings(&path, settings.clone(), &profile.name, edit);
+        let load = |edit| super::load_with_settings(&path, settings.clone(), edit);
         let unedited = load(None);
-        let edited = load(Some(|scene, _| {
+        let edited = load(Some(|scene| {
             assert!(super::rt::uses_rays(scene), "the edit must receive resolved settings");
             assert!(scene.materials["paint"].inputs.contains_key("geometry_opacity"),
                 "the edit must receive authored bindings before launch normalization");
             scene.materials.get_mut("paint").unwrap().inputs.remove("geometry_opacity");
             Ok(())
         }));
-        let invalid_edit = load(Some(|scene, _| {
+        let invalid_edit = load(Some(|scene| {
             scene.render.resolution = [0, 0];
             Ok(())
         }));
@@ -3207,10 +4715,10 @@ mod scene_error_context_tests {
         }))?.unwrap();
         let explicit = serde_json::json!({"refraction":"ray"}).as_object().unwrap().clone();
         let default = vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?;
-        let resolved = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, &explicit)?, &default.name, None);
+        let resolved = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, &explicit)?, None);
         let authored = super::load_authored(&path);
-        let deferred = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, serde_json::json!({"refraction":"environment"}).as_object().unwrap())?, &default.name, None);
-        let repaired = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, serde_json::json!({"refraction":"environment"}).as_object().unwrap())?, &default.name, Some(|scene, _| {
+        let deferred = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, serde_json::json!({"refraction":"environment"}).as_object().unwrap())?, None);
+        let repaired = super::load_with_settings(&path, vork_scene::test_settings(&default.resolve(&Default::default())?, serde_json::json!({"refraction":"environment"}).as_object().unwrap())?, Some(|scene| {
             scene.nodes[1].visibility.transmission = true;
             Ok(())
         }));
@@ -3301,6 +4809,8 @@ pub fn transport_modules() -> &'static [(&'static str, &'static str)] { native::
 
 /// Offline asset delivery, isolated from rendering.
 pub mod export;
+#[cfg(test)]
+mod test_heap;
 #[cfg(test)]
 #[path = "../tests/support/linear.rs"]
 mod test_linear;

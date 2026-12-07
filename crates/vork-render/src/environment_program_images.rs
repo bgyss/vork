@@ -198,11 +198,11 @@ fn packed_environment_images_preserve_component_bits() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn missing_environment_image_is_magenta_and_warned() -> Result<()> {
-    let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+    let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
     let scene = v2::Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}],
         "images":{"plate":{"file":"missing-refuseearly-environment.exr"}}}"#)?;
     let layout = vork_slang::InputLayout {words:2, fields:vec![vork_slang::InputField {
-        name:"map".into(), ty:vork_slang::Type::Image, offset:1, enumeration:None, range:None,
+        name:"map".into(), ty:vork_slang::Type::Image, offset:1, enumeration:None, cases:None, range:None,
     }]};
     let values = [("map".into(), serde_json::json!({"image":"plate"}))].into_iter().collect();
     let collector = crate::warnings::Collector::default();

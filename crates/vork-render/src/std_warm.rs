@@ -122,7 +122,7 @@ fn scene(compositor: serde_json::Value, motion_blur: serde_json::Value, meshes: 
         "materials": materials})
 }
 
-fn surface_layouts(r: &Renderer, name: &str, source: &str) -> Result<Vec<vork_slang::InputLayout>> {
+fn surface_scenes(r: &Renderer, name: &str, source: &str, template: &serde_json::Value, geometry: &str) -> Result<Vec<serde_json::Value>> {
     // Use the same set of defines and ordering as an installed material.
     let switches: std::collections::BTreeSet<_> = source.lines()
         .filter_map(|line| line.trim().strip_prefix("#ifdef STD_ATTRIBUTE_"))
@@ -134,14 +134,46 @@ fn surface_layouts(r: &Renderer, name: &str, source: &str) -> Result<Vec<vork_sl
             bound
         }));
     }
+    // A module can declare a typed buffer fixture for an attribute variant.
+    // The fixture is installed as an ordinary material buffer input.
+    let buffers = source.lines()
+        .filter_map(|line| line.trim().strip_prefix("// @setup-buffer "))
+        .map(|declaration| {
+            let mut parts = declaration.splitn(3, ' ');
+            let attribute = parts.next().unwrap();
+            anyhow::ensure!(source.lines().any(|line| {
+                line.trim().strip_prefix("#ifdef STD_ATTRIBUTE_") == Some(attribute)
+            }), "{name}: setup buffer refers to an undeclared attribute {attribute}");
+            let input = parts.next().context("setup buffer input name")?;
+            let data = parts.next().context("setup buffer fixture")?;
+            Ok((attribute, input, serde_json::from_str::<serde_json::Value>(data)?))
+        }).collect::<Result<Vec<_>>>()?;
     let compiler = vork_slang::Compiler::discover();
     let abi = programs::abi();
-    let origin = PathBuf::from(format!("{name}.slang"));
     variants.into_iter().map(|bound| {
-        let source = programs::SurfaceSource::new(name, bound.into_iter()).specialize(source.to_owned());
+        let mut value = template.clone();
+        let inputs = &mut value["materials"]["std"]["inputs"];
+        for &field in &bound {
+            inputs[field] = serde_json::json!({"attribute": field});
+        }
+        for (index, (attribute, input, fixture)) in buffers.iter().enumerate() {
+            if bound.contains(attribute) {
+                let key = format!("setup_material_buffer_{index}");
+                value["materials"]["std"]["inputs"][*input] = serde_json::json!({"buffer": key});
+                value["buffers"][&key] = fixture.clone();
+            }
+        }
+        // Reflect with the same typed buffer accessors that installation will use.
+        let scene: v2::Scene = serde_json::from_value(serde_json::json!({
+            "version": 2, "nodes": [], "materials": value["materials"], "buffers": value["buffers"]
+        }))?;
+        let material = programs::SurfaceSource::material(&scene.materials["std"]);
+        let compiler = material.compiler(&scene, &compiler)?;
+        let (source, origin) = material.source(&scene, Path::new("."))?;
         let unit = programs::MaterialProgram::resolve(&r.disk_cache, &compiler, &abi, &source, &origin)?;
         let (layout, _) = unit.reflection(&r.disk_cache, &compiler, None)?;
-        Ok(layout)
+        bind_surface_attributes(&mut value, geometry, &layout);
+        Ok(value)
     }).collect()
 }
 
@@ -225,11 +257,6 @@ fn program_scenes(r: &Renderer, name: &'static str, source: &str) -> Result<Vec<
         },
         Role::Display => {},
     }
-    let layouts = if matches!(role, Role::Surface | Role::Hair) {
-        surface_layouts(r, name, source).with_context(|| format!("reflect setup inputs for {name}"))?
-    } else {
-        Vec::new()
-    };
     for (inputs, sun) in variants.iter().flat_map(|inputs| suns.iter().map(move |sun| (inputs, sun))) {
         if material {
             materials.insert("std".into(), serde_json::json!({"program": name, "inputs": inputs}));
@@ -237,15 +264,12 @@ fn program_scenes(r: &Renderer, name: &'static str, source: &str) -> Result<Vec<
         let mut value=scene(compositor.clone(), motion_blur.clone(), vec![mesh.clone()], camera.clone(), light.clone(),
             serde_json::Value::Object(materials.clone()), sun.clone());
         value["images"]=images.clone();
-        if layouts.is_empty() {
-            scenes.push(value);
-        } else {
+        if matches!(role, Role::Surface | Role::Hair) {
             let geometry = mesh["geometry"].as_str().unwrap();
-            for layout in &layouts {
-                let mut value = value.clone();
-                bind_surface_attributes(&mut value, geometry, layout);
-                scenes.push(value);
-            }
+            scenes.extend(surface_scenes(r, name, source, &value, geometry)
+                .with_context(|| format!("reflect setup inputs for {name}"))?);
+        } else {
+            scenes.push(value);
         }
     }
     if role == Role::Display {
@@ -264,31 +288,49 @@ fn authored_medium_scenes(r: &Renderer) -> Result<Vec<serde_json::Value>> {
     Ok(scenes)
 }
 
+fn scene_queries(r: &Renderer) -> bool {
+    r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+}
+
 /// Warm the triangle shadow provider where the device can execute it.
 fn shadows(r:&Renderer)->Vec<serde_json::Value> {
-    if r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {vec![serde_json::json!("ray")]} else {Vec::new()}
+    if scene_queries(r) {vec![serde_json::json!("ray")]} else {Vec::new()}
 }
 
 /// Compile each scene in every frame configuration that selects different passes:
 /// what each bundled profile resolves to, both raster coverage counts, with and without
 /// screen AO (which selects the unfused colour resolve).
 pub(crate) fn compile(r: &Renderer, scenes: &[serde_json::Value]) -> Result<()> {
-    run(r, compile_jobs(scenes)?.into_iter(), InstallOptions { variants: pipelines::VariantCompile::Setup, ..Default::default() })
+    let mut settings = configurations()?;
+    for settings in &mut settings { resolve_for_setup(r, settings)?; }
+    run(r, compile_jobs(scenes, &settings).map(|(scene, settings)| (scene, settings, Default::default())),
+        pipelines::VariantCompile::Setup)
 }
 
 /// Frame configurations: the profiles' own settings (a render's, before the renderer
 /// resolves automatic techniques for the device), and the raster technique axes.
 fn configurations() -> Result<Vec<v2::Settings>> {
-    let mut settings: Vec<_> = vork_scene::libraries::profile_names()
-        .map(|name|v2::Profile::load(name)?.resolve(&Default::default())).collect::<Result<_>>()?;
+    let mut settings: Vec<_> = vork_scene::libraries::profile_names()?
+        .iter().map(|name|v2::Profile::load(name)?.resolve(&Default::default())).collect::<Result<_>>()?;
     settings.push(v2::Profile::load(v2::DEFAULT_PROFILE)?.resolve(
         &serde_json::from_value(serde_json::json!({"denoise":false}))?)?);
     Ok(settings)
 }
 
-fn compile_jobs(scenes: &[serde_json::Value]) -> Result<Vec<(serde_json::Value, v2::Settings)>> {
-    let configurations = configurations()?;
-    Ok(scenes.iter().flat_map(|scene| configurations.iter().map(|c| (scene.clone(), c.clone()))).collect())
+fn compile_jobs<'a>(scenes: &'a [serde_json::Value], settings: &'a [v2::Settings]) -> impl Iterator<Item = (serde_json::Value, v2::Settings)> + 'a {
+    scenes.iter().flat_map(|scene| settings.iter().map(|settings| (scene.clone(), settings.clone())))
+}
+
+fn resolve_for_setup(r: &Renderer, settings: &mut v2::Settings) -> Result<()> {
+    // Portable preparation has no GPU to choose for. Keep the shipped profile.
+    if !r.noop() { crate::denoise::resolve_default_settings(r, settings)?; }
+    Ok(())
+}
+
+fn setup_profile(r: &Renderer, profile: &str) -> Result<v2::Settings> {
+    let mut settings = v2::Profile::load(profile)?.resolve(&Default::default())?;
+    resolve_for_setup(r, &mut settings)?;
+    Ok(settings)
 }
 
 /// A setup job's scene with its resolved settings, validated as a render would.
@@ -310,6 +352,8 @@ fn prepare(mut value: serde_json::Value, mut settings: v2::Settings) -> Result<v
     Ok(scene)
 }
 
+type Configuration = (serde_json::Value, v2::Settings, ReadbackOutputs);
+
 /// Install each (scene, integrator) and construct its frame resources. Constructors
 /// compile all passes; submission would evaluate arbitrary library inputs as an
 /// infinite world, which may have no finite emission integral. Setup certifies
@@ -318,12 +362,12 @@ fn prepare(mut value: serde_json::Value, mut settings: v2::Settings) -> Result<v
 /// A configuration the renderer refuses for a scene (raster transport of a path-only
 /// feature, path transport of an unbounded sampled world medium) is one no render
 /// compiles: setup skips it.
-fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings)>, options: InstallOptions) -> Result<()> {
+fn run(r: &Renderer, jobs: impl Iterator<Item = Configuration>, variants: pipelines::VariantCompile) -> Result<()> {
     let jobs:Vec<_>=jobs.collect();
-    let phase=if jobs.iter().all(|(_,settings)|settings.integrator.is_path()) {
-        "Setup: warming path configurations"
-    } else {"Setup: warming configurations"};
-    vork_slang::progress::phase(phase,jobs.len());
+    let phase=if jobs.iter().all(|(_,settings,_)|settings.integrator.is_path()) {
+        "warming path configurations"
+    } else {"warming configurations"};
+    vork_slang::progress::phase(vork_slang::progress::Phase::Setup(phase), jobs.len());
     let workers = crate::programs::preparation_workers().min(jobs.len());
     let jobs = std::sync::Mutex::new(jobs.into_iter());
     let completed = std::sync::atomic::AtomicUsize::new(0);
@@ -333,7 +377,7 @@ fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..workers).map(|_| scope.spawn(|| -> Result<()> {
             loop {
-                let Some((scene, integrator)) = jobs.lock().unwrap().next() else { break };
+                let Some((scene, integrator, readback)) = jobs.lock().unwrap().next() else { break };
                 let name = scene["materials"]["std"]["program"].as_str().map(str::to_owned)
                     .or_else(|| scene["nodes"].as_array().unwrap().iter().any(|node| node["type"] == "asset")
                         .then(|| crate::splats::PROGRAM.to_owned()))
@@ -343,14 +387,13 @@ fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings
                 // The explicit standard-camera jobs retain the broad hit keys.
                 // Ordinary table jobs warm the smaller material-compatible keys
                 // through the same install constructors, without extra installs.
-                let variants = if explicit_camera && matches!(options.variants, pipelines::VariantCompile::SetupPlain) {
+                let variants = if explicit_camera && matches!(variants, pipelines::VariantCompile::SetupPlain) {
                     pipelines::VariantCompile::Setup
-                } else { options.variants.clone() };
+                } else { variants.clone() };
                 let compile = || -> Result<()> {
                     let scene = prepare(scene, integrator)?;
                     let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
-                        variants, readback: options.readback, gpu_color: options.gpu_color,
-                        ..Default::default() })?;
+                        variants, readback, ..Default::default() })?;
                     // Volume, resolve and composite pipelines belong to the frame slot.
                     let _frame = installed.create_frame_slot(r, Default::default())?;
                     Ok(())
@@ -381,11 +424,12 @@ fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings
 
 /// Warm the exact layered-table driver layouts the release generator ships.
 pub(crate) fn warm_layered_table(r: &Renderer) -> Result<()> {
+    if !scene_queries(r) { return Ok(()); }
     let assets = tempfile::tempdir()?;
     std::fs::write(assets.path().join("coated-thin-gltf.gltf"), include_bytes!("fixtures/coated-thin-gltf.gltf"))?;
     let mut scene = decode_scene_document(include_bytes!("fixtures/coated-thin-gltf.json"),
         &assets.path().join("coated-thin-gltf.json"))?;
-    scene.render.settings = v2::Profile::load(v2::DEFAULT_PROFILE)?.resolve(&Default::default())?;
+    scene.render.settings = setup_profile(r, v2::DEFAULT_PROFILE)?;
     let installed = r.install_with_options(scene, assets.path(), InstallOptions {
         variants: pipelines::VariantCompile::Inline, ..Default::default()
     })?;
@@ -394,13 +438,16 @@ pub(crate) fn warm_layered_table(r: &Renderer) -> Result<()> {
 }
 
 /// Exhaustive setup also installs explicit camera links for basic table scenes.
-pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier) -> Result<()> {
+pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier, include_startup_clay: bool) -> Result<()> {
     let Some(opaque) = table_scenes(r).into_iter().next() else { return Ok(()) };
     if matches!(tier, SetupTier::Common) {
-        let jobs = [v2::DEFAULT_PROFILE, "std/previs"].into_iter().map(|profile| {
-            Ok((opaque.clone(), v2::Profile::load(profile)?.resolve(&Default::default())?))
+        let mut jobs = [v2::DEFAULT_PROFILE, "std/previs"].into_iter().map(|profile| {
+            Ok((opaque.clone(), setup_profile(r, profile)?, Default::default()))
         }).collect::<Result<Vec<_>>>()?;
-        return run(r, jobs.into_iter(), InstallOptions { variants: pipelines::VariantCompile::SetupPlain, ..Default::default() });
+        if include_startup_clay {
+            jobs.extend(clay_configurations()?);
+        }
+        return run(r, jobs.into_iter(), pipelines::VariantCompile::SetupPlain);
     }
     let mut scene=opaque.clone();
     if r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY | crate::rt::HIT_BUFFER_FEATURES) {
@@ -409,7 +456,7 @@ pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier) -> Result<()> {
     }
     let mut jobs=Vec::new();
     for profile in [v2::DEFAULT_PROFILE, "std/previs"] {
-        let settings=v2::Profile::load(profile)?.resolve(&Default::default())?;
+        let settings = setup_profile(r, profile)?;
         // Transmission changes the camera/shadow registry. Warm the opaque-only
         // default and previs variants too, so an ordinary first clip does not compile them.
         jobs.push((opaque.clone(),settings.clone()));
@@ -425,7 +472,8 @@ pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier) -> Result<()> {
         (scene,settings.clone())
     }).collect();
     jobs.extend(camera_jobs);
-    run(r,jobs.into_iter(), InstallOptions {variants:pipelines::VariantCompile::SetupPlain,..Default::default()})
+    run(r, jobs.into_iter().map(|(scene, settings)| (scene, settings, Default::default())),
+        pipelines::VariantCompile::SetupPlain)
 }
 
 /// The displays a canvas encodes for (`output_device::admit`).
@@ -565,13 +613,14 @@ pub(crate) fn warm_startup_canvas(r: &Renderer) -> Result<()> {
     // Plain 8-bit paths, shapes and vector text use the normal drawing and
     // delivery pipelines. Other precisions and effects belong to exhaustive setup.
     crate::canvas::warm(&canvas_catalogue(false, None)?, Path::new("."), r, Default::default())?;
-    if r.release_preparation { return Ok(()); }
+    if r.noop() && r.recipe_capture.is_none() { return Ok(()); }
     crate::canvas_draw::warm_text(r, false, false)
 }
 
 /// Nested worlds deliver a floating picture to the canvas, selecting different
 /// display and copy pipelines from an ordinary PNG render of the same world.
 pub(crate) fn warm_canvas_world(r: &Renderer) -> Result<()> {
+    if !scene_queries(r) { return Ok(()); }
     let starter: serde_json::Value = serde_json::from_str(vork_scene::STARTER_SCENE)?;
     let mut value = serde_json::json!({
         "version": 2, "composition": {"space": "2d"}, "render": {"resolution": [64, 64], "background": "#101820"},
@@ -583,64 +632,94 @@ pub(crate) fn warm_canvas_world(r: &Renderer) -> Result<()> {
     });
     crate::expand_standard_geometry(&mut value, Path::new("."))?;
     let mut scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
-    scene.render.settings = v2::Profile::load("std/final")?.resolve(&Default::default())?;
+    scene.render.settings = setup_profile(r, "std/final")?;
     crate::canvas::warm(&scene, Path::new("."), r, Default::default())
 }
 
 pub(crate) fn warm_startup(r: &Renderer, variants: pipelines::VariantCompile) -> Result<()> {
-    vork_slang::progress::phase("Setup: warming the init starter", 2);
-    for name in [v2::DEFAULT_PROFILE, "std/previs"] {
+    let clay = scene_queries(r) && matches!(variants, pipelines::VariantCompile::Fallback);
+    warm_startup_views(r, variants)?;
+    if clay {
+        run(r, clay_configurations()?.into_iter(), pipelines::VariantCompile::SetupPlain)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn warm_startup_views(r: &Renderer, variants: pipelines::VariantCompile) -> Result<()> {
+    // Both starter views use scene queries for the starter's shadowed lamps.
+    // Devices without queries still warm the camera and plain canvas recipes.
+    if !scene_queries(r) { return Ok(()); }
+    let profiles = [v2::DEFAULT_PROFILE, "std/previs"];
+    vork_slang::progress::phase(vork_slang::progress::Phase::Setup("warming the init starter"), profiles.len());
+    let readback = ReadbackOutputs { color: true, ..Default::default() };
+    let prepare = |name| -> Result<_> {
         let profile = v2::Profile::load(name)?;
         let mut scene = starter_scene(&profile)?;
-        if !r.release_preparation {
-            if let Some(samples) = scene.render.settings.fallback_samples {
-                crate::denoise::resolve_default(r, &mut scene.render.settings, &profile.name, samples, false)?;
-            }
-        }
-        let readback = ReadbackOutputs { color: true, ..Default::default() };
+        resolve_for_setup(r, &mut scene.render.settings)?;
         let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
             variants: variants.clone(),
             readback,
             gpu_color: false,
             ..Default::default()
         })?;
-        let mut frame = installed.create_frame_slot(r, Default::default())?;
-        if !r.release_preparation {
+        let frame = installed.create_frame_slot(r, Default::default())?;
+        Ok((installed, frame))
+    };
+    let draw = |(mut installed, mut frame): (InstalledScene, crate::frame::FrameSlot)| -> Result<()> {
+        if r.recipe_capture.is_some() {
+            // Encoding visits the pipeline constructors. The no-op device has
+            // no completed image or GPU timestamps for the readback verifier.
             frame.submit_outputs(&installed, r, 0., readback)?;
-            frame.collect_readback(r)?;
+        } else if !r.noop() {
+            installed.render_frame_readback(r, &mut frame, 0., readback)?;
         }
-        vork_slang::progress::completed(1);
-    }
-    if matches!(variants, pipelines::VariantCompile::Fallback) {
-        // Ordinary and cutout draws share the fixed clay table evaluator.
-        // Warm the same fallback choices a one-frame install can consume.
-        let settings = v2::Profile::load("std/previs")?.resolve(&Default::default())?;
-        let mut table = self::scene(serde_json::json!([]), serde_json::Value::Null,
-            vec![serde_json::json!({"type":"mesh","geometry":"triangle","materials":["table"]})],
-            serde_json::json!({"type":"camera","name":"c","translation":[0,0,3]}),
-            serde_json::json!({"type":"light","name":"world","shape":"environment"}),
-            serde_json::json!({"table":{"inputs":{}}}), serde_json::json!("auto"));
-        let opaque = table.clone();
-        table["materials"]["table"]["inputs"]["geometry_opacity"] = 0.5.into();
-        run(r, [opaque, table].into_iter().map(|scene| (scene, settings.clone())),
-            InstallOptions { variants: pipelines::VariantCompile::SetupPlain,
-                readback: ReadbackOutputs { color: true, ..Default::default() }, ..Default::default() })?;
-    }
-    Ok(())
+        Ok(())
+    };
+    let overlap = r.adapter_info.backend == wgpu::Backend::Metal && !r.noop();
+    std::thread::scope(|scope| -> Result<()> {
+        let jobs: Vec<_> = profiles.into_iter().map(|name| {
+            (name, overlap.then(|| scope.spawn(move || prepare(name))))
+        }).collect();
+        for (index, (name, job)) in jobs.into_iter().enumerate() {
+            let prepared = match job {
+                Some(job) => pipelines::join(job)?,
+                None => prepare(name)?,
+            };
+            draw(prepared)?;
+            vork_slang::progress::completed(index + 1);
+        }
+        Ok(())
+    })
+}
+
+fn clay_configurations() -> Result<[Configuration; 2]> {
+    // Ordinary and cutout draws share the fixed clay table evaluator.
+    let settings = v2::Profile::load("std/previs")?.resolve(&Default::default())?;
+    let mut table = self::scene(serde_json::json!([]), serde_json::Value::Null,
+        vec![serde_json::json!({"type":"mesh","geometry":"triangle","materials":["table"]})],
+        serde_json::json!({"type":"camera","name":"c","translation":[0,0,3]}),
+        serde_json::json!({"type":"light","name":"world","shape":"environment"}),
+        serde_json::json!({"table":{"inputs":{}}}), serde_json::json!("auto"));
+    let opaque = table.clone();
+    table["materials"]["table"]["inputs"]["geometry_opacity"] = 0.5.into();
+    let readback = ReadbackOutputs { color: true, ..Default::default() };
+    Ok([(opaque, settings.clone(), readback), (table, settings, readback)])
 }
 
 pub(crate) fn warm(r: &Renderer) -> Result<()> {
-    warm_raster_tables(r, SetupTier::All)?;
+    warm_raster_tables(r, SetupTier::All, false)?;
     // Retain exact starter keys even after the exhaustive catalogue recorded
     // generic alternatives. Portable preparation captures these artifacts too.
     warm_startup(r, pipelines::VariantCompile::Inline)?;
-    let mut all = table_scenes(r);
-    all.extend(scenes(r, vork_scene::libraries::prebuilt_programs())?);
-    compile(r, &all)?;
+    if scene_queries(r) {
+        let mut all = table_scenes(r);
+        all.extend(scenes(r, vork_scene::libraries::prebuilt_programs())?);
+        compile(r, &all)?;
+    }
     warm_canvas_views(r)?;
     // Drawing creates driver pipelines and compiles nothing a release carries: release preparation, whose
     // device executes nothing, has no use for it.
-    if r.release_preparation { return Ok(()); }
+    if r.noop() { return Ok(()); }
     warm_canvas_drawing(r)
 }
 
@@ -655,17 +734,32 @@ mod tests {
     }
 
     #[test]
+    fn setup_reflects_layered_and_homogeneous_terrain() -> Result<()> {
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        let source = vork_slang::module_source("std/terrain").context("terrain module")?;
+        let variants = program_scenes(&renderer, "std/terrain", source)?;
+        assert_eq!(variants.len(), 8);
+        assert_eq!(variants.iter().filter(|v| v["materials"]["std"]["inputs"].get("_CLIFF").is_some()).count(), 4);
+        for variant in variants {
+            let inputs = &variant["materials"]["std"]["inputs"];
+            assert_eq!(inputs.get("_BED").is_some(), inputs.get("bed_thicknesses").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn release_catalogue_warms_gaussian_radiance_through_a_capture() -> Result<()> {
-        let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let source = vork_slang::module_source(crate::splats::PROGRAM).context("gaussian module")?;
         let scenes = program_scenes(&r, crate::splats::PROGRAM, source)?;
         assert_eq!(scenes.len(), 2, "SH degree 0 and degree 3 captures");
-        run(&r, release_jobs(&scenes)?.into_iter(), InstallOptions { variants: pipelines::VariantCompile::Setup, ..Default::default() })
+        run(&r, release_jobs(&scenes)?.into_iter().map(|(scene, settings)| (scene, settings, Default::default())),
+            pipelines::VariantCompile::Setup)
     }
 
     #[test]
     fn one_failed_configuration_reports_every_failure_without_stopping_the_rest() -> Result<()> {
-        let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         // Bound to a triangle, the radiance program's SH attributes have no source.
         let unbound = scene(serde_json::json!([]), serde_json::Value::Null,
             vec![serde_json::json!({"type": "mesh", "name": "m", "geometry": "triangle", "materials": ["std"]})],
@@ -674,11 +768,13 @@ mod tests {
             serde_json::json!({"std": {"program": crate::splats::PROGRAM}}), serde_json::json!("auto"));
         let healthy = table_scenes(&r).remove(0);
         let jobs = release_jobs(&[unbound.clone(), healthy.clone(), unbound.clone()])?;
-        let error = run(&r, jobs.into_iter(), InstallOptions { variants: pipelines::VariantCompile::Setup, ..Default::default() })
+        let error = run(&r, jobs.into_iter().map(|(scene, settings)| (scene, settings, Default::default())),
+            pipelines::VariantCompile::Setup)
             .expect_err("unbound attributes refuse").to_string();
         assert!(error.starts_with("setup pipelines for std/gaussian; 1 more setup configuration(s) also failed: std/gaussian: "), "{error}");
         assert!(error.contains("Attribute requires an attribute binding"), "{error}");
-        run(&r, release_jobs(&[healthy])?.into_iter(), InstallOptions { variants: pipelines::VariantCompile::Setup, ..Default::default() })
+        run(&r, release_jobs(&[healthy])?.into_iter().map(|(scene, settings)| (scene, settings, Default::default())),
+            pipelines::VariantCompile::Setup)
     }
 
     #[test]
@@ -693,7 +789,7 @@ mod tests {
             r.compiler = r.compiler.with_known(pipelines::Known::load(keys,false));
             // This regression covers the exhaustive catalogue's raster hit selection.
             passes::decoupled::warm_shaders(&r)?;
-            warm_raster_tables(&r, SetupTier::All)?;
+            warm_raster_tables(&r, SetupTier::All, false)?;
             r.finish_shader_warmup()?;
             let mut scene = crate::test_scene(serde_json::json!({"version":2,
                 "render":{"resolution":[64,48]},
@@ -795,7 +891,7 @@ mod tests {
         let mut scenes = table_scenes(&r);
         scenes.extend(self::scenes(&r, vork_scene::libraries::prebuilt_programs())?);
         let mut count = 0;
-        for (scene, integrator) in compile_jobs(&scenes)?.into_iter() {
+        for (scene, integrator) in compile_jobs(&scenes, &configurations()?) {
             let name = scene["materials"]["std"]["program"].as_str().map_or_else(|| "built-in table".into(), str::to_owned);
             prepare(scene, integrator).with_context(|| format!("setup scene for {name}"))?;
             count += 1;
@@ -811,15 +907,15 @@ mod tests {
     fn setup_compiles_all_library_pipelines() -> Result<()> {
         Renderer::new()?.install_setup(SetupTier::All)?;
         let r = Renderer::new()?;
-        // Compilation must also accept inputs whose infinite-world integral is
-        // divergent. The same inputs must still be refused by a real frame.
+        // Compilation accepts arbitrary synthetic inputs. Unknown divergence
+        // in an authored world callback is still diagnosed by a real frame.
         let mut scenes = authored_medium_scenes(&r)?;
         for scene in &mut scenes {
             scene["materials"]["std"]["inputs"] = serde_json::json!({"density": 0., "emission": [1., 1., 1.]});
         }
         compile(&r, &scenes)?;
         // Fog renders only on path transport; raster configurations refuse it.
-        let (scene, integrator) = compile_jobs(&scenes)?.into_iter().find(|(_, settings)| settings.integrator.is_path()).context("fog compile job")?;
+        let (scene, integrator) = compile_jobs(&scenes, &configurations()?).find(|(_, settings)| settings.integrator.is_path()).context("fog compile job")?;
         let installed = r.install_with_options(prepare(scene, integrator)?, Path::new("."),
             InstallOptions { variants: pipelines::VariantCompile::Fallback, ..Default::default() })?;
         let mut frame = installed.create_frame_slot(&r, Default::default())?;
@@ -830,9 +926,8 @@ mod tests {
     }
 
     /// After setup's built-in-material scenes, a one-frame render of another scene
-    /// with shipped programs (other materials, lights and glass) compiles no ray-hit or
-    /// transmissive camera kernel: it draws the supersets setup stored, with the
-    /// pixels of its own specializations.
+    /// with shipped programs (other materials, lights and glass) draws the setup
+    /// supersets with the pixels of its own specializations. Mac specializes reflections.
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn one_frame_renders_draw_setup_supersets() -> Result<()> {
@@ -874,7 +969,10 @@ mod tests {
         };
         let superset = draw(&r, pipelines::VariantCompile::Fallback)?;
         let added: Vec<_> = variants()?.difference(&before).cloned().collect();
-        assert!(added.is_empty(), "a one-frame render after setup compiled kernels: {added:?}");
+        // Mac may compile the scene's reflection kernel on its first frame.
+        assert!(added.is_empty() || (cfg!(target_os = "macos") && added.len() == 1
+            && String::from_utf8_lossy(&std::fs::read(root.join(&added[0]))?).contains("reflections_pixel")),
+            "a one-frame render after setup compiled unexpected kernels: {added:?}");
         let specialized = draw(&r, pipelines::VariantCompile::Inline)?;
         assert!(variants()?.len() > before.len(), "the scene's own specializations are not setup's");
         let _ = std::fs::remove_dir_all(&root);

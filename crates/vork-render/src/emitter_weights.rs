@@ -9,6 +9,7 @@ pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         pipelines::buffer_entry(12,stages,wgpu::BufferBindingType::Storage {read_only:false}),
         pipelines::buffer_entry(13,stages,wgpu::BufferBindingType::Uniform),
         pipelines::buffer_entry(14,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(15,stages,wgpu::BufferBindingType::Storage {read_only:false}),
     ]);
     for e in &mut entries {e.visibility=stages;}
     entries
@@ -21,30 +22,17 @@ pub(crate) struct Plan {
     base: u32,
     leaves: u32,
     bytes: u64,
+    pub(crate) has_directory: bool,
     pub(crate) subtrees: Vec<crate::emitters::Subtree>,
 }
 impl Plan {
-    fn dimensions(r: &Renderer, count: u32) -> Result<(u32, u64)> {
-        let leaves=count.checked_next_power_of_two().context("too many mesh-source triangles")?;
-        let bytes=u64::from(leaves)*8*6;
-        let limits=r.device.limits();
-        ensure!(bytes<=limits.max_buffer_size && bytes<=u64::from(limits.max_storage_buffer_binding_size),
-            crate::gpu_memory::device_limit("mesh-source area tree", format_args!("{bytes} bytes"), format_args!("storage binding={} bytes, buffer={} bytes",limits.max_storage_buffer_binding_size,limits.max_buffer_size), "reduce emissive mesh geometry"));
-        Ok((leaves, bytes))
-    }
     pub(crate) fn resized(&self, r: &Renderer, count: u32) -> Result<Option<Self>> {
-        let (leaves, bytes) = Self::dimensions(r, count)?;
-        Ok((leaves != self.leaves).then(|| Self { leaves, bytes, ..self.clone() }))
+        let layout = crate::emitters::AreaLayout::new(&r.device.limits(), count, Vec::new())?;
+        Ok((layout.leaves != self.leaves).then(|| Self {
+            leaves: layout.leaves, bytes: layout.bytes, ..self.clone()
+        }))
     }
-    pub(crate) fn new(r:&Renderer,base:u32,count:u32,subtrees:Vec<crate::emitters::Subtree>)->Result<Option<Self>> {
-        if count==0 {return Ok(None);}
-        let (leaves, mut bytes) = Self::dimensions(r, count)?;
-        if let Some(last) = subtrees.last() {
-            bytes = u64::from(last.offset)*4 + u64::from(last.count.next_power_of_two())*48;
-            let limits = r.device.limits();
-            ensure!(bytes <= limits.max_buffer_size && bytes <= u64::from(limits.max_storage_buffer_binding_size),
-                "mesh-source area tree requires {bytes} bytes, exceeding device storage limits");
-        }
+    pub(crate) fn new(r: &Renderer, base: u32, tree: crate::emitters::AreaLayout) -> Result<Self> {
         let d=&r.device;
         let layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("mesh-source areas"),entries:&entries()});
         let hits=rt::hits_layout(d);
@@ -55,7 +43,7 @@ impl Plan {
             r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("mesh-source areas"),layout:Some(&pipeline_layout),
                 module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:r.compiler.cache()})
         };
-        Ok(Some(Self {layout,areas:make(&native::EMITTER_WEIGHTS_AREAS,"areas"),reduce:make(&native::EMITTER_WEIGHTS_REDUCE,"reduce"),base,leaves,bytes,subtrees}))
+        Ok(Self {layout,areas:make(&native::EMITTER_WEIGHTS_AREAS,"areas"),reduce:make(&native::EMITTER_WEIGHTS_REDUCE,"reduce"),base,leaves:tree.leaves,bytes:tree.bytes,subtrees:tree.subtrees,has_directory:tree.has_directory})
     }
 }
 struct Step {areas:bool,bind:wgpu::BindGroup,dispatch:[u32;3]}
@@ -70,11 +58,11 @@ impl Slot {
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false}),steps:Vec::new(),hits:None}
     }
     pub(crate) fn prepare(&mut self,plan:&Plan,s:&InstalledScene,d:&wgpu::Device,lighting:&crate::view::ViewLighting,
-        objects:&wgpu::Buffer,materials:&wgpu::Buffer,hits:wgpu::BindGroup) {
+        objects:&wgpu::Buffer,materials:&crate::materials::FrameMaterials,hits:wgpu::BindGroup) {
         self.steps.clear();
         let max=d.limits().max_compute_workgroups_per_dimension;
         for tree in plan.subtrees.iter().map(Some).chain(std::iter::once(None)) {
-        let leaves = tree.map_or(plan.leaves, |t| t.count.next_power_of_two());
+        let leaves = tree.map_or(plan.leaves, |t| t.leaves);
         let mut first=leaves;
         loop {
             let groups=first.div_ceil(vork_slang::registry::EMITTER_WEIGHT_GROUP);let width=groups.min(max);let height=groups.div_ceil(width);
@@ -82,7 +70,7 @@ impl Slot {
             assert!(height<=max,"mesh-source tree dispatch exceeds device dimensions");
             let config=init(d,"mesh-source area level",bytemuck::cast_slice(&[plan.base,first,first,width,crate::materials::value_word(vork_scene::v2::OPENPBR.iter().position(|p|p.name=="emission_color").unwrap()) as u32,crate::materials::value_word(vork_scene::v2::OPENPBR.iter().position(|p|p.name=="emission_luminance").unwrap()) as u32,crate::materials::PROGRAM_EMISSION_GUIDE_WORD as u32,0, tree.map_or(0,|t| t.offset), leaves, tree.map_or(0,|t| t.instance), tree.map_or(0,|t| t.object), tree.map_or(0,|t| t.count),0,0,0]),wgpu::BufferUsages::UNIFORM);
             let mut entries=pipelines::ray_globals(s,&lighting.uniform,objects,&lighting.lights,&lighting.cluster_config,&lighting.cluster_lights, &lighting.analytic_light_tree);
-            entries.extend([entry(11,s.rays.as_ref().unwrap().alpha.as_entire_binding()),entry(12,self.buffer.as_entire_binding()),entry(13,config.as_entire_binding()),entry(14,materials.as_entire_binding())]);
+            entries.extend([entry(11,s.rays.as_ref().unwrap().alpha.as_entire_binding()),entry(12,self.buffer.as_entire_binding()),entry(13,config.as_entire_binding()),entry(14,materials.records.as_entire_binding()),entry(15,materials.shader_errors.as_entire_binding())]);
             self.steps.push(Step {areas:first==leaves,bind:d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("mesh-source area level"),layout:&plan.layout,entries:&entries}),dispatch:[width,height,1]});
             if first==1 {break;} first/=2;
         }

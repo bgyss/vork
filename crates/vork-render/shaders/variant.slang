@@ -61,6 +61,9 @@ interface IVariant {
     // Scalar coverage may be partial in the installed scene. Generic and
     // covering keys retain the reader, independently of transmission.
     static const bool has_surface_coverage;
+    static const bool has_analytic_light_tree;
+    static const bool has_multiple_analytic_lights;
+    static const bool has_mesh_emitters;
 }
 // Whether `input` may be textured in this variant.
 bool input_textured<V:IVariant>(uint input) {
@@ -108,4 +111,7 @@ struct Unspecialized : IVariant {
     static const bool has_scattering = true;
     static const bool installed = false;
     static const bool has_surface_coverage = true;
+    static const bool has_analytic_light_tree = true;
+    static const bool has_multiple_analytic_lights = true;
+    static const bool has_mesh_emitters = true;
 };

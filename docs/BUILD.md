@@ -317,10 +317,10 @@ first render a fresh copy of the post-setup cache. Run
 to require driver cache hits and print the stages that missed. The common set
 covers straight-ray path transport, the final and previs starters, and opaque table materials with the implicit camera in those raster profiles.
 Run `scripts/check-setup-stages --common BINARY` from a checkout to audit the
-starter at final and previs and the Courier and Glassworks agent stills at path.
+starter at final and previs and the first-scene example at path. Supply scene paths after BINARY to audit those path stills instead.
 Each render gets its own copy of the plain setup cache in `VORK_CACHE_DIR`.
 After exhaustive setup, run `scripts/check-setup-stages --all BINARY SCENE [SCENE ...]`
-with the Greenlight, scoreboard, agent or film checkout's scene paths. The check
+with paths to the scenes you want to check. The check
 opens each scene in path, previs and final with an independent copy of the seed.
 
 To bake one build and adapter, run `scripts/setup-cache export BINARY ARCHIVE`.
@@ -328,3 +328,21 @@ It runs exhaustive setup in a temporary cache. To export an existing isolated
 setup cache, use `scripts/setup-cache export BINARY CACHE ARCHIVE`. On the receiving image run
 `scripts/setup-cache import BINARY ARCHIVE`. The executable must match exactly.
 During rendering the driver selects seeds compatible with its adapter and driver.
+
+## Measuring kernel loop limits
+
+Build a diagnostic renderer with `VORK_BUILD_LOOP_CENSUS=1 cargo build --release -p vork-cli`.
+The build flag changes the shader diagnostics layout. Use that renderer and its matching
+shader artifacts for the whole run. Render the scene normally and capture standard error.
+Each completed frame emits one tab-separated `loop-census` row per visited site, giving
+the registry ID, largest attempted iteration (counting from one), smallest remaining
+headroom, limit source and site name. An absent site had no observed visits in that frame.
+
+Reflection trace and gather (sites 85 and 86) measure both count and headroom in batches
+of up to 32 samples.
+
+Zero headroom means a walk used its last legal iteration. A value of −1 means a walk
+attempted to cross its limit. The maximum count and minimum headroom can belong to
+different invocations when limits vary within a frame. Census builds still stop each
+exhausted walk at its guard and refuse the frame with the named diagnostic. Use their output for
+diagnosis only. Use an ordinary build for pictures and timings.

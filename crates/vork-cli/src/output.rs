@@ -16,12 +16,12 @@ pub fn line(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
     writeln!(std::io::stdout().lock(), "{args}").map_err(error)
 }
 
-/// The renderer's diagnostic; a raster refusal also names the profile that asks for
-/// path transport, in the caller's syntax (`--profile` on the command line, the
-/// render request's `profile` field in a session).
-pub fn diagnostic(error: &anyhow::Error, path_profile: &str) -> String {
+/// Admission diagnostics include the same remedy on both command surfaces.
+pub fn diagnostic(error: &anyhow::Error) -> String {
     let mut text = vork_render::failure::diagnostic(error);
-    if vork_render::failure::raster_refused(error) { text.push_str(&format!(", e.g. {path_profile}")); }
+    if vork_render::failure::raster_refused(error) {
+        text.push_str(r#", e.g. --profile std/path or a session render with "profile":"std/path""#);
+    }
     text
 }
 

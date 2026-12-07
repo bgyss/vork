@@ -13,6 +13,21 @@ pub struct EnvironmentProgram {
     pub warnings: String,
 }
 impl EnvironmentProgram {
+    /// Native implementation of the exact radiance seen by a camera ray.
+    pub fn camera_slang(&self, spatial: bool) -> Result<String> {
+        use std::fmt::Write;
+        let decode = self.inputs.slang_decode();
+        let mut text = self.slang.clone();
+        for dependency in &self.dependencies {
+            writeln!(text, "// dependency {}", blake3::hash(&RevisionFiles::read(dependency)?))?;
+        }
+        let origin = if spatial { "origin" } else { "float3(0.)" };
+        text.push_str(&format!(
+            "\nimport material_bindings;\nimport vork_constants;\npublic float3 primary_environment(uint base,float3 origin,float3 direction,float time) {{{decode}let source=environment(EnvironmentContext({origin},direction,time,true),inputs);if(!all(isfinite(source)) || any(source<float3(0.))) {{InterlockedMax(shader_errors[0],REG_ENVIRONMENT_INVALID);return float3(0.);}}return source;}}"
+        ));
+        Ok(text)
+    }
+
     /// Prove camera radiance independent of the complete camera context. The
     /// caller must separately exclude changing inputs and certify image planes.
     pub fn constant_camera(&self, uniform_images: bool) -> Result<bool> {

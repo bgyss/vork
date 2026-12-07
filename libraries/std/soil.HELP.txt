@@ -1,0 +1,5 @@
+std/soil adds grains, fine relief and broader outcrop detail to terrain.
+It blends horizontal and side projections by slope, so grain follows
+the surface across flats and cliffs.
+tint reads a linear RGB attribute. For a mesh with vertex colors, use
+"inputs":{"tint":{"attribute":"COLOR_0"}}.

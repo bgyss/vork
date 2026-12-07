@@ -4,6 +4,10 @@ Geometry builders (box, sphere, grid, cylinder, cone, torus, capsule, revolve,
 sweep): vork help std --all. For data-only surfaces use std/openpbr (vork help
 materials). Data bindings share shipped code; custom surfaces can add first-render compilation.
 For custom Slang stages, bindings and ABI use vork help programs --all.
+All authored Slang stages get float PI (π) and TAU (2π) from `import vork;`.
+A program may declare its own PI; it takes precedence.
+A non-finite authored normal or tangent (base or coat) uses the unperturbed one. The
+warning and render metadata identify the material, program and scene object.
 For procedural noise, hash integer cell coordinates with an integer hash. Small
 rounding differences in sine-based hashes can change the pattern.
 Medium coefficients and admission: vork help fog.
@@ -24,6 +28,23 @@ need medium (vork help fog).
     Hair uses curve geometry and a surface stage only.
   void aov(ShadingContext, Inputs, inout AovOutputs) write_aov(output, inputs.a, value)
   Closure lit(ShadingContext, Inputs, Lighting)      shader-to-RGB: return unlit(rgb)
+    Lighting.direct is the surface's reflected and transmitted RGB from scene
+    lights, with material response and shadow visibility applied. It is zero
+    when no scene light contributes. Environment and studio lighting are excluded.
+    Lighting.color includes direct plus the environment, studio and indirect
+    lighting evaluated for the surface before lit runs. It excludes the surface’s
+    own emission and later image passes. It is zero with no lighting response,
+    for example when surface returns unlit() under material shading.
+    Both RGB terms are scene-linear outgoing radiance in renderer units. For a white
+    Lambert surface, a head-on, unshadowed sun at pi W/m² gives direct about 1.
+    Lighting.direct_direction is a world-space unit vector from the shading
+    point toward the strongest linked scene sun, point, spot or area light.
+    Unoccluded incident luminance ranks the lights using distance, falloff and
+    spot cone. Ties follow scene light order. Suns use their central direction,
+    and local lights use the emitter center. Environment, studio lights and
+    emissive meshes supply no direction. The vector is zero if no eligible
+    light supplies one. Use dot(ctx.NORMAL, light.direct_direction) for form
+    bands and Lighting.direct for the combined shadowed light.
   MediumCoefficients medium(MediumContext, Inputs)  physical point coefficients; vork help fog
   float3 environment(EnvironmentContext, Inputs)    radiance
   float4 composite(CompositeContext, Inputs)         vork help compositor
@@ -49,9 +70,13 @@ ShadingContext and T directly for DisplacementContext; names and types must matc
 every bound geometry or instance column.
 ShadingContext: time (s), instance_index (authored row), primitive_id, front_facing,
 tangent_sign; wavelength (nm; 0 in RGB) is available in surface.
+ShadingContext.rest_position is the shaded point in object-local space before deformation (skinning,
+morph targets, computed geometry), so patterns driven by it stay on a bending or animated mesh; on an
+undeformed mesh it equals the object-local position. rest_position_dx and rest_position_dy are its derivatives.
 ShadingContext.POSITION is world-space metres; NORMAL, true_normal and TANGENT are world-space vectors, and incoming is the unit direction toward the preceding ray vertex. world_to_object converts a world position to
 the shaded object's local coordinates.
 world_normal_to_object normalizes after transforming to object space.
+Use world_vector_to_object for world-space offsets and differentials. It includes instance scale and preserves the transformed length.
 Use object_direction_to_world for local vectors and object_normal_to_world for local surface normals; both return unit world directions.
 DisplacementContext has only undisplaced object-local POSITION, NORMAL and time (s).
 Per-instance displacement values use bound Attribute<T> inputs.
@@ -78,7 +103,10 @@ and frame budget.
 SIMULATION
 Use scene.simulation with t0, positive dt, seed, state buffer names, and ordered init/steps
 program names. Each named program uses schedule:"simulation" and ordinary bindings/dispatch.
-S0 is initialized at t0; before t0 hold S0. Render subframes hold the preceding fixed tick.
+S0 is initialized at t0; before t0 hold S0. Render subframes hold the preceding fixed tick
+for ordinary compute outputs. Rigid shutter samples interpolate the centre of mass and
+rotation over a single certified advance. Ticks with multiple advances, uncertified
+penetration or a failed solve hold the preceding pose until the tick commits.
 Tick inputs sample the left endpoint using ordinary numeric animation tracks. Passes have
 GPU barriers; use separate generations for neighbour reads/writes. u32 bindings expose
 _atomic_add/sub/min/max/and/or/xor/exchange(index,value) and
@@ -90,6 +118,19 @@ Floating atomic accumulation replays within float noise on the same backend.
 Integer commutative reductions replay exactly with stable operands. Exchange/CAS
 and returned prior values depend on invocation order. Keep other accesses race-free.
 Computed placement rules: vork help buffers --all.
+Bundled solvers (vork sim rigid) record their options in simulation.solvers. Their expanded
+resources and passes are read-only: loading rebuilds them from the record and refuses any edit,
+track on them or outside writer with "regenerate the solver". Re-run the builder with new options
+under the same name to change one. Every other pass, including simulation steps before or after
+the solver's own, binds its buffers read-only (loads, no stores). Force material inputs remain
+editable, and buffers bound there are read-only. See vork help sim/rigid for the builder input list.
+
+For an iterative solve, repeat a range of steps, for example
+<!-- help-example iterative-steps -->
+{"start":0,"end":2,"iterations":64,"until":{"buffer":"finished","equals":1}}.
+<!-- /help-example -->
+This runs steps 0 and 1 per sweep. Write the one-word u32 state buffer in the loop.
+Once it matches, further sweeps must leave state unchanged because replay may run one extra.
 
 
 GEOMETRY PROGRAM INPUTS
@@ -113,7 +154,11 @@ geometry_triangle_load(inputs.body,triangle) expose fixed triangle connectivity.
 geometry_source_vertex_load(inputs.body,i) retains authored vertex identity;
 geometry_object_id(inputs.body) retains the installed object identity.
 Colliders may move, morph, skin or displace: inputs sample at initialization and
-each canonical tick, including replay. References are read-only and cannot form
+each canonical tick, including replay. Disk checkpoints follow the colliders'
+nodes, parents, tracks and rows, so camera, light and material edits reuse them;
+a displaced or rigged collider, one a clip moves, or one under an unnamed or
+repeated-name parent keeps checkpoints on the GPU and a new process replays from
+t0; name the parents to keep them on disk. References are read-only and cannot form
 cycles. Use one separately named native triangle object per collider instance;
 imported, subdivided and compute-produced collider streams report their supported
 proxy alternative. Static trace() queries retain their separate snapshot contract.

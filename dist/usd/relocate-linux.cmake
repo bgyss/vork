@@ -1,0 +1,11 @@
+# OpenUSD adds the build-time oneTBB SDK directory to its install RUNPATH.
+file(GLOB libraries "${libdir}/libusd_*.so")
+foreach(library IN LISTS libraries)
+    file(READ_ELF "${library}" RPATH rpath RUNPATH runpath)
+    foreach(old IN ITEMS "${rpath}" "${runpath}")
+        if(old AND NOT old STREQUAL "$ORIGIN")
+            string(REPLACE ";" ":" old "${old}")
+            file(RPATH_CHANGE FILE "${library}" OLD_RPATH "${old}" NEW_RPATH "$ORIGIN")
+        endif()
+    endforeach()
+endforeach()

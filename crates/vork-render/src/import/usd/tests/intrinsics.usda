@@ -1,0 +1,128 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 1
+    endTimeCode = 2
+)
+
+def Cube "DefaultCube" {}
+def Sphere "DefaultSphere" {}
+def Cylinder "DefaultCylinder" {}
+def Cone "DefaultCone" {}
+def Capsule "DefaultCapsule" {}
+def Plane "DefaultPlane" {}
+
+def Material "Finish"
+{
+    token outputs:surface.connect = </Finish/Surface.outputs:surface>
+    def Shader "Surface"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.2, 0.4, 0.6)
+        token outputs:surface
+    }
+}
+
+def Xform "Authored" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+)
+{
+    double3 xformOp:translate = (10, 20, 30)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    rel material:binding = </Finish>
+
+    def Cube "Cube"
+    {
+        double size = 6
+    }
+    def Sphere "Sphere"
+    {
+        double radius = 1.25
+    }
+    def Cylinder "Cylinder"
+    {
+        double radius = 3
+        double height = 4
+        uniform token axis = "X"
+    }
+    def Cone "Cone"
+    {
+        double radius = 2
+        double height = 6
+        uniform token axis = "Y"
+    }
+    def Capsule "Capsule"
+    {
+        double radius = 1
+        double height = 6
+        uniform token axis = "X"
+    }
+    def Plane "PlaneX"
+    {
+        double width = 4
+        double length = 6
+        uniform token axis = "X"
+    }
+    def Plane "PlaneY"
+    {
+        double width = 4
+        double length = 6
+        uniform token axis = "Y"
+        uniform token orientation = "leftHanded"
+        uniform bool doubleSided = false
+    }
+    def Plane "PlaneZ"
+    {
+        double width = 4
+        double length = 6
+        uniform token axis = "Z"
+    }
+    def Mesh "Control"
+    {
+        point3f[] points = [(0,0,0), (3,0,0), (0,3,0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0,1,2]
+        uniform token subdivisionScheme = "none"
+    }
+}
+
+def Xform "InstanceA" (
+    instanceable = true
+    prepend references = </Authored>
+) {}
+def Xform "InstanceB" (
+    instanceable = true
+    prepend references = </Authored>
+) {}
+
+def PointInstancer "Scatter"
+{
+    rel prototypes = </Scatter/Prototype>
+    int[] protoIndices = [0, 0]
+    point3f[] positions = [(1, 0, 0), (3, 0, 0)]
+    def Sphere "Prototype"
+    {
+        double radius = 2
+    }
+}
+
+def Sphere "Sampled"
+{
+    double radius.timeSamples = { 1: 2, 2: 4 }
+}
+
+def Cube "InstanceRootSmall" (
+    instanceable = true
+    prepend references = </DefaultCube>
+)
+{
+    double size = 1
+}
+def Cube "InstanceRootLarge" (
+    instanceable = true
+    prepend references = </DefaultCube>
+)
+{
+    double size = 8
+}

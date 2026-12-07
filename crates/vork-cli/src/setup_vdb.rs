@@ -1,3 +1,5 @@
+use super::component_source::ComponentSource;
+use super::setup_component::{download, download_checksums, lock_install, verify};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -7,39 +9,10 @@ use std::{
     path::Path,
     time::Duration,
 };
+use vork_render::{VdbSetupState, vdb_helper_path, vdb_setup_state_path};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LIMIT: u64 = 64 * 1024 * 1024;
 const HELPER_DIGEST: &str = "helper.sha256";
-
-fn download(agent: &ureq::Agent, base: &str, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let url = format!("{}/{name}", base.trim_end_matches('/'));
-    if url.starts_with("file:") {
-        let path = url::Url::parse(&url)?
-            .to_file_path()
-            .map_err(|()| anyhow::anyhow!("invalid local release URL {url}"))?;
-        let file = fs::File::open(path).with_context(|| format!("open {url}"))?;
-        return read_download(file, &url, name, limit);
-    }
-    let mut response = agent
-        .get(&url)
-        .call()
-        .with_context(|| format!("download {url}"))?;
-    read_download(response.body_mut().as_reader(), &url, name, limit)
-}
-
-fn read_download(reader: impl Read, url: &str, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read {url}"))?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "{name} exceeds its download size limit"
-    );
-    Ok(bytes)
-}
 
 fn valid_notice(name: &str) -> bool {
     name.as_bytes()
@@ -49,22 +22,6 @@ fn valid_notice(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
-
-fn verify(sums: &str, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut matches = sums.lines().filter_map(|line| {
-        let (digest, file) = line.split_once(char::is_whitespace)?;
-        (file.trim_start().trim_start_matches('*') == name).then_some(digest)
-    });
-    let expected = matches
-        .next()
-        .with_context(|| format!("release has no checksum for {name}"))?;
-    ensure!(matches.next().is_none(), "duplicate checksum for {name}");
-    ensure!(
-        format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(expected),
-        "SHA-256 mismatch for {name}"
-    );
-    Ok(())
 }
 
 fn extract(bytes: &[u8], stage: &Path, executable: &str) -> Result<()> {
@@ -150,7 +107,10 @@ fn check_launch(helper: &Path) -> Result<()> {
         .with_context(|| format!("run {}", helper.display()))?;
     ensure!(
         output.status.success()
-            && matches!(output.stdout.as_slice(), b"vork-vdb 1\n" | b"vork-vdb 1\r\n"),
+            && matches!(
+                output.stdout.as_slice(),
+                b"vork-vdb 1\n" | b"vork-vdb 1\r\n"
+            ),
         "OpenVDB converter at {} failed the version check ({}). stdout: {:?}, stderr: {:?}",
         helper.display(),
         output.status,
@@ -158,6 +118,12 @@ fn check_launch(helper: &Path) -> Result<()> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
+}
+
+fn source_key(source: &ComponentSource, version: &str) -> String {
+    // Keep mirror URLs (which may include credentials) out of the receipt.
+    let identity = format!("{}\n{}\n{}", version, source.label, source.base);
+    format!("{:x}", Sha256::digest(identity))
 }
 
 fn installed(helper: &Path) -> bool {
@@ -169,115 +135,113 @@ fn installed(helper: &Path) -> bool {
         && check_launch(helper).is_ok()
 }
 
+impl Manifest {
+    fn notices(&self) -> impl Iterator<Item = &str> {
+        self.components
+            .iter()
+            .flat_map(|component| component.notices.iter().map(String::as_str))
+    }
+}
+
+fn dependency_manifest(path: &Path) -> Option<Manifest> {
+    let json = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&json).ok()
+}
+
 fn payload_complete(helper: &Path) -> bool {
     if !helper.is_file() {
         return false;
     }
-    let Ok(json) = fs::read_to_string(helper.with_file_name("dependencies.json")) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_str::<Manifest>(&json) else {
+    let Some(manifest) = dependency_manifest(&helper.with_file_name("dependencies.json")) else {
         return false;
     };
     let licenses = helper.with_file_name("licenses");
-    let mut notices = manifest
-        .components
-        .iter()
-        .flat_map(|component| &component.notices)
-        .peekable();
+    let mut notices = manifest.notices().peekable();
     notices.peek().is_some()
         && notices.all(|notice| valid_notice(notice) && licenses.join(notice).is_file())
 }
 
-fn release_base() -> String {
-    if let Ok(base) = std::env::var("VORK_DOWNLOAD_BASE")
-        && !base.is_empty()
-    {
-        return base;
-    }
-    let repo = std::env::var("VORK_REPO")
-        .ok()
-        .filter(|repo| !repo.is_empty())
-        .unwrap_or_else(|| "voyager-so/vork".into());
-    format!("https://github.com/{repo}/releases/download/v{VERSION}")
-}
-
 pub fn install_for_setup() -> Result<()> {
-    if vork_render::vdb_development_build() {
-        return Ok(());
-    }
-    let executable = match std::env::current_exe() {
+    let executable = match std::env::current_exe().and_then(|path| path.canonicalize()) {
         Ok(executable) => executable,
         Err(error) => {
-            eprintln!("warning: OpenVDB converter setup failed: locate vork executable: {error}");
+            let _ = writeln!(
+                io::stderr(),
+                "warning: OpenVDB converter setup failed: locate vork executable: {error}"
+            );
             return Ok(());
         }
     };
-    let helper = vork_render::vdb_helper_path(&executable);
-    if installed(&helper) {
-        return Ok(());
-    }
-    let error_path = vork_render::vdb_setup_error_path(&executable);
+    setup_converter(
+        &executable,
+        vork_render::vdb_setup_platform(),
+        ComponentSource::for_vdb,
+    )
+}
 
-    let lock = match lock_install(&error_path) {
-        Ok(lock) => lock,
-        Err(error) => {
-            eprintln!("warning: OpenVDB converter setup failed: {error:#}");
-            return Ok(());
-        }
+fn setup_converter(
+    executable: &Path,
+    platform: Option<&str>,
+    select: impl FnOnce(&Path) -> Result<(ComponentSource, &'static str)>,
+) -> Result<()> {
+    let Some(platform) = platform else {
+        return Ok(());
     };
-    if !installed(&helper) {
-        match install(&helper, &release_base()) {
-            Ok(()) => {
-                let _ = fs::remove_file(error_path);
+    let state_path = vdb_setup_state_path(executable);
+    let _lock = lock_install(&state_path).context("OpenVDB converter selection unchanged")?;
+    let runtime = executable.parent().context("find vork runtime directory")?;
+    let result = match select(runtime) {
+        Ok((source, version)) => {
+            let key = source_key(&source, version);
+            let helper = vdb_helper_path(executable, &key);
+            if installed(&helper) {
+                Ok((key, helper, false))
+            } else {
+                output!("OpenVDB converter source: {}", source.label);
+                install(&helper, &source.base, version, platform).map(|()| (key, helper, true))
+            }
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok((key, helper, changed)) => {
+            record_state(executable, &VdbSetupState::Ready(key))?;
+            if changed {
                 output!("Installed OpenVDB converter at {}", helper.display());
             }
-            Err(error) => {
-                let cause = format!("{error:#}");
-                let recording = record_failure(&error_path, &cause);
-                let detail = recording.err().map_or_else(String::new, |error| {
-                    format!(" (could not save the cause: {error:#})")
-                });
-                eprintln!("warning: OpenVDB converter setup failed: {cause}{detail}");
-            }
+        }
+        Err(error) => {
+            let cause = format!("{error:#}");
+            let _ = writeln!(
+                io::stderr(),
+                "warning: OpenVDB converter setup failed: {cause}"
+            );
+            record_state(executable, &VdbSetupState::Failed(cause))?;
         }
     }
-    drop(lock);
     Ok(())
 }
 
-fn lock_install(error_path: &Path) -> Result<fs::File> {
-    let parent = error_path
-        .parent()
-        .context("find vork component directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    // Keep the lock file in place so concurrent setup processes share it.
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(error_path.with_extension("setup-lock"))
-        .context("open converter setup lock")?;
-    lock.lock().context("lock converter installation")?;
-    Ok(lock)
-}
-
-fn record_failure(path: &Path, cause: &str) -> Result<()> {
+fn record_state(executable: &Path, state: &VdbSetupState) -> Result<()> {
+    let path = vdb_setup_state_path(executable);
     let directory = path.parent().context("find vork component directory")?;
-    fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(cause.as_bytes())?;
-    file.persist(path)?;
+    serde_json::to_writer(&mut file, state)?;
+    #[cfg(unix)]
+    if let VdbSetupState::Ready(key) = state {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = vdb_helper_path(executable, key);
+        let read_bits = fs::metadata(helper)?.permissions().mode() & 0o444;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o200 | read_bits))
+            .context("set OpenVDB setup receipt permissions")?;
+    }
+    file.persist(path)
+        .context("publish OpenVDB setup receipt")?;
     Ok(())
 }
 
-fn install(helper: &Path, base: &str) -> Result<()> {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "linux-x64",
-        ("macos", "aarch64") => "darwin-arm64",
-        ("windows", "x86_64") => "windows-x64",
-        (os, arch) => bail!("OpenVDB setup is unavailable on {os} {arch}"),
-    };
+fn install(helper: &Path, base: &str, version: &str, platform: &str) -> Result<()> {
     let destination = helper
         .parent()
         .context("find converter installation directory")?;
@@ -289,11 +253,12 @@ fn install(helper: &Path, base: &str) -> Result<()> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let name = format!("vork-vdb-{VERSION}-{platform}.tar.gz");
-    let sums = download(&agent, base, "SHA256SUMS", 1024 * 1024)?;
+    let name = format!("vork-vdb-{version}-{platform}.tar.gz");
+    let sums = download_checksums(&agent, base, version)?;
     let bytes = download(&agent, base, &name, LIMIT)?;
-    verify(std::str::from_utf8(&sums)?, &name, &bytes)?;
+    verify(&sums, &name, &bytes)?;
 
+    fs::create_dir_all(parent)?;
     let staging = tempfile::tempdir_in(parent)?;
     let tree = staging.path().join("tree");
     fs::create_dir(&tree)?;
@@ -314,6 +279,7 @@ fn install(helper: &Path, base: &str) -> Result<()> {
                 destination.display()
             );
             // Only retire a tree with the converter's expected file layout.
+            let previous_manifest = dependency_manifest(&destination.join("dependencies.json"));
             for entry in fs::read_dir(destination)? {
                 let entry = entry?;
                 let expected =
@@ -332,9 +298,18 @@ fn install(helper: &Path, base: &str) -> Result<()> {
                 if kind.is_dir() {
                     for notice in fs::read_dir(entry.path())? {
                         let notice = notice?;
+                        let name = notice.file_name();
+                        let previously_declared = name.to_str().is_some_and(|name| {
+                            valid_notice(name)
+                                && previous_manifest
+                                    .iter()
+                                    .flat_map(Manifest::notices)
+                                    .any(|notice| notice == name)
+                        });
                         ensure!(
                             notice.file_type()?.is_file()
-                                && tree.join("licenses").join(notice.file_name()).is_file(),
+                                && (previously_declared
+                                    || tree.join("licenses").join(name).is_file()),
                             "unexpected file in converter directory: {}",
                             notice.path().display()
                         );
@@ -342,10 +317,7 @@ fn install(helper: &Path, base: &str) -> Result<()> {
                 }
             }
             fs::rename(destination, &previous).with_context(|| {
-                format!(
-                    "move aside incomplete converter at {}",
-                    destination.display()
-                )
+                format!("move aside previous converter at {}", destination.display())
             })?;
             true
         }
@@ -372,27 +344,39 @@ fn install(helper: &Path, base: &str) -> Result<()> {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        time::Instant,
+    };
+
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    const PLATFORM: &str = "linux-x64";
 
     #[test]
-    fn reinstall_repairs_damaged_helpers_with_intact_notices() -> Result<()> {
-        let work = tempfile::tempdir()?;
-        let source = work.path().join("release");
-        fs::create_dir(&source)?;
-        let archive = format!("vork-vdb-{VERSION}-linux-x64.tar.gz");
+    fn unsupported_platform_leaves_path_fallback_available() -> Result<()> {
+        let runtime = tempfile::tempdir()?;
+        let executable = runtime.path().join("vork");
+        fs::write(&executable, [])?;
+        setup_converter(&executable, None, |_| panic!("selected a managed source"))?;
+        assert!(!runtime.path().join("vdb").exists());
+        assert_eq!(vork_render::vdb_managed_helper(&executable)?, None);
+        Ok(())
+    }
+
+    fn converter_archive(notice: &str) -> Result<Vec<u8>> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut tar = tar::Builder::new(encoder);
+        let script =
+            format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'vork-vdb 1'\n# {notice}\n");
+        let manifest = format!(r#"{{"components":[{{"notices":["{notice}"]}}]}}"#);
+        let notice_path = format!("licenses/{notice}");
         for (name, bytes) in [
-            (
-                "vork-vdb",
-                b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'vork-vdb 1'\n# witness\n"
-                    .as_slice(),
-            ),
-            (
-                "dependencies.json",
-                br#"{"components":[{"notices":["openvdb-LICENSE"]}]}"#.as_slice(),
-            ),
-            ("licenses/openvdb-LICENSE", b"notice".as_slice()),
+            ("vork-vdb", script.as_bytes()),
+            ("dependencies.json", manifest.as_bytes()),
+            (notice_path.as_str(), b"notice".as_slice()),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
@@ -400,20 +384,218 @@ mod tests {
             header.set_cksum();
             tar.append_data(&mut header, name, bytes)?;
         }
-        let bytes = tar.into_inner()?.finish()?;
+        Ok(tar.into_inner()?.finish()?)
+    }
+
+    #[test]
+    fn standalone_and_release_install_from_the_selected_release() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let runtime = work.path().canonicalize()?;
+        let executable = runtime.join("vork");
+        fs::write(&executable, [])?;
+        let archive = converter_archive("openvdb-LICENSE")?;
+
+        // The standalone server has only the pinned release. The release server
+        // first advertises a bad digest, then serves the valid checksum.
+        for (released, valid) in [(false, true), (true, false), (true, true)] {
+            if released {
+                fs::write(runtime.join("vork-release.json"), b"{}")?;
+            }
+            let (mut source, version) = ComponentSource::select_vdb(&runtime, None, None)?;
+            let selected_url = url::Url::parse(&source.base)?;
+            let served_version = if released { VERSION } else { "0.8.0" };
+            let route = format!("/voyager-so/vork/releases/download/v{served_version}");
+            let name = format!("vork-vdb-{served_version}-{PLATFORM}.tar.gz");
+            let digest = if valid {
+                Sha256::digest(&archive)
+            } else {
+                Sha256::digest(b"tampered")
+            };
+            let sums = format!("{digest:x}  {name}\n");
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            source.base = format!("http://{}{}", listener.local_addr()?, selected_url.path());
+            listener.set_nonblocking(true)?;
+            let payload = archive.clone();
+            let server = std::thread::spawn(move || -> io::Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                for (asset, body) in [("SHA256SUMS", sums.as_bytes()), (&name, &payload)] {
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                if Instant::now() >= deadline {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        format!("no request for {asset}"),
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    let mut lines = BufReader::new(&socket).lines();
+                    let request = lines.next().transpose()?.unwrap_or_default();
+                    for line in lines {
+                        if line?.is_empty() {
+                            break;
+                        }
+                    }
+                    if request != format!("GET {route}/{asset} HTTP/1.1") {
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                        return Err(io::Error::other(format!("unexpected request {request}")));
+                    }
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    socket.write_all(body)?;
+                }
+                Ok(())
+            });
+            let expected = vdb_helper_path(&executable, &source_key(&source, version));
+            let setup = setup_converter(&executable, Some(PLATFORM), |_| Ok((source, version)));
+            server.join().unwrap()?;
+            setup?;
+            let result = vork_render::vdb_managed_helper(&executable);
+            if valid {
+                assert_eq!(result?, Some(expected.clone()));
+                assert!(installed(&expected));
+                let receipt_mode = fs::metadata(vdb_setup_state_path(&executable))?
+                    .permissions()
+                    .mode();
+                let helper_mode = fs::metadata(&expected)?.permissions().mode();
+                assert_eq!(receipt_mode & 0o777, 0o200 | (helper_mode & 0o444));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
+                assert!(!expected.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_switch_activates_only_the_verified_converter() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let runtime = work.path().canonicalize()?;
+        let executable = runtime.join("vork");
+        fs::write(&executable, [])?;
+        let (mut standalone, pinned_version) = ComponentSource::select_vdb(&runtime, None, None)?;
+        let standalone_files = runtime.join("standalone");
+        fs::create_dir(&standalone_files)?;
+        standalone.base = url::Url::from_directory_path(&standalone_files)
+            .unwrap()
+            .into();
+        write_archive(&standalone_files, pinned_version, "openvdb-LICENSE")?;
+        setup_converter(&executable, Some(PLATFORM), |_| {
+            Ok((standalone, pinned_version))
+        })?;
+        let active = || vork_render::vdb_managed_helper(&executable);
+        let pinned = active()?.unwrap();
+        assert!(installed(&pinned));
+
+        let files_a = runtime.join("mirror-a");
+        let files_b = runtime.join("mirror-b");
+        fs::create_dir(&files_a)?;
+        fs::create_dir(&files_b)?;
+        let mirror = |files: &Path| {
+            let base = url::Url::from_directory_path(files).unwrap().into();
+            ComponentSource::select_vdb(&runtime, Some(base), None)
+        };
+        write_archive(&files_a, VERSION, "mirror-a-LICENSE")?;
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_a))?;
+        let a = active()?.unwrap();
+        assert_ne!(pinned, a);
+        fs::remove_dir_all(&files_a)?;
+
+        let lock = vdb_setup_state_path(&executable).with_extension("setup-lock");
+        fs::remove_file(&lock)?;
+        fs::create_dir(&lock)?;
+        let error = setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b)).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("OpenVDB converter selection unchanged: open component setup lock")
+        );
+        assert_eq!(active()?, Some(a.clone()));
+        fs::remove_dir(&lock)?;
+
+        // A missing checksum file and a downloaded archive with a bad checksum
+        // both block managed conversion, leaving A intact for offline recovery.
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
+        assert!(active().unwrap_err().to_string().contains("SHA256SUMS"));
+        write_archive(&files_b, VERSION, "mirror-b-LICENSE")?;
+        let name = format!("vork-vdb-{VERSION}-{PLATFORM}.tar.gz");
+        fs::write(
+            files_b.join("SHA256SUMS"),
+            format!("{}  {name}\n", "0".repeat(64)),
+        )?;
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
+        assert!(
+            active()
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256 mismatch")
+        );
+        let (source_b, version) = mirror(&files_b)?;
+        assert!(!vdb_helper_path(&executable, &source_key(&source_b, version)).exists());
+        assert!(installed(&a));
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_a))?;
+        assert_eq!(active()?, Some(a));
+
+        write_archive(&files_b, VERSION, "mirror-b-LICENSE")?;
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
+        let b = active()?.unwrap();
+        assert!(
+            b.with_file_name("licenses")
+                .join("mirror-b-LICENSE")
+                .is_file()
+        );
+        fs::remove_dir_all(&files_b)?;
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
+        assert_eq!(active()?, Some(b.clone()));
+
+        // A new component version at the same URL gets its own installation.
+        fs::create_dir(&files_b)?;
+        let other_version = "99.0.0";
+        write_archive(&files_b, other_version, "new-version-LICENSE")?;
+        setup_converter(&executable, Some(PLATFORM), |_| {
+            Ok((mirror(&files_b)?.0, other_version))
+        })?;
+        let newer = active()?.unwrap();
+        assert_ne!(newer, b);
+        assert!(fs::read_to_string(newer)?.ends_with("# new-version-LICENSE\n"));
+        Ok(())
+    }
+
+    fn write_archive(source: &Path, version: &str, notice: &str) -> Result<()> {
+        let archive = format!("vork-vdb-{version}-{PLATFORM}.tar.gz");
+        let bytes = converter_archive(notice)?;
         fs::write(source.join(&archive), &bytes)?;
         fs::write(
             source.join("SHA256SUMS"),
             format!("{:x}  {archive}\n", Sha256::digest(&bytes)),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn reinstall_repairs_damaged_helpers_with_intact_notices() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let source = work.path().join("release");
+        fs::create_dir(&source)?;
+        write_archive(&source, VERSION, "openvdb-LICENSE")?;
         let base = url::Url::from_directory_path(&source).unwrap();
         let helper = work.path().join("installed/vork-vdb");
-        install(&helper, base.as_str())?;
+        install(&helper, base.as_str(), VERSION, PLATFORM)?;
         assert!(installed(&helper));
 
         fs::write(&helper, [])?;
         assert!(!installed(&helper));
-        install(&helper, base.as_str())?;
+        install(&helper, base.as_str(), VERSION, PLATFORM)?;
         assert!(installed(&helper));
 
         // Preserve the size and runnable program while changing its digest.
@@ -423,12 +605,12 @@ mod tests {
         fs::write(&helper, altered)?;
         check_launch(&helper)?;
         assert!(!installed(&helper));
-        install(&helper, base.as_str())?;
+        install(&helper, base.as_str(), VERSION, PLATFORM)?;
         assert!(installed(&helper));
 
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o644))?;
         assert!(!installed(&helper));
-        install(&helper, base.as_str())?;
+        install(&helper, base.as_str(), VERSION, PLATFORM)?;
         assert!(installed(&helper));
         Ok(())
     }

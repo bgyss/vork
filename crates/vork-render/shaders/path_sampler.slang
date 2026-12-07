@@ -117,6 +117,9 @@ public float4 path_light(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_
 // emitter_mesh_sample's order: x the triangle pick, yz its barycentrics.
 public float4 path_triangle_sample(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_MESH).zxyw;}
 public float3 path_triangle(PathSampler s) {return path_triangle_sample(s).xyz;}
+public uint path_point_primitive_bits(PathSampler s) {
+    return screen_ray_hash(uint2(s.seed,s.vertex),s.index,REG_SAMPLING_STREAM_POINT_PRIMITIVE);
+}
 public float2 path_environment(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_ENVIRONMENT).xy;}
 public float path_opacity(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).x;}
 public float path_subsurface_entry(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).y;}

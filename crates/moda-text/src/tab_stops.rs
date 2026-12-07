@@ -65,6 +65,53 @@ pub struct TabStops {
     pub stops: Vec<TabStop>,
     /// Default interval past the last stop; `None` = [`DEFAULT_TAB_INTERVAL_PX`].
     pub interval: Option<f64>,
+    css_size: Option<(CssTabSize, Box<InlineStyle>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CssTabSize {
+    Spaces(f64),
+    Pixels(f64),
+}
+
+impl CssTabSize {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (number, unit) = match value.strip_suffix("px") {
+            Some(number) => (number, Self::Pixels as fn(f64) -> Self),
+            None => (value, Self::Spaces as fn(f64) -> Self),
+        };
+        let size = number.parse::<f64>().ok()?;
+        (size.is_finite() && size >= 0.0).then(|| unit(size))
+    }
+}
+
+impl TabStops {
+    pub(crate) fn css(size: CssTabSize, mut block: InlineStyle) -> Self {
+        block.tab_stops = None;
+        Self { stops: Vec::new(), interval: None, css_size: Some((size, Box::new(block))) }
+    }
+
+    pub(crate) fn is_css(&self) -> bool {
+        self.css_size.is_some()
+    }
+
+    /// The CSS interval is measured in the block font. Skip a stop closer than half a ch.
+    pub(crate) fn css_advance(&self, x: f64, mut measure: impl FnMut(&str, &InlineStyle) -> f64) -> Option<f64> {
+        let (size, style) = self.css_size.as_ref()?;
+        let interval = match size {
+            CssTabSize::Spaces(n) => n * measure(" ", style),
+            CssTabSize::Pixels(px) => *px,
+        };
+        if interval <= 0.0 {
+            return Some(0.0);
+        }
+        let mut advance = ((x / interval + EPS).floor() + 1.0) * interval - x;
+        let half_ch = (measure("0", style) - style.letter_spacing) / 2.0;
+        if advance < half_ch {
+            advance += interval;
+        }
+        Some(advance)
+    }
 }
 
 /// A paragraph with tabs and no stops of its own: only the default stops (`DEFAULT_TAB_STOPS`).
@@ -72,6 +119,7 @@ pub fn default_tab_stops() -> std::sync::Arc<TabStops> {
     std::sync::Arc::new(TabStops {
         stops: Vec::new(),
         interval: None,
+        css_size: None,
     })
 }
 
@@ -148,6 +196,7 @@ pub fn normalize_tab_stops(stops: Vec<TabStop>, interval: Option<f64>) -> Option
     Some(TabStops {
         stops: by_pos,
         interval,
+        css_size: None,
     })
 }
 
@@ -414,6 +463,11 @@ where
     for (i, (text, style)) in segments.iter().enumerate() {
         if !is_tab_text(text) {
             x += measure(text, style);
+            continue;
+        }
+        if let Some(advance) = ts.css_advance(x, &mut measure) {
+            fills.push((i, TabFill { advance, leader: None }));
+            x += advance;
             continue;
         }
         let stop = next_tab_stop(ts, x);

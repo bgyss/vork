@@ -19,7 +19,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from release_inventory import registry_runtime
+from release_inventory import registry_runtime, registry_sdk
 from release_platforms import NPM_NATIVE, TARGETS
 from runtime_platform import check_runtime_platform, verify_macos_manifest
 
@@ -89,11 +89,13 @@ def main():
         p.error('registry candidate must use a final numeric version; private registries isolate rehearsals')
     tree = a.tree.resolve()
     binary = 'vork.exe' if a.platform == 'windows-x64' else 'vork'
+    meta = json.loads((ROOT / 'packages/ts/package.json').read_text())
     try:
         runtime = registry_runtime(tree, a.platform)
+        sdk_manifest, sdk = registry_sdk(tree, meta['exports'])
     except (ValueError, OSError) as error:
         p.error(str(error))
-    if json.loads((tree / 'sdk/package.json').read_text())['version'] != version:
+    if sdk_manifest.get('version') != version:
         p.error('release SDK version does not match Cargo version')
     # The native executable owns immutable build identity; a version alone can
     # describe many different SDK revisions. Require the full source commit
@@ -112,7 +114,7 @@ def main():
     if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--',
                                 'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml',
                                 'scripts/package-registries', 'scripts/registry-cli.cjs', 'scripts/release_inventory.py',
-                                'scripts/release_platforms.py', 'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
+                                'scripts/release_platforms.py', 'scripts/example_inventory.py', 'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
         p.error('registry packaging requires committed SDK and packaging sources')
     header = (tree / binary).read_bytes()
     if a.platform == 'linux-x64' and not (header[:5] == b'\x7fELF\x02' and struct.unpack_from('<H', header, 18)[0] == 62):
@@ -148,11 +150,11 @@ def main():
         (native / 'package.json').write_text(json.dumps(native_meta))
         subprocess.run([shutil.which('npm'), 'pack', '--ignore-scripts', '--pack-destination', str(a.output.resolve())], cwd=native, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         main = stage / 'main'
-        shutil.copytree(ROOT / 'packages/ts/dist', main / 'dist')
-        shutil.copy2(ROOT / 'packages/ts/scene.schema.json', main / 'scene.schema.json')
-        shutil.copy2(ROOT / 'LICENSE', main / 'LICENSE')
+        for name, source in sdk.items():
+            dest = main / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
         shutil.copy2(ROOT / 'scripts/registry-cli.cjs', main / 'cli.cjs')
-        meta = json.loads((ROOT / 'packages/ts/package.json').read_text())
         for key in ('scripts', 'devDependencies'):
             meta.pop(key, None)
         (main / 'README.md').write_text(f'# vork\n\n**vork is the {PITCH}.** Your agent writes a scene as code, renders it on your GPU, looks at the frame and fixes it. [vork.world]({HOMEPAGE}) · [GitHub]({SOURCE})\n\n' + 'Native renderer and TypeScript SDK. Install with `npm install @voyager-so/vork`, then run `npx vork init my-shot`. Follow init\'s printed next steps in my-shot. The default `std/final` first render is warmed by setup; use `--profile std/previs` for quicker previews. Run `npx vork setup` explicitly after upgrades or driver changes; setup can take minutes and prints progress. Import the SDK from `@voyager-so/vork`. Keep optional dependencies enabled; reinstall dependencies on each machine. Requires Node 22.18+ (older Node emits EBADENGINE warnings; upgrade, or run TypeScript source with node --experimental-strip-types scene.ts where supported), a supported GPU and its drivers; Linux/Windows video also needs ffmpeg. See https://github.com/voyager-so/vork for platform requirements and examples.\n')

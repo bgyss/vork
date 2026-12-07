@@ -24,7 +24,7 @@ import dielectric_scene;
 import vork_constants;
 import light_connection;
 #ifdef VORK_CAMERA_SPLIT
-[[vk::binding(14,4)]] public StructuredBuffer<float> receiver_emitter_weights : register(t29);
+[[vk::binding(13,4)]] public StructuredBuffer<float> receiver_emitter_weights : register(t29);
 #endif
 import vork_sampling;
 import frame;
@@ -41,16 +41,16 @@ import vork_shadow_ray;
 export uint shadow_ray_groups(uint index) {return objects[index].metadata.x;}
 export uint shadow_ray_material(uint index) {return objects[index].material_index;}
 // Use the exact connection selected by the BSDF/source estimator.
-public float3 ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,out float blocker,bool fibre=false) {
+public RasterShadowVisibility ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,out float blocker,bool fibre=false) {
     blocker=-1.;
     let flags=lights[light].shadow_offsets[REG_LIGHT_RAY_WORD];
-    if((flags&REG_LIGHT_RAY_SHADOWED)==0u) {return float3(1.);}
+    if((flags&REG_LIGHT_RAY_SHADOWED)==0u) {return RasterShadowVisibility(float3(1.));}
     LightConnection connection={};connection.direction=direction;connection.distance=distance;
     let receiver=Receiver(world,normal,error,0u,index,count,1u);
     let policy=ConnectionPolicy(lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,REG_RAY_SHADOW,(flags&REG_LIGHT_RAY_OPAQUE)!=0u);
     return ray_connection_transmittance(scene,geometry,receiver,connection,policy,blocker,fibre);
 }
-public float3 ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
+public RasterShadowVisibility ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
     float blocker;
     return ray_visibility_direction(scene,geometry,world,normal,light,direction,distance,error,index,count,blocker,fibre);
 }
@@ -82,18 +82,18 @@ import scene_programs;
 import ray_coverage;
 import shadow_coverage;
 import light_connection;
-export float3 shadow_ray_fields(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,uint groups,bool all_casters,uint sample_index) {
+export RasterShadowVisibility shadow_ray_fields(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,uint groups,bool all_casters,uint sample_index) {
     return field_shadow_transmittance<ScenePrograms,ReceiverGeometry>(geometry,geometry.words,ray,groups,all_casters,sample_index);
 }
 export float3 shadow_ray_contained(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,bool all_casters,uint groups,uint sample_index) {
     return shadow_contained_transmittance<ScenePrograms,ReceiverGeometry>(geometry,scene,geometry.words,ray,all_casters,groups,frame.lens.zw,sample_index);
 }
-export float3 shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 world_to_object,RayDesc ray,float distance,uint sample_index,uint sample_count) {
+export RasterShadowVisibility shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 world_to_object,RayDesc ray,float distance,uint sample_index,uint sample_count) {
     return shadow_candidate_transmittance<ScenePrograms,ReceiverGeometry>(geometry,scene,geometry.words,hit,world_to_object,ray,distance,frame.lens.zw,sample_index);
 }
 #ifdef VORK_FIBRE
 import hair_lighting;
-export float3 shadow_ray_fibre_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,uint sample_index,uint sample_count) {
+export RasterShadowVisibility shadow_ray_fibre_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,uint sample_index,uint sample_count) {
     let direction=ray.Direction;
     HitSurface surface;
 #ifdef VORK_NATIVE_CURVES
@@ -102,13 +102,13 @@ export float3 shadow_ray_fibre_candidate(RaytracingAccelerationStructure scene,R
         boundary.object=hit.instance_custom_data;boundary.instance=hit.instance_index;boundary.primitive=hit.primitive_index;
         boundary.barycentrics=hit.barycentrics;boundary.gaussian_point=ray.Origin+distance*direction;boundary.world_to_object=inverse;
         surface=dielectric_surface<Unspecialized,ScenePrograms,ReceiverGeometry>(geometry,boundary,direction,frame.lens.zw,Lobe(0u,0.));
-        if(surface.s.discarded) return float3(1.);
+        if(surface.s.discarded) return RasterShadowVisibility(float3(1.));
     } else
 #endif
     surface=hit_surface<Unspecialized,ScenePrograms,ReceiverGeometry>(geometry,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,frame.lens.zw);
     if (surface.s.is_hair) {
-        if (distance>ray.TMax) {return float3(1.);}
-        return surface.entering ? strand_forward_at(surface.s.hair0,surface.s.hair1,surface.s.strand,surface.s.geometric,-direction) : float3(1.);
+        if (distance>ray.TMax) {return RasterShadowVisibility(float3(1.));}
+        return RasterShadowVisibility(surface.entering ? strand_forward_at(surface.s.hair0,surface.s.hair1,surface.s.strand,surface.s.geometric,-direction) : float3(1.));
     }
     return shadow_candidate_transmittance<ScenePrograms,ReceiverGeometry,false,false>(geometry,scene,geometry.words,hit,inverse,ray,distance,frame.lens.zw,sample_index);
 }

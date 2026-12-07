@@ -1,4 +1,9 @@
     use super::*;
+
+    fn render_environment_linear(r: &Renderer, scene: &mut InstalledScene) -> Result<Vec<[f32;4]>> {
+        let mut frame = scene.create_frame_slot(r, ReadbackPrecision::Float)?;
+        scene.render_frame(r, &mut frame, 0.)?.linear_rgba.context("linear pixels")
+    }
     #[test]
     #[ignore="requires real GPU"]
     fn gpu_environment_moments_and_cdf_match_numerical_references()->Result<()> {
@@ -49,22 +54,17 @@
             {"name":"camera","type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1}}},
             {"type":"mesh","geometry":"shape_box","materials":["white"],"scale":[20,20,0.25]},
             {"type":"light","shape":"environment","material":"world","energy":1,"color":[1,1,1]}]);
-        let render=|scene:&InstalledScene|->Result<Vec<[f32;4]>> {
-            let mut frame=scene.create_frame_slot(&r,ReadbackPrecision::Float)?;
-            frame.submit_outputs(scene,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
-            Ok(frame.collect(&r)?.linear_rgba.context("linear pixels")?)
-        };
         // Seed the normal cache and wait only in the test for optional persistence.
-        let cold=r.install(vork_scene::v2::from_test_value(input.clone())?,&fixtures)?;
-        let original=render(&cold)?;
+        let mut cold=r.install(vork_scene::v2::from_test_value(input.clone())?,&fixtures)?;
+        let original=render_environment_linear(&r,&mut cold)?;
         r.wait(None)?;
         disk_cache::wait_persistence()?;
         let (warm,allocations)=crate::gpu_memory::test_buffer_allocations(||r.install(vork_scene::v2::from_test_value(input.clone())?,&fixtures));
-        let warm=warm?;
+        let mut warm=warm?;
         assert!(!allocations.iter().any(|label|label=="uniform environment proposal"),"complete warm install allocated a dummy: {allocations:?}");
         assert_eq!(warm.environment.distribution_size,[1,1],"warm raster allocated a proposal");
         assert!(warm.environment.distribution.is_none());
-        let cached=render(&warm)?;
+        let cached=render_environment_linear(&r,&mut warm)?;
         for (a,b) in cached.iter().zip(&original) {for c in 0..3 {assert!((a[c]-b[c]).abs()<1e-5,"cached raster changed energy: {a:?} {b:?}");}}
         // Exercise the validation-only GPU path and its actual allocation/dispatch
         // plan independently of the cached metadata used for lighting.
@@ -76,11 +76,17 @@
             r.queue.write_texture(source.texture.as_image_copy(),bytemuck::cast_slice(&[invalid,0.,0.,1.]),wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(16),rows_per_image:Some(1)},extent(1,1));
             assert!(validation.update(&r).is_err(),"warm source validation accepted {invalid}");
         }
+        let mut probes = input.clone();
+        probes["render"]["settings"]["fast_gi"] = serde_json::json!({"method":"ray"});
+        probes["render"]["settings"]["probes"] = serde_json::json!({"volume":{"rays_per_probe":32}});
+        let probes = r.install(vork_scene::v2::from_test_value(probes)?,&fixtures)?;
+        assert!(probes.plan.effects.probes && probes.plan.effects.ray_indirect);
+        assert!(probes.environment.distribution.is_none(),"probe GI retained an unused World proposal");
         input["render"]["settings"]["integrator"]=serde_json::json!("path");
         input["render"]["settings"]["samples"]=serde_json::json!(256);
-        let path=r.install(vork_scene::v2::from_test_value(input)?,&fixtures)?;
+        let mut path=r.install(vork_scene::v2::from_test_value(input)?,&fixtures)?;
         assert_ne!(path.environment.distribution_size,[1,1],"warm path lost its proposal");
-        let reference=render(&path)?;
+        let reference=render_environment_linear(&r,&mut path)?;
         for c in 0..3 {
             let mean=|pixels:&Vec<[f32;4]>|pixels.iter().map(|p|p[c] as f64).sum::<f64>()/pixels.len() as f64;
             let raster=mean(&cached);let path=mean(&reference);
@@ -648,6 +654,85 @@ import vork_prelude;
         }
         drop(mapped);r.errors.check()?;Ok(())
     }
+    #[test]
+    #[ignore = "requires real GPU"]
+    fn raster_world_shadows_preserve_texel_interpolation_and_receiver_links() -> Result<()> {
+        use serde_json::json;
+
+        let r = Renderer::new()?;
+        let directory = tempfile::tempdir()?;
+        let map = directory.path().join("sun.png");
+        // Match the bake grid so the lobe occupies one retained texel. A
+        // smaller input would already acquire a bilinear shoulder in the bake.
+        let [width,height] = constants::ENVIRONMENT_PROGRAM_SIZE;
+        let mut texels = image::RgbImage::new(width,height);
+        texels.put_pixel(3*width/4,height/2,image::Rgb([255;3]));
+        texels.save(&map)?;
+        let mut input = json!({"version":2});
+        input["images"] = json!({"map":{"file":"sun.png","color_space":"Linear Rec.709","mag_filter":"linear"}});
+        input["materials"] = json!({
+            "world":{"program":"std/environment_image","inputs":{"image":{"image":"map"}}},
+            "white":{"inputs":{"base_color":[1,1,1],"specular_weight":0}},
+            "black":{"inputs":{"base_color":[0,0,0],"specular_weight":0}}
+        });
+        input["render"] = json!({"resolution":[81,41],"settings":{
+            "integrator":"raster","fast_gi":{"method":"ray"},"reflections":"environment","denoiser":null,"samples":64}});
+        input["nodes"] = json!([
+            {"name":"camera","type":"camera","translation":[0,0,5],"material":{
+                "program":"std/camera","inputs":{"projection":"ortho","ortho_scale":1}}},
+            {"name":"receiver","type":"mesh","geometry":{"std":"box","size":[4,3,0.2]},"materials":["white"]},
+            {"name":"world","type":"light","shape":"environment","material":"world","energy":100.0*(width*height) as f32/2048.0},
+            {"name":"blocker","type":"mesh","geometry":{"std":"box","size":[2,4,0.02]},
+                "translation":[1,0,0.1+width as f32/32.0],"visible_camera":false,"materials":["black"]}
+        ]);
+
+        let render = |mut input: serde_json::Value| -> Result<Vec<[f32;4]>> {
+            vork_std::expand_scene(&mut input, directory.path())?;
+            let mut scene = r.install(vork_scene::v2::from_test_value(input)?,directory.path())?;
+            render_environment_linear(&r,&mut scene)
+        };
+        let mean = |pixels: &[[f32;4]], columns: std::ops::Range<usize>| {
+            (12..29).flat_map(|y| columns.clone().map(move |x| pixels[y*81+x][0]))
+                .sum::<f32>()/(17*columns.len()) as f32
+        };
+        let mut contrasts = Vec::new();
+        // Move the square-edged blocker from inside the bright texel to its
+        // bilinear shoulder. The camera never sees the blocker itself.
+        for x in [-0.09,0.02] {
+            input["nodes"][3]["translation"][0] = json!(1.+x);
+            let raster = render(input.clone())?;
+            let mut path_input = input.clone();
+            path_input["render"]["settings"] = json!({"integrator":"path","denoiser":null,"samples":512});
+            let path = render(path_input)?;
+            let contrast = |pixels: &[[f32;4]]| {
+                let open = mean(pixels,12..20);
+                assert!(open>0.1,"bright texel did not light the open receiver: {open}");
+                1.-mean(pixels,39..42)/open
+            };
+            let (actual, reference) = (contrast(&raster),contrast(&path));
+            eprintln!("blocker edge {x}: raster {actual}, path {reference}");
+            assert!((actual-reference).abs()<0.045,"edge {x}: raster {actual}, path {reference}");
+            contrasts.push(reference);
+        }
+        assert!(contrasts[0]>contrasts[1]+0.15 && contrasts[1]>0.055,"unexpected Path edge contrasts {contrasts:?}");
+
+        // Coplanar, touching receivers share reconstruction support around the
+        // center column. Only the left receiver belongs to the source group.
+        input["nodes"][1] = json!({"name":"linked","type":"mesh","translation":[-1,0,0],
+            "geometry":{"std":"box","size":[2,3,0.2]},"materials":["white"],"light_link_tags":["sunlit"]});
+        input["nodes"][2]["illuminates"] = json!(["sunlit"]);
+        input["nodes"][3] = json!({"name":"unlinked","type":"mesh","translation":[1,0,0],
+            "geometry":{"std":"box","size":[2,3,0.2]},"materials":["white"]});
+        let linked = render(input)?;
+        let lit = mean(&linked,32..38);
+        let near_lit = mean(&linked,38..40);
+        let dark = mean(&linked,41..43);
+        eprintln!("linked receivers: lit {lit}, near lit {near_lit}, unlinked {dark}");
+        assert!(lit>0.1 && near_lit>0.85*lit && dark<0.001*lit);
+        r.errors.check()?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires pinned Slang and Vulkan"]
     fn environment_mis_energy_links_and_null_connections() -> Result<()> {

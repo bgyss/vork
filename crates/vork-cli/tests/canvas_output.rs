@@ -101,38 +101,6 @@ fn scaled_path_matte_and_visible_paint_sample_the_same_pixel_neighbors() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Compare the actual recorder with both switch settings on either side of a
-/// pass boundary. The comparison stays valid if the gradient decoder changes.
-#[cfg(feature = "packing-oracle")]
-#[test]
-#[ignore = "requires a real GPU and the packing-oracle feature"]
-fn path_run_preserves_ordinary_depth_bands() {
-    use std::io::Write;
-    let root = std::env::temp_dir().join(format!("vork-depth-bands-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let scene = root.join("scene.json");
-    for fillers in [335_541, 335_542] {
-        let mut source = std::io::BufWriter::new(fs::File::create(&scene).unwrap());
-        source.write_all(br##"{"version":2,"composition":{"space":"2d","color_space":"Linear Rec.709"},"render":{"resolution":[4,4],"background":"#000000"},"nodes":["##).unwrap();
-        for _ in 0..fillers {
-            source.write_all(br##"{"type":"path","d":"M256 0h1v1h-1Z","fill":"#e62918"},"##).unwrap();
-        }
-        source.write_all(br##"{"type":"path","d":"M0 0h4v4H0Z","fill":"#ff000080"},{"type":"path","d":"M0 0h4v4H0Z","fill":"linear-gradient(90deg, blue, blue)"}]}"##).unwrap();
-        source.flush().unwrap();
-        let picture = |packed| {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_vork"));
-            cmd.current_dir(&root).args(["render", "scene.json", "--at", "0", "--out", "still.png"]);
-            if packed { cmd.env_remove("VORK_TEST_DISABLE_PATH_PACKING"); }
-            else { cmd.env("VORK_TEST_DISABLE_PATH_PACKING", "1"); }
-            let run = cmd.output().unwrap();
-            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-            fs::read(root.join("still.png")).unwrap()
-        };
-        assert_eq!(picture(false), picture(true), "{fillers} offscreen paths");
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
 #[test]
 #[ignore = "requires a supported GPU, pinned Slang and VORK_GPU_TESTS=1"]
 fn group_compositor_draws_one_local_picture_between_siblings() {
@@ -783,6 +751,41 @@ fn previs_placed_world_uses_the_standalone_capture_instant() {
 
 #[test]
 #[ignore = "requires a supported GPU, pinned Slang and VORK_GPU_TESTS=1"]
+fn raster_canvas_world_reports_visibility_samples() {
+    use serde_json::{Value, json};
+    assert_eq!(std::env::var("VORK_GPU_TESTS").as_deref(), Ok("1"));
+    let root = tempfile::tempdir().unwrap();
+    let nodes = json!([
+        {"type":"camera","name":"cam","translation":[0,0,4]},
+        {"type":"mesh","name":"ball","geometry":{"std":"sphere","radius":0.55}},
+        {"type":"light","name":"key","shape":"point","translation":[1,2,3],"energy":140}
+    ]);
+    let render = json!({"resolution":[64,48],"motion_blur":{"shutter":0}});
+    let standalone = json!({"version":2,"render":render,"nodes":nodes});
+    let canvas = json!({"version":2,"composition":{"space":"2d"},"render":render,
+        "nodes":[{"name":"world","composition":{"space":"3d"},"children":nodes}]});
+    let vork = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
+    let run = |scene: &Value, out: &str, samples: u32| -> Value {
+        fs::write(root.path().join("scene.json"), scene.to_string()).unwrap();
+        let output = Command::new(&vork).current_dir(root.path())
+            .args(["render", "scene.json", "--out", out, "--at", "0",
+                "--profile", "std/final", "--set", &format!("samples={samples}")])
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(
+            &fs::read(root.path().join(format!("{out}.timings.json"))).unwrap()).unwrap()
+    };
+    for samples in [1, 2, 4, 8] {
+        let reference = run(&standalone, "world.png", samples);
+        let embedded = run(&canvas, "canvas.png", samples);
+        let standalone_count = &reference["samples"][0]["sample_count"];
+        assert_eq!(*standalone_count, samples);
+        assert_eq!(&embedded["samples"][0]["worlds"][0]["sample_count"], standalone_count);
+    }
+}
+
+#[test]
+#[ignore = "requires a supported GPU, pinned Slang and VORK_GPU_TESTS=1"]
 fn world_reports_agree_with_standalone_and_follow_movie_frames() {
     use serde_json::{Value, json};
     assert_eq!(std::env::var("VORK_GPU_TESTS").as_deref(), Ok("1"));
@@ -821,6 +824,7 @@ fn world_reports_agree_with_standalone_and_follow_movie_frames() {
         for key in ["profile", "samples", "adaptive", "denoise", "resolution"] {
             assert_eq!(settings[key], standalone["render_settings"][key], "{key}");
         }
+        assert_eq!(standalone["samples"][0]["sample_count"], settings["samples"]);
         assert_eq!(sample["sample_count"], standalone["samples"][0]["sample_count"]);
         check_world_gpu_timing(&standalone["samples"][0], sample);
     };

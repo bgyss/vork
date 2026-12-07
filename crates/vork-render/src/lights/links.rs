@@ -47,12 +47,19 @@ impl Links {
     fn selection(&mut self, names: Option<&[String]>) -> Result<Selection> {
         Ok(Selection {mask: self.union(0, names.unwrap_or_default())?, all: names.is_none()})
     }
-    #[cfg(test)]
     fn intersects(&self, a: u32, b: u32) -> bool {
         self.bits(a).iter().zip(self.bits(b)).any(|(a,b)| a&b != 0)
     }
     pub fn illuminates(&self, node: usize) -> Selection {self.illuminates.get(node).copied().unwrap_or(ALL)}
     pub fn shadowed_by(&self, node: usize) -> Selection {self.shadowed_by.get(node).copied().unwrap_or(ALL)}
+    pub fn illuminates_any(&self, light: usize, groups: &BTreeSet<u32>) -> bool {
+        let selection = self.illuminates(light);
+        !groups.is_empty() && (selection.all || groups.iter().any(|&group| self.intersects(selection.mask, group)))
+    }
+    pub fn casts_on(&self, light: usize, groups: u32) -> bool {
+        let selection = self.shadowed_by(light);
+        selection.all || self.intersects(selection.mask, groups)
+    }
     pub fn new(nodes: &[EvalNode]) -> Result<Self> {
         let mut names = BTreeSet::new();
         for node in nodes.iter().map(|n| &n.node) {
@@ -73,16 +80,16 @@ impl Links {
         }
         Ok(result)
     }
-    pub fn object_groups(&mut self, root: usize, source: &v2::Node, path: &[(usize,String)]) -> Result<u32> {
-        let mut groups = self.groups[root];
-        if let v2::NodeKind::Asset {nodes,..} = &source.kind {
-            for (index,name) in path {
-                if let Some(own) = buffers::imported_override(nodes,*index,name).and_then(|n|n.light_link_tags.as_ref()) {
-                    groups = self.union(groups,own)?;
-                }
-            }
-        }
-        Ok(groups)
+    /// `inherited` united with an imported node's own tags (resolved per node
+    /// by `buffers::ImportedNodes`).
+    pub(crate) fn imported_groups(&mut self, inherited: u32, own: &[String]) -> Result<u32> {
+        self.union(inherited, own)
+    }
+    /// Whether the interned set at `groups` contains the tag `name`.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, groups: u32, name: &str) -> bool {
+        let index = self.names[name];
+        self.bits(groups).get(index / 32).is_some_and(|word| word & (1 << (index % 32)) != 0)
     }
     /// Relocate every handle once, after all imported memberships are interned.
     pub fn finish(&mut self, words: &mut Vec<u32>, record_words: u32, objects: &mut [Object]) -> Result<()> {

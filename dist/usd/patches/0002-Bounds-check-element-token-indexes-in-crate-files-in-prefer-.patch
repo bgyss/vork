@@ -1,0 +1,28 @@
+Bounds-check element token indexes in crate files in prefer-safety-over-speed mode.
+
+(Internal change: 2391097)
+
+(cherry picked from commit f623b4e9c13a9408073ecbfa7f57a01309f2cde3)
+---
+
+diff --git a/pxr/usd/sdf/crateFile.cpp b/pxr/usd/sdf/crateFile.cpp
+index e3f0db8091..093dc2fc31 100644
+--- a/pxr/usd/sdf/crateFile.cpp
++++ b/pxr/usd/sdf/crateFile.cpp
+@@ -3760,6 +3760,16 @@ CrateFile::_ReadPathsImpl(Reader reader,
+             parentPath = SdfPath::AbsoluteRootPath();
+             _paths[h.index.value] = parentPath;
+         } else {
++            // Bounds-check token index values in safety-over-speed mode.
++            if constexpr (SafetyOverSpeed) {
++                if (h.elementTokenIndex.value >= _tokens.size()) {
++                    TF_RUNTIME_ERROR("Corrupt element token index in crate "
++                        "file (%u > %zu)",
++                        h.elementTokenIndex.value, _tokens.size());
++                    return;
++                }
++            } // SafetyOverSpeed
++
+             auto const &elemToken = _tokens[h.elementTokenIndex.value];
+             _paths[h.index.value] =
+                 h.bits & _PathItemHeader::IsPrimPropertyPathBit ?

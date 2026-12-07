@@ -55,6 +55,8 @@ pub fn ellipsize_line<M: TextMeasurer>(line: &mut Line, width: f64, measurer: &M
     // The ellipsis ends the text: a justified paragraph leaves this line as it is, and it replaces a hyphen.
     line.soft_wrap = false;
     line.space_px = None;
+    line.hanging_segments = 0;
+    line.hanging_width = 0.0;
     if line.segments.last().is_some_and(|s| s.hyphen) {
         line.segments.pop();
     }

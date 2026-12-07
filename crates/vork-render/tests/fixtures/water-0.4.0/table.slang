@@ -7,8 +7,14 @@ import std.grid;
 struct Inputs { FloatGrid wetness; };
 Closure surface(ShadingContext c,Inputs i) {
     Closure m={};float3 p=c.POSITION;
-    float grain=noise(p*float3(.35,3.,20.),9.,3.);
-    float longgrain=noise(p*float3(.15,1.,8.),4.,3.);
+    NoiseOptions grainOptions = NoiseOptions();
+    grainOptions.scale = 9.;
+    grainOptions.detail = 3.;
+    float grain=noise(p*float3(.35,3.,20.), grainOptions);
+    NoiseOptions longgrainOptions = NoiseOptions();
+    longgrainOptions.scale = 4.;
+    longgrainOptions.detail = 3.;
+    float longgrain=noise(p*float3(.15,1.,8.), longgrainOptions);
     float board=floor((p.z+10.)/.32);
     float tint=.85+.15*sin(board*7.13);
     float seam=smoothstep(.008,.014,min(frac((p.z+10.)/.32),1.-frac((p.z+10.)/.32))*.32);

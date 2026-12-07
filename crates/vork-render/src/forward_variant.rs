@@ -2,6 +2,29 @@
 //! this file too, so the precompiled generic and runtime variants come from one
 //! definition (docs/design/shaders.md: a variant is one `IVariant` type).
 
+/// The native raster film consumers, shared by shipped and installed shaders.
+const RASTER_FILM_STAGES: &[(&[&str], &[&str])] = &[
+    // Source module names also apply when validating a module without an entry.
+    (&["gi_ray"], &["gi_programs"]),
+    (&["reflections_hits"], &["reflections_programs"]),
+    (&["probe_update"], &["probe_programs"]),
+    (&[], &["surface_main"]),
+    (&[], &[
+        "camera_evaluate", "camera_index", "camera_classify", "camera_prefix",
+        "camera_scatter", "camera_combine", "camera_receivers", "decoupled_programs",
+    ]),
+    (&[], &["controls_fs", "transparent_controls_fs"]),
+];
+
+pub fn raster_film_flag(module: &str, entry: Option<&str>) -> Option<&'static str> {
+    RASTER_FILM_STAGES
+        .iter()
+        .any(|(modules, entries)| {
+            modules.contains(&module) || entry.is_some_and(|entry| entries.contains(&entry))
+        })
+        .then_some("-DVORK_RASTER_FILM")
+}
+
 /// CPU-only installed capabilities. Shaders receive folded bools, not this mask.
 /// Keep independently authored response and transport flags beyond the first word.
 pub type FeatureMask = u128;
@@ -76,6 +99,13 @@ pub const FEATURE_SCATTERING: FeatureMask = 1 << 81;
 /// proof only in a scene-union key.
 /// Transmission alone does not imply partial coverage.
 pub const FEATURE_SURFACE_COVERAGE: FeatureMask = 1 << 82;
+/// Installed source bounds for the secondary raster kernels. Other keys
+/// retain all source proposals by default.
+pub const FEATURE_SECONDARY_EXACT_LIGHTS: FeatureMask = 1 << 83;
+pub const FEATURE_SECONDARY_SINGLE_LIGHT: FeatureMask = 1 << 84;
+pub const FEATURE_SECONDARY_NO_MESH_EMITTERS: FeatureMask = 1 << 85;
+pub const FEATURE_SECONDARY_SOURCE_BOUNDS: FeatureMask = FEATURE_SECONDARY_EXACT_LIGHTS
+    | FEATURE_SECONDARY_SINGLE_LIGHT | FEATURE_SECONDARY_NO_MESH_EMITTERS;
 /// Four emitter kinds, matching Light.position.w (sun, point, spot, area).
 pub const FEATURE_LIGHT_SHIFT: u32 = 51;
 pub const FEATURE_LIGHT_SUN: FeatureMask = 1 << FEATURE_LIGHT_SHIFT;
@@ -227,6 +257,9 @@ pub fn variant_capabilities(f: FeatureMask, ray_shadows: bool, subsurface: bool,
         ("has_scattering", Capability::Bool(f & FEATURE_INSTALLED == 0 || f & FEATURE_SCATTERING != 0)),
         ("installed", Capability::Bool(installed)),
         ("has_surface_coverage", Capability::Bool(scene(FEATURE_SURFACE_COVERAGE))),
+        ("has_analytic_light_tree", Capability::Bool(f & FEATURE_SECONDARY_EXACT_LIGHTS == 0)),
+        ("has_multiple_analytic_lights", Capability::Bool(f & FEATURE_SECONDARY_SINGLE_LIGHT == 0)),
+        ("has_mesh_emitters", Capability::Bool(f & FEATURE_SECONDARY_NO_MESH_EMITTERS == 0)),
     ]
 }
 
@@ -296,7 +329,7 @@ pub fn probe_registers(first: u32) -> [String; 3] {
 /// verify every index against the renderer's actual bind-group entries.
 pub fn hit_kernel_registers(module: &str, probes: bool) -> Vec<String> {
     let material = match module {
-        "gi_ray" => 11,
+        "gi_ray" => 12,
         "reflections_hits" => 14,
         "probe_update" => 14,
         "path" => 19,

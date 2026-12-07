@@ -1,3 +1,5 @@
+import loop_bound;
+import vork_constants;
 // Retained stackless exit trees. Clients provide storage and current vertices;
 // topology, bounds traversal and outward triangle acceptance are shared.
 interface IExitGeometry {
@@ -9,8 +11,9 @@ struct MeshExit {float distance;float2 barycentric;uint triangle;bool found;};
 MeshExit mesh_exit<G:IExitGeometry>(G geometry,uint count,float3 p,float3 d,float maximum,float edge) {
     MeshExit hit={maximum,float2(0.),0u,false};
     var node=0u;
-    for (;;) {
-        if (node>=count) break;
+    for (uint trips=0u;;trips++) {
+        if(node>=count) break;
+        if(loop_exhausted(trips,count,REG_LOOP_SITE_MESH_EXIT)) return hit;
         let low=geometry.word(node,0u);let high=geometry.word(node,1u);
         if (geometry.bounded()) {
             let raw_lo=asfloat(low.xyz);let raw_hi=asfloat(high.xyz);

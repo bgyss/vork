@@ -1,0 +1,50 @@
+#usda 1.0
+( metersPerUnit = 1 )
+def Material "Surface"
+{
+    token outputs:surface.connect = </Surface/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Surface/Color.outputs:rgb>
+        float inputs:opacity.connect = </Surface/Mask.outputs:r>
+        float inputs:opacityThreshold = 0.4
+        float inputs:roughness.connect = </Surface/Rough.outputs:g>
+        float inputs:metallic = 0.6
+        token outputs:surface
+    }
+    def Shader "Color"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @color.png@
+        float3 outputs:rgb
+    }
+    def Shader "Mask"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @mask.png@
+        float outputs:r
+    }
+    def Shader "Rough"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @rough.png@
+        float outputs:g
+    }
+}
+def Material "MetalMap"
+{
+    token outputs:surface.connect = </MetalMap/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        float inputs:metallic.connect = </MetalMap/Metal.outputs:r>
+        token outputs:surface
+    }
+    def Shader "Metal"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @metal.png@
+        float outputs:r
+    }
+}

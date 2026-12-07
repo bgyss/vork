@@ -377,6 +377,15 @@ impl CjkSpacing {
     }
 }
 
+/// The preserving CSS modes opt into CSS whitespace layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhiteSpace {
+    #[default]
+    Legacy,
+    Pre,
+    PreWrap,
+}
+
 /// A paragraph's indents, hyphenation, composer and word spacing. The default changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ParagraphFormat {
@@ -396,6 +405,7 @@ pub struct ParagraphFormat {
     pub spacing: CjkSpacing,
     /// The hyphenation patterns, from `--nf-lang`.
     pub lang: HyphLang,
+    pub white_space: WhiteSpace,
 }
 
 impl ParagraphFormat {
@@ -409,6 +419,7 @@ impl ParagraphFormat {
         breaking: LineBreaking::DEFAULT,
         spacing: CjkSpacing::DEFAULT,
         lang: HyphLang::EnUs,
+        white_space: WhiteSpace::Legacy,
     };
 
     pub fn is_default(&self) -> bool {
@@ -486,6 +497,13 @@ impl ParagraphFormat {
                 if let Some(a) = Autospace::parse(value) {
                     self.spacing.autospace = a;
                 }
+            }
+            "white-space" => {
+                self.white_space = match value {
+                    "pre" => WhiteSpace::Pre,
+                    "pre-wrap" => WhiteSpace::PreWrap,
+                    _ => WhiteSpace::Legacy,
+                };
             }
             LANG_PROPERTY => {
                 if let Some(lang) = HyphLang::from_tag(value) {

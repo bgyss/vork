@@ -283,6 +283,7 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
             // their output from Shade even when this view takes the full path.
             "full-resolution reflection estimates",
             "AOV resolved",
+            "raster coverage",
             "refraction pyramid",
             "refraction receivers",
             "subsurface records",
@@ -303,7 +304,7 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
         .when(plan.screen_refraction)
         .run(Run::Color)
         .reads(&["visibility slots", "cluster light lists", "ray structures", "light probe volume", "refraction pyramid", "refraction receivers", "HDR resolved", "AOV resolved"])
-        .writes(&["refraction pyramid", "HDR resolved", "AOV resolved", "reflection records", "reflection guides"]);
+        .writes(&["refraction pyramid", "HDR resolved", "AOV resolved", "raster coverage", "reflection records", "reflection guides"]);
     b.pass(Path)
         .when(e.path)
         .run(if e.implicit {Run::Always} else {Run::Color})
@@ -491,7 +492,6 @@ impl Graph {
             (false,false)=>&[],
         };
         if let Some(outputs)=outputs {
-            let contact = outputs.beauty && settings.map_or(plan.effects.studio_contact, |s| s.studio_clay.is_some());
             for d in &mut b.0 {
                 match d.pass {
                     Pass::Compositor => {d.reads=outputs.resources();d.enabled &= outputs.color;},
@@ -499,7 +499,6 @@ impl Graph {
                         d.enabled &= outputs.beauty || outputs.catcher;
                         if !plan.effects.indirect && !plan.effects.reflections {
                             d.reads=vec!["HDR resolved","linear sample accumulation"];
-                            if contact { d.reads.extend(["resolved depth", "resolved normals"]); }
                         }
                     },
                     Pass::Denoise => {
@@ -507,7 +506,7 @@ impl Graph {
                         if plan.effects.path {d.reads.retain(|name|*name!="resolved normals");}
                     },
                     Pass::Controls => d.enabled &= plan.effects.standalone_controls(Some(outputs)),
-                    Pass::Shade => d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher,
+                    Pass::Shade => d.enabled &= outputs.beauty || outputs.coverage || outputs.aovs || outputs.catcher,
                     Pass::Path => {
                         d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher || (plan.effects.implicit && outputs.controls());
                         if !plan.effects.denoise {d.reads.retain(|name|*name!="denoising guides");}
@@ -516,16 +515,32 @@ impl Graph {
                     Pass::Resolve if plan.effects.fuse_controls() && outputs.color => {
                         d.reads=vec!["HDR resolved","linear sample accumulation"];
                         if outputs.controls() {d.reads.extend(MSAA);}
-                        else if contact {d.reads.extend(["depth 4x", "ID 4x", "world normals 4x"]);}
                     },
                     Pass::Resolve if plan.effects.compositor || !outputs.color || (!plan.effects.indirect && !plan.effects.reflections) => {
                         d.reads=if outputs.color {if plan.effects.compositor {vec!["compositor colour"]} else {vec!["HDR resolved","linear sample accumulation"]}} else if plan.effects.fuse_controls() && outputs.controls() {MSAA.to_vec()} else {Vec::new()};
-                        for (needed,name) in [(outputs.controls() || contact,"resolved depth"),(outputs.controls(),"resolved IDs"),(outputs.normals || contact,"resolved normals"),(outputs.motion,"resolved motion")] {
+                        for (needed,name) in [(outputs.controls(),"resolved depth"),(outputs.controls(),"resolved IDs"),(outputs.normals,"resolved normals"),(outputs.motion,"resolved motion")] {
                             if needed && !plan.effects.fuse_controls() {d.reads.push(name);}
                         }
                     },
                     Pass::AovResolve => d.enabled &= outputs.aov_output,
                     _=>(),
+                }
+            }
+        }
+        let contact = settings.map_or(plan.effects.studio_contact, |s| s.studio_contact_enabled())
+            && outputs.is_none_or(|o| o.beauty);
+        if contact {
+            // The studio caster hierarchy is populated in the first colour
+            // resolve. Keep the nominal inputs and the single-sample
+            // visibility guide live until that dispatch.
+            let pass = if b.0.iter().any(|d| d.pass == Pass::PostSource && d.enabled) {
+                Pass::PostSource
+            } else {
+                Pass::Resolve
+            };
+            for d in b.0.iter_mut().filter(|d| d.pass == pass) {
+                for name in ["depth 4x", "ID 4x", "world normals 4x", "decoupled AO normals"] {
+                    if !d.reads.contains(&name) { d.reads.push(name); }
                 }
             }
         }
@@ -624,23 +639,21 @@ impl Graph {
     }
 }
 
-/// Only a zero closest queue in every band proves that the sample has finished.
+/// Timing feedback for tile admission, collected between completed launches.
 pub(crate) struct PathFeedback {
-    tiles: crate::passes::path::TileBudget,
+    pub(crate) tiles: crate::passes::path::TileBudget,
     pool_address: u64,
     sample_batch: usize,
-    round_bytes: u64,
     bands: Vec<(wgpu::Buffer, u64)>,
-    readback: wgpu::Buffer,
+    /// Pending spans, then every interval pair a readback closes. Grows to
+    /// the most pairs one readback has needed.
+    readback: std::sync::Mutex<wgpu::Buffer>,
     resolve: Option<wgpu::Buffer>,
     state: std::sync::Mutex<PathFeedbackState>,
 }
 
 #[derive(Default)]
 struct PathFeedbackState {
-    drained: bool,
-    next_probe: usize,
-    sample_probe: usize,
     /// The next leaf no chosen launch has covered, and whether the current
     /// chunk was passed over because another launch covers its leaves.
     covered: u32,
@@ -648,8 +661,8 @@ struct PathFeedbackState {
     /// This frame has timed one whole image, so a block of contiguous leaves
     /// may be sized from it.
     image_timed: bool,
-    /// The worst cost per ray of any launch timed by this frame's live-queue
-    /// readbacks, as primary visibility and the bounces after it. Infinite
+    /// The worst cost per ray of a completed launch this frame, for primary
+    /// visibility and the bounces after it. Infinite
     /// after an interval that could not be timed.
     worst_ms: [f64; 2],
     /// Interleaved leaves: the latest launch of the most rays, and the latest
@@ -693,6 +706,11 @@ struct TimedLaunch { launch: u32, rays: u32, ms: [f64; 2] }
 const EXTRAPOLATION_LIMIT: f64 = 3.;
 
 impl PathFeedbackState {
+    fn complete_timed_tile(&mut self, costs: Vec<(u32, u32, f64)>, tiles: &crate::passes::path::TileBudget) {
+        self.add_costs(costs, tiles.interleaved);
+        if self.covered >= tiles.leaves { self.image_timed = true; }
+    }
+
     /// Sum each launch's interval costs per ray. Its first interval is
     /// primary visibility, the rest are its bounces, and its partial sums only
     /// grow. Of equal interleaved launches the latest counts: the frame's
@@ -752,11 +770,26 @@ impl PathFeedbackState {
     }
 }
 
-/// A growing recording reads the timestamps of the intervals it just closed
-/// with the live-queue widths, in the submission the host already waits on,
-/// and those of earlier samples' steps that had no measured cost.
-const LIVE_PAIRS: u64 = 8;
+/// A growing recording reads the timestamps of every interval it just closed
+/// before sizing the next tile, along with earlier steps that had no measured
+/// cost. Interval pairs resolve in batches through `RESOLVE_PAIRS` staging
+/// slots, since a resolve destination must be 256-byte aligned.
+const RESOLVE_PAIRS: u64 = 8;
 const LIVE_SPANS: u64 = 8;
+const SPANS_BYTES: u64 = LIVE_SPANS * 16;
+
+/// The milliseconds of each closed interval, given as (launch, rays, has a
+/// query pair), from the pairs resolved in order for the intervals that
+/// have one. An interval without a readable pair has none.
+fn read_intervals(intervals: impl IntoIterator<Item = (u32, u32, bool)>, ticks: &[u64], period: f32)
+    -> Vec<(u32, u32, Option<f64>)> {
+    let mut pairs = ticks.chunks_exact(2);
+    intervals.into_iter().map(|(launch, rays, queried)| {
+        let ms = queried.then(|| pairs.next()).flatten()
+            .and_then(|pair| crate::timing::elapsed_ms(pair[0], pair[1], period));
+        (launch, rays, ms)
+    }).collect()
+}
 
 /// The cost per ray of each path interval a readback closed. The host time
 /// since the previous readback (`host_ms`) bounds all of this readback's work.
@@ -778,75 +811,70 @@ fn charge_intervals(read: Vec<(u32, u32, Option<f64>)>, host_ms: f64) -> Vec<(u3
 }
 
 impl PathFeedback {
-    pub(crate) fn new(device: &wgpu::Device, bands: Vec<(wgpu::Buffer, u64)>, pool_address:u64, round_bytes:u64, sample_batch: usize, tiles: crate::passes::path::TileBudget) -> Self {
-        let widths = (bands.len() as u64 * 4).next_multiple_of(8);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live path widths"),
-            size: widths + if tiles.grows { (LIVE_PAIRS + LIVE_SPANS) * 16 } else { 0 },
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+    pub(crate) fn new(device: &wgpu::Device, bands: Vec<(wgpu::Buffer, u64)>, pool_address:u64, sample_batch: usize, tiles: crate::passes::path::TileBudget) -> Self {
+        let readback = Self::timing_readback(device, if tiles.grows { SPANS_BYTES + RESOLVE_PAIRS * 16 } else { 8 });
         let resolve = tiles.grows.then(|| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live path interval timestamps"),
-            size: LIVE_PAIRS * 256,
+            size: RESOLVE_PAIRS * 256,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         }));
-        Self { tiles, pool_address, sample_batch, round_bytes, bands, readback, resolve, state: Default::default() }
+        Self { tiles, pool_address, sample_batch, bands, readback: std::sync::Mutex::new(readback), resolve, state: Default::default() }
     }
 
-    /// Whether every band's closest queue is empty for this round, and the
-    /// launch, rays and cost per ray of each path interval closed since the
-    /// previous readback (see `charge_intervals`). Without a round only the
-    /// intervals are read.
-    fn all_drained(&self, round: Option<usize>, encoder: &mut wgpu::CommandEncoder,
-                   r: &crate::Renderer, segments: &mut crate::command_finish::Segments,
-                   since: &mut Option<std::time::Instant>) -> Result<(bool, Vec<(u32, u32, f64)>)> {
-        // Closest occupies the first indirect triple in each round header.
-        for (index, (buffer, header)) in self.bands.iter().enumerate() {
-            let Some(round) = round else { break };
-            let offset = header + round as u64 * self.round_bytes;
-            encoder.copy_buffer_to_buffer(buffer, offset, &self.readback, index as u64 * 4, 4);
-        }
-        let widths = (self.bands.len() as u64 * 4).next_multiple_of(8);
-        // Test only: round 0's camera width, in the one band's padding word.
-        #[cfg(test)]
-        if let (Some(_), Some(1), [(buffer, header)]) = (&r.test_path_launches, round, &self.bands[..]) {
-            encoder.copy_buffer_to_buffer(buffer, *header, &self.readback, 4, 4);
-        }
+    fn timing_readback(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path tile timing readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Collect the completed launch intervals before choosing a larger tile.
+    fn launch_costs(&self, encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
+                    segments: &mut crate::command_finish::Segments,
+                    since: &mut Option<std::time::Instant>) -> Result<Vec<(u32, u32, f64)>> {
         // A measured recording does not grow: its intervals are not read.
         let mut intervals = segments.take_path_intervals();
         if self.resolve.is_none() && !self.tiles.host_timed { intervals.clear(); }
+        // Host-timed recordings charge the host bound and read no pairs.
+        let queries: Vec<_> = if self.tiles.host_timed { Vec::new() }
+            else { intervals.iter().filter_map(|i| i.query.as_ref()).collect() };
+        let pairs_bytes = queries.len() as u64 * 16;
 
+        // A first image of contiguous leaves closes a primary and a bounce
+        // interval per leaf before its one readback.
+        let mut readback = self.readback.lock().unwrap();
+        if self.resolve.is_some() && readback.size() < SPANS_BYTES + pairs_bytes {
+            *readback = Self::timing_readback(&r.device, SPANS_BYTES + pairs_bytes.next_power_of_two());
+        }
         if let Some(resolve) = &self.resolve {
-            for (slot, (queries, begin)) in intervals.iter().filter_map(|i| i.query.as_ref()).take(LIVE_PAIRS as usize).enumerate() {
-                encoder.resolve_query_set(queries, *begin..*begin + 2, resolve, slot as u64 * 256);
-                encoder.copy_buffer_to_buffer(resolve, slot as u64 * 256, &self.readback, widths + slot as u64 * 16, 16);
+            // Each staging slot is copied out before the next batch resolves
+            // into it; the recording orders the two.
+            for (index, (queries, begin)) in queries.iter().enumerate() {
+                let slot = index as u64 % RESOLVE_PAIRS * 256;
+                encoder.resolve_query_set(queries, *begin..*begin + 2, resolve, slot);
+                encoder.copy_buffer_to_buffer(resolve, slot, &readback, SPANS_BYTES + index as u64 * 16, 16);
             }
         }
-        let spans_at = widths + LIVE_PAIRS * 16;
         let spans = self.resolve.as_ref().and_then(|_| segments.take_pending_spans(LIVE_SPANS as usize));
         if let Some((source, slots)) = &spans {
             for (slot, (offset, _)) in slots.iter().enumerate() {
-                encoder.copy_buffer_to_buffer(source, *offset, &self.readback, spans_at + slot as u64 * 16, 16);
+                encoder.copy_buffer_to_buffer(source, *offset, &readback, slot as u64 * 16, 16);
             }
         }
-        let (submission, _) = segments.interop(r, encoder, "after path queue feedback");
+        let (submission, _) = segments.interop(r, encoder, "after path tile timing");
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = sender.send(status); });
+        readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = sender.send(status); });
         r.wait(submission)?;
         receiver.recv()??;
         let now = std::time::Instant::now();
         let host_ms = since.replace(now).map_or(f64::INFINITY, |since| (now - since).as_secs_f64() * 1000.);
-        let mapped = self.readback.get_mapped_range(..);
-        let drained = round.is_some() && mapped[..self.bands.len() * 4].iter().all(|&byte| byte == 0);
-        #[cfg(test)]
-        if let (Some(test), Some(1), 1) = (&r.test_path_launches, round, self.bands.len()) {
-            test.lock().unwrap().published.push(u32::from_le_bytes(mapped[4..8].try_into().unwrap()));
-        }
+        let mapped = readback.get_mapped_range(..);
         let period = r.queue.get_timestamp_period();
         if let Some((_, slots)) = &spans {
-            let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped[spans_at as usize..]);
+            let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped[..SPANS_BYTES as usize]);
             for (pair, (_, span)) in ticks.chunks_exact(2).zip(slots) {
                 let cost = crate::timing::elapsed_ms(pair[0], pair[1], period)
                     .unwrap_or(crate::raster_budget::TARGET_MS);
@@ -854,14 +882,10 @@ impl PathFeedback {
             }
         }
         // A mapped range is only as aligned as its allocation; copy rather than cast.
-        let ticks: Vec<u64> = if intervals.is_empty() || self.tiles.host_timed { Vec::new() }
-            else { bytemuck::pod_collect_to_vec(&mapped[widths as usize..spans_at as usize]) };
-        let mut pairs = ticks.chunks_exact(2);
-        let read = intervals.iter().map(|interval| {
-            let ms = interval.query.as_ref().and_then(|_| pairs.next())
-                .and_then(|pair| crate::timing::elapsed_ms(pair[0], pair[1], period));
-            (interval.launch, interval.rays, ms)
-        }).collect();
+        let ticks: Vec<u64> = if queries.is_empty() { Vec::new() }
+            else { bytemuck::pod_collect_to_vec(&mapped[SPANS_BYTES as usize..(SPANS_BYTES + pairs_bytes) as usize]) };
+        let read = read_intervals(intervals.iter().map(|interval|
+            (interval.launch, interval.rays, interval.query.is_some())), &ticks, period);
         let costs = charge_intervals(read, host_ms);
         if self.tiles.host_timed && host_ms.is_finite() {
             let recorded = segments.raster_feedback.get_or_insert_with(Default::default);
@@ -870,8 +894,8 @@ impl PathFeedback {
             }
         }
         drop(mapped);
-        self.readback.unmap();
-        Ok((drained, costs))
+        readback.unmap();
+        Ok(costs)
     }
 }
 
@@ -883,9 +907,11 @@ pub(crate) type TraceVariant = crate::pipelines::Drawn<wgpu::ComputePipeline>;
 pub(crate) type TraceVariant = crate::pipelines::Drawn<std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>>;
 #[derive(Clone)]
 pub(crate) struct Dispatch {
+    #[cfg(not(target_os="macos"))]
+    pub(crate) native_dispatch: Option<[u32; 3]>,
     #[cfg(target_os="macos")]
     pub(crate) metal_args: Option<(wgpu::ComputePipeline, wgpu::BindGroup, wgpu::Buffer)>,
-    path_position: Option<(usize,u32,usize)>,
+    path_position: Option<(usize,u32,usize,bool)>,
     pipeline: Option<wgpu::ComputePipeline>,
     trace: Option<TraceVariant>,
     variant: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
@@ -903,15 +929,15 @@ pub(crate) struct Dispatch {
 impl Dispatch {
     pub(crate) fn path_trace(executable: TraceVariant,
         bind: wgpu::BindGroup, material: wgpu::BindGroup, hits: wgpu::BindGroup, offset: u32, pixels: [u32; 3]) -> Self {
-        Self { #[cfg(target_os="macos")] metal_args:None, path_position:None, pipeline: None, variant: None, trace: Some(executable), bind, groups: pixels,
+        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, path_position:None, pipeline: None, variant: None, trace: Some(executable), bind, groups: pixels,
             dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true }
     }
 
     fn encode_trace(&self, encoder: &mut wgpu::CommandEncoder, height: u32, specialized: bool) {
         self.encode_trace_dims(encoder,[self.groups[0],height,self.groups[2]],specialized);
     }
-    pub(crate) fn at_path_stage(mut self, round:usize, mode:u32, band:usize) -> Self {
-        self.path_position=Some((round,mode,band));
+    pub(crate) fn at_path_stage(mut self, round:usize, mode:u32, band:usize, starts_tile:bool) -> Self {
+        self.path_position=Some((round,mode,band,starts_tile));
         self
     }
     #[cfg(target_os="macos")]
@@ -948,7 +974,7 @@ impl Dispatch {
         unsafe {
             encoder.trace_path(self.trace.as_ref().unwrap().current(specialized).clone(),
                 [&self.bind, self.material.as_ref().unwrap(), self.hits.as_ref().unwrap()],
-                self.dynamic_offset.unwrap(), dims);
+                self.dynamic_offset.unwrap(), self.native_dispatch.unwrap_or(dims));
         }
     }
 
@@ -984,7 +1010,7 @@ impl Dispatch {
         groups: [u32; 3],
     ) -> Self {
         Self {
-            #[cfg(target_os="macos")] metal_args:None,
+            #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None,
             path_position: None,
             pipeline: Some(pipeline.clone()),
             trace: None,
@@ -1025,6 +1051,11 @@ impl Dispatch {
         self
     }
 }
+pub(crate) struct AdaptiveCheckpoints {
+    pub(crate) support: Dispatch,
+    pub(crate) reductions: Vec<Dispatch>,
+}
+
 /// The prebuilt compute work of one step. Clears and begin timing belong to the
 /// first encoded range; end timing belongs to the last.
 pub(crate) struct Compute {
@@ -1034,8 +1065,9 @@ pub(crate) struct Compute {
     /// Binds the view's colour output as group 1.
     output: bool,
     dispatches: Vec<Dispatch>,
-    path_pilot: Option<[Dispatch; 2]>,
+    path_pilot: Option<AdaptiveCheckpoints>,
     raster_work: Option<crate::raster_budget::Work>,
+    time_completed_tile: bool,
     /// Maximum dispatches per submission segment; zero keeps the step together.
     separate: usize,
     /// Measured milliseconds per workgroup row for adaptive path bands.
@@ -1051,7 +1083,7 @@ impl Compute {
     fn profile_path_stage(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState,
         r: &crate::Renderer, segments: &mut crate::command_finish::Segments, feedback: &PathFeedback) -> Result<()> {
         let dispatch = &self.dispatches[0];
-        let (round, mode, tile) = dispatch.path_position.unwrap();
+        let (round, mode, tile, _) = dispatch.path_position.unwrap();
         let at = timing::query(self.span);
         let resolve = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("path stage timestamps"), size: 256, mapped_at_creation: false,
@@ -1080,7 +1112,7 @@ impl Compute {
         let dimensions: &[u32] = if z == 0 { &read } else { &dispatch.groups };
         let items: u64 = dimensions.iter().map(|&n| u64::from(n)).product();
         let ms = timing::elapsed_ms(ticks[0],ticks[1],r.queue.get_timestamp_period()).context("invalid path stage timestamps")?;
-        eprintln!("path stage profile sample={} tile={tile} round={round} mode={mode} items={items} gpu_ms={ms:.6}", f.sample_index);
+        let _ = writeln!(std::io::stderr(), "path stage profile sample={} tile={tile} round={round} mode={mode} items={items} gpu_ms={ms:.6}", f.sample_index);
         Ok(())
     }
 
@@ -1125,9 +1157,11 @@ impl Compute {
                         #[cfg(not(target_os="macos"))]
                         {
                         let groups=[&first.bind,first.material.as_ref().unwrap(),first.hits.as_ref().unwrap()];
-                        let launches=sequence.map(|d|wgpu::hal::PathTraceLaunch {
+                        // One band's stages share one settings page (passes::path).
+                        let launches=sequence.inspect(|d|debug_assert!(d.bind==first.bind,"a native path sequence spans bind groups"))
+                            .map(|d|wgpu::hal::PathTraceLaunch {
                             pipeline:d.trace.as_ref().unwrap().current(specialized).clone(),
-                            offset:d.dynamic_offset.unwrap(),dimensions:d.groups,
+                            offset:d.dynamic_offset.unwrap(),dimensions:d.native_dispatch.unwrap_or(d.groups),
                         }).collect();
                         unsafe {encoder.trace_path_sequence(groups,launches);}
                         }
@@ -1196,12 +1230,11 @@ impl Step {
     pub(crate) fn has_path_work(&self, sample: usize) -> bool {
         let Work::Compute(work) = &self.work else { return true };
         let Some(feedback) = &work.feedback else { return true };
-        let (_, mode, _) = work.dispatches[0].path_position.unwrap();
-        // A shared timing interval needs both boundary writes even when the
-        // queue drains before its first round. Vulkan waits on unwritten queries.
+        let (_, mode, _, _) = work.dispatches[0].path_position.unwrap();
+        // A shared timing interval needs both boundary writes for skipped tiles.
         mode == 7 || (sample % feedback.sample_batch == 0
             && (mode == 6 || work.begin != work.end || work.path_pilot.is_some()
-                || { let state = feedback.state.lock().unwrap(); !state.drained && !state.skipping }))
+                || !feedback.state.lock().unwrap().skipping))
     }
     pub(crate) fn needs_interop(&self)->bool {
         matches!(&self.work,Work::Compute(work) if work.feedback.is_some())
@@ -1253,13 +1286,14 @@ impl Recorder {
         output: bool,
         dispatches: Vec<Dispatch>,
     ) {
-        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao | Pass::Path) || self.0.iter().all(|(p, _)| *p != pass)));
+        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao | Pass::Reflections | Pass::Path) || self.0.iter().all(|(p, _)| *p != pass)));
         self.0.push((
             pass,
             Compute {
                 label,
                 span,
                 output,
+                time_completed_tile: false,
                 separate: 0,
                 feedback:None,
                 path_pilot: None,
@@ -1286,14 +1320,17 @@ impl Recorder {
         }
         self.0.last_mut().unwrap().1.feedback=feedback;
     }
-    pub(crate) fn staged_path_pilot(&mut self, dispatch: [Dispatch; 2]) {
+    pub(crate) fn time_completed_path_tile(&mut self) {
+        self.0.last_mut().unwrap().1.time_completed_tile = true;
+    }
+    pub(crate) fn staged_path_pilot(&mut self, dispatch: AdaptiveCheckpoints) {
         // Reduce exactly the completed pilot exposure, before its next admission.
         let (_, first) = self.0.iter_mut().rev().find(|(_, step)| {
-            step.dispatches.first().and_then(|d| d.path_position) == Some((0, 6, 0))
+            matches!(step.dispatches.first().and_then(|d| d.path_position), Some((_, _, 0, true)))
         }).expect("staged path reset");
         first.path_pilot = Some(dispatch);
     }
-    pub(crate) fn path_pilot(&mut self, dispatch: [Dispatch; 2]) {
+    pub(crate) fn path_pilot(&mut self, dispatch: AdaptiveCheckpoints) {
         let (pass, step) = self.0.last_mut().expect("recorded path step");
         debug_assert_eq!(*pass, Pass::Path);
         step.path_pilot = Some(dispatch);
@@ -1358,17 +1395,86 @@ pub(crate) struct State {
     physical: Vec<Physical>,
     requested: u64,
 }
+/// The install stays invalid after publication fails. Preserve authored guidance
+/// for slots collected later and for attempts to submit against that history.
+#[derive(Debug)]
+pub(crate) enum PublicationFailure {
+    Authored(String),
+    Take(String),
+    Other(String),
+}
+impl From<&anyhow::Error> for PublicationFailure {
+    fn from(error: &anyhow::Error) -> Self {
+        if crate::failure::cause::<crate::take_playback::InvalidTake>(error).is_some() {
+            Self::Take(error.to_string())
+        } else if crate::failure::kind(error) == Some(crate::failure::FailureKind::Scene) {
+            Self::Authored(error.to_string())
+        } else {
+            Self::Other(format!("{error:#}"))
+        }
+    }
+}
+impl PublicationFailure {
+    pub(crate) fn invalidated(&self, context: &str) -> anyhow::Error {
+        match self {
+            Self::Take(message) => crate::failure::scene(anyhow::anyhow!("{message}")),
+            Self::Authored(message) => crate::failure::scene(anyhow::anyhow!("{context}: {message}")),
+            Self::Other(message) => anyhow::anyhow!("{context}: {message}"),
+        }
+    }
+}
 /// A publication receipt checked at the existing output fence.
 pub(crate) enum PublicationDiagnostic {
     /// The producing frame's shader diagnostic word. A reservation retry there
     /// is a redo of every queued frame, not a failed publication.
-    Shader,
-    Code(&'static str),
+    Shader { height: u64, band_rows: u64 },
+    RasterSlots,
+    ProbeStatus,
+    Environment,
+    Placement,
+    Timestamps { first: usize, group_ends: Vec<bool> },
+    Exposure(u64),
     ComputedGeometry,
     PointDisplacement,
+    TriangleDisplacement(usize),
     SolverStatus(String),
 }
-pub(crate) type PublicationChecks = std::sync::Arc<Mutex<Vec<(wgpu::SubmissionIndex, Vec<(PublicationDiagnostic, wgpu::Buffer)>)>>>;
+type Publication = (wgpu::SubmissionIndex, Vec<(PublicationDiagnostic, wgpu::Buffer)>);
+pub(crate) type PublicationChecks = std::sync::Arc<Mutex<PublicationQueue>>;
+
+// Accepted receipts need no storage. Keep replay demands with their producer
+// sequence until replacement slots start a new publication generation.
+#[derive(Default)]
+pub(crate) enum PublicationOutcome {
+    #[default]
+    Valid,
+    Failed,
+    MustRedo(Vec<(u64, crate::Reservations)>),
+}
+
+#[derive(Default)]
+pub(crate) struct PublicationQueue {
+    next: u64,
+    pub(crate) outcome: PublicationOutcome,
+    pending: Vec<(u64, Publication)>,
+}
+impl PublicationQueue {
+    // The frame's final receipt is a fence for every producer it submitted.
+    pub(crate) fn push(&mut self, publication: Publication) -> u64 {
+        let sequence = self.next_sequence();
+        self.pending.push((sequence, publication));
+        sequence
+    }
+    pub(crate) fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next;
+        self.next += 1;
+        sequence
+    }
+    pub(crate) fn drain_through(&mut self, sequence: u64) -> impl Iterator<Item = (u64, Publication)> {
+        let count = self.pending.partition_point(|(item, _)| *item <= sequence);
+        self.pending.drain(..count)
+    }
+}
 /// Probe captures are shared. Only ordered, accepted exposures may publish them.
 #[derive(Default)]
 pub(crate) struct ProbeCollection {
@@ -1386,7 +1492,7 @@ pub(crate) struct Transients {
     pub(crate) submit: Mutex<crate::values::ChangeTracker>,
     // An aborted exposure may have submitted prefixes and discarded suffixes.
     // This belongs to the installation, not evictable storage or a frame slot.
-    pub(crate) recording_error: std::sync::Arc<std::sync::OnceLock<String>>,
+    pub(crate) recording_error: std::sync::Arc<std::sync::OnceLock<PublicationFailure>>,
     pub(crate) publication_checks: PublicationChecks,
 }
 impl Transients {
@@ -1400,9 +1506,11 @@ impl Transients {
             publication_checks: Default::default(),
         }
     }
+    pub(crate) const RECORDING_ABORTED: &'static str = "frame recording aborted; reinstall the scene before submitting again";
+
     pub(crate) fn check_recording(&self) -> Result<()> {
         if let Some(error) = self.recording_error.get() {
-            bail!("frame recording or publication previously failed; reinstall the scene before submitting again: {error}");
+            return Err(error.invalidated("frame recording or publication previously failed; reinstall the scene before submitting again"));
         }
         Ok(())
     }
@@ -1416,9 +1524,13 @@ impl Transients {
         loss.check()?;
         self.check_recording()?;
         crate::failure::after_gpu(loss, encode()).map_err(|error| {
-            self.recording_error.get_or_init(|| format!("{error:#}"));
+            if crate::failure::cause::<crate::take_playback::InvalidTake>(&error).is_some() {
+                self.recording_error.get_or_init(|| PublicationFailure::from(&error));
+                return error;
+            }
+            self.recording_error.get_or_init(|| PublicationFailure::Other(format!("{error:#}")));
             if error.is::<crate::failure::GpuLost>() { return error; }
-            error.context("frame recording aborted; reinstall the scene before submitting again")
+            error.context(Self::RECORDING_ABORTED)
         })
     }
     pub(crate) fn retain(&self) -> std::sync::Arc<Mutex<State>> {
@@ -1576,15 +1688,16 @@ pub(crate) fn encode_view(
     if step.pass==Pass::Reflections && f.decoupled.as_ref().is_some_and(|v|v.packets) {return Ok(());}
     if let Work::Compute(work) = &step.work {
         let budget = f.sample_budget();
-        if let Some([calibrate, pilot]) = &work.path_pilot
+        if let Some(checkpoints) = &work.path_pilot
             && let Some(minimum) = crate::passes::path::adaptive_pilot(budget)
         {
             if f.sample_index == minimum {
-                calibrate.encode_packet(encoder, false);
+                checkpoints.support.encode_packet(encoder, false);
             }
             if f.sample_index >= minimum && f.sample_index < budget
                 && f.sample_index % minimum == 0 && (f.sample_index / minimum).is_power_of_two() {
-                pilot.encode_packet(encoder, false);
+                let round = (f.sample_index / minimum).ilog2() as usize;
+                checkpoints.reductions[round].encode_packet(encoder, false);
             }
         }
     }
@@ -1610,7 +1723,7 @@ pub(crate) fn encode_view(
                 readback.map_async(wgpu::MapMode::Read,..,move |value|{let _=tx.send(value);});
                 r.wait(submission)?;
                 rx.recv()??;
-                let mapped=readback.get_mapped_range(..);let ticks:&[u64]=bytemuck::cast_slice(&mapped);
+                let mapped=readback.get_mapped_range(..);let ticks=timing::read_pair(&mapped);
                 let ms=timing::elapsed_ms(ticks[0],ticks[1],r.queue.get_timestamp_period())
                     .filter(|ms|ms.is_finite() && *ms>=0.)
                     .context("invalid GPU timestamps for medium segment; rerun on a device with working timestamp queries")?;
@@ -1623,10 +1736,9 @@ pub(crate) fn encode_view(
         (Work::Compute(work), Pass::Path) if work.feedback.is_some() => {
             let feedback = work.feedback.as_ref().unwrap();
             let first = &work.dispatches[0];
-            let (round, mode, _) = first.path_position.unwrap();
+            let (round, mode, index, starts_tile) = first.path_position.unwrap();
             let mut state = feedback.state.lock().unwrap();
             let transport = f.sample_index % feedback.sample_batch == 0;
-            let index = first.path_position.unwrap().2;
             let chunk = &feedback.tiles.chunks[index];
             let tile_rays = || {
                 // The nominal control pass follows the beauty samples and traces
@@ -1636,16 +1748,12 @@ pub(crate) fn encode_view(
                 };
                 chunk.rays(planes as u32)
             };
-            if transport && mode == 6 {
-                if state.covered >= feedback.tiles.leaves { state.image_timed = true; }
+            if transport && starts_tile {
                 if index == 0 {
                     state.covered = 0;
-                    // The frame's first launch learns the round its queue
-                    // drains by; later launches and samples probe there first.
                     if f.sample_index == 0 {
                         state.worst_ms = [0.; 2]; state.largest = None; state.smaller = None;
                         state.image_timed = false;
-                        state.next_probe = 2;
                         state.since = Some(std::time::Instant::now());
                     }
                 }
@@ -1654,11 +1762,10 @@ pub(crate) fn encode_view(
                 let runs = chunk.starts_at(state.covered) && (chunk.is_leaf()
                     || ((feedback.tiles.interleaved || state.image_timed) && {
                     // Time the previous launch's last rounds before sizing a block
-                    // from it. After a drained probe they hold no work: no readback.
+                    // from its measured cost.
                     segments.end_path_tile(r, encoder);
-                    if state.drained { segments.take_path_intervals(); }
-                    else if segments.has_path_intervals() {
-                        let (_, costs) = feedback.all_drained(None, encoder, r, segments, &mut state.since)?;
+                    if segments.has_path_intervals() {
+                        let costs = feedback.launch_costs(encoder, r, segments, &mut state.since)?;
                         state.add_costs(costs, feedback.tiles.interleaved);
                     }
                     state.estimate(&feedback.tiles, tile_rays()).1 && test_admits(r, tile_rays())
@@ -1671,18 +1778,13 @@ pub(crate) fn encode_view(
                     let ([primary, bounces], _) = state.estimate(&feedback.tiles, rays);
                     state.bounce_ms = bounces;
                     segments.begin_path_tile(r, encoder, &feedback.tiles.cost, primary / f64::from(rays), rays);
-                    state.drained = false;
-                    state.sample_probe = state.next_probe;
-                    // Read each launch's published camera width at its first
-                    // probe-able round: round 0's work begins with the reset.
                     #[cfg(test)]
                     if let Some(test) = &r.test_path_launches {
                         test.lock().unwrap().rays.push(rays);
-                        state.sample_probe = 1;
                     }
                 }
             }
-            let closest = transport && !state.drained && !state.skipping && crate::passes::path::starts_closest_queue(mode)
+            let closest = transport && !state.skipping && crate::passes::path::starts_closest_queue(mode)
                 && (!first.color_only || f.color_enabled);
             // Time primary visibility apart from the bounces, and charge the
             // bounces now: admission may give them their own submission, so a
@@ -1692,17 +1794,23 @@ pub(crate) fn encode_view(
                 segments.admit(r, encoder, state.bounce_ms);
                 segments.time_path_interval(r, encoder, &feedback.tiles.cost, tile_rays());
             }
-            if closest && round == state.sample_probe {
-                // The live-queue readback submits and waits. Measure both GPU
-                // intervals independently so host idle time cannot shrink a tile.
-                segments.end_path_tile(r, encoder);
-                let (drained, costs) = feedback.all_drained(Some(round), encoder, r, segments, &mut state.since)?;
-                state.drained = drained;
-                state.add_costs(costs, feedback.tiles.interleaved);
-                segments.time_path_interval(r, encoder, &feedback.tiles.cost, tile_rays());
-                if !state.drained { state.next_probe = round.saturating_mul(2); }
+            #[cfg(test)]
+            if closest && round == 1 && let Some(test) = &r.test_path_launches {
+                // Observe the camera producer for the admission test only.
+                let (buffer, header) = &feedback.bands[0];
+                let readback = feedback.readback.lock().unwrap();
+                encoder.copy_buffer_to_buffer(buffer, *header, &readback, 0, 4);
+                let (submission, _) = segments.interop(r, encoder, "observe test camera width");
+                let (tx, rx) = std::sync::mpsc::channel();
+                readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = tx.send(status); });
+                r.wait(submission)?;
+                rx.recv()??;
+                let bytes = readback.get_mapped_range(..);
+                test.lock().unwrap().published.push(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+                drop(bytes);
+                readback.unmap();
             }
-            if mode != 7 && (!transport || state.drained || state.skipping) {
+            if mode != 7 && (!transport || state.skipping) {
                 if work.begin { timing::boundary(r, encoder, &f.queries, timing::query(work.span)); }
                 if work.end { timing::boundary(r, encoder, &f.queries, timing::query(work.span) + 1); }
             } else if work.span.starts_with("profile stage ") {
@@ -1710,6 +1818,13 @@ pub(crate) fn encode_view(
             } else {
                 work.encode::<false>(encoder, &f.queries, &f.output_bind, f.color_enabled,
                                      !f.variants_pending(), 0..work.dispatches.len());
+            }
+            if work.time_completed_tile && transport && !state.skipping && (feedback.tiles.host_timed || !state.image_timed) {
+                // Collect the first contiguous image before sample completion clears
+                // its intervals. Older Metal curve traversal also times each tile.
+                segments.end_path_tile(r, encoder);
+                let costs = feedback.launch_costs(encoder, r, segments, &mut state.since)?;
+                state.complete_timed_tile(costs, &feedback.tiles);
             }
         }
         (Work::Compute(work), _) if work.raster_work.is_some() => {
@@ -1755,7 +1870,7 @@ mod tests {
         use crate::raster_budget::{Budget, QUERY_PAIRS, REFUSE_NEXT_QUERY_PAGE, TARGET_MS};
         let r = crate::test_renderer()?;
         let tiles = crate::passes::path::TileBudget::cold_interleaved_for_tests();
-        let feedback = PathFeedback::new(&r.device, vec![], 0, 0, 1, tiles);
+        let feedback = PathFeedback::new(&r.device, vec![], 0, 1, tiles);
         let mut segments = crate::command_finish::Segments::default();
         let mut encoder = segments.encoder(&r, None);
         let budget = Budget::default();
@@ -1771,7 +1886,7 @@ mod tests {
         segments.time_path_interval(&r, &mut encoder, &budget, 8);
         assert!(!REFUSE_NEXT_QUERY_PAGE.get());
         let mut since = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        let (_, costs) = feedback.all_drained(None, &mut encoder, &r, &mut segments, &mut since)?;
+        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut since)?;
         assert_eq!(costs.len(), 2);
         let mut state = PathFeedbackState::default();
         state.add_costs(costs, true);
@@ -1814,6 +1929,100 @@ mod tests {
         assert_eq!(charge_intervals(vec![(1, 4, None), (1, 4, Some(2.))], 10.), vec![(1, 4, 2.), (1, 4, 0.5)]);
         assert_eq!(charge_intervals(vec![(2, 8, Some(f64::NAN)), (2, 0, None)], 4.), vec![(2, 8, 0.5), (2, 0, 0.)]);
         assert_eq!(charge_intervals(vec![(3, 2, None)], 1.)[0].2, 0.5);
+    }
+
+    #[test]
+    fn cold_contiguous_image_charges_bounces_before_next_sample() {
+        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(2);
+        let mut state = PathFeedbackState::default();
+        let whole = tiles.chunks[0].rays(1);
+        assert_eq!(whole, 128);
+        let mut pending = Vec::new();
+        for (index, chunk) in tiles.chunks.iter().enumerate() {
+            if !chunk.is_leaf() { continue; }
+            let rays = chunk.rays(1);
+            state.covered = chunk.end();
+            pending.extend([(state.covered, rays, 0.01), (state.covered, rays, 4.)]);
+            if tiles.closes_contiguous_image(index) {
+                state.complete_timed_tile(std::mem::take(&mut pending), &tiles);
+            }
+        }
+        // Sample completion discards unresolved pairs. Sample two starts
+        // with the same whole-image candidate, now subject to measured cost.
+        pending.clear();
+        state.covered = 0;
+        assert!(tiles.chunks[0].starts_at(state.covered) && state.image_timed);
+        let ([primary, bounce], fits) = state.estimate(&tiles, whole);
+        assert!(primary < crate::raster_budget::TARGET_MS);
+        assert_eq!(bounce, 512.);
+        assert!(!fits);
+    }
+
+    #[test]
+    fn first_contiguous_image_reads_every_interval_before_admitting_the_whole_image() {
+        use crate::raster_budget::TARGET_MS;
+        // Ten leaves: twenty readable intervals in the first image's readback.
+        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(5);
+        let whole = tiles.chunks[0].rays(1);
+        assert_eq!((tiles.leaves, whole), (10, 320));
+        // Timestamps tick in nanoseconds; the host waited a second for the image.
+        let first_image = |bounce_ns: &dyn Fn(u32) -> u64| {
+            let mut state = PathFeedbackState::default();
+            let (mut intervals, mut ticks, mut now) = (Vec::new(), Vec::new(), 1);
+            for (index, chunk) in tiles.chunks.iter().enumerate() {
+                if !chunk.is_leaf() || chunk.end() > tiles.leaves { continue; }
+                state.covered = chunk.end();
+                for ns in [10_000, bounce_ns(chunk.end())] {
+                    intervals.push((chunk.end(), chunk.rays(1), true));
+                    ticks.extend([now, now + ns]);
+                    now += ns;
+                }
+                if tiles.closes_contiguous_image(index) {
+                    let read = read_intervals(std::mem::take(&mut intervals), &std::mem::take(&mut ticks), 1.);
+                    assert_eq!(read.len(), 20);
+                    assert!(read.iter().all(|(_, _, ms)| ms.is_some()), "{read:?}");
+                    state.complete_timed_tile(charge_intervals(read, 1000.), &tiles);
+                }
+            }
+            assert!(state.image_timed);
+            state.estimate(&tiles, whole)
+        };
+        // Ten microseconds per interval: the whole image is affordable.
+        let ([primary, bounce], fits) = first_image(&|_| 10_000);
+        assert!(fits && primary < 1. && bounce < 1., "{primary} {bounce}");
+        // One measured bounce of 100 ms for 32 rays still vetoes it.
+        let ([_, bounce], fits) = first_image(&|leaf| if leaf == 7 { 100_000_000 } else { 10_000 });
+        assert!(!fits && bounce > TARGET_MS, "{bounce}");
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and pinned Slang"]
+    fn first_contiguous_image_resolves_more_than_eight_pairs() -> Result<()> {
+        use crate::raster_budget::Budget;
+        let r = crate::test_renderer()?;
+        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(5);
+        let whole = tiles.chunks[0].rays(1);
+        let feedback = PathFeedback::new(&r.device, vec![], 0, 1, tiles);
+        let mut segments = crate::command_finish::Segments::default();
+        let mut encoder = segments.encoder(&r, None);
+        let budget = Budget::default();
+        // Each leaf times primary visibility, then its bounces, as a launch does.
+        for _ in 0..feedback.tiles.leaves {
+            segments.begin_path_tile(&r, &mut encoder, &budget, 0., 32);
+            segments.end_path_tile(&r, &mut encoder);
+            segments.time_path_interval(&r, &mut encoder, &budget, 32);
+        }
+        segments.end_path_tile(&r, &mut encoder);
+        // A host bound of a second: an unread pair would be charged nearly all of it.
+        let mut since = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut since)?;
+        assert_eq!(costs.len(), 20);
+        assert!(costs.iter().all(|&(_, rays, ms)| rays == 32 && ms * 32. < 100.), "{costs:?}");
+        let mut state = PathFeedbackState { covered: feedback.tiles.leaves, ..Default::default() };
+        state.complete_timed_tile(costs, &feedback.tiles);
+        let (estimate, fits) = state.estimate(&feedback.tiles, whole);
+        assert!(state.image_timed && fits, "{estimate:?}");
+        Ok(())
     }
 
     #[test]
@@ -1902,11 +2111,19 @@ mod tests {
         };
         // A slot retains this handle even after its transient storage is evicted.
         let slot = transients.recording_error.clone();
-        slot.set("medium work budget exhausted in render-image capture".into()).unwrap();
+        slot.set(PublicationFailure::Other("medium work budget exhausted in render-image capture".into())).unwrap();
         let error = transients.record(&Default::default(), || panic!("invalid publication was reused")).unwrap_err();
         assert!(error.to_string().contains("reinstall"));
         assert!(error.to_string().contains("render-image capture"));
         Ok(())
+    }
+    #[test]
+    fn authored_publication_retry_keeps_cause_and_reinstall_guidance() {
+        let original = crate::failure::scene(anyhow::anyhow!("invalid physical coefficients"));
+        let failure = PublicationFailure::from(&original);
+        let retry = failure.invalidated("frame publication invalidated; reinstall the scene");
+        assert_eq!(crate::failure::exit_code(&retry), 3, "{retry:#}");
+        assert_eq!(format!("{retry:#}"), format!("frame publication invalidated; reinstall the scene: {original}"));
     }
     #[test]
     fn standalone_controls_pipeline_covers_every_scheduled_output() {

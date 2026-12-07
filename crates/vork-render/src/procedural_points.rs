@@ -6,10 +6,22 @@ use std::sync::Arc;
 #[cfg(test)]
 thread_local! { pub(crate) static TEST_CHUNK: std::cell::Cell<u32> = const {std::cell::Cell::new(u32::MAX)}; }
 
+/// What one procedural row intersects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Primitive { Gaussian, Sphere, Disc }
+impl Primitive {
+    /// Spheres and discs: one analytic surface per authored row.
+    pub(crate) fn analytic(self) -> bool { self != Self::Gaussian }
+    pub(crate) fn hit_kind(self) -> u32 {
+        use vork_slang::registry as reg;
+        match self { Self::Gaussian => reg::HIT_KIND_GAUSSIAN, Self::Sphere => reg::HIT_KIND_SPHERE, Self::Disc => reg::HIT_KIND_DISC }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Geometry {
     pub blas: Option<wgpu::Blas>,
-    pub sphere: bool,
+    pub primitive: Primitive,
     pub stride: u32,
     pub capture_count: u32,
     pub attribute_offsets: wgpu::Buffer,
@@ -17,7 +29,7 @@ pub(crate) struct Geometry {
 
 pub(crate) fn upload_chunk(
     import: &mut import::GeometryUpload<'_>,
-    sphere: bool,
+    primitive: Primitive,
     first: u32,
     count: u32,
     total: u32,
@@ -36,7 +48,7 @@ pub(crate) fn upload_chunk(
         bytemuck::cast_slice(points),
         wgpu::BufferUsages::STORAGE,
     );
-    let blas = if import.stream_layout && sphere {
+    let blas = if import.stream_layout && primitive.analytic() {
         None
     } else {
         let bounds = init(
@@ -58,11 +70,13 @@ pub(crate) fn upload_chunk(
         curves: None, curve_attribute_stride: 0,
         procedural_points: Some(Arc::new(Geometry {
             blas,
-            sphere,
+            primitive,
             stride,
             capture_count: total,
             attribute_offsets: offsets.clone(),
         })),
+        pulled_points: false,
+        point_placement: None,
         implicit: None,
         sort_order: 0,
         vertices: vertices.clone(),
@@ -76,12 +90,14 @@ pub(crate) fn upload_chunk(
             custom: import.attribute_names.len() as u8,
             stored_custom: import.attribute_names.len() as u8,
         },
-        uv_sets: 0,
+        // Sphere and disc hits generate TEXCOORD_0 (point_sphere_uv, point_disc_uv).
+        uv_sets: u8::from(primitive.analytic()),
         exit_geometry: None,
         exit_bvh: None,
         indices: import.placeholder.clone(),
         refit_indices: None,
         geometry_page: None,
+        triangle_source: None,
         vertex_offset: 0,
         index_offset: 0,
         count: 0,
@@ -95,7 +111,7 @@ pub(crate) fn upload_chunk(
         sort_stride: 1,
         local: Mat4::IDENTITY,
         gltf_node: (0, String::new()),
-        gltf_path: Vec::new(),
+        gltf_path: Default::default(),
         primitive_start: first,
         center: (lo + hi) * 0.5,
         bounds: (lo, hi),
@@ -109,12 +125,14 @@ pub(crate) fn upload_chunk(
     Ok(())
 }
 
-pub(crate) fn upload_spheres(
+pub(crate) fn upload_points(
     import: &mut import::GeometryUpload<'_>,
-    source: &vork_scene::v2::Geometry,
+    scene: &Scene,
+    name: &str,
     buffers: &buffers::SceneBuffers,
     retain_displacement_source: bool,
 ) -> Result<()> {
+    let source = &scene.geometry[name];
     let positions = &buffers.data[&source.attributes["POSITION"]];
     let widths = &buffers.data[source.widths.as_ref().context("points require widths")?];
     let total = u32::try_from(positions.count())?;
@@ -128,6 +146,9 @@ pub(crate) fn upload_spheres(
             "point attribute {name} count must match POSITION"
         );
     }
+    // A disc row keeps its unit normal in the words a sphere leaves zero.
+    let normals = crate::points::disc_normals(scene, name, source, buffers)?;
+    let primitive = if normals.is_empty() { Primitive::Sphere } else { Primitive::Disc };
     let color = source
         .attributes
         .get("COLOR_0")
@@ -165,7 +186,10 @@ pub(crate) fn upload_spheres(
     let limits = d.limits();
     // Evaluated rows retain two ten-word endpoint records per primitive.
     let binding_bytes=if import.stream_layout {(stride*8).max(80)} else {stride*4};
-    let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    let binding_limit = vork_limits::storage_binding_bytes(
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size,
+    );
     let displacement_capacity = if retain_displacement_source {
         crate::displacement::analytic_point_capacity(binding_limit, import.attribute_names.len())
     } else {
@@ -190,11 +214,15 @@ pub(crate) fn upload_spheres(
                 f32::from_bits(positions.words[3 * row + i])
             }));
             let radius = f32::from_bits(widths.words[row]) * 0.5;
-            let lower = center - Vec3::splat(radius);
-            let upper = center + Vec3::splat(radius);
+            let normal = normals.get(row).map_or(Vec3::ZERO, |&n| Vec3::from(n));
+            let extent = if primitive == Primitive::Disc {
+                crate::points::disc_bound_extent(center, radius, normal)
+            } else { Vec3::splat(radius) };
+            let lower = center - extent;
+            let upper = center + extent;
             ensure!(
                 radius >= 0. && lower.is_finite() && upper.is_finite(),
-                "invalid point sphere at row {row}"
+                "invalid point {} at row {row}", if primitive == Primitive::Disc { "disc" } else { "sphere" }
             );
             lo = lo.min(lower);
             hi = hi.max(upper);
@@ -204,7 +232,7 @@ pub(crate) fn upload_spheres(
             }
             points.extend(center.to_array());
             points.push(radius);
-            points.extend([0.; 3]);
+            points.extend(normal.to_array());
             points.extend(color.and_then(|c| c.point_value(row)).unwrap_or([1.; 4]));
             for &(column, stored, _) in &columns {
                 let value = column.and_then(|column| column.point_value(row)).unwrap_or([0.; 4]);
@@ -212,7 +240,7 @@ pub(crate) fn upload_spheres(
             }
         }
         upload_chunk(
-            import, true, first, count, total, stride, &offsets, &points, &aabbs, lo, hi,
+            import, primitive, first, count, total, stride, &offsets, &points, &aabbs, lo, hi,
         )?;
         let draw = import.draws.last_mut().unwrap();
         if retain_displacement_source {
@@ -234,6 +262,9 @@ pub(crate) fn upload_spheres(
             source.bounds = (lo, hi);
             source.point_centers = source.vertices.iter().map(|v| v.POSITION).collect();
             source.point_widths = records.clone().map(|row| row[3] * 2.).collect();
+            if primitive == Primitive::Disc {
+                source.point_normals = records.clone().map(|row| [row[4], row[5], row[6]]).collect();
+            }
             for (name, &(column, _, _)) in import.attribute_names.iter().zip(&columns) {
                 if let Some(column) = column {
                     source.attributes.insert(name.clone(), (first..first + count)

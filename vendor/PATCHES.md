@@ -6,6 +6,7 @@ Each row says why a patch exists and when it can be removed.
 | Patch contract | Packages / source | Regression / removal condition |
 | --- | --- | --- |
 | No-op passthrough shaders and mock TLAS descriptors | wgpu-core device/resource.rs; wgpu-hal noop/mod.rs | GPU-free `scripts/prepare-shaders` and installed archive L4 acceptance; remove when upstream accepts native descriptors on no-op |
+| Worker GPU memory admission | wgpu-hal Vulkan and Metal allocation, including interop resources | `worker_memory_paths` and heavy shared-GPU render checks. Remove when upstream offers a shared worker allowance with allocation-time refusal. |
 | Actual Vulkan buffer memory properties | wgpu-hal, vulkan/mod.rs | Renderer `buffer_heap_tests`; remove when upstream exposes allocator-selected buffer memory metadata |
 | Passthrough MSL invariance | wgpu-hal, metal/device.rs | `scripts/check-metal --gpu`; remove when upstream preserves invariance for passthrough MSL |
 | Safe-math Naga MSL (WGSL modules) | wgpu-hal, metal/device.rs | `compute::tests::ray_techniques_match_authored_compute_instances` on Metal; remove when upstream compiles Naga MSL without fast math |
@@ -30,6 +31,7 @@ Each row says why a patch exists and when it can be removed.
 | Skip native pre-pass allocation for Metal's implicit buffer and texture transitions | wgpu-hal dynamic command encoder and metal/command.rs | `native_buffers_per_pass` on Metal. Remove when upstream distinguishes implicit transitions while still draining core trackers |
 | Typed recording boundaries / merged Vulkan submission | wgpu API; wgpu-core commands/trace; wgpu-hal Vulkan queue | `command_finish::tests` and repeated L4 clips with sync validation; retain core barriers and one native submit per HAL call, never per-cut relay chains |
 | Vulkan read-only depth/stencil stores | wgpu-hal Vulkan adapter/device | Read-only depth cut regression and sync validation; remove when upstream uses STORE_OP_NONE with matching capability admission |
+| AMD PAL/AMDVLK query-copy compute barrier | wgpu-hal vulkan/{mod,adapter,command}.rs | `vulkan::adapter::tests::query_copy_compute_barrier_matches_amd_pal_drivers` and AMD V710 LLPC multi-command-buffer timestamp readbacks; remove when upstream wgpu-hal or AMD's PAL driver orders `vkCmdCopyQueryPoolResults` against `TRANSFER` barriers |
 | Opt-in Vulkan fault reporting (`VORK_DEVICE_FAULT`) | wgpu-hal vulkan/fault.rs and its call sites in adapter, command, device, instance, mod; see wgpu-hal/PROVENANCE.md | A render that loses an NVIDIA device with the switch set prints `vork gpu fault:` lines naming the last dispatch reached (kitchen-mini on an L4, Nov 20); remove when upstream wgpu reports VK_EXT_device_fault and checkpoint data on device loss |
 | Omitted HAL examples and example dependencies | wgpu-hal Cargo manifests | `cargo check --workspace --all-targets --locked`; retain while vendoring library-only |
 | objc2-metal `MTLFence` feature declared | wgpu-hal Cargo manifest (its Metal backend imports `MTLFence`) | a build where wgpu-hal is compiled without vork-render's objc2-metal features, such as vork-cli's build script through vork-std and moda-engine; retain while the Metal backend uses `MTLFence` |
@@ -38,6 +40,7 @@ Each row says why a patch exists and when it can be removed.
 | Format-3 sequence context `would_apply` (Moda's patch) | harfrust 0.5.2 hb/ot/contextual.rs; see harfrust/MODA-PATCH.md | Bengali ra-phala in `scenes/greenlight/text/text-bengali-*.json` and `vork-std` std/text tests; remove when cosmic-text takes harfrust 0.14 or later |
 | Optional Basis statistics / UASTC hint work | basisu_c_sys encoder/wrapper | compressed_textures tests; remove when upstream offers equivalent opt-outs preserving final ASTC/BC7 blocks |
 | Collision sorts that cannot panic (Moda's patch, copied with moda-scene) | flo_curves bezier/path/ray.rs, graph_path/path_collision.rs; see flo_curves/MODA-PATCH.md | moda-scene boolean and Pathfinder paths; remove when upstream sorts collisions without a non-total comparator |
+| Refinement levels built from exactly sized arrays (no edge `HashMap`, no pushed growth) | opensubdiv-rs vtr/level.rs, vtr/refinement.rs, far/fvar.rs; see opensubdiv-rs/PROVENANCE.md | vork-mesh `a_plan_allocates_within_its_layout` and vork-render `a_host_bake_takes_no_more_memory_than_its_admission` (counting allocator), `stencils_match_opensubdiv_stencil_tables` and the crate's own tests; remove when upstream builds levels from exactly sized arrays |
 
 Upstream trackers: [wgpu](https://github.com/gfx-rs/wgpu/issues),
 [exrs](https://github.com/johannesvollmer/exrs/issues),

@@ -1,5 +1,8 @@
+<!-- help-example expand -->
 expand: vork std expand scene.json > expanded.json
+<!-- /help-example -->
 Expands std builders in the geometry table and nested node geometry; text font paths relative to working directory.
+Use bundled Aileron Bold (Aileron-Bold.otf) from the vork install's examples/2d/assets/ or your own font file.
 Expansion does not validate the whole scene or compile/install programs; render preparation does.
 
 skin-curves {name,POSITION,widths,curve_vertex_counts,skeleton + roots|surface or attachment}

@@ -288,6 +288,10 @@ impl LineSegment {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Line {
     pub segments: Vec<LineSegment>,
+    /// Trailing segments that retain their advances but are excluded from alignment and justification.
+    pub hanging_segments: usize,
+    /// Advance of the part of the trailing whitespace that hangs outside alignment.
+    pub hanging_width: f64,
     pub line_height_px: f64,
     /// The wrap ended this line (the next word did not fit), not a hard break
     /// or the paragraph's end: a justified paragraph stretches it
@@ -303,6 +307,10 @@ pub struct Line {
 }
 
 impl Line {
+    pub(crate) fn aligned_segments(&self) -> &[LineSegment] {
+        &self.segments[..self.segments.len() - self.hanging_segments]
+    }
+
     /// A line of `segments`, without indents or composed spacing.
     pub fn new(segments: Vec<LineSegment>, line_height_px: f64, soft_wrap: bool) -> Self {
         Line {

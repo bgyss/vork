@@ -13,6 +13,8 @@ p.add_argument('--repetitions', type=int, default=5)
 p.add_argument('--resolution', default='1920x1080')
 p.add_argument('--scenes', help='Comma-separated scene names; default: every B-*.json')
 p.add_argument('--profiles', default='previs,final,path', help='Comma-separated shipped profile names')
+p.add_argument('--denoise', action='store_true', help='Enable denoising for the selected profiles')
+p.add_argument('--seed', type=int, help='Override the render seed')
 p.add_argument('--video', action='store_true', help='Time complete 240-frame clips instead of frame-zero PNGs')
 a = p.parse_args()
 if a.out.exists():
@@ -41,8 +43,10 @@ scenes = a.scenes.split(',') if a.scenes else sorted(path.stem for path in root.
 for scene in scenes:
     for profile in a.profiles.split(','):
         base = [a.vork, 'render', str(root / (scene + '.json')),
-                '--profile', 'std/' + profile, '--set', 'denoise=false',
+                '--profile', 'std/' + profile, '--set', 'denoise=' + str(a.denoise).lower(),
                 '--set', 'resolution=' + a.resolution, '--diagnostics']
+        if a.seed is not None:
+            base += ['--set', f'seed={a.seed}']
         if not a.video:
             base += ['--at', '0']
         extension = '.mp4' if a.video else '.png'

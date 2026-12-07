@@ -51,6 +51,7 @@ export type Input =
   | AttributeBinding
   | GridBinding
   | AovBinding
+  | CoverageBinding
   | ChannelBinding
   | StepBinding
   | string;
@@ -74,27 +75,67 @@ export type MinFilter =
   | "linear_mipmap_linear";
 export type Clock = number | string;
 export type Wrap = "repeat" | "clamp_to_edge" | "mirrored_repeat";
-export type KernelChannel = "color" | "depth" | "view_normal" | "object_index" | "motion" | "shadow_catcher";
+export type AovResolve = "coverage";
+export type KernelChannel =
+  "color" | "depth" | "view_normal" | "object_index" | "object_index_coverage" | "motion" | "shadow_catcher";
 export type Opacity = "coverage" | "transmittance";
 /**
  * A resource name or inline definition.
  */
 export type NameOr2 = string | Program;
-export type Program = FileProgram | SourceProgram;
+export type Program = FileProgram | SourceProgram | NamedProgram;
 /**
  * Number of threads, independent of the internal workgroup size.
  */
 export type ComputeDispatch = number | [number, number, number];
 export type ComputeSchedule = ("frame" | "install") | "simulation";
+export type SimCallback = "smoke_source" | "smoke_modifier" | "smoke_force" | "rigid_force";
 export type CompositeResolution = [number, number] | number;
 /**
  * `2d`: a canvas. `3d`: a closed world (on a node in a canvas).
  */
 export type Space = "2d" | "3d";
-export type Geometry = BufferGeometry | StdGeometry | TerrainGeometry;
+export type Geometry = BufferGeometry | StdGeometry | TerrainGeometry | BooleanGeometry | BevelGeometry;
 export type CurveBasis = "centripetal" | "linear";
+/**
+ * The surface each `topology: points` row draws. Shape is always explicit:
+ * a NORMAL attribute alone never makes a disc.
+ */
+export type PointShape = "sphere" | "disc";
 export type SubdivisionType = "catmull_clark" | "simple";
-export type Topology = ("triangles" | "points" | "curves") | "implicit";
+export type Topology = ("triangles" | "points" | "curves") | "volume" | "implicit";
+export type TerrainCliffs = boolean | CliffSettings;
+export type GeometryOperand =
+  | string
+  | {
+      geometry: string;
+      rotation?: Rotation;
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      scale?: [number, number, number];
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      translation?: [number, number, number];
+    };
+/**
+ * An authored rotation: a glTF quaternion or a tagged Euler triple.
+ */
+export type Rotation =
+  | [number, number, number, number]
+  | {
+      /**
+       * Radians about X, then Y, then Z (fixed parent axes; Blender XYZ).
+       *
+       * @minItems 3
+       * @maxItems 3
+       */
+      euler: [number, number, number];
+    };
+export type BooleanOperation = "union" | "difference" | "intersection";
 /**
  * Native deformation (including subdivision), geometry compute, and displacement.
  */
@@ -128,20 +169,6 @@ export type MixBlendMode =
   | "color"
   | "luminosity";
 /**
- * An authored rotation: a glTF quaternion or a tagged Euler triple.
- */
-export type Rotation =
-  | [number, number, number, number]
-  | {
-      /**
-       * Radians about X, then Y, then Z (fixed parent axes; Blender XYZ).
-       *
-       * @minItems 3
-       * @maxItems 3
-       */
-      euler: [number, number, number];
-    };
-/**
  * Aiming references a node origin or a fixed point in world coordinates.
  */
 export type AimTarget = string | [number, number, number];
@@ -167,7 +194,7 @@ export type NoPaint = "none";
  */
 export type Fit = "contain" | "cover" | "fill" | "none";
 /**
- * `font`: a font file (.ttf/.otf), or a list of files.
+ * `font`: a font file (.ttf/.otf/.ttc/.otc), or a list of files.
  */
 export type FontFiles = string | string[];
 /**
@@ -192,6 +219,10 @@ export type LineBreak = "auto" | "loose" | "normal" | "strict" | "anywhere";
  */
 export type LineHeight = LineHeightNormal | number;
 export type LineHeightNormal = "normal";
+/**
+ * CSS `tab-size`, as a space-advance multiple or a CSS length in px.
+ */
+export type TabSize = number | string;
 /**
  * CSS `text-align`.
  */
@@ -230,30 +261,8 @@ export type AovType = "value" | "color";
  */
 export type Time = number | string;
 export type MotionBlurPosition = "start" | "center" | "end";
-export type ClayLighting =
-  | "scene"
-  | {
-      studio: StudioRig;
-    };
-export type PathFilmMethod = "blackman_harris";
-/**
- * Spatial subsurface transport technique, independent of material programs.
- */
-export type SubsurfaceMethod = "local" | "thickness" | "random_walk";
-export type FastGiMethod = "ray" | "auto";
-/**
- * Filter used when a fast denoiser is admitted.
- */
-export type RasterFiltering = "spatial_gather" | "whole_image_oidn";
-/**
- * Indirect specular technique, independent of material roughness and metalness.
- */
-export type Reflections = "auto" | "environment" | "ray";
-/**
- * Raster transmission intersection technique, independent of reflections.
- */
-export type Refraction = "environment" | "auto" | "screen" | "ray";
-export type ShadowMethod = "ray" | "auto";
+export type Auto = "auto";
+export type Choice = number | Auto;
 /**
  * RGB encodings with pinned primaries and white points.
  */
@@ -395,7 +404,31 @@ export interface Clip {
   file?: string | null;
   index?: number | null;
   name?: string | null;
+  /**
+   * Transfer the sampled source performance in aligned character coordinates.
+   */
+  retarget?: Retarget | null;
   target: string;
+}
+export interface Retarget {
+  bone_map: {
+    [k: string]: string;
+  };
+  root: string;
+  source_pose?: {
+    /**
+     * @minItems 4
+     * @maxItems 4
+     */
+    [k: string]: [number, number, number, number];
+  };
+  target_pose?: {
+    /**
+     * @minItems 4
+     * @maxItems 4
+     */
+    [k: string]: [number, number, number, number];
+  };
 }
 /**
  * `composition`: on the scene, `{space: "2d"}` makes the document a canvas; on a node, a canvas or a world (compose.rs).
@@ -423,7 +456,7 @@ export interface Composition {
   preserveAspectRatio?: string | null;
   space?: Space;
   /**
-   * A resource name or inline definition.
+   * Local view material. Omission selects AgX for worlds, Standard for canvases; never inherited.
    */
   view?: string | Material;
   /**
@@ -549,6 +582,13 @@ export interface GridBinding {
  */
 export interface AovBinding {
   aov: string;
+  resolve?: AovResolve | null;
+}
+export interface CoverageBinding {
+  coverage: ObjectCoverage;
+}
+export interface ObjectCoverage {
+  object_index: number[];
 }
 /**
  * A kernel image channel read by a compositor program.
@@ -565,16 +605,29 @@ export interface StepBinding {
 export interface FileProgram {
   dispatch?: ComputeDispatch | null;
   file: string;
+  program?: null;
   schedule?: ComputeSchedule | null;
+  sim_callback?: SimCallback | null;
   source?: null;
   source_origin?: null;
 }
 export interface SourceProgram {
   dispatch?: ComputeDispatch | null;
   file?: null;
+  program?: null;
   schedule?: ComputeSchedule | null;
+  sim_callback?: SimCallback | null;
   source: string;
   source_origin?: string | null;
+}
+export interface NamedProgram {
+  dispatch?: ComputeDispatch | null;
+  file?: null;
+  program: string;
+  schedule?: ComputeSchedule | null;
+  sim_callback?: SimCallback | null;
+  source?: null;
+  source_origin?: null;
 }
 export interface CompositeNode {
   material: NameOr;
@@ -582,6 +635,9 @@ export interface CompositeNode {
   resolution?: CompositeResolution | null;
 }
 export interface BufferGeometry {
+  /**
+   * Volume carriers require named f32 or vec3 grid buffers. Dense grids span local [-1,1]³.
+   */
   attributes: {
     [k: string]: NameOr3;
   };
@@ -620,6 +676,10 @@ export interface BufferGeometry {
    */
   output?: string | null;
   /**
+   * Points only: every row is a sphere (default) or a disc facing its attributes.NORMAL.
+   */
+  point_shape?: PointShape | null;
+  /**
    * Solver-owned sticky failure receipt, collected with evaluated geometry.
    */
   status?: GeometryStatus | null;
@@ -631,6 +691,7 @@ export interface BufferGeometry {
    * Published take file or interchange export directory.
    */
   take?: string | null;
+  tile_grid?: TileGrid | null;
   topology?: Topology;
   /**
    * USD-style diameter in metres, one f32 per control point.
@@ -667,6 +728,31 @@ export interface SubdivisionSurface {
   use_limit_surface?: boolean;
 }
 /**
+ * A volume's attributes are cell columns in this committed simulation arena.
+ */
+export interface TileGrid {
+  ambient_kelvin?: number | null;
+  count: string;
+  /**
+   * Logical cell counts, including clipped boundary tiles.
+   *
+   * @minItems 3
+   * @maxItems 3
+   */
+  dimensions: [number, number, number];
+  /**
+   * Physical extent of the solver domain, independent of its display instances.
+   *
+   * @minItems 3
+   * @maxItems 3
+   */
+  domain_size?: [number, number, number] | null;
+  /**
+   * One x-contiguous coarse grid key per compact row.
+   */
+  keys: string;
+}
+/**
  * Authoring shorthand expanded by vork-std before kernel scene decoding.
  * Builder-specific options are validated by the selected standard-library builder.
  */
@@ -679,51 +765,153 @@ export interface StdGeometry {
   [k: string]: unknown;
 }
 export interface TerrainGeometry {
+  /**
+   * Use true for default cliff refinement, false to disable it, or an object to tune it. Omit to disable.
+   */
+  cliffs?: TerrainCliffs | null;
+  /**
+   * Hydraulic and thermal erosion settings. Omit to skip erosion.
+   */
   erode?: TerrainErode | null;
   geo: "terrain";
+  /**
+   * Rectangular grid of heights in metres, at least 2 × 2, with rows along Z and columns along X.
+   */
   height: number[][];
   /**
+   * Heights in metres at which the smooth height mask is zero and one. Omit to skip the mask.
+   *
    * @minItems 2
    * @maxItems 2
    */
   height_mask?: [number, number] | null;
+  /**
+   * Seeded simplex noise added to the sampled heights. Omit for no added noise.
+   */
   noise?: TerrainNoise | null;
   /**
+   * X/Z position of the first height sample, in metres.
+   *
    * @minItems 2
    * @maxItems 2
    */
   origin?: [number, number];
   /**
+   * Inclinations in radians at which the smooth slope mask is zero and one. Omit to skip the mask.
+   *
    * @minItems 2
    * @maxItems 2
    */
   slope_mask?: [number, number] | null;
+  /**
+   * Positive distance between adjacent samples along either axis, in metres.
+   */
   spacing: number;
+  /**
+   * Repeating rock beds with their erodibility and datum. Omit for homogeneous rock.
+   */
   strata?: TerrainStrata | null;
 }
+export interface CliffSettings {
+  /**
+   * Two intersecting joint families. Omit to generate orientations and spacing by bed.
+   *
+   * @minItems 2
+   * @maxItems 2
+   */
+  joints?: [JointFamily, JointFamily] | null;
+  /**
+   * Fraction of the fitted cliff block retreat to apply, from 0 to 1.
+   */
+  retreat?: number | null;
+  /**
+   * Nonnegative integer seed for the cliff block pattern.
+   */
+  seed?: number;
+}
+export interface JointFamily {
+  /**
+   * Positive distance between parallel joint traces, measured perpendicular to them in metres.
+   */
+  spacing: number;
+  /**
+   * Joint trace angle in radians measured from +X toward +Z.
+   */
+  strike: number;
+}
 export interface TerrainErode {
+  /**
+   * Nonnegative rain depth per step in metres. Zero runs thermal erosion only.
+   */
   rain: number;
+  /**
+   * Thermal angle of repose in radians, greater than zero and less than π/2.
+   */
   repose?: number;
+  /**
+   * Number of erosion steps. Zero skips erosion.
+   */
   steps: number;
 }
 export interface TerrainNoise {
+  /**
+   * Amplitude of the simplex noise in metres.
+   */
   amplitude: number;
+  /**
+   * Nonnegative integer seed for the noise pattern.
+   */
   seed?: number;
+  /**
+   * Positive spatial wavelength of the noise in metres.
+   */
   wavelength: number;
 }
 export interface TerrainStrata {
+  /**
+   * One or more beds in order from the datum upward. The sequence repeats.
+   */
   beds: TerrainBed[];
+  /**
+   * Height of the reference bed boundary in metres, before dip and warp.
+   */
   datum?: number;
   /**
+   * X/Z gradients of bed height in metres of rise per metre of horizontal distance.
+   *
    * @minItems 2
    * @maxItems 2
    */
   dip?: [number, number];
+  /**
+   * Simplex noise applied to the bed datum. Omit for no warp.
+   */
   warp?: TerrainNoise | null;
 }
 export interface TerrainBed {
+  /**
+   * Positive relative erodibility. Values below 1 describe harder rock.
+   */
   erodibility: number;
+  /**
+   * Positive bed thickness in metres.
+   */
   thickness: number;
+}
+export interface BooleanGeometry {
+  geo: "boolean";
+  /**
+   * @minItems 2
+   */
+  inputs: [GeometryOperand, GeometryOperand, ...GeometryOperand[]];
+  operation: BooleanOperation;
+}
+export interface BevelGeometry {
+  angle?: number;
+  geo: "bevel";
+  input: GeometryOperand;
+  segments?: number;
+  width: number;
 }
 export interface TransformNode {
   /**
@@ -750,10 +938,21 @@ export interface TransformNode {
    */
   composition?: Composition | null;
   /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
    */
   filter?: string | null;
+  /**
+   * Fixed placement columns for a 3D subtree. Each row is applied before the children's local transforms.
+   */
+  instances?: Instances | null;
   /**
    * Cycles holdout: transparent black on transparent film; opaque black otherwise.
    */
@@ -780,6 +979,10 @@ export interface TransformNode {
    */
   opacity?: number;
   pass_index?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -831,6 +1034,48 @@ export interface Audio {
   file?: string | null;
   gain?: number;
 }
+export interface Instances {
+  attributes?: {
+    [k: string]: NameOr3;
+  };
+  count?: NameOr3 | null;
+  /**
+   * Immutable publication identity.
+   */
+  generation?: string | null;
+  ids?: NameOr3 | null;
+  /**
+   * Producer node name in the take.
+   */
+  output?: string | null;
+  /**
+   * Published native take file.
+   */
+  take?: string | null;
+}
+export interface Rig {
+  ik: string[];
+  limits?: {
+    [k: string]: JointLimit;
+  };
+  name?: string | null;
+  pole?: string | null;
+  target: string;
+  weight?: number;
+}
+export interface JointLimit {
+  /**
+   * @minItems 3
+   * @maxItems 3
+   */
+  axis: [number, number, number];
+  swing: number;
+  /**
+   * @minItems 2
+   * @maxItems 2
+   */
+  twist: [number, number];
+}
 /**
  * The node clock: where in the content to begin, how much to use, how fast,
  * whether to repeat, and when on the parent's clock it starts.
@@ -873,6 +1118,13 @@ export interface MeshNode {
    */
   composition?: Composition | null;
   /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
    */
@@ -909,6 +1161,10 @@ export interface MeshNode {
    */
   opacity?: number;
   pass_index?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -933,13 +1189,6 @@ export interface MeshNode {
   visible_glossy?: boolean;
   visible_shadow?: boolean;
   visible_transmission?: boolean;
-}
-export interface Instances {
-  attributes?: {
-    [k: string]: NameOr3;
-  };
-  count?: NameOr3 | null;
-  ids?: NameOr3 | null;
 }
 export interface Skin {
   inverse_bind_matrices: NameOr3;
@@ -969,6 +1218,13 @@ export interface AssetNode {
    * 3D world rendered to one picture and placed in the canvas (END-STATE-API §7).
    */
   composition?: Composition | null;
+  /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
   file: string;
   /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
@@ -1007,6 +1263,10 @@ export interface AssetNode {
    */
   opacity?: number;
   pass_index?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -1038,6 +1298,9 @@ export interface AssetNode {
  */
 export interface AssetNodeOverrides {
   light_link_tags?: string[] | null;
+  materials?: {
+    [k: string]: NameOr;
+  };
   pass_index?: number | null;
   visible?: boolean;
   visible_camera?: boolean;
@@ -1071,6 +1334,13 @@ export interface CameraNode {
    */
   composition?: Composition | null;
   /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
    */
@@ -1103,6 +1373,10 @@ export interface CameraNode {
    */
   opacity?: number;
   pass_index?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -1162,6 +1436,13 @@ export interface LightNode {
   composition?: Composition | null;
   energy?: number | null;
   /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
+  /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
    */
@@ -1203,6 +1484,10 @@ export interface LightNode {
   opacity?: number;
   pass_index?: number | null;
   radius?: number;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -1215,6 +1500,7 @@ export interface LightNode {
   size_y?: number | null;
   spot_blend?: number;
   spot_size?: number;
+  spread?: number;
   target?: AimTarget | null;
   /**
    * None: `color` alone. Some(kelvin): `color` × std.color blackbody(kelvin).
@@ -1267,6 +1553,13 @@ export interface TextNode {
   composition?: Composition | null;
   content: Content;
   direction?: Direction;
+  /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
   fill?: Paint;
   /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
@@ -1308,6 +1601,10 @@ export interface TextNode {
    */
   opacity?: number;
   pass_index?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -1316,6 +1613,7 @@ export interface TextNode {
   scale?: [number, number, number];
   stroke?: Paint;
   "stroke-width"?: number;
+  "tab-size"?: TabSize;
   target?: AimTarget | null;
   "text-align"?: TextAlign;
   /**
@@ -1398,6 +1696,13 @@ export interface PathNode {
    */
   composition?: Composition | null;
   d?: string;
+  /**
+   * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+   * so serializing the typed scene (its identity and every session comparison) leaves it out.
+   */
+  extras?: {
+    [k: string]: unknown;
+  } | null;
   fill?: Paint;
   "fill-opacity"?: number;
   "fill-rule"?: FillRule;
@@ -1434,6 +1739,10 @@ export interface PathNode {
   "paint-order"?: string;
   pass_index?: number | null;
   pathLength?: number | null;
+  /**
+   * Ordered positional IK constraints evaluated after animation.
+   */
+  rig?: Rig[];
   rotation?: Rotation;
   /**
    * @minItems 3
@@ -1517,9 +1826,18 @@ export interface Simulation {
    */
   init: string[];
   /**
+   * Ordered, nonoverlapping ranges of tick passes with bounded iteration counts.
+   */
+  repeats?: SimulationRepeat[];
+  /**
    * Simulation randomness is independent of image sampling randomness.
    */
   seed: number;
+  /**
+   * Bundled solvers as their builders recorded them. A recorded solver's
+   * expanded resources and passes are a read-only view of this record.
+   */
+  solvers?: SolverRecord[];
   /**
    * Complete persistent state and scratch buffers used by these passes.
    */
@@ -1533,132 +1851,128 @@ export interface Simulation {
    */
   t0: number | string;
 }
+export interface SimulationRepeat {
+  /**
+   * Index of the first step after the block.
+   */
+  end: number;
+  /**
+   * Buffers grown together when the measured count exceeds their row capacity.
+   */
+  grow?: GrowableBuffers | null;
+  /**
+   * Maximum number of passes through the block.
+   */
+  iterations: number;
+  /**
+   * Index of the first step in the repeated block.
+   */
+  start: number;
+  /**
+   * Fixed u32[3] control: requested subdivision factor, substep index, substeps per tick.
+   */
+  substeps?: string | null;
+  /**
+   * A matching word at the end of a sweep declares all later sweeps no-ops.
+   */
+  until?: RepeatUntil | null;
+}
+export interface GrowableBuffers {
+  /**
+   * One-dimensional state buffers scaled together. The shortest declared length
+   * is the initial row capacity. Other lengths must be whole multiples of it.
+   */
+  buffers: string[];
+  /**
+   * Fixed, single-u32 state buffer holding the number of required rows.
+   */
+  count: string;
+}
+export interface RepeatUntil {
+  /**
+   * Single-u32 simulation state buffer written within the repeated range.
+   */
+  buffer: string;
+  /**
+   * Word value that ends the repeat.
+   */
+  equals: number;
+}
 /**
- * Profile file contents.
+ * One bundled solver's intent: the library and the options its builder took.
  */
+export interface SolverRecord {
+  /**
+   * Bundled solver library, such as `sim/rigid`.
+   */
+  library: string;
+  /**
+   * The builder options, including the solver name.
+   */
+  options: {
+    [k: string]: unknown;
+  };
+}
 export interface ProfileFile {
   /**
-   * Execution strategy. Choose std/previs, std/final or std/path.
+   * Library name or file relative to this file. Objects merge before defaults.
    */
-  base: "std/previs" | "std/final" | "std/path";
-  clay?: Clay | null;
+  base?: string;
+  /**
+   * Render defaults for delivery fields omitted by the scene and call.
+   */
+  delivery?: string | null;
   description?: string;
-  path?: PathPicks | null;
-  raster?: RasterPicks | null;
-  settings?: Settings;
   /**
-   * The profile's own revision, recorded in output metadata.
+   * Replacement lighting layer evaluated relative to the shot camera.
    */
-  version?: number;
+  fragment?: string | null;
+  /**
+   * Source of primary hits. Required after base inheritance.
+   */
+  primary?: "raster" | "ray";
+  /**
+   * Scene-linear reconstruction. Auto selects fast OIDN or native fallback.
+   */
+  reconstruct?: "auto" | "oidn" | "film" | "none";
+  sampling?: Sampling;
+  secondary?: Secondary;
+  /**
+   * Surface evaluation for primary hits.
+   */
+  shading?: "material" | "clay";
+  version: number;
 }
 /**
- * Neutral diffuse surface look for raster transport.
+ * Camera sample cap, optional relative noise target and deterministic seed.
  */
-export interface Clay {
-  albedo?: number;
-  lighting?: ClayLighting;
-}
-/**
- * Camera-relative diffuse lighting and finite screen-space contact shadows.
- */
-export interface StudioRig {
-  ambient?: number;
+export interface Sampling {
   /**
-   * @minItems 3
-   * @maxItems 3
+   * Budget for automatic sampling with the preferred reconstruction.
    */
-  background?: [number, number, number];
+  auto_samples?: number;
   /**
-   * Reach as a fraction of the vertical field at the receiver.
+   * Automatic budget with native reconstruction when fast denoising is unavailable.
    */
-  contact_radius?: number;
-  contact_strength?: number;
-  /**
-   * @minItems 3
-   * @maxItems 3
-   */
-  fill_direction?: [number, number, number];
-  fill_weight?: number;
-  /**
-   * @minItems 3
-   * @maxItems 3
-   */
-  key_direction?: [number, number, number];
-  key_weight?: number;
-}
-export interface PathPicks {
-  adaptive?: AdaptiveSampling;
-  animated_seed?: boolean;
-  bounces?: PathBounces;
-  caustics?: Caustics;
-  film_filter?: PathFilmFilter;
-  light_sampling_threshold?: number;
-  sample_clamp?: SampleClamp;
-  /**
-   * Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve straight-through transmission on smooth thin glass.
-   */
-  specular_antialiasing?: boolean;
-  subsurface?: SubsurfaceMethod;
-}
-export interface AdaptiveSampling {
-  enabled?: boolean;
-  noise_threshold?: number;
-}
-export interface PathBounces {
-  diffuse?: number;
-  glossy?: number;
-  total?: number;
-  transmission?: number;
-  transparent?: number;
-  volume?: number;
-}
-export interface Caustics {
-  reflective?: boolean;
-  refractive?: boolean;
-}
-export interface PathFilmFilter {
-  method?: PathFilmMethod;
-  width?: number;
-}
-export interface SampleClamp {
-  direct?: number;
-  indirect?: number;
-}
-/**
- * Optional raster technique overrides selected by the profile.
- */
-export interface RasterPicks {
-  base_color_emission?: boolean;
-  diffuse_gi?: FastGiMethod | null;
-  emissive_ray_lighting?: boolean | null;
-  fallback_samples?: number | null;
-  filtering?: RasterFiltering | null;
-  max_direct_lights?: number | null;
-  /**
-   * Sample the shot camera at the nominal time through a pinhole.
-   */
-  pinhole_instant?: boolean;
-  reflections?: Reflections | null;
-  refraction?: Refraction | null;
-  scalar_coverage_only?: boolean | null;
-  shadows?: ShadowMethod | null;
-}
-/**
- * Sampling seed, sample budget and denoising intent.
- */
-export interface Settings {
-  /**
-   * Enable optional scene-linear OIDN. Off retains profile-owned reconstruction.
-   */
-  denoise?: boolean;
-  /**
-   * Override the profile sample budget; more samples means cleaner and slower.
-   */
-  samples?: number;
-  /**
-   * Deterministic sampling seed, independent of the selected technique.
-   */
+  fallback_samples?: number;
+  noise_target?: number | null;
+  samples?: number | Auto;
   seed?: number;
+}
+/**
+ * Total and per-lobe bounds on transport after primary visibility.
+ */
+export interface Secondary {
+  bounces?: number;
+  diffuse?: Lobe;
+  glossy?: Lobe;
+  indirect_clamp?: number;
+  transmission?: Lobe;
+}
+export interface Lobe {
+  bounces?: number;
+  rays_per_pixel?: Choice;
+  resolution_scale?: number | Auto;
 }
 /**
  * A render-call destination. Raw destinations bypass the view and have no default display.

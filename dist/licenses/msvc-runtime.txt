@@ -1,8 +1,9 @@
 Microsoft Visual C++ runtime (Windows packages only)
 Copyright (c) Microsoft Corporation. All rights reserved.
 
-Shipped files: the Visual C++ runtime DLLs that the bundled OIDN DLLs import,
-in oidn/bin (currently msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll).
+Shipped files include the Visual C++ runtime DLLs imported by OIDN in oidn/bin
+and by the optional OpenUSD reader in its lib directory (msvcp140.dll,
+vcruntime140.dll and vcruntime140_1.dll).
 They are unmodified copies from Visual Studio 2022's Microsoft.VC143.CRT
 redistributable folder (VC\Redist\MSVC\<version>\x64), installed app-local next
 to the DLLs that use them. vork.exe and the Slang compiler link the C runtime

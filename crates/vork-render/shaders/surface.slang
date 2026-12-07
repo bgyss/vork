@@ -213,6 +213,20 @@ bool material_covers_side<V:IVariant>(Varying v, bool object_front) {
 // depth-Equal behind the prepass, so discarded fragments rarely get here).
 // A Blend program's surface has `lobes` independently shaded closures; `closure`
 // is one of them, contributing `weight` times its radiance (vork_lobe).
+// Called at the authored Closure boundary for every frame vector (normals and
+// tangents), before they can enter transport. Zero keeps the default.
+float3 authored_frame(float3 vector, float3 fallback, uint object) {
+    // Test IEEE exponent bits so the check also survives native fast math.
+    if (any((asuint(vector) & 0x7f800000u) == 0x7f800000u)) {
+        let base = shader_errors[REG_AUTHORED_NORMAL_BITMAP_WORD];
+        if (base != 0u) {
+            InterlockedOr(shader_errors[base + (object >> 5u)], 1u << (object & 31u));
+        }
+        return fallback;
+    }
+    return any(vector != float3(0.)) ? vector : fallback;
+}
+
 // `normal` is the shading normal programs receive (before the program).
 struct Surface { bool front_facing; Closure closure; float3 geometric; float3 view; bool discarded; float4 aovs[VORK_AOV_SLOTS]; float4 hair0; float4 hair1; bool is_hair; float3 strand; float weight; uint lobes; int picked_leaf; float picked_weight; float3 normal; };
 // Raster reflection and transmission see the same incident-medium-relative
@@ -228,7 +242,11 @@ Surface transmission_interface<V:IVariant>(Surface s,float3 facet) {
 // What a material's lit stage receives (Blender's Shader to RGB): the shared
 // evaluation's colour of its surface (surface_lighting.slang lit_terms), its coverage and
 // the part from scene lights. Scene-linear, before exposure.
+#ifdef VORK_LIT_DIRECTION
+struct SurfaceLighting { float3 color; float alpha; float3 direct; float3 direct_direction; };
+#else
 struct SurfaceLighting { float3 color; float alpha; float3 direct; };
+#endif
 // Which lobe of a mixed surface to evaluate: lobe `index`, or with LOBE_PICK one
 // picked at random by `u` in [0,1), weighted to stay unbiased.
 static const uint LOBE_PICK = 0xffffffffu;
@@ -251,6 +269,9 @@ interface IProgram {
     static const bool lobes;
     static const bool lit;
     static const bool lit_reflects;
+#ifdef VORK_LIT_DIRECTION
+    static const bool lit_reads_direction;
+#endif
     static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe);
     static bool gradient_material(uint object);
     static bool lit_material(Varying v);
@@ -263,11 +284,19 @@ struct NoPrograms : IProgram {
     static const bool lobes = false;
     static const bool lit = false;
     static const bool lit_reflects = false;
+#ifdef VORK_LIT_DIRECTION
+    static const bool lit_reads_direction = false;
+#endif
     static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe) {return s;}
     static bool gradient_material(uint object) {return false;}
     static bool lit_material(Varying v) {return false;}
     static Surface apply_lit(Varying v, Surface s, Coordinates k, SurfaceLighting lighting) {return s;}
 };
+#ifdef VORK_LIT_DIRECTION
+bool lit_direction_material<P:IProgram>(Varying v) {
+    return P.lit_reads_direction && (material_records[material_record(v.object)].tag.z&REG_FLAG_LIT_READS_DIRECTION)!=0u;
+}
+#endif
 Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v, bool object_front, float3 view, Coordinates k) {return surface_at<V,P,decode_table>(v,object_front,view,k,Lobe(0u,0.));}
 // Installed output proofs also constrain programs, whose packed closures can
 // otherwise hide constant-zero response fields from native driver optimization.

@@ -499,11 +499,14 @@ fn decision_d_packet_refusals() -> Result<()> {
         if let Some(expected)=expected_error.filter(|_| limit != 0) {
             let error=collected.err().context("refused medium frame published an image")?;
             ensure!(format!("{error:#}").contains(expected),"{error:#}");
-            let retry=frame.submit_outputs(&installed,&r,0.,ReadbackOutputs::default()).unwrap_err();
-            ensure!(format!("{retry:#}").contains("reinstall"),"{retry:#}");
+            let check_retry = |retry: anyhow::Error| {
+                assert_eq!(crate::failure::exit_code(&retry), 3, "{retry:#}");
+                let message = retry.to_string();
+                assert!(message.contains("reinstall the scene") && message.contains(&error.to_string()), "{retry:#}");
+            };
+            check_retry(frame.submit_outputs(&installed,&r,0.,ReadbackOutputs::default()).unwrap_err());
             let mut successor=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
-            let retry=successor.submit_outputs(&installed,&r,0.,ReadbackOutputs::default()).unwrap_err();
-            ensure!(format!("{retry:#}").contains("reinstall"),"{retry:#}");
+            check_retry(successor.submit_outputs(&installed,&r,0.,ReadbackOutputs::default()).unwrap_err());
 
         } else {
             // Valid rendering after a capped and an invalid exposure verifies reuse.

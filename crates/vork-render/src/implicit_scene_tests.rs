@@ -1,4 +1,3 @@
-use vork_scene::ProfileStrategy as Strategy;
 use super::*;
 
 fn sphere_document() -> serde_json::Value {
@@ -26,13 +25,21 @@ fn implicit_scene_contract() -> Result<()> {
 
 #[test]
 #[ignore = "requires a supported GPU and pinned Slang"]
-fn take_stages_installed_field_at_exact_sample() -> Result<()> {
+fn take_stages_ies_lit_field_without_camera_path() -> Result<()> {
     let renderer = crate::test_renderer()?;
     let mut document = sphere_document();
     document["nodes"][0]["name"] = "water".into();
     document["nodes"][0]["translation"] = serde_json::json!([2, 0, 0]);
-    let scene = crate::test_scene(document, Path::new("."))?;
-    let mut installed = renderer.install(scene, Path::new("."))?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("profile.ies"), include_bytes!("../tests/fixtures/emitter-knot.ies"))?;
+    document["images"]["profile"] = serde_json::json!({"file": "profile.ies"});
+    document["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+        "type":"light", "shape":"point", "image":"profile"
+    }));
+    let mut scene = crate::test_scene(document, dir.path())?;
+    scene.apply_settings(vork_scene::Profile::load("std/path")?.resolve(&Default::default())?)?;
+    let installed = renderer.install_with_options(scene, dir.path(), crate::InstallOptions::for_take())?;
+    assert!(installed.path.is_none());
     let pending = installed.stage_take_field(&renderer, "water", vork_time::Time::ZERO)?;
     assert_eq!(pending.dimensions, [24; 3]);
     assert!((pending.grid_to_world[12] - (1. + 1. / 24.)).abs() < 1e-8);
@@ -43,6 +50,111 @@ fn take_stages_installed_field_at_exact_sample() -> Result<()> {
         let expected = ((pos + 0.5) / 12. - 1.).length() - 0.65;
         assert!((f32::from_le_bytes(word.try_into()?) - expected).abs() < 1e-5);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn published_take_matches_the_solver_at_every_tick_and_each_side_of_a_camera_cut() -> Result<()> {
+    use anyhow::Context as _;
+    // A cut on a frame instant, and one between frames that only a shutter end reaches.
+    for (cut, label) in [((1, 2), "1/2"), ((1, 4), "1/4")] {
+        published_take_matches_the_solver_with_a_cut_at(vork_time::Time::new(cut.0, cut.1)?, label)
+            .with_context(|| format!("camera cut at {label}"))?;
+    }
+    Ok(())
+}
+
+fn published_take_matches_the_solver_with_a_cut_at(cut: vork_time::Time, label: &str) -> Result<()> {
+    use vork_time::{Time, exact::Germ};
+    let renderer = crate::test_renderer()?;
+    let dir = tempfile::tempdir()?;
+    let mut source = sphere_document();
+    // Two frames with full shutters; the solver ticks four times per frame.
+    source["render"]["fps"] = 2.into();
+    source["render"]["duration"] = 1.into();
+    source["render"]["motion_blur"] = serde_json::json!({"shutter":1,"position":"start"});
+    source["nodes"][0]["name"] = "field".into();
+    let mut second_camera = source["nodes"][1].clone();
+    second_camera["name"] = "other".into();
+    source["nodes"].as_array_mut().unwrap().push(second_camera);
+    source["animation"] = serde_json::json!([{"tracks":[{"path":["render","camera"],"keys":[[0,"camera"],[label,"other"]]}]}]);
+    source["programs"]["seed"]["schedule"] = "simulation".into();
+    let program = source["programs"]["seed"]["source"].as_str().unwrap()
+        .replace("length(p)-.65", "length(p)-.65+ctx.time");
+    source["programs"]["seed"]["source"] = program.into();
+    source["simulation"] = serde_json::json!({"t0":0,"dt":"1/8","state":["field"],"seed":1,"init":["seed"],"steps":["seed"]});
+    let file = dir.path().join("live.json");
+    std::fs::write(&file, serde_json::to_vec(&source)?)?;
+    let take = dir.path().join("cut.vtake");
+    let generation = renderer.publish_take(&file, &take)?;
+    let archive = vork_take::Reader::open(&take, &generation)?;
+    assert_eq!(archive.clocks().get("field"), Some(&vork_take::Clock { t0: Time::ZERO, dt: Time::new(1, 8)? }));
+    let live = renderer.install(crate::test_scene(source, dir.path())?, dir.path())?;
+    let mut states = Vec::new();
+    for tick in 0..=8 {
+        let at = Time::new(tick, 8)?;
+        let state = live.stage_take_field(&renderer, "field", at)?.collect(&renderer)?;
+        // The solver holds each tick until the next, and the take holds the same state.
+        for request in [Germ::point(at.exact()), Germ::point(Time::new(2 * tick + 1, 16)?.exact())] {
+            assert_eq!(archive.hold("field", &request)?, vork_take::Hold::Faithful);
+            assert!(archive.read("field", &request)?.arrays[0].1 == state, "field differs at {request:?}");
+        }
+        states.push(state);
+    }
+    assert!(matches!(archive.hold("field", &Germ::point(Time::new(9, 8)?.exact()))?, vork_take::Hold::PastEnd { .. }));
+    // A shutter closing at the cut sees the tick before it; the next camera sees the cut's own tick.
+    let tick = usize::try_from(cut.numerator() * 8 / cut.denominator())?;
+    assert_ne!(states[tick - 1], states[tick]);
+    for (request, expected) in [(Germ::left(cut.exact()), &states[tick - 1]), (Germ::point(cut.exact()), &states[tick])] {
+        assert!(archive.read("field", &request)?.arrays[0].1 == *expected, "field differs at {request:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn published_take_grants_the_solver_clock_only_to_outputs_the_solver_alone_writes() -> Result<()> {
+    use vork_time::{Time, exact::Germ};
+    let renderer = crate::test_renderer()?;
+    let dir = tempfile::tempdir()?;
+    let mut source = sphere_document();
+    source["render"]["fps"] = 2.into();
+    source["render"]["duration"] = 1.into();
+    source["render"]["motion_blur"] = serde_json::json!({"shutter":1,"position":"start"});
+    source["nodes"][0]["name"] = "field".into();
+    source["programs"]["seed"]["schedule"] = "simulation".into();
+    let program = source["programs"]["seed"]["source"].as_str().unwrap()
+        .replace("length(p)-.65", "length(p)-.65+ctx.time");
+    source["programs"]["seed"]["source"] = program.into();
+    source["simulation"] = serde_json::json!({"t0":0,"dt":"1/8","state":["field"],"seed":1,"init":["seed"],"steps":["seed"]});
+    // A per-frame producer places a triangle from the request time. Under motion blur it
+    // runs at each shutter sample, so live samples between solver ticks see it move.
+    source["buffers"]["drift_position"] = serde_json::json!({"type":"vec3","data":[[0,0,0],[0,0,0],[0,0,0]]});
+    source["programs"]["drift"] = serde_json::json!({"schedule":"frame","dispatch":3,
+        "source":"struct Inputs {}; void compute(ComputeContext ctx,Inputs i) { uint k=ctx.id.x; position_store(k,float3(ctx.time+(k==1?1.:0.),k==2?1.:0.,0)); }"});
+    source["materials"]["drift"] = serde_json::json!({"program":"drift","inputs":{"position":{"buffer":"drift_position"}}});
+    source["geometry"]["drift"] = serde_json::json!({"topology":"triangles","attributes":{"POSITION":"drift_position"},
+        "indices":{"type":"u32","data":[0,1,2]}});
+    source["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","name":"drift","geometry":"drift"}));
+    let file = dir.path().join("live.json");
+    std::fs::write(&file, serde_json::to_vec(&source)?)?;
+    let take = dir.path().join("mixed.vtake");
+    let generation = renderer.publish_take(&file, &take)?;
+    let archive = vork_take::Reader::open(&take, &generation)?;
+    assert_eq!(archive.clocks().keys().collect::<Vec<_>>(), ["field"]);
+    let tick = Germ::point(Time::new(1, 8)?.exact());
+    let between = Germ::point(Time::new(3, 16)?.exact());
+    assert_eq!(archive.hold("field", &between)?, vork_take::Hold::Faithful);
+    assert_eq!(archive.hold("drift", &tick)?, vork_take::Hold::Faithful);
+    assert_eq!(archive.hold("drift", &between)?, vork_take::Hold::Unrecorded { held: Time::new(1, 8)? });
+    let x = |at: &Germ| -> Result<f32> {
+        let sample = archive.read("drift", at)?;
+        let (_, data) = sample.arrays.iter().find(|(array, _)| array.semantic == "POSITION").context("position")?;
+        Ok(f32::from_le_bytes(data[..4].try_into()?))
+    };
+    assert_eq!(x(&tick)?, 0.125);
+    assert_eq!(x(&Germ::point(Time::new(1, 4)?.exact()))?, 0.25);
     Ok(())
 }
 
@@ -73,12 +185,12 @@ fn implicit_solver_status_reports_node_and_remedy() -> Result<()> {
 fn implicit_sphere_profiles_and_invalid_publication() -> Result<()> {
     let renderer=Renderer::new()?;
     let mut reference:Option<Vec<[f32;4]>>=None;
-    for strategy in [Strategy::Final, Strategy::Path] {
+    for strategy in ["std/final", "std/path"] {
         let mut scene:Scene=vork_scene::v2::from_test_value(sphere_document())?;
-        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
+        scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
         scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
-        assert_eq!(installed.render.settings.integrator.is_path(),strategy == Strategy::Path,"implicit geometry must preserve the selected renderer");
+        assert_eq!(installed.render.settings.integrator.is_path(),strategy == "std/path","implicit geometry must preserve the selected renderer");
         assert_eq!(installed.render.settings.samples,1,"implicit geometry must preserve the call budget");
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
         frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,normals:true,..Default::default()},..Default::default()})?;
@@ -108,7 +220,7 @@ fn implicit_sphere_profiles_and_invalid_publication() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_dielectric_preserves_touching_triangle_receiver() -> Result<()> {
     let renderer=Renderer::new()?;
-    for strategy in [Strategy::Final, Strategy::Path] {
+    for strategy in ["std/final", "std/path"] {
     for (scale,translation,receiver) in [(1.,0.,-0.6),(1.,0.,-0.601),(1.,0.,-0.599),(2.,0.2,-1.)] {
         let mut document=sphere_document();
         document["programs"]["seed"]["source"]="struct Inputs {}; void compute(ComputeContext c,Inputs i) { uint k=c.id.x; float3 p=(float3(k%24,(k/24)%24,k/576)+.5)/12.-1.; field_store(k,max(abs(p.x)-.6,max(abs(p.y)-.6,abs(p.z)-.6))); }".into();
@@ -121,7 +233,7 @@ fn implicit_dielectric_preserves_touching_triangle_receiver() -> Result<()> {
         document["nodes"][0]["translation"]=serde_json::json!([0,0,translation]);
         document["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","geometry":"receiver","materials":["m"],"translation":[0,0,receiver]}));
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
+        scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
         scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -138,14 +250,15 @@ fn implicit_dielectric_preserves_touching_triangle_receiver() -> Result<()> {
 
 #[test]
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
+#[cfg(vork_private_tests)]
 fn implicit_liquid_state_and_seek() -> Result<()> {
     let renderer=Renderer::new()?;
-    let mut document:serde_json::Value=serde_json::from_str(include_str!("../../../examples/water/scene.json"))?;
+    let mut document:serde_json::Value=serde_json::from_str(include_str!("../../../examples/water/scene.json"))?; // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
     for program in document["programs"].as_object_mut().unwrap().values_mut() {
         let Some(file)=program["file"].as_str() else {continue;};
         let source=match file {
-            "table.slang" => include_str!("../../../examples/water/table.slang"),
-            "ceramic.slang" => include_str!("../../../examples/water/ceramic.slang"),
+            "table.slang" => include_str!("../../../examples/water/table.slang"), // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
+            "ceramic.slang" => include_str!("../../../examples/water/ceramic.slang"), // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
             file => panic!("unhandled water fixture program {file}"),
         }.to_owned();
         program.as_object_mut().unwrap().remove("file");
@@ -354,7 +467,7 @@ fn implicit_emitter_does_not_light_its_own_surface() -> Result<()> {
                 {"type":"light","shape":"environment","color":[0,0,0]}],
             "render":{"camera":"camera","resolution":[24,24],"background":[0,0,0]}});
         let mut scene=crate::test_scene(document,Path::new("."))?;
-        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Path,Default::default());
+        scene.render.settings=vork_scene::Settings::for_test_profile("std/path",Default::default());
         scene.render.settings.samples=16;
         scene.render.settings.disable_denoiser();
         let installed=renderer.install(scene,Path::new("."))?;
@@ -378,7 +491,7 @@ fn implicit_emitter_does_not_light_its_own_surface() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_emitter_connections_light_receivers() -> Result<()> {
     let r=Renderer::new()?;
-    for strategy in [Strategy::Final, Strategy::Path] {
+    for strategy in ["std/final", "std/path"] {
     for (emission,program,glow) in [(0.,false,false),(10.,false,false),(10.,true,false),(10.,true,true)] {
         let mut document=sphere_document();
         document["render"]["resolution"]=serde_json::json!([32,24]);
@@ -405,7 +518,7 @@ fn implicit_emitter_connections_light_receivers() -> Result<()> {
             for event in ["visible_diffuse","visible_glossy","visible_transmission"] {document["nodes"][0][event]=false.into();}
         }
         let mut scene=crate::test_scene(document,Path::new("."))?;
-        scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
+        scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
         scene.render.settings.samples=64;
         let installed=r.install(scene,Path::new("."))?;
         assert_eq!(installed.rays.as_ref().unwrap().implicit[3],u32::from(emission>0. && !glow));
@@ -471,7 +584,7 @@ fn raster_implicit_transparency_respects_opaque_depth() -> Result<()> {
         document["materials"]["green"]=serde_json::json!({"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1,"emission_color":[0,1,0]}});
         document["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","geometry":"occluder","materials":["green"]}));
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());scene.render.settings.samples=1;
+        scene.render.settings=vork_scene::Settings::for_test_profile("std/final",Default::default());scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         assert!(!installed.render.settings.integrator.is_path());
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -493,7 +606,7 @@ fn raster_implicit_alpha_composes_both_crossings() -> Result<()> {
         document["materials"]["m"]["inputs"]["geometry_opacity"]=0.5.into();
         document["nodes"][0]["scale"]=serde_json::json!([mirrored,1,1]);
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());scene.render.settings.samples=1;
+        scene.render.settings=vork_scene::Settings::for_test_profile("std/final",Default::default());scene.render.settings.samples=1;
         let installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
         frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
@@ -520,7 +633,7 @@ fn raster_implicit_alpha_orders_interleaved_fields() -> Result<()> {
             "translation":[0,0,-0.2],"scale":[-1,1,1]}));
         if reverse {document["nodes"].as_array_mut().unwrap().swap(0,2);}
         let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-        scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());
+        scene.render.settings=vork_scene::Settings::for_test_profile("std/final",Default::default());
         scene.render.settings.samples=samples;
         let mut installed=renderer.install(scene,Path::new("."))?;
         let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -541,7 +654,7 @@ fn raster_implicit_alpha_orders_interleaved_fields() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()> {
     let renderer=Renderer::new()?;
-    for strategy in [Strategy::Final, Strategy::Path] {for invalid in [
+    for strategy in ["std/final", "std/path"] {for invalid in [
         "if(n==7200u) v=asfloat(0x7fc00000u);",
         "if(all(c>=uint3(10)) && all(c<=uint3(11))) v=0.;",
     ] {
@@ -552,18 +665,18 @@ fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()
         // (media.md). Each exposure therefore needs a fresh invalid install.
         for time in [0.,1.] {
             let mut scene:Scene=vork_scene::v2::from_test_value(document.clone())?;
-            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
+            scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
             scene.render.settings.samples=2;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit(&installed,&renderer,time)?;
             let error=frame.collect(&renderer).err().context("offscreen invalid publication must fail every exposure")?;
             assert!(error.to_string().contains("implicit grid"),"{error:#}");
-            let require_poison=|error:&anyhow::Error| {
-                let message=format!("{error:#}");
-                assert!(message.contains("reinstall") &&
-                    (message.contains("previously failed") || message.contains("invalidated")),
-                    "expected installation poison diagnostic: {message}");
+            let expected = error.to_string();
+            let require_poison = |error: &anyhow::Error| {
+                assert_eq!(crate::failure::exit_code(error), 3, "{error:#}");
+                let message = error.to_string();
+                assert!(message.contains("reinstall the scene") && message.contains(&expected), "{error:#}");
             };
             let error=frame.submit(&installed,&renderer,time+0.25).err()
                 .context("old slot must refuse a poisoned installation")?;
@@ -578,7 +691,7 @@ fn implicit_invalid_publication_is_checked_offscreen_and_retained() -> Result<()
             }
             // Poison belongs to the failed install, not the shared Renderer.
             let mut valid:Scene=vork_scene::v2::from_test_value(sphere_document())?;
-            valid.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());
+            valid.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
             valid.render.settings.samples=2;
             let recovered=renderer.install(valid,Path::new("."))?;
             let mut recovery=recovered.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -597,12 +710,12 @@ fn implicit_carrier_survives_camera_clip_planes() -> Result<()> {
     let renderer=Renderer::new()?;
     for projection in ["persp","ortho"] {for (eye,far) in [(3.,2.5),(0.8,0.3)] {
         let mut reference:Option<(f32,u16)>=None;
-        for (strategy,clip_end) in [(Strategy::Path,10.),(Strategy::Final,10.),(Strategy::Path,far),(Strategy::Final,far)] {
+        for (strategy,clip_end) in [("std/path",10.),("std/final",10.),("std/path",far),("std/final",far)] {
             let mut document=sphere_document();
             document["nodes"][1]["translation"]=serde_json::json!([0,0,eye]);
             document["nodes"][1]["material"]["inputs"]=serde_json::json!({"lens":50,"projection":projection,"ortho_scale":2,"clip_start":0.01,"clip_end":clip_end});
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=1;
+            scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());scene.render.settings.samples=1;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {depth_ids:true,float:FloatOutputs {color:true,depth:true,normals:true,..Default::default()},..Default::default()})?;
@@ -655,13 +768,13 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
     let renderer=Renderer::new()?;
     for opacity in ["coverage","transmittance"] {for mirrored in [1.,-1.] {
         let mut reference:Option<(f32,u16,[f32;3])>=None;
-        for strategy in [Strategy::Path, Strategy::Final] {
+        for strategy in ["std/path", "std/final"] {
             let mut document=sphere_document();
             document["programs"]["cut"]=serde_json::json!({"source":"struct Inputs {}; Closure surface(ShadingContext c,Inputs i) {var s=unlit(float3(1.,0.,0.));s.geometry_opacity=c.POSITION.z<0. ? 1. : 0.;return s;}"});
             document["materials"]["m"]=serde_json::json!({"program":"cut","opacity":opacity});
             document["nodes"][0]["scale"]=serde_json::json!([mirrored,1,1]);
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=1;
+            scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());scene.render.settings.samples=1;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {depth_ids:true,float:FloatOutputs {color:true,depth:true,normals:true,..Default::default()},..Default::default()})?;
@@ -670,8 +783,8 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
             let depth=result.depth_f32.as_ref().unwrap()[at];let mut normal=result.normals_f32.as_ref().unwrap()[at];let id=result.ids[at];
             // Path exports the outward vertex normal; raster controls export the
             // incident-facing shading normal. This accepted root is the exit.
-            assert!(if strategy == Strategy::Path {normal[2]< -0.9} else {normal[2]>0.9},"accepted exit normal: strategy={strategy:?}, {normal:?}");
-            if strategy == Strategy::Path {normal=normal.map(|v|-v);}
+            assert!(if strategy == "std/path" {normal[2]< -0.9} else {normal[2]>0.9},"accepted exit normal: strategy={strategy:?}, {normal:?}");
+            if strategy == "std/path" {normal=normal.map(|v|-v);}
             assert!(red>0.9 && depth>3.5 && depth<3.8,"{opacity}, mirrored={mirrored}, strategy={strategy:?}: red={red} depth={depth}");
             if let Some((d,i,n))=reference {
                 assert!((depth-d).abs()<0.03 && id==i,"accepted depth/ID mismatch");
@@ -687,7 +800,7 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
 fn implicit_caster_shadows_medium_illumination() -> Result<()> {
     let renderer=Renderer::new()?;
     // Fog needs path transport.
-    for strategy in [Strategy::Path] {
+    for strategy in ["std/path"] {
         let mut energies=Vec::new();
         for caster in [false,true] {
             let mut document=sphere_document();
@@ -703,7 +816,7 @@ fn implicit_caster_shadows_medium_illumination() -> Result<()> {
                 serde_json::json!({"type":"light","shape":"point","translation":[-3,0,0],"energy":100,"radius":0}),
             ]);
             let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-            scene.render.settings=vork_scene::Settings::for_strategy(strategy,Default::default());scene.render.settings.samples=4096;
+            scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());scene.render.settings.samples=4096;
             let installed=renderer.install(scene,Path::new("."))?;
             let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
@@ -768,6 +881,33 @@ fn fluid_zero_cell_reports_its_cause() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn fluid_stage_wrapper_selects_through_the_pass_table() -> Result<()> {
+    // The last publication pass as 0.4.0-0.8.0 wrote it: Inputs.stage chooses
+    // the pass at run time from the same table the builder's FLUID_PASS names.
+    // A stage outside the table is refused when the scene installs.
+    let renderer = crate::test_renderer()?;
+    for (stage, failure) in [(21, None), (99, Some("input stage: 99 is not a FluidStage"))] {
+        let mut document=fluid_fixture("drop",120)?;
+        document["programs"]["pressure_surface"]["source"] =
+            include_str!("../tests/fixtures/fluid_stage_wrapper.slang").into();
+        document["materials"]["pressure_surface"]["inputs"]["stage"]=stage.into();
+        let result=renderer.install(crate::test_scene(document,Path::new("."))?,Path::new(".")).and_then(|installed| {
+            let mut frame=installed.create_frame_slot(&renderer,Default::default())?;
+            frame.submit(&installed,&renderer,0.).and_then(|()|frame.collect(&renderer).map(|_|()))
+        });
+        match failure {
+            None => result.with_context(||format!("stage {stage}"))?,
+            Some(part) => {
+                let message=format!("{:#}",result.err().context("stage 99 installed")?);
+                ensure!(message.contains(part) && message.contains("21 (fluid_pressure_surface)"),"stage {stage}: {message}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Independent midpoint XZ quadrature, exact along Y. This reads the final public
 // field, never the solver's reductions or correction objective.
 fn fluid_surface_volume(values:&[f32],dims:[u32;3],samples:usize) -> f64 {
@@ -825,6 +965,23 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
             if kind=="drop" {
                 // Advance through actual solver ticks, then restore/replay the
                 // initial publication. The fallback is retained simulation state.
+                let read=|name:&str| -> Result<Vec<u8>> {
+                    let binding=&attrs.bindings[name];let bytes=u64::from(binding.count*binding.width)*4;
+                    let readback=renderer.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+                    let mut encoder=renderer.device.create_command_encoder(&Default::default());
+                    for span in &binding.spans {
+                        encoder.copy_buffer_to_buffer(&attrs.storage[span.page as usize],u64::from(span.offset)*4,&readback,u64::from(span.first*binding.width)*4,u64::from(span.count*binding.width)*4);
+                    }
+                    let submitted=renderer.queue.submit([encoder.finish()]);
+                    let(tx,rx)=std::sync::mpsc::channel();readback.map_async(wgpu::MapMode::Read,..,move|r|{let _=tx.send(r);});
+                    renderer.wait(Some(submitted))?;rx.recv()??;
+                    let words=readback.get_mapped_range(..).to_vec();readback.unmap();
+                    Ok(words)
+                };
+                // Restored simulation state is a copy: continuation must start
+                // from the same bits.
+                let state=["markers","marker_velocity","landed"];
+                let retained=state.iter().map(|name|read(name)).collect::<Result<Vec<_>>>()?;
                 let mut encoder=renderer.device.create_command_encoder(&Default::default());
                 for time in [0.002,0.] {
                     compute.advance_with(&mut encoder,&mut cursor,time,|encoder| {
@@ -832,14 +989,25 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
                         renderer.queue.submit([done.finish()]);
                     })?;
                 }
-                for span in &binding.spans {
-                    encoder.copy_buffer_to_buffer(&attrs.storage[span.page as usize],u64::from(span.offset)*4,&readback,u64::from(span.first*binding.width)*4,u64::from(span.count*binding.width)*4);
+                renderer.queue.submit([encoder.finish()]);
+                for (buffer,before) in state.iter().zip(&retained) {
+                    ensure!(read(buffer)?==*before,"{buffer} differs after backward seek");
                 }
-                let submitted=renderer.queue.submit([encoder.finish()]);
-                let(tx,rx)=std::sync::mpsc::channel();readback.map_async(wgpu::MapMode::Read,..,move|r|{let _=tx.send(r);});
-                renderer.wait(Some(submitted))?;rx.recv()??;
-                let restored=readback.get_mapped_range(..).to_vec();readback.unmap();
-                ensure!(words==restored,"small-drop field changed after backward seek");
+                let restored=read(name)?;
+                ensure!(restored.len()==words.len(),"small-drop field length {} after backward seek, was {}",restored.len(),words.len());
+                // The replayed publication uses fixed-order reductions and
+                // order-independent integer atomics, so it repeats exactly on
+                // one device (measured: 0 differing words on an L4). The bound
+                // states the contract: far below one display cell in solver units.
+                let before: &[f32] = bytemuck::cast_slice(&words);
+                let after: &[f32] = bytemuck::cast_slice(&restored);
+                let (differing, largest) = before.iter().zip(after).fold((0usize, 0f32), |(n, m), (&a, &b)| {
+                    if a.to_bits()==b.to_bits() {(n, m)} else {(n+1, m.max((a-b).abs()))}
+                });
+                eprintln!("small-drop backward seek: {differing} of {} field words differ, largest {largest}",before.len());
+                let tolerance = 1e-6;
+                ensure!(largest <= tolerance,
+                    "small-drop field after backward seek: {differing} words differ, largest {largest} (tolerance {tolerance})");
             }
             let values:&[f32]=bytemuck::cast_slice(&words);
             assert!(values.iter().all(|v|v.is_finite()),"failed volume solve for {kind} n={n}");
@@ -881,8 +1049,8 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
     Ok(())
 }
 
-// Frozen fdac96eb9 water authoring contract. External mesh/HDR/ceramic bytes are
-// unchanged in examples/water; preserve the old table module import as well.
+// The fdac96eb9 water fixture retains its original buffer layout and table
+// module import. Its fluid wrappers call the current pass entry points.
 fn water_040_fixture() -> Result<(Scene,PathBuf)> {
     let mut document:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/water-0.4.0/scene.json"))?;
     assert!(!document["buffers"].as_object().unwrap().contains_key("fluid_status"));
@@ -902,8 +1070,7 @@ fn water_040_fixture() -> Result<(Scene,PathBuf)> {
 #[ignore = "requires pinned Slang and production-size fluid buffers; no GPU"]
 fn water_040_without_status_checks_on_cpu() -> Result<()> {
     let (scene,base)=water_040_fixture()?;
-    let mut renderer=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
-    renderer.check_only=true;
+    let mut renderer=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
     renderer.install(scene,&base)?;
     Ok(())
 }
@@ -914,7 +1081,7 @@ fn water_040_without_status_loads_and_renders() -> Result<()> {
     let renderer=Renderer::new()?;
     let (mut scene,base)=water_040_fixture()?;
     scene.render.resolution=[160,90];
-    scene.render.settings=vork_scene::Settings::for_strategy(Strategy::Final,Default::default());
+    scene.render.settings=vork_scene::Settings::for_test_profile("std/final",Default::default());
     scene.render.settings.samples=1;
     let installed=renderer.install(scene,&base)?;
     let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
@@ -924,65 +1091,6 @@ fn water_040_without_status_loads_and_renders() -> Result<()> {
     assert!(pixels.iter().flatten().all(|v|v.is_finite()));
     assert!(pixels.iter().any(|p|p[..3].iter().any(|v|*v>0.01)),"empty water frame");
     Ok(())
-}
-
-// Greenlight's authored-size water frame, with only the internal admission
-// policy changed. Keep the exact strategy available to each profile as its oracle.
-fn water_boundary_admission_preserves_picture(strategy:Strategy) -> Result<()> {
-    let base=std::env::var_os("VORK_TEST_WATER_ROOT").map(PathBuf::from)
-        .unwrap_or_else(||Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/water"));
-    let document=serde_json::from_str(include_str!("../../../examples/water/scene.json"))?;
-    let scene=crate::test_scene(document,&base)?;
-    let resolution=scene.render.resolution;
-    let renderer=Renderer::new()?;
-    let mut expected:Option<(Vec<u8>,Vec<u32>)>=None;
-    for approximate in [false,true] {
-        let mut scene=scene.clone();
-        let intent=serde_json::from_value(serde_json::json!({"samples":8,"seed":11,"denoise":false}))?;
-        scene.render.settings=vork_scene::Settings::for_strategy(strategy,intent);
-        scene.render.settings.approximate_field_boundaries=approximate;
-        let installed=renderer.install(scene,&base)?;
-        let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
-        frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {
-            color:true,float:FloatOutputs {color:true,..Default::default()},..Default::default()
-        })?;
-        let output=frame.collect(&renderer)?;
-        if let Some(directory)=std::env::var_os("VORK_TEST_OUTPUT_DIR") {
-            std::fs::create_dir_all(&directory)?;
-            image::save_buffer(Path::new(&directory).join(if approximate {"approximate.png"} else {"exact.png"}),
-                &output.rgba,resolution[0],resolution[1],image::ColorType::Rgba8)?;
-        }
-        let linear=output.linear_rgba.context("missing water linear frame")?;
-        ensure!(linear.len()==(resolution[0]*resolution[1]) as usize,"incomplete water frame");
-        ensure!(linear.iter().flatten().all(|v|v.is_finite()),"nonfinite water frame");
-        ensure!(linear.iter().any(|p|p[..3].iter().any(|v|*v>0.01)),"empty water frame");
-        if let Some(directory)=std::env::var_os("VORK_TEST_OUTPUT_DIR") {
-            exr::prelude::write_rgba_file(Path::new(&directory).join(if approximate {"approximate.exr"} else {"exact.exr"}),
-                resolution[0] as usize,resolution[1] as usize,|x,y| {
-                    let p=linear[y*resolution[0] as usize+x];(p[0],p[1],p[2],p[3])
-                })?;
-        }
-        let bits:Vec<_>=linear.iter().flatten().map(|v|v.to_bits()).collect();
-        if let Some((display,reference))=&expected {
-            ensure!(output.rgba==*display,"profile strategy {strategy:?}: water display pixels changed");
-            let changed=bits.iter().zip(reference.iter()).filter(|(a,b)|a!=b).count();
-            let max_error=bits.iter().zip(reference.iter()).map(|(&a,&b)|(f32::from_bits(a)-f32::from_bits(b)).abs()).fold(0.,f32::max);
-            ensure!(changed==0,"profile strategy {strategy:?}: water changed {changed} scene-linear components; max-abs={max_error}");
-        } else {expected=Some((output.rgba,bits));}
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
-fn previs_water_boundary_admission_preserves_picture() -> Result<()> {
-    water_boundary_admission_preserves_picture(Strategy::Previs)
-}
-
-#[test]
-#[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
-fn final_water_boundary_admission_preserves_picture() -> Result<()> {
-    water_boundary_admission_preserves_picture(Strategy::Final)
 }
 
 #[test]

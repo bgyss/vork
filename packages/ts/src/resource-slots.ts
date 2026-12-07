@@ -47,6 +47,15 @@ export const resourceSlots = {
     }
   },
   "defs": {
+    "AssetNodeOverrides": {
+      "properties": {
+        "materials": {
+          "values": {
+            "ref": "NameOr"
+          }
+        }
+      }
+    },
     "Audio": {
       "properties": {
         "file": {
@@ -264,6 +273,9 @@ export const resourceSlots = {
               "ref": "NameOr3"
             }
           ]
+        },
+        "take": {
+          "file": true
         }
       }
     },
@@ -400,6 +412,13 @@ export const resourceSlots = {
                   "ref": "Composition"
                 }
               ]
+            },
+            "instances": {
+              "branches": [
+                {
+                  "ref": "Instances"
+                }
+              ]
             }
           }
         },
@@ -485,6 +504,11 @@ export const resourceSlots = {
             "materials": {
               "values": {
                 "ref": "NameOr"
+              }
+            },
+            "nodes": {
+              "values": {
+                "ref": "AssetNodeOverrides"
               }
             }
           }

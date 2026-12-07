@@ -31,8 +31,12 @@ SamplerState material_sampler(uint i) {return material_samplers[NonUniformResour
 static float material_texture_scale=1.;
 void set_material_texture_sample_count(uint count) {material_texture_scale=rsqrt(max(float(count),1.));}
 float4 material_image(uint2 word,float2 uv,float2 dx,float2 dy) {
-    return material_texture(word.x).SampleGrad(material_sampler(word.y),uv,
+    const uint layout_mask=REG_MATERIAL_TEXTURE_LUMA|REG_MATERIAL_TEXTURE_LUMA_ALPHA;
+    let value=material_texture(word.x&~layout_mask).SampleGrad(material_sampler(word.y),uv,
         dx*material_texture_scale,dy*material_texture_scale);
+    if ((word.x&REG_MATERIAL_TEXTURE_LUMA)!=0u) return float4(value.rrr,1.);
+    if ((word.x&REG_MATERIAL_TEXTURE_LUMA_ALPHA)!=0u) return float4(value.rrr,value.g);
+    return value;
 }
 // Native Image handles address a full-width texture/sampler descriptor.
 float4 material_image(uint address,float2 uv,float2 dx,float2 dy) {
@@ -58,6 +62,9 @@ static float4 material_attribute_dy[VORK_ATTRIBUTES];
 #ifdef VORK_METAL
 import hit_geometry;
 #define ATTRIBUTE_STREAM(index) staged_hit_buffers.buffers[index]
+#elif defined(VORK_PACKED_SECONDARY_HITS) || defined(VORK_CAMERA_ATTRIBUTE_TABLE)
+import hit_geometry;
+#define ATTRIBUTE_STREAM(index) staged_hit_buffers[NonUniformResourceIndex(index)]
 #else
 [[vk::binding(0,3)]] StructuredBuffer<uint> attribute_streams[REG_RAY_HIT_BUFFERS];
 #define ATTRIBUTE_STREAM(index) attribute_streams[NonUniformResourceIndex(index)]

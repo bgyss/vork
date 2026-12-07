@@ -273,6 +273,8 @@ pub mod noop;
 pub mod vulkan;
 
 pub mod auxil;
+/// Memory allowance shared by a render worker and its GPU backend.
+pub mod worker_memory;
 pub mod api {
     #[cfg(dx12)]
     pub use super::dx12::Api as Dx12;
@@ -1939,6 +1941,9 @@ bitflags!(
     pub struct MemoryFlags: u32 {
         const TRANSIENT = 1 << 0;
         const PREFER_COHERENT = 1 << 1;
+        /// Prefer an individual allocation where a large image would occupy
+        /// most of a suballocation block.
+        const PREFER_DEDICATED = 1 << 2;
     }
 );
 

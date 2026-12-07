@@ -8,6 +8,7 @@
 //! `VK_ICD_FILENAMES=…lvp_icd.x86_64.json`); it fails loudly when only a real
 //! GPU is present so the M1L kill test can't silently measure the wrong tier.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -128,10 +129,18 @@ impl MaskSampleCounts {
 
 impl SampleCounts {
     pub fn query(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
-        let downlevel = adapter.get_downlevel_capabilities().flags;
-        let features = device.features();
+        Self::from_target(device.features(), adapter.get_downlevel_capabilities().flags,
+            |format| adapter.get_texture_format_features(format).flags)
+    }
+
+    /// Resolve sample counts using the same format queries on hardware and in
+    /// release admission. The latter records or replays the adapter's answers.
+    pub fn from_target(
+        features: wgpu::Features, downlevel: wgpu::DownlevelFlags,
+        advertised: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatureFlags,
+    ) -> Self {
         let flags = |format: wgpu::TextureFormat| {
-            let advertised = adapter.get_texture_format_features(format).flags;
+            let advertised = advertised(format);
             if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
                 || !downlevel.contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
             {
@@ -308,7 +317,7 @@ impl GpuContext {
         // logcat under ModaNativeStdio on Android.
         device.set_device_lost_callback(|reason, message| {
             DEVICE_LOST.store(true, Ordering::Release);
-            eprintln!("moda-engine: ERROR: GPU device lost ({reason:?}): {message}");
+            let _ = writeln!(std::io::stderr(), "moda-engine: ERROR: GPU device lost ({reason:?}): {message}");
         });
 
         let sample_counts = SampleCounts::query(&adapter, &device);

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct State {
     pub node: std::sync::Arc<str>,
     pub program: std::sync::Arc<vork_slang::CameraProgram>,
-    /// Enables the standard camera's thin-lens input envelope for curve bounds.
+    /// Enables the standard camera's optics envelope for point bounds.
     pub standard_camera: bool,
     pub raster: Option<RasterOptics>,
     pub words: Vec<u32>,
@@ -35,22 +35,140 @@ pub(crate) struct Evaluated(std::sync::Mutex<SampleCalibration>);
 impl Clone for Evaluated {
     fn clone(&self)->Self {Self(std::sync::Mutex::new(self.0.lock().unwrap().clone()))}
 }
+
+pub(crate) struct ProjectionEnvelope<'a> {
+    camera: &'a State,
+    optics: AnimatedOptics,
+}
+
+enum AnimatedOptics {
+    Fixed,
+    Bounded(Box<[State; 2]>),
+    Unbounded,
+}
+
+pub(crate) struct ProjectionBounds {
+    pub near: f32,
+    pub orthographic: bool,
+    pub pixels_per_unit: f32,
+    pub aperture_radius: f32,
+    pub focus_depth: f32,
+    pub needs_screen_fallback: bool,
+    cone_slope: [f32; 2],
+}
+
+impl ProjectionBounds {
+    pub(crate) fn cone_secant(&self, focus_depth: f32) -> f32 {
+        if self.orthographic {
+            return 1.;
+        }
+        let blur = if self.aperture_radius > 0. {
+            self.aperture_radius * (1. / self.near + 1. / focus_depth)
+        } else {
+            0.
+        };
+        let [x, y] = self.cone_slope;
+        (1. + (x + blur).powi(2) + (y + blur).powi(2)).sqrt()
+    }
+}
+
+impl<'a> ProjectionEnvelope<'a> {
+    pub(crate) fn new(
+        node: &'a EvalNode,
+        animation: &animation::Plan,
+        material_inputs: &[(String, String)],
+    ) -> Result<Option<Self>> {
+        let NodeKind::Camera { material, focus_object } = &node.node.kind else {
+            return Ok(None);
+        };
+        let Some(camera) = node.camera.as_ref() else {
+            return Ok(None);
+        };
+        let optics = if !camera.standard_camera
+            && camera.program.point_projection_uses_time(&programs::abi())
+                .map_err(|error| camera.diagnostic(error))?
+        {
+            // Custom calibration can peak between sampled frames or shutter
+            // endpoints. Bound it in screen space for the retained geometry.
+            AnimatedOptics::Unbounded
+        } else if let Some(material) = material {
+            let inputs: Vec<_> = material_inputs.iter()
+                .filter(|(name, _)| name == material)
+                .map(|(_, input)| input.as_str())
+                .collect();
+            if inputs.is_empty() {
+                AnimatedOptics::Fixed
+            } else {
+                camera.optics_envelope(animation, material, &inputs, focus_object.is_some())
+                    .map_or(AnimatedOptics::Unbounded, |states| AnimatedOptics::Bounded(Box::new(states)))
+            }
+        } else {
+            AnimatedOptics::Fixed
+        };
+        Ok(Some(Self { camera, optics }))
+    }
+
+    pub(crate) fn bounds(&self, resolution: [u32; 2]) -> Result<Option<ProjectionBounds>> {
+        let [width, height] = resolution.map(|value| value as f32);
+        let aspect = width / height;
+        let Some(current) = self.camera.calibration(aspect)? else {
+            return Ok(None);
+        };
+        let (widest, longest, needs_screen_fallback) = match &self.optics {
+            AnimatedOptics::Fixed => (current, current, false),
+            AnimatedOptics::Unbounded => (current, current, true),
+            AnimatedOptics::Bounded(states) => {
+                let [widest, longest] = states.as_ref();
+                match (widest.calibration(aspect).ok().flatten(), longest.calibration(aspect).ok().flatten()) {
+                    (Some(widest), Some(longest)) => (widest, longest, false),
+                    _ => (current, current, true),
+                }
+            }
+        };
+        let [screen, clip, aperture, _] = longest;
+        Ok(Some(ProjectionBounds {
+            near: clip[0],
+            orthographic: clip[2] != 0.,
+            pixels_per_unit: height * screen[1] * 0.5,
+            aperture_radius: aperture[0],
+            focus_depth: aperture[1],
+            needs_screen_fallback,
+            cone_slope: [
+                (1. + screen[2].abs()) / widest[0][0],
+                (1. + screen[3].abs()) / widest[0][1],
+            ],
+        }))
+    }
+
+    pub(crate) fn supports_animated_object_focus(&self) -> bool {
+        self.camera.standard_camera
+    }
+
+    pub(crate) fn validate_object_focus(&self, aspect: f32, depth: f32) -> Result<()> {
+        let mut camera = self.camera.clone();
+        camera.focus = depth;
+        camera.calibration(aspect)?;
+        Ok(())
+    }
+}
+
 impl State {
-    /// Bound thin-lens rays with the widest aperture and nearest focus together.
-    /// These inputs leave the film projection and clipping planes fixed.
-    pub(crate) fn aperture_envelope(
+    /// The shortest focal length bounds the view cone. The longest bounds pixel
+    /// magnification and, with the lowest f-stop, the aperture radius.
+    fn optics_envelope(
         &self,
         animation: &animation::Plan,
         material: &str,
         inputs: &[&str],
         object_focus: bool,
-    ) -> Option<Self> {
+    ) -> Option<[Self; 2]> {
         if !self.standard_camera
-            || inputs.iter().any(|&input| !matches!(input, "focus_distance" | "aperture_fstop"))
+            || inputs.iter().any(|&input| !matches!(input, "lens" | "focus_distance" | "aperture_fstop"))
         {
             return None;
         }
-        let mut bound = self.clone();
+        let mut widest = self.clone();
+        let mut longest = self.clone();
         for &input in inputs {
             if input == "focus_distance" && object_focus {
                 continue;
@@ -60,11 +178,16 @@ impl State {
             // Camera tracks use the packed baseline, including zero for an
             // omitted animated input (programs::bind_input_words).
             let base = f32::from_bits(self.words[field.offset]);
-            let [lower, _] = animation.material_scalar_envelope(material, input, base);
-            bound.words[index / 32] |= 1 << (index % 32);
-            bound.words[field.offset] = lower.to_bits();
+            let [lower, upper] = animation.material_scalar_envelope(material, input, base);
+            for (state, value) in [
+                (&mut widest, lower),
+                (&mut longest, if input == "lens" { upper } else { lower }),
+            ] {
+                state.words[index / 32] |= 1 << (index % 32);
+                state.words[field.offset] = value.to_bits();
+            }
         }
-        Some(bound)
+        Some([widest, longest])
     }
 
     pub fn calibration(&self, aspect: f32) -> Result<Certificate> {
@@ -165,6 +288,15 @@ pub(crate) struct Instance {
 }
 pub(crate) use crate::camera_dispatch_native::Native;
 
+#[derive(Debug)]
+pub(crate) struct UnknownCamera(String);
+
+impl std::fmt::Display for UnknownCamera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for UnknownCamera {}
+
 /// Validate a call selector before device work. Imported names follow the same
 /// conversion as installation, including the selected glTF scene and fallback names.
 pub(crate) fn validate_selection(scene: &v2::Scene, base: &Path, name: &str) -> Result<()> {
@@ -193,7 +325,7 @@ pub(crate) fn validate_selection_in(scene: &v2::Scene, base: &Path, name: &str,
         let path = base.join(file);
         if crate::splats::is_file(&path) { continue; }
         let gltf = crate::import::open_with(&path, || files.source(&path).open_regular()).map_err(scene_error)?;
-        let prefix = if node.name.is_empty() { format!("#{index}") } else { node.name.clone() };
+        let prefix = crate::import::identity::scene_prefix(&node.name, index);
         let names = crate::import::identity::scene_names(&gltf.document, crate::import::fbx::is_file(&path), &prefix)?;
         crate::lights::import(&gltf.document, index, 0, glam::Mat4::IDENTITY, &names, &Default::default(), overrides,
             &mut imported, &mut Default::default()).map_err(scene_error)?;
@@ -201,12 +333,14 @@ pub(crate) fn validate_selection_in(scene: &v2::Scene, base: &Path, name: &str,
     let cameras = nodes.into_iter().chain(imported.iter().map(|node| &node.node))
         .filter(|node| !node.name.is_empty() && matches!(node.kind, NodeKind::Camera { .. }))
         .map(|node| node.name.as_str()).collect::<BTreeSet<_>>();
-    anyhow::ensure!(cameras.contains(name), anyhow::anyhow!(
-        "--set camera: unknown camera {name:?}; scene cameras: {}",
-        if cameras.is_empty() { "(none)".to_owned() } else {
+    if !cameras.contains(name) {
+        let cameras = if cameras.is_empty() { "(none)".to_owned() } else {
             cameras.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
-        }
-    ).context(FailureKind::Usage));
+        };
+        return Err(anyhow::Error::new(UnknownCamera(format!(
+            "--set camera: unknown camera {name:?}; scene cameras: {cameras}"
+        ))).context(FailureKind::Usage));
+    }
     Ok(())
 }
 
@@ -230,8 +364,13 @@ pub(crate) fn default_optics(node: &EvalNode) -> bool {
 /// Resolve all possible view cameras once with the same default and cut semantics.
 /// Aspects belong to views, not to the camera's position in the node list.
 pub(crate) fn views(scene: &v2::Scene, nodes: &[EvalNode], animation: &animation::Plan, initial_time: impl Into<vork_time::Request>, image_order: &[String]) -> BTreeMap<String,Vec<[u32;2]>> {
+    views_for_camera(scene, nodes, animation, initial_time, image_order, scene.render.camera.as_deref())
+}
+
+pub(crate) fn views_for_camera(scene: &v2::Scene, nodes: &[EvalNode], animation: &animation::Plan,
+    initial_time: impl Into<vork_time::Request>, image_order: &[String], camera: Option<&str>) -> BTreeMap<String,Vec<[u32;2]>> {
     let default=nodes.iter().find(|n|matches!(n.node.kind,NodeKind::Camera {..})).map(|n|n.node.name.as_str());
-    let start=scene.render.camera.clone().or_else(||animation.start_camera(&scene.render,initial_time));
+    let start=camera.map(str::to_owned).or_else(||animation.start_camera(&scene.render,initial_time));
     let fallback=start.as_deref().or(default);
     let primary:Vec<_>=animation.camera_names().chain(fallback).collect();
     let mut views:BTreeMap<String,Vec<[u32;2]>>=BTreeMap::new();
@@ -244,13 +383,14 @@ pub(crate) fn views(scene: &v2::Scene, nodes: &[EvalNode], animation: &animation
     views
 }
 
-/// Stock pinhole cameras use the same transport and calibration at a given
-/// extent. Keep their program bindings available for a later session look.
-pub(crate) fn retain_default_views(views: &mut BTreeMap<String, Vec<[u32; 2]>>, nodes: &[EvalNode], render: &v2::Render) {
+/// Keep each stock camera’s calibrated input binding for later session looks.
+pub(crate) fn retain_stock_views(scene: &v2::Scene, views: &mut BTreeMap<String, Vec<[u32; 2]>>, nodes: &[EvalNode], render: &v2::Render) {
     // Preparing an unused camera marks it dynamic. Restrict this to leaves so
     // it cannot also change the installed geometry of its descendants.
     let is_leaf = |index: usize, node: &EvalNode| {
-        default_optics(node) && nodes.get(index + 1).is_none_or(|next| next.parent != Some(index))
+        let NodeKind::Camera { material, focus_object: None } = &node.node.kind else { return false };
+        material.as_ref().is_none_or(|name| scene.materials.get(name).is_some_and(|m| m.program == "std/camera"))
+            && nodes.get(index + 1).is_none_or(|next| next.parent != Some(index))
     };
     let selected = nodes.iter().enumerate().find(|(_, node)| matches!(node.node.kind, NodeKind::Camera { .. })
         && render.camera.as_ref().is_none_or(|name| *name == node.node.name));
@@ -367,12 +507,9 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
 pub(crate) fn check_samples(scene: &InstalledScene) -> Result<()> {
     let animated = scene.animation.material_inputs();
     let needs_sampling = scene.camera_programs.iter().any(|camera| {
-        camera.program.calibration_entry.is_some()
-            && (camera.uses_time
-                || animated.iter().any(|(material, _)| material == &camera.material)
-                || matches!(scene.nodes[camera.node].node.kind, NodeKind::Camera { focus_object: Some(_), .. }))
+        calibration_varies(camera, &scene.nodes[camera.node], &animated)
     });
-    if !needs_sampling {
+    if !needs_sampling && !samples_raster_range(scene) {
         return Ok(());
     }
     let mut samples = scene.animation.samples();
@@ -381,6 +518,63 @@ pub(crate) fn check_samples(scene: &InstalledScene) -> Result<()> {
     for index in 0..crate::shot::clip_frame_count(&scene.render)? {
         let request = vork_time::Request::Frame(index as u32, scene.render.fps);
         crate::values::sample_frame(scene, request, &mut samples, &mut nodes, &mut worlds)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn calibration_varies(camera: &Instance, node: &EvalNode, animated: &[(String, String)]) -> bool {
+    camera.program.calibration_entry.is_some()
+        && (camera.uses_time
+            || animated.iter().any(|(material, _)| material == &camera.material)
+            || matches!(node.node.kind, NodeKind::Camera { focus_object: Some(_), .. }))
+}
+
+fn samples_raster_range(scene: &InstalledScene) -> bool {
+    let settings = &scene.render.settings;
+    if settings.integrator.is_path() || settings.center_lighting { return false; }
+    if scene.animation.plays_camera_cuts() { return true; }
+    scene.camera_programs.iter().any(|camera| {
+        let index = camera.node;
+        let node = &scene.nodes[index];
+        let primary = index == scene.camera;
+        view_resolutions(&scene.scene, &scene.render, &scene.image_order, &node.node.name, primary, primary)
+            .next().is_some()
+            && (!crate::passes::path::position_at_rest(index, &scene.nodes, &scene.animation, &scene.targets)
+                || std::iter::successors(Some(index), |&i| scene.nodes[i].parent)
+                    .any(|i| !scene.targets.rig_dependencies[i].is_empty())
+                || scene.animation.presence_can_vary(index))
+    })
+}
+
+/// Only the active output and captures that the output plan actually needs.
+pub(crate) fn view_resolutions<'a>(scene: &'a v2::Scene, render: &v2::Render, image_order: &'a [String],
+    camera: &'a str, active: bool, fallback: bool) -> impl Iterator<Item = [u32; 2]> + 'a
+{
+    active.then_some(render.resolution).into_iter().chain(image_order.iter()
+        .filter_map(|name| scene.images[name].render.as_ref())
+        .filter(move |image| image.camera.as_deref().map_or(fallback, |name| name == camera))
+        .map(|image| image.resolution))
+}
+
+pub(crate) fn admit_raster_range(settings: &v2::Settings, state: &State, certificate: Certificate, eye: Vec3) -> Result<()> {
+    if settings.integrator.is_path() || settings.center_lighting { return Ok(()); }
+    let Some(certificate) = certificate else { return Ok(()); };
+    let [near, _, orthographic, _] = certificate[1];
+    if orthographic != 0. { return Ok(()); }
+    let coordinate = eye.abs().max_element();
+    let spacing = coordinate.next_up() - coordinate;
+    // The sampled raster path projects world-space points and reconstructs
+    // receivers from f32 clip coordinates. Give the perspective near plane
+    // room for the roundoff of the world-to-view subtraction and projection.
+    if near <= 4. * spacing {
+        let (field, advice) = if spacing >= near {
+            ("translation", "move the scene and camera closer to the world origin or increase clip_start")
+        } else {
+            ("clip_start", "increase the camera's near clip distance")
+        };
+        return Err(crate::failure::scene(state.diagnostic(anyhow::anyhow!(
+            "{field}: sampled raster cannot resolve clip_start = {near} m at this camera position (f32 spacing {spacing} m); {advice}"
+        ))));
     }
     Ok(())
 }
@@ -466,7 +660,7 @@ pub(crate) struct CameraTransport {
 }
 
 /// Views inherit transport settings. Check every reachable aspect before choosing transport.
-pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_time: impl Into<vork_time::Request>, opened: &crate::footage::Opened, image_order: &[String]) -> Result<CameraTransport> {
+pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_time: impl Into<vork_time::Request>, opened: &crate::footage::Opened, image_order: &[String], suppress_camera_cuts: bool) -> Result<CameraTransport> {
     let mut placements = BTreeMap::new();
     let mut nodes = Vec::new();
     for (_, node, placement) in collect_cameras(scene) {
@@ -474,7 +668,8 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
         nodes.push(EvalNode { node: node.without_children(), camera: None, parent: None,
             world: Mat4::IDENTITY, dynamic: false, embedded: None });
     }
-    let animation=animation::Plan::compile_in(scene,base,None,opened)?;
+    let mut animation=animation::Plan::compile_in(scene,base,None,opened)?;
+    if suppress_camera_cuts { animation.suppress_camera_cuts(); }
     let views=views(scene,&nodes,&animation,initial_time,image_order);
     let mut uncalibrated=false;
     let check_aperture = !scene.render.settings.integrator.is_path();
@@ -574,7 +769,7 @@ mod tests {
         let profile=vork_scene::Profile::load("std/draft")?;
         let load=|doc:&Value,profile:&vork_scene::Profile| -> Result<v2::Scene> {
             std::fs::write(&path,serde_json::to_vec(doc)?)?;
-            load_with_settings_in(&path,profile.resolve(&Default::default())?,&profile.name,None,&Default::default())
+            load_with_settings_in(&path,profile.resolve(&Default::default())?,None,&Default::default())
         };
         let minimal=Renderer::providing(None,DeviceNeeds::default())?;
         assert!(!minimal.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
@@ -600,7 +795,7 @@ mod tests {
     fn camera_needs_path(r: &Renderer, scene: &v2::Scene) -> Result<bool> {
         let options=InstallOptions::default();
         let outputs=compositor::output_plan(r,scene,Path::new("."),&options)?;
-        let findings=transport(r,scene,Path::new("."),0.,&options.opened,&outputs.image_order)?;
+        let findings=transport(r,scene,Path::new("."),0.,&options.opened,&outputs.image_order,options.suppress_camera_cuts)?;
         Ok(!findings.reasons.is_empty())
     }
 
@@ -675,7 +870,7 @@ mod tests {
         let render = |doc: Value| -> Result<_> {
             let mut scene: Scene = v2::from_test_value(doc)?;
             let overrides = json!({"denoise":true,"samples":4});
-            scene.apply_settings(profile.resolve(overrides.as_object().unwrap())?, &profile.name)?;
+            scene.apply_settings(profile.resolve(overrides.as_object().unwrap())?)?;
             let mut installed = renderer.install(scene, Path::new("."))?;
             let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
             let denoiser = slot.view.post.denoiser.as_ref().context("expected active OIDN denoiser")?;
@@ -932,6 +1127,67 @@ mod tests {
 mod calibration_validation_tests {
     use super::*;
     #[test]
+    fn animated_projection_bounds_use_widest_cone_and_largest_aperture() -> Result<()> {
+        use serde_json::json;
+        let inputs = json!({
+            "lens": 50., "shift": [0.25, -0.125], "clip_start": 0.25,
+            "use_dof": true, "aperture_fstop": 4., "focus_distance": 10.
+        });
+        let scene: v2::Scene = v2::from_test_value(json!({
+            "version": 2,
+            "nodes": [{"type": "camera", "name": "zoom", "material": "lens"}],
+            "materials": {"lens": {"program": "std/camera", "inputs": inputs}},
+            "animation": [{"tracks": [
+                {"path": ["materials", "lens", "inputs", "lens"], "keys": [[0, 20.], [1, 80.]]},
+                {"path": ["materials", "lens", "inputs", "aperture_fstop"], "keys": [[0, 1.], [1, 4.]]},
+                {"path": ["materials", "lens", "inputs", "focus_distance"], "keys": [[0, 2.], [1, 10.]]}
+            ]}]
+        }))?;
+        let program = std::sync::Arc::new(vork_slang::Compiler::discover().compile_camera(
+            &programs::abi(),
+            include_str!("../../../libraries/std/camera.slang"),
+            Path::new("std/camera.slang"),
+            "animatedprojectionbounds",
+        )?);
+        let words = program.inputs.pack(&serde_json::from_value(inputs)?, |_, _| unreachable!())?;
+        let node = EvalNode {
+            node: scene.nodes[0].clone(),
+            camera: Some(State {
+                node: "zoom".into(),
+                program,
+                standard_camera: true,
+                raster: None,
+                words,
+                offset: 0,
+                focus: -1.,
+                time: None,
+                evaluated: Default::default(),
+            }),
+            parent: None,
+            world: Mat4::IDENTITY,
+            dynamic: false,
+            embedded: None,
+        };
+        let animation = animation::Plan::compile(&scene, Path::new("."))?;
+        let bounds = ProjectionEnvelope::new(&node, &animation, &animation.material_inputs())?
+            .context("missing camera envelope")?
+            .bounds([800, 400])?
+            .context("missing projection bounds")?;
+        assert!(!bounds.needs_screen_fallback);
+        assert!(!bounds.orthographic);
+        assert_eq!(bounds.near, 0.25);
+        assert_eq!(bounds.focus_depth, 2.);
+        // A 36 mm horizontal fit gives an 18 mm vertical span at 2:1.
+        assert!((bounds.pixels_per_unit - 400. * 80. / 18.).abs() < 0.001);
+        assert!((bounds.aperture_radius - 0.04).abs() < 1e-6);
+        // At 20 mm the shifted horizontal and vertical slopes are 1.35 and 0.675.
+        // The aperture adds 0.04 * (1/0.25 + 1/2) to both slopes.
+        let expected = (1. + (1.35_f32 + 0.18).powi(2) + (0.675_f32 + 0.18).powi(2)).sqrt();
+        assert!((bounds.cone_secant(bounds.focus_depth) - expected).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_projective_camera_calibration_is_refused() -> Result<()> {
         use serde_json::json;
         // Compile the standard optics as an authored camera with an unrelated name.
@@ -1025,7 +1281,7 @@ mod calibration_validation_tests {
         let mut state = State {raster: None, node: "rig".into(), program, standard_camera: false, words, offset: 0, focus: -1., time: None, evaluated: Default::default()};
         assert!(state.calibration(1.)?.is_some());
         for (index, message) in [
-            "clip.w = -1, expected 1 for an enabled certificate",
+            "calibration enabled = -1, expected 1 for an enabled certificate",
             "screen.x = 0, expected > 0",
             "screen.y = -1, expected > 0",
             "projection = 2, expected 0 (persp) or 1 (ortho)",
@@ -1114,9 +1370,8 @@ mod calibration_validation_tests {
         // calibrated raster optics. Malformed enabled certificates failed above.
         let mut settings = profile.resolve(&Default::default())?;
         settings.approximate_path_looks = false;
-        let strict = crate::load_with_settings(&path, settings, &profile.name, None)?;
-        let mut renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, true))?;
-        renderer.check_only = true;
+        let strict = crate::load_with_settings(&path, settings, None)?;
+        let mut renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
         let installed = renderer.install(strict, folder.path())?;
         let err = check_samples(&installed).unwrap_err();
         assert!(format!("{err:#}").contains(
@@ -1156,11 +1411,11 @@ mod calibration_validation_tests {
             }
             let mut scene = crate::test_scene(document.clone(), Path::new("."))?;
             let profile = vork_scene::Profile::load("std/previs")?;
-            scene.apply_settings(profile.resolve(&Default::default())?, &profile.name)?;
+            scene.apply_settings(profile.resolve(&Default::default())?)?;
             let collector = warnings::Collector::quiet();
             let _scope = collector.enter();
             let opened = crate::footage::Opened::default();
-            transport(&r, &scene, Path::new("."), 0., &opened, &[])?;
+            transport(&r, &scene, Path::new("."), 0., &opened, &[], false)?;
             let warnings = collector.snapshot();
             assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
             for (warning, (label, address)) in warnings.iter().zip(expected) {

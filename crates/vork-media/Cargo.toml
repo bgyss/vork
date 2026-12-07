@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
 anyhow = "1"
 tempfile = "3"

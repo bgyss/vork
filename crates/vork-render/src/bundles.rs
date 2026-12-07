@@ -17,6 +17,7 @@ pub(crate) struct Recorder<'a> {
     pub transparent_instances: Option<&'a wgpu::Buffer>,
     pub camera_instances: Option<&'a wgpu::Buffer>,
     pub compute: Option<&'a wgpu::Buffer>,
+    pub point_commands: Option<&'a wgpu::Buffer>,
     pub s: &'a InstalledScene,
     pub graph: &'a crate::graph::Graph,
     pub included: Option<&'a [bool]>,
@@ -144,9 +145,9 @@ impl Recorder<'_> {
                 continue;
             }
             b.set_pipeline(
-                &s.geometry_pipelines[&(
-                    draw.layout,
-                    crate::pipelines::Role::of(kind, flags, &s.materials[draw.material]),
+                &s.geometry_pipelines[&crate::pipelines::Role::geometry_key(
+                    kind, flags, &s.materials[draw.material], draw.layout,
+                    s.pipelines.field_controls || s.pipelines.software_raster,
                 )],
             );
             b.set_vertex_buffer(
@@ -171,12 +172,17 @@ impl Recorder<'_> {
                     self.deforms[i].as_ref().and_then(|d|d.attributes.as_ref()).map_or_else(||draw.attributes.slice(draw.attribute_offset()..), |a|a.slice(..))
                 },
             );
+            // Every vertex stage reads its object through the camera-instance
+            // stream. Pulled point draws bind it per object below.
             let camera=matches!(kind,Kind::Depth|Kind::Visibility(_)|Kind::TransparentFragments(_)|Kind::Controls);
-            b.set_vertex_buffer(3, if camera {
-                self.camera_instances.unwrap_or(&s.vertex_defaults).slice(..)
-            } else if kind == Kind::TransparentControls {
-                self.transparent_instances.expect("transparent instance mapping").slice(..)
-            } else {s.vertex_defaults.slice(..)});
+            let point_draws = draw.pulled_points.then(|| self.point_commands.expect("playback point draws"));
+            if point_draws.is_none() {
+                b.set_vertex_buffer(3, if camera {
+                    self.camera_instances.unwrap_or(&s.direct_instances).slice(..)
+                } else if kind == Kind::TransparentControls {
+                    self.transparent_instances.expect("transparent instance mapping").slice(..)
+                } else {s.direct_instances.slice(..)});
+            }
             if let Kind::Visibility(sample) | Kind::TransparentFragments(sample) = kind {
                 b.set_vertex_buffer(4, self.visibility.expect("view visibility sampling").pass_parameters(sample));
                 b.set_vertex_buffer(5, s.vertex_defaults.slice(..));
@@ -184,10 +190,17 @@ impl Recorder<'_> {
                 b.set_vertex_buffer(4, s.vertex_defaults.slice(..));
             }
 
-            if draw.curves.is_some() {
+            if draw.curves.is_some() || draw.pulled_points {
                 for object in instances {
                     if self.included_objects.is_none_or(|mask|mask[object as usize]) {
-                        b.draw(0..draw.count,object..object+1);
+                        if let Some(commands) = point_draws {
+                            // Live rows only, on every adapter: first instance zero.
+                            use crate::point_publication::PointDraws;
+                            b.set_vertex_buffer(3, commands.slice(PointDraws::instance_stream(s.objects.len(), object)..));
+                            b.draw_indirect(commands, PointDraws::command(object));
+                        } else {
+                            b.draw(0..draw.count,object..object+1);
+                        }
                     }
                 }
                 continue;

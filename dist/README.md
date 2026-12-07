@@ -21,7 +21,11 @@ These notices do not settle the pending owner review of AgX attribution.
 
 ## Archive platforms
 
-Build `packages/ts` with `npm ci && npm run build`, then:
+
+
+For manual assembly, build `packages/ts` with `npm ci && npm run build`.
+When building the converter as described below, pass `--take-io-output DIRECTORY`
+to `scripts/build-vdb` for the version-matched take I/O helper.
 
 Prepare the runtime shader bundle with the exact binary on a supported GPU of
 the target backend (Vulkan for Linux/Windows, Metal for macOS). This runs setup
@@ -47,22 +51,30 @@ prepare them on the target GPU before producing a release archive.
 
 ```
 scripts/package-release --binary PATH_TO_BINARY --platform linux-x64 \
-  --output OUTPUT --shader-cache SHADER_BUNDLE --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG
+  --output OUTPUT --shader-cache SHADER_BUNDLE --take-io TAKE_IO_ARCHIVE \
+  --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG
 scripts/package-release --binary PATH_TO_BINARY --platform darwin-arm64 \
-  --output OUTPUT --shader-cache SHADER_BUNDLE --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG
-python scripts/package-release --binary target\release\vork.exe --platform windows-x64 \
-  --output OUTPUT --shader-cache SHADER_BUNDLE --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG \
-  --msvc-runtime PATH_TO_VC_REDIST_CRT
+  --output OUTPUT --shader-cache SHADER_BUNDLE --take-io TAKE_IO_ARCHIVE \
+  --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG
 ```
 
-The Windows archive is a zip with `vork.exe` and the same contents; `.github/workflows/windows-dist.yml`
-builds it and uploads it with `install.ps1`. `vork.exe` and Slang link the C runtime statically. OIDN's
+```powershell
+python scripts/build-vdb --work native-work --output native-dist/vdb --take-io-output native-dist/take-io
+python scripts/package-release --binary target\release\vork.exe --platform windows-x64 `
+  --output OUTPUT --shader-cache SHADER_BUNDLE --take-io TAKE_IO_ARCHIVE `
+  --oidn-toolchain PATH_TO_OIDN --slang-toolchain PATH_TO_PINNED_SLANG --msvc-runtime PATH_TO_VC_REDIST_CRT
+```
+
+Build the Windows ZIP on the Windows machine. It contains `vork.exe` and the
+corresponding Windows runtime files. Set `TAKE_IO_ARCHIVE` to the version-matched
+`vork-take-io-<version>-windows-x64.tar.gz` in `native-dist/take-io`.
+`vork.exe` and Slang link the C runtime statically. OIDN's
 DLLs import the Visual C++ runtime, so the packager reads their import tables and copies exactly the
 imported runtime DLLs (currently `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) from
 `--msvc-runtime` (Visual Studio's `VC\Redist\MSVC\<version>\x64\Microsoft.VC14x.CRT`) into `oidn/bin`,
 so denoising needs no system-wide VC++ Redistributable. Terms: `licenses/msvc-runtime.txt`.
-Building on Windows needs Visual Studio Build Tools (C++), Rust 1.96 and LLVM (libclang for
-basisu bindgen).
+Building on Windows needs Visual Studio Build Tools (C++), Rust 1.96, LLVM
+(libclang for basisu bindgen), Python 3.12, CMake and Node.js with npm.
 
 Install the pinned toolchain with `scripts/install-slang DESTINATION`. Every platform
 requires `--oidn-toolchain PATH_TO_OIDN --slang-toolchain DESTINATION`; packaging fails without it or on a version
@@ -110,7 +122,7 @@ is reused. Set `VORK_DOWNLOAD_BASE` to use a release mirror. If the download,
 verification or installation fails, setup warns and continues. OpenVDB import
 reports the failure and asks you to rerun `vork setup`.
 
-Build on VM1, with the Linux distribution's Ubuntu 22.04 baseline:
+Build on an Ubuntu 22.04 baseline machine:
 
 ```sh
 docker build -f dist/vdb/linux.Dockerfile -t vork-vdb-build .
@@ -118,14 +130,14 @@ docker run --rm -v "$PWD:/source:ro" -v "$VDB_WORK:/work" vork-vdb-build \
   --work /work --output /work/out
 ```
 
-On vork-metal-3, with Xcode, Python 3.12 and CMake 3.31:
+On a macOS build machine, with Xcode, Python 3.12 and CMake 3.31:
 
 ```sh
 python3.12 scripts/build-vdb --work "$VDB_WORK" --output "$VDB_WORK/out"
 ```
 
-For Windows x64, dispatch `windows-dist.yml` with `vdb_only=true` and retrieve
-the `vdb-windows-x64` artifact. Each build only produces the converter. Include the
+For Windows x64, use the native PowerShell command above to build the
+converter and the take I/O helper together. Include the
 three tested converter archives in `cut-release manifest` and pass their directory
 to `cut-release prepare --vdb-dist`. The existing tested-payload and approval
 checks apply, and the release's SHA256SUMS lists the converter archives.
@@ -138,3 +150,10 @@ The link inventory rejects unexpected native libraries and records the
 toolchain runtime and operating-system imports. On Linux Clang uses the LLVM
 C++ library and unwinder with glibc supplied by the OS. On macOS libc++ and
 libSystem come from the OS. Windows links the Visual C++ CRT statically.
+
+The same recipe builds the take I/O helper for the main vork archive. Use
+`--take-io-output DIRECTORY` with `scripts/build-vdb` when assembling a vork
+package manually, then pass the resulting helper archive to `package-release
+--take-io ARCHIVE`. The package installs the executable next to vork and its
+dependency notices under `take-io/`. It uses the same OpenVDB dependencies
+and adds static Alembic with Ogawa support.

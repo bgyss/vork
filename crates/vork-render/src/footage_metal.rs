@@ -2,7 +2,8 @@
 //! returned private RGBA texture can outlive both the worker and the decoder.
 use crate::{footage::Video, footage_device::Native};
 use anyhow::{Context, Result};
-use objc2::rc::Retained;
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLDevice as _, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
 use std::{
     ffi::{CString, c_char, c_void},
     ptr::NonNull,
@@ -18,7 +19,8 @@ unsafe extern "C" {
         conversion: *mut c_void,
         pixels: *mut c_void,
         matrix: i32,
-    ) -> *mut c_void;
+        output: *mut c_void,
+    ) -> bool;
 }
 pub(super) struct Session {
     native: Native,
@@ -68,8 +70,20 @@ impl Session {
         unsafe {
             let pixels = NonNull::new(vork_decode_pixels(self.decoder(), matrix))
                 .context("unsupported VideoToolbox frame")?;
-            let raw = vork_conversion_frame(self.conversion.as_ptr(), pixels.as_ptr(), matrix);
-            let raw = Retained::from_raw(raw.cast()).context("Metal frame conversion failed")?;
+            let device = self.device.as_hal::<Metal>().context("decoded frames require Metal")?;
+            let raw = convert_frame(&device, width, height, |output| {
+                anyhow::ensure!(
+                    vork_conversion_frame(
+                        self.conversion.as_ptr(),
+                        pixels.as_ptr(),
+                        matrix,
+                        std::ptr::from_ref(output).cast_mut().cast(),
+                    ),
+                    "Metal frame conversion failed"
+                );
+                Ok(())
+            })?;
+            drop(device);
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let hal = wgpu::hal::metal::Device::texture_from_raw(
                 raw,
@@ -93,5 +107,65 @@ impl Session {
                 },
             ))
         }
+    }
+}
+
+fn convert_frame(
+    device: &wgpu::hal::metal::Device,
+    width: u32,
+    height: u32,
+    encode: impl FnOnce(&ProtocolObject<dyn MTLTexture>) -> Result<()>,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm, width as usize, height as usize, false,
+        )
+    };
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    descriptor.setUsage(MTLTextureUsage::ShaderWrite);
+
+    let admission = device.admit_memory(Some("decoded canvas frame"), || {
+        device.raw_device().heapTextureSizeAndAlignWithDescriptor(&descriptor).size as u64
+    })?;
+    let texture = device.raw_device().newTextureWithDescriptor(&descriptor)
+        .context("Metal frame texture allocation failed")?;
+    drop(admission);
+    encode(&texture)?;
+    Ok(texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{num::NonZeroU32, sync::mpsc, time::Duration};
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn footage_encoding_leaves_worker_allocation_lock_free() -> Result<()> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (gpu, _) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let device = unsafe { gpu.as_hal::<Metal>() }.context("Metal device required")?;
+        crate::set_gpu_memory_budget(NonZeroU32::new(64).unwrap());
+
+        std::thread::scope(|scope| {
+            convert_frame(&device, 64, 64, |_| {
+                let device = &*device;
+                let (send, receive) = mpsc::channel();
+                scope.spawn(move || {
+                    let result = device.admit_memory(Some("concurrent allocation witness"), || 0);
+                    let _ = send.send(result.is_ok());
+                });
+                anyhow::ensure!(
+                    receive.recv_timeout(Duration::from_secs(3)).unwrap_or(false),
+                    "worker allocation lock held during footage encoding"
+                );
+                Ok(())
+            })
+        })?;
+        Ok(())
     }
 }

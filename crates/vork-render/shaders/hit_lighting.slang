@@ -1,3 +1,4 @@
+import loop_bound;
 import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
@@ -29,18 +30,18 @@ import emitter;
 import vork_prelude;
 import vork_visibility;
 
-float3 hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint i,float3 world,float3 normal,float3 position_error,float3 direction,float distance,uint index,uint count,bool retained=false) {
+RasterShadowVisibility hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint i,float3 world,float3 normal,float3 position_error,float3 direction,float distance,uint index,uint count,bool retained=false) {
     let ray_flags=lights[i].shadow_offsets[REG_LIGHT_RAY_WORD];
-    if ((ray_flags&REG_LIGHT_RAY_SHADOWED)==0u) {return 1.;}
+    if ((ray_flags&REG_LIGHT_RAY_SHADOWED)==0u) {return RasterShadowVisibility(float3(1.));}
     let origin=ray_origin(world,normal,direction,position_error);
     let all_casters=(ray_flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u;
     let groups=lights[i].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=max(distance-length(origin-world),0.);
-    let fields=field_shadow_transmittance<P,G,V>(g,words,ray,groups,all_casters,index);
+    var result=field_shadow_transmittance<P,G,V>(g,words,ray,groups,all_casters,index);
     // Use the same installed opacity/link proof as primary connections. No
     // candidate closure or containment evaluation is needed for opaque casters.
     if((ray_flags&REG_LIGHT_RAY_OPAQUE)!=0u) {
-        return fields*select(opaque_shadow_hit(scene,origin,direction,ray.TMax,REG_RAY_SHADOW),0.,1.);
+        return opaque_shadow_hit(scene,origin,direction,ray.TMax,REG_RAY_SHADOW) ? RasterShadowVisibility(float3(0.)) : result;
     }
 #ifdef VORK_METAL_CURVES
     MetalCurveQuery query;
@@ -48,10 +49,10 @@ float3 hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(
     RayQuery<RAY_FLAG_NONE> query;
 #endif
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,ray);
-    var result=ConnectionVisibility(fields,0u);
     float2 pending=float2(ray.TMax,0.);
     RayIntersection candidate;
-    while (pending.x<ray.TMax || query.Proceed()) {
+    for(uint trips=0u;pending.x<ray.TMax || query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_HIT_SHADOW)) return RasterShadowVisibility(float3(0.));
         float candidate_distance;
         if (!next_surface_crossing(g,scene,query,REG_RAY_SHADOW,ray,pending,candidate,candidate_distance)) continue;
         if (!all_casters && !links_intersect(objects[candidate.instance_custom_data].metadata.x,groups)) {continue;}
@@ -61,20 +62,21 @@ float3 hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(
         let inverse=query.CandidateWorldToObject3x4();
 #ifdef VORK_NATIVE_CURVES
         if (candidate.barycentrics.x == -2.) {
-            result.transmittance *= shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,inverse,ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index);
+            result.attenuate(shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,inverse,ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index));
         } else {
 #endif
         if(!connection_owns_hit<G>(g,candidate,inverse,ray.Direction)) {continue;}
-        result.transmittance*=1.-candidate_coverage<P,G>(g,words,candidate,inverse,ray.Direction,select(retained,float2(0.),frame.lens.zw));
+        result.attenuate(RasterShadowVisibility(float3(1.-candidate_coverage<P,G>(g,words,candidate,inverse,ray.Direction,select(retained,float2(0.),frame.lens.zw)))));
 #ifdef VORK_NATIVE_CURVES
         }
 #endif
 #else
-        result.transmittance*=shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index);
+        result.attenuate(shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index));
 #endif
-        if (!any(result.transmittance>float3(0.))) {return float3(0.);}
+        if (!any(result.diffuse>float3(0.))) {return RasterShadowVisibility(float3(0.));}
     }
-    return result.transmittance*shadow_contained_transmittance<P,G,V>(g,scene,words,ray,all_casters,groups,select(retained,float2(0.),frame.lens.zw),index);
+    result.attenuate(RasterShadowVisibility(shadow_contained_transmittance<P,G,V>(g,scene,words,ray,all_casters,groups,select(retained,float2(0.),frame.lens.zw),index)));
+    return result;
 }
 // World radiance along a ray that escapes the scene, before exposure (diffuse rays).
 float3 world_radiance(float3 direction) {
@@ -99,7 +101,7 @@ float4 hit_visible_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationSt
         RayDesc ray;
         ray.Origin=ray_origin(h.v.world,h.face,direction,surface_position_error(h.v.object,h.v.world));
         ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-        if(dot(h.face,direction)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_GI_OCCLUDER,footprint))
+        if(dot(h.face,direction)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_DIFFUSE,footprint))
             return float4(0.,0.,0.,1.);
         return float4(world_radiance(direction),1.);
     }
@@ -177,6 +179,10 @@ float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurfa
     first.closure.emission_luminance=0.;
     let pre_count=select(lit,max(first.lobes,1u),0u);
     var lighting=float3(0.);var direct=float3(0.);
+#ifdef VORK_LIT_DIRECTION
+    DominantLight best_light={};
+    let choose_direction=lit && lit_direction_material<P>(h.v);
+#endif
     var site=hit_site(h.v,h.k,h.face,pixel,index,true);
     // Shader-to-RGB first receives all original lobes, then its returned
     // closure is shaded. A retained loop shares the full lighting graph across
@@ -185,7 +191,11 @@ float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurfa
         let final=i==pre_count;
         var surface=first;
         if(final) {
+#ifdef VORK_LIT_DIRECTION
+            if(lit) {h.s=surface_response<V>(P.apply_lit(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct,P.lit_reads_direction ? dominant_light_direction(best_light,h.v.world) : float3(0.))));}
+#else
             if(lit) {h.s=surface_response<V>(P.apply_lit(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct)));}
+#endif
             surface=h.s;
         } else {
             if(i>0u) {surface=surface_at<V,P>(h.v,h.entering,h.s.view,h.k,Lobe(i,0.));}
@@ -197,7 +207,11 @@ float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurfa
         policy.glossy_footprint=world.glossy_footprint();policy.hit_face=h.face;
         policy.exact_sources=lit && !final;
         policy.selected_source=int(analytic_source.x);policy.source_probability=analytic_source.y;
+#ifdef VORK_LIT_DIRECTION
+        let response=analytic_radiance_at<V,S,P.lit_reads_direction>(h.v,surface,site,policy,scattering,indirect_scattering,false,true,best_light,choose_direction && !final && i==0u);
+#else
         let response=analytic_radiance_at<V,S>(h.v,surface,site,policy,scattering,indirect_scattering);
+#endif
         var shading_hit=h;
         shading_hit.s=surface;
         let color=world.color(shading_hit,response,select(policy.exposed,frame.radiance.w,1.));

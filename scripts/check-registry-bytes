@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Check that both native registry artifacts preserve every runtime file byte.
+"""Check that registry artifacts preserve runtime and TypeScript SDK bytes.
 
 A shared library the tree names several ways through links is expected once,
 under its SONAME (runtime_platform.redundant_library_names)."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import tarfile
 import zipfile
 
-from release_inventory import registry_runtime
+from release_inventory import registry_runtime, registry_sdk
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--tree', required=True, type=Path)
@@ -18,6 +19,8 @@ p.add_argument('--platform', required=True)
 a = p.parse_args()
 try:
     runtime = registry_runtime(a.tree, a.platform)
+    manifest = Path(__file__).resolve().parents[1] / 'packages/ts/package.json'
+    _, sdk = registry_sdk(a.tree, json.loads(manifest.read_text())['exports'])
 except (ValueError, OSError) as error:
     p.error(str(error))
 expected = {name: hashlib.sha256(f.read_bytes()).hexdigest() for name, f in runtime.items()}
@@ -25,15 +28,29 @@ with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-*.tgz'))) as t
     actual = {f.name.removeprefix('package/runtime/'): hashlib.sha256(t.extractfile(f).read()).hexdigest()
               for f in t if f.isfile() and f.name.startswith('package/runtime/')}
     if a.platform != 'windows-x64':
-        for name in ['vork', 'vork-slang-filesystem', 'slang/bin/slangc']:
+        for name in ['vork', 'vork-slang-filesystem', 'vork-take-io', 'slang/bin/slangc']:
             assert t.getmember('package/runtime/' + name).mode & 0o111, name
 assert actual == expected, 'npm changed runtime bytes or file set'
 with zipfile.ZipFile(next(a.dist.glob(f'vork_native_{a.platform.replace("-", "_")}-*.whl'))) as z:
     actual = {n.split('/runtime/', 1)[1]: hashlib.sha256(z.read(n)).hexdigest()
               for n in z.namelist() if '/runtime/' in n}
     if a.platform != 'windows-x64':
-        for name in ['vork', 'vork-slang-filesystem', 'slang/bin/slangc']:
+        for name in ['vork', 'vork-slang-filesystem', 'vork-take-io', 'slang/bin/slangc']:
             info = z.getinfo('vork_native_' + a.platform.replace('-', '_') + '/runtime/' + name)
             assert (info.external_attr >> 16) & 0o111, name
 assert actual == expected, 'wheel changed runtime bytes or file set'
 print(f'{a.platform}: {len(expected)} runtime files preserved byte for byte in npm and wheel')
+
+expected_sdk = {name: hashlib.sha256(source.read_bytes()).hexdigest()
+                for name, source in sdk.items()}
+with tarfile.open(next(a.dist.glob('voyager-so-vork-[0-9]*.tgz'))) as t:
+    actual_sdk = {}
+    for member in t:
+        name = member.name.removeprefix('package/')
+        if member.isfile() and (name.startswith('dist/') or name in ('LICENSE', 'scene.schema.json')):
+            if name in actual_sdk:
+                p.error(f'duplicate npm SDK member: {name}')
+            actual_sdk[name] = hashlib.sha256(t.extractfile(member).read()).hexdigest()
+if actual_sdk != expected_sdk:
+    p.error('npm changed SDK bytes or file set')
+print(f'{len(expected_sdk)} TypeScript SDK files preserved byte for byte in npm')

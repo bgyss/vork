@@ -29,8 +29,13 @@ public float3 bump<T:BumpHeight>(T height, float3 normal, float3 pixel_x, float3
     float strength=1., float distance=.001, float filter_width=.1, bool invert=false) {
     float width=max(filter_width,0.);
     if(width==0.) return normal;
-    float center=height.evaluate(float2(0.));
+    // Keep one copy of the authored height graph when the compiler inlines evaluate.
+    float samples[3];
+    const float2 offsets[3]={float2(0.),float2(width,0.),float2(0.,width)};
+    [loop] for(uint i=0u;i<3u;i++) {
+        samples[i]=height.evaluate(offsets[i]);
+    }
     return bump(normal,pixel_x*width,pixel_y*width,
-        height.evaluate(float2(width,0.))-center,
-        height.evaluate(float2(0.,width))-center,strength,distance,invert);
+        samples[1]-samples[0],
+        samples[2]-samples[0],strength,distance,invert);
 }

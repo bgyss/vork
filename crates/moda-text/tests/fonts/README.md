@@ -4,8 +4,8 @@ Copyright 2014-2021 Adobe (http://www.adobe.com/).
 Licensed under SIL OFL 1.1; see OFL-CJK.txt.
 Generated with fontTools subset, `--text=漢字`; name and copyright records are retained.
 
-`NotoSans-WeightSubset.ttf` is a glyph subset of the repository's
-`scenes/greenlight/text/assets/NotoSans.ttf` (Noto Sans, SIL OFL 1.1;
+`NotoSans-WeightSubset.ttf` is a glyph subset of the Noto Sans 2.015 variable font
+from https://github.com/notofonts/latin-greek-cyrillic (SIL OFL 1.1;
 see `OFL-NotoSans.txt`). It retains the original variable axes and the characters
 `HamburgefontsI` for the CSS weight, layout and ink-box regression tests.
 
@@ -14,7 +14,7 @@ Generated with fontTools 4.68.0:
 ```python
 from fontTools import subset
 from fontTools.ttLib import TTFont
-font = TTFont("scenes/greenlight/text/assets/NotoSans.ttf")
+font = TTFont("NotoSans.ttf")
 options = subset.Options()
 options.name_IDs = ["*"]
 options.name_languages = ["*"]

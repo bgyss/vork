@@ -19,6 +19,7 @@ pub mod character;
 pub mod cjk_spacing;
 pub mod color;
 mod collection;
+pub use collection::extract_collection_face;
 pub mod complex_script;
 pub mod composer;
 pub mod decorations;

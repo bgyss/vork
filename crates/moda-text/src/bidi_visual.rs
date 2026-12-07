@@ -35,7 +35,7 @@
 
 use crate::decorations::{decoration_rect_for, trim_widths, DecorationRect};
 use crate::measure::TextMeasurer;
-use crate::positioning::SegmentPosition;
+use crate::positioning::{justified_segment_advance, JustifiedMeasurer, SegmentPosition};
 use crate::types::{Line, LineSegment};
 
 /// Every RTL-relevant code point (strong RTL scripts, presentation forms, and
@@ -55,6 +55,7 @@ pub struct VisualLine {
     pub line: Line,
     pub positions: Vec<SegmentPosition>,
     pub order: Vec<usize>,
+    space_px: f64,
 }
 
 /// Paragraph-level UBA resolution for the line-assembly reorder, or `None`
@@ -158,6 +159,7 @@ pub fn visual_line<M: TextMeasurer>(
     line: &Line,
     start_x: f64,
     measurer: &M,
+    space_px: f64,
 ) -> Option<VisualLine> {
     if line.segments.is_empty() || ranges.len() != line.segments.len() {
         return None;
@@ -170,17 +172,16 @@ pub fn visual_line<M: TextMeasurer>(
     // indexed by paragraph byte − line_start; bytes the wrap dropped between
     // segments (healed whitespace) map to no piece.
     let mut pieces: Vec<LineSegment> = Vec::with_capacity(line.segments.len());
-    // Letter-spacing restored at split boundaries (non-final pieces of a split
-    // segment): the unsplit measure that drove wrapping/alignment adds spacing
-    // between ALL graphemes, so each split boundary loses exactly one.
-    let mut width_extra: Vec<f64> = Vec::with_capacity(line.segments.len());
+    // Each piece keeps its source segment index and the letter-spacing restored
+    // at its split boundary, if any.
+    let mut sources = Vec::with_capacity(line.segments.len());
     let mut piece_of_byte: Vec<Option<usize>> = vec![None; line_end - line_start];
-    for (seg, range) in line.segments.iter().zip(ranges) {
+    for (source, (seg, range)) in line.segments.iter().zip(ranges).enumerate() {
         if seg.style.emoji.is_some() || seg.tab.is_some() {
             // A shaped colour cluster stays together across level changes.
             // A resolved tab (`crate::tab_stops`) stays one piece with its fill: its advance and leader.
             pieces.push(seg.clone());
-            width_extra.push(0.0);
+            sources.push((source, 0.0));
             for pb in range.clone() {
                 piece_of_byte[pb - line_start] = Some(pieces.len() - 1);
             }
@@ -199,7 +200,7 @@ pub fn visual_line<M: TextMeasurer>(
                     tab: None,
                     hyphen: false,
                 });
-                width_extra.push(seg.style.letter_spacing);
+                sources.push((source, seg.style.letter_spacing));
                 for pb in piece_start..b {
                     piece_of_byte[pb - line_start] = Some(pieces.len() - 1);
                 }
@@ -216,7 +217,7 @@ pub fn visual_line<M: TextMeasurer>(
                 tab: None,
                 hyphen: false,
             });
-            width_extra.push(0.0);
+            sources.push((source, 0.0));
             for pb in piece_start..range.end {
                 piece_of_byte[pb - line_start] = Some(pieces.len() - 1);
             }
@@ -278,9 +279,15 @@ pub fn visual_line<M: TextMeasurer>(
         };
         pieces.len()
     ];
-    let mut cursor = start_x;
+    let mut cursor = if para.level.is_rtl() { start_x - line.hanging_width } else { start_x };
+    let hanging_start = line.aligned_segments().len();
+    let mut hanging_segments = 0;
     for &p in &order {
-        let width = crate::positioning::segment_advance(&pieces[p], measurer) + width_extra[p];
+        let (source, letter_spacing) = sources[p];
+        let hanging = source >= hanging_start;
+        hanging_segments += usize::from(hanging);
+        let width = justified_segment_advance(&pieces[p], measurer, space_px, hanging)
+            + letter_spacing;
         positions[p] = SegmentPosition {
             start_x: cursor,
             width,
@@ -291,12 +298,15 @@ pub fn visual_line<M: TextMeasurer>(
     Some(VisualLine {
         line: Line {
             segments: pieces,
+            hanging_segments,
+            hanging_width: line.hanging_width,
             line_height_px: line.line_height_px,
             soft_wrap: line.soft_wrap,
             ..Default::default()
         },
         positions,
         order,
+        space_px,
     })
 }
 
@@ -329,25 +339,35 @@ fn piece_text(text: &str, rtl: bool) -> String {
 /// color, in visual space). Returned x's are ABSOLUTE (from `positions`), not
 /// line-relative like the logical helpers.
 fn compute_visual_decoration_rects<M: TextMeasurer>(
-    line: &Line,
-    order: &[usize],
-    positions: &[SegmentPosition],
+    visual: &VisualLine,
     baseline_y: f64,
     measurer: &M,
     wants: fn(&str) -> bool,
     underline: bool,
 ) -> Vec<DecorationRect> {
+    let VisualLine {
+        line,
+        order,
+        positions,
+        space_px,
+    } = visual;
+    let hanging_start = line.aligned_segments().len();
     let mut rects: Vec<DecorationRect> = Vec::new();
     let mut group: Vec<usize> = Vec::new();
 
     let mut flush = |group: &mut Vec<usize>| {
-        if group.is_empty() {
+        // Hanging pieces keep their placed widths, but do not extend the
+        // stroke. Their indices come from the logical tail, even when they
+        // appear at the left edge of this visual group.
+        let mut aligned = group.iter().copied().filter(|&i| i < hanging_start);
+        let Some(first) = aligned.next() else {
+            group.clear();
             return;
-        }
-        let first = group[0];
-        let last = group[group.len() - 1];
+        };
+        let last = aligned.next_back().unwrap_or(first);
         let first_seg = &line.segments[first];
         let last_seg = &line.segments[last];
+        let measurer = JustifiedMeasurer::for_segment(measurer, *space_px, false);
         let (leading_width, _) =
             trim_widths(&first_seg.text, |t| measurer.measure(t, &first_seg.style));
         let (_, trailing_width) =
@@ -357,7 +377,7 @@ fn compute_visual_decoration_rects<M: TextMeasurer>(
         if x2 > x1 {
             rects.push(decoration_rect_for(
                 group.iter().map(|&i| &line.segments[i].style),
-                &last_seg.style,
+                &line.segments[group[group.len() - 1]].style,
                 x1,
                 x2,
                 baseline_y,
@@ -392,16 +412,12 @@ fn compute_visual_decoration_rects<M: TextMeasurer>(
 
 /// Visual-order underline rects (`underlineY = baseline + 0.10 × maxFontSize`).
 pub fn compute_visual_underline_rects<M: TextMeasurer>(
-    line: &Line,
-    order: &[usize],
-    positions: &[SegmentPosition],
+    visual: &VisualLine,
     baseline_y: f64,
     measurer: &M,
 ) -> Vec<DecorationRect> {
     compute_visual_decoration_rects(
-        line,
-        order,
-        positions,
+        visual,
         baseline_y,
         measurer,
         |dec| dec.contains("underline"),
@@ -411,16 +427,12 @@ pub fn compute_visual_underline_rects<M: TextMeasurer>(
 
 /// Visual-order strikethrough rects (`strikeY = baseline − 0.30 × maxFontSize`).
 pub fn compute_visual_strikethrough_rects<M: TextMeasurer>(
-    line: &Line,
-    order: &[usize],
-    positions: &[SegmentPosition],
+    visual: &VisualLine,
     baseline_y: f64,
     measurer: &M,
 ) -> Vec<DecorationRect> {
     compute_visual_decoration_rects(
-        line,
-        order,
-        positions,
+        visual,
         baseline_y,
         measurer,
         |dec| dec.contains("line-through"),
@@ -484,7 +496,7 @@ mod tests {
         let para_text: String = l.segments.iter().map(|s| s.text.as_str()).collect();
         let bidi = paragraph_bidi_if_rtl(&para_text, false)?;
         let (ranges, _) = match_line_segment_ranges(&para_text, &l.segments, 0).expect("ranges");
-        visual_line(&bidi, &para_text, &ranges, l, start_x, measurer)
+        visual_line(&bidi, &para_text, &ranges, l, start_x, measurer, 0.0)
     }
 
     fn resolve(l: &Line, start_x: f64) -> Option<VisualLine> {
@@ -578,7 +590,7 @@ mod tests {
         let para_text: String = l.segments.iter().map(|s| s.text.as_str()).collect();
         let bidi = paragraph_bidi_if_rtl(&para_text, true).expect("rtl");
         let (ranges, _) = match_line_segment_ranges(&para_text, &l.segments, 0).expect("ranges");
-        let v = visual_line(&bidi, &para_text, &ranges, &l, 0.0, &CharWidth).expect("reorders");
+        let v = visual_line(&bidi, &para_text, &ranges, &l, 0.0, &CharWidth, 0.0).expect("reorders");
         assert_eq!(
             visual_texts(&v),
             vec!["Cohen", " ", "(", "Avi", ")", " ", he]
@@ -642,7 +654,7 @@ mod tests {
         let (ranges, cursor) =
             match_line_segment_ranges(&para_text, &line2.segments, AR_1.len()).expect("ranges");
         assert_eq!(cursor, para_text.len());
-        let v = visual_line(&bidi, &para_text, &ranges, &line2, 0.0, &CharWidth)
+        let v = visual_line(&bidi, &para_text, &ranges, &line2, 0.0, &CharWidth, 0.0)
             .expect("paragraph context reorders the continuation line");
         // Visual: [بسيطة] [ ] [123] — digits keep their RTL slot (right).
         assert_eq!(v.order, vec![2, 1, 0]);
@@ -660,12 +672,12 @@ mod tests {
         // Line 1: before the break.
         let line1 = line(&[AR_1, " ", AR_2]);
         let (r1, c1) = match_line_segment_ranges(&para_text, &line1.segments, 0).expect("ranges");
-        let v1 = visual_line(&bidi, &para_text, &r1, &line1, 0.0, &CharWidth).expect("reorders");
+        let v1 = visual_line(&bidi, &para_text, &r1, &line1, 0.0, &CharWidth, 0.0).expect("reorders");
         assert_eq!(v1.order, vec![2, 1, 0]);
         // Line 2: after the break (cursor heals the consumed `\n`).
         let line2 = line(&[AR_2, " ", AR_1]);
         let (r2, _) = match_line_segment_ranges(&para_text, &line2.segments, c1).expect("ranges");
-        let v2 = visual_line(&bidi, &para_text, &r2, &line2, 0.0, &CharWidth).expect("reorders");
+        let v2 = visual_line(&bidi, &para_text, &r2, &line2, 0.0, &CharWidth, 0.0).expect("reorders");
         assert_eq!(v2.order, vec![2, 1, 0]);
     }
 
@@ -714,8 +726,7 @@ mod tests {
         l.segments[0].style.color = "#111".to_string();
         l.segments[2].style.color = "#222".to_string();
         let v = resolve(&l, 0.0).expect("reorders");
-        let rects =
-            compute_visual_underline_rects(&v.line, &v.order, &v.positions, 12.0, &CharWidth);
+        let rects = compute_visual_underline_rects(&v, 12.0, &CharWidth);
         assert_eq!(rects.len(), 1, "one merged rect: {rects:?}");
         let r = &rects[0];
         assert_eq!(r.x1, 0.0);
@@ -726,5 +737,59 @@ mod tests {
             r.y,
             12.0 + default_style().font_size * crate::decorations::UNDERLINE_OFFSET_RATIO
         );
+    }
+
+    #[test]
+    fn pre_wrap_decorations_stop_before_styled_hanging_spaces() {
+        use crate::decorations::{compute_strikethrough_rects, compute_underline_rects};
+        use crate::positioning::{justify_space_px, measure_line_width};
+
+        let width = 80.0;
+        let split_spaces = "<span style='color: red'> </span><span style='color: blue'> </span>";
+        for (dir, words, spaces, next, hanging_pieces) in [
+            ("rtl", "אב גד", split_spaces, "הוזח", 2),
+            ("ltr", "ab cd", split_spaces, "efgh", 2),
+            ("ltr", "ab cd", "  ", "efgh", 1),
+        ] {
+            let html = format!(
+                "<p dir='{dir}' style='white-space: pre-wrap; text-align: justify; \
+                 text-decoration: underline line-through'>{words}{spaces}{next}</p>"
+            );
+            let paragraphs = crate::parser::parse_rich_text_to_paragraphs(&html);
+            let para = &paragraphs[0];
+            let lines = crate::wrap::layout_paragraph(para, width, &CharWidth);
+            assert_eq!(lines.len(), 2);
+            let line = &lines[0];
+            assert!(line.soft_wrap);
+            assert_eq!(line.hanging_segments, hanging_pieces);
+            assert_eq!(line.hanging_width, 20.0);
+
+            let measured = measure_line_width(line, &CharWidth);
+            let space_px = justify_space_px(para.align, line, measured, width);
+            assert_eq!(space_px, 30.0);
+            let text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
+            let (ranges, _) = match_line_segment_ranges(&text, &line.segments, 0).unwrap();
+            let rects = if let Some(bidi) = paragraph_bidi_if_rtl(&text, para.direction.rtl) {
+                let visual = visual_line(&bidi, &text, &ranges, line, 0.0, &CharWidth, space_px)
+                    .expect("RTL pieces reorder");
+                [
+                    compute_visual_underline_rects(&visual, 12.0, &CharWidth),
+                    compute_visual_strikethrough_rects(&visual, 12.0, &CharWidth),
+                ]
+            } else {
+                let measurer = JustifiedMeasurer {
+                    inner: &CharWidth,
+                    space_px,
+                };
+                [
+                    compute_underline_rects(line, 12.0, &measurer),
+                    compute_strikethrough_rects(line, 12.0, &measurer),
+                ]
+            };
+            for rects in rects {
+                assert_eq!(rects.len(), 1, "{dir}: {rects:?}");
+                assert_eq!((rects[0].x1, rects[0].x2), (0.0, width), "{dir}");
+            }
+        }
     }
 }

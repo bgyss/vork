@@ -3,3 +3,4 @@ paths: scene-relative
 structure: install-time; non-keyable
 normal maps: tangent-space; +Y
 colour: linear Rec.709
+node.words (text): animation target only; zero-based whitespace-separated runs containing a Unicode letter or number after white-space processing, including attached punctuation. Use ["nodes","TITLE","words",0,"opacity"]. Use glyphs for standalone punctuation. See vork help 2d.

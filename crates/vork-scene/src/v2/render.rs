@@ -136,20 +136,15 @@ pub struct Settings {
     /// The render call's explicit denoise choice, if it made one.
     #[serde(skip)]
     pub explicit_denoise: Option<bool>,
-    /// Low-budget native secondary compilation strategy; never an authored scene knob.
-    #[serde(skip)]
-    pub bounded_secondary_compilation: bool,
     /// Raster profiles use owning-cell admission instead of incident-neighborhood search.
     #[serde(skip)]
     pub approximate_field_boundaries: bool,
     /// Sample each light at its center and shade once per exposure.
     pub center_lighting: bool,
-    /// Trace emissive lighting only when the scene has sources and receivers.
-    pub emissive_ray_lighting: bool,
-    /// Limit raster coverage to static scalar opacity.
-    pub scalar_coverage_only: bool,
     /// Draw path-only look features approximately in raster views.
     pub approximate_path_looks: bool,
+    #[serde(skip)]
+    pub staged_refraction: bool,
     pub object_grey: bool,
     #[serde(skip)]
     pub studio_clay: Option<StudioRig>,
@@ -161,9 +156,10 @@ pub struct Settings {
     pub max_direct_lights: Option<u32>,
     /// Omit diffuse and glossy path continuations.
     pub direct_only: bool,
-    /// Budget to use if the device cannot denoise the default look quickly.
+    /// Set exactly when the call leaves denoising at the profile's default: how the
+    /// render proceeds if the device cannot denoise quickly.
     #[serde(skip)]
-    pub fallback_samples: Option<u32>,
+    pub fallback: Option<DenoiseFallback>,
     pub filtering: RasterFiltering,
     /// Internal scene-linear film normalization; independent of optional OIDN.
     pub reconstruct: bool,
@@ -180,6 +176,10 @@ impl Default for Settings {
     fn default() -> Self { Self::with_integrator(Integrator::default()) }
 }
 impl Settings {
+    pub fn studio_contact_enabled(&self) -> bool {
+        self.studio_clay.is_some_and(|rig| rig.contact_radius > 0. && rig.contact_strength > 0.)
+    }
+
     /// Stop denoising: retain film-filtered camera samples.
     pub fn disable_denoiser(&mut self) {
         self.explicit_denoise = Some(false);
@@ -188,39 +188,51 @@ impl Settings {
             Integrator::Path(path) => path.denoiser = None,
         }
     }
-    /// Select the raster filter’s unavailable-device route and preserve explicit sample budgets.
-    pub fn without_fast_denoiser(&mut self, fallback_samples: u32, keep_samples: bool) {
+    /// The budget this render takes when it runs without its default denoiser.
+    pub fn undenoised_samples(&self) -> u32 {
+        match self.fallback {
+            Some(DenoiseFallback { samples, keep_samples: false }) => samples,
+            _ => self.samples,
+        }
+    }
+    /// Select the unavailable-device route: film reconstruction at the undenoised
+    /// budget, keeping the call's denoise intent.
+    pub fn without_fast_denoiser(&mut self) {
         let explicit_denoise = self.explicit_denoise;
+        self.samples = self.undenoised_samples();
         self.disable_denoiser();
         self.explicit_denoise = explicit_denoise;
-        if !keep_samples {
-            self.samples = fallback_samples;
-        }
     }
     /// An integrator's settings with its default sample budget and aperture sampling.
     pub fn with_integrator(integrator: Integrator) -> Self {
         Self {
             explicit_denoise: None,
-            bounded_secondary_compilation: false,
             approximate_field_boundaries: false,
             center_lighting: false,
-            emissive_ray_lighting: false,
-            scalar_coverage_only: false,
             approximate_path_looks: false,
             direct_only: false,
+            staged_refraction: false,
             object_grey: false,
             studio_clay: None, clay_albedo: 0.5,
             pinhole_instant: false,
             base_color_emission: false,
             max_direct_lights: None,
             filtering: RasterFiltering::SpatialGather,
-            fallback_samples: None,
+            fallback: None,
             reconstruct: false,
             seed: 0,
             samples: integrator.default_samples(),
             integrator,
         }
     }
+}
+/// A default-denoise render's route when the device cannot denoise it quickly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenoiseFallback {
+    /// Budget without the denoiser.
+    pub samples: u32,
+    /// The profile or the call chose the budget, so it stays.
+    pub keep_samples: bool,
 }
 // Omitted `integrator` is raster; samples and aperture sampling default by integrator.
 #[cfg(any(test, feature="test-support"))]
@@ -232,8 +244,6 @@ impl<'de> Deserialize<'de> for Settings {
         let mut flag = |name| field(&mut map, name).map(bool::deserialize).transpose()
             .map(|value| value.unwrap_or(false)).map_err(D::Error::custom);
         let center_lighting = flag("center_lighting")?;
-        let emissive_ray_lighting = flag("emissive_ray_lighting")?;
-        let scalar_coverage_only = flag("scalar_coverage_only")?;
         let approximate_path_looks = flag("approximate_path_looks")?;
         let direct_only = flag("direct_only")?;
         let object_grey = flag("object_grey")?;
@@ -241,7 +251,7 @@ impl<'de> Deserialize<'de> for Settings {
         let base_color_emission = flag("base_color_emission")?;
         let reconstruct = flag("reconstruct")?;
         let max_direct_lights = field(&mut map, "max_direct_lights").map(Option::<u32>::deserialize).transpose().map_err(D::Error::custom)?.flatten();
-        let filtering = field(&mut map, "filtering").map(RasterFiltering::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(RasterFiltering::SpatialGather);
+        let filtering = field(&mut map, "filtering").map(RasterFiltering::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(RasterFiltering::WholeImageOidn);
         let seed = field(&mut map, "seed").map(u32::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(0);
         let samples = field(&mut map, "samples").map(u32::deserialize).transpose().map_err(D::Error::custom)?;
         map.entry("integrator").or_insert_with(|| "raster".into());
@@ -251,8 +261,9 @@ impl<'de> Deserialize<'de> for Settings {
         let defaults = Self::with_integrator(integrator);
         Ok(Self {
             explicit_denoise: Some(defaults.integrator.denoiser().is_some()),
-            bounded_secondary_compilation: false, approximate_field_boundaries: false,
-            center_lighting, emissive_ray_lighting, scalar_coverage_only, approximate_path_looks, direct_only, object_grey, studio_clay: None, clay_albedo: 0.5, pinhole_instant, base_color_emission, max_direct_lights, filtering, fallback_samples: None,
+            staged_refraction: defaults.staged_refraction,
+            approximate_field_boundaries: false,
+            center_lighting, approximate_path_looks, direct_only, object_grey, studio_clay: None, clay_albedo: 0.5, pinhole_instant, base_color_emission, max_direct_lights, filtering, fallback: None,
             reconstruct,
             seed,
             samples: samples.unwrap_or(defaults.samples),
@@ -411,12 +422,19 @@ pub struct RasterIntegrator {
     pub shadow_method: ShadowMethod,
 }
 impl Default for PathIntegrator {
-    fn default() -> Self { Self {
-
-            quality: bundled_path().0.quality,
-            subsurface_method: bundled_path().0.subsurface.transport(),
-            denoiser: Some(Denoiser::default()),
-        } }
+    fn default() -> Self {
+        // Defaults for internal callers constructing a bare integrator. Installation
+        // supplies the actual recipe's lobe limits, clamp and sampling policy.
+        let secondary = Secondary {
+            bounces: 12,
+            diffuse: Lobe { bounces: Some(4), ..Default::default() },
+            glossy: Lobe { bounces: Some(4), ..Default::default() },
+            indirect_clamp: 10.,
+            ..Default::default()
+        };
+        let picks = secondary.path_picks(Some(0.01));
+        Self { quality: picks.quality, subsurface_method: picks.subsurface.transport(), denoiser: Some(Denoiser::default()) }
+    }
 }
 impl Default for RasterIntegrator {
     fn default() -> Self { Self {
@@ -438,7 +456,7 @@ impl SubsurfaceMethod {
     pub(crate) fn transport(self) -> Option<Self> { (self != Self::Local).then_some(self) }
 }
 impl Integrator {
-    pub fn default_samples(&self) -> u32 { if self.is_path() {bundled_path().1} else {constants::RENDER_SAMPLES} }
+    pub fn default_samples(&self) -> u32 { constants::RENDER_SAMPLES }
     pub fn is_path(&self) -> bool {
         matches!(self, Self::Path(_))
     }

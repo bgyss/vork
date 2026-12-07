@@ -1,7 +1,7 @@
 //! Full-resolution reflections through the installed TLAS.
 use crate::*;
 #[cfg(test)]
-use crate::constants::{VISIBILITY_KEY_WORDS,VISIBILITY_SLOTS,VISIBILITY_REFLECTION_WORDS,VISIBILITY_REFLECTION_GUIDE_WORDS};
+use crate::constants::{VISIBILITY_KEY_WORDS,VISIBILITY_SLOTS,VISIBILITY_REFLECTION_WORDS};
 pub(crate) const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// One binding per packed word: every field retains the original slot index.
@@ -18,12 +18,6 @@ pub(crate) fn record_fields(buffers:&[wgpu::Buffer], bytes:u64, per_buffer:u32)-
         let offset=u64::from(field%per_buffer)*bytes;
         wgpu::BufferBinding {buffer:&buffers[chunk],offset,size:std::num::NonZeroU64::new(bytes)}
     }).collect()
-}
-/// One retained hit-shading specialization for the complete installed scene.
-pub(crate) fn pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
-    let kernel = crate::pipelines::ProgramKernel::Reflections { features };
-    let layout = cached.compute_layout(&r.device, kernel, "hardware reflections");
-    cached.install_hit(r, kernel, mode, layout, "hardware reflections")
 }
 
 pub(crate) struct Resources {
@@ -104,7 +98,10 @@ impl Resources {
         let range = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &ranges, offset: 0, size: std::num::NonZeroU64::new(32),
         });
-        let accumulation_bytes=if v.spatial_lighting {v.reflection_field_bytes*4} else {u64::from(w)*u64::from(h)*u64::from(constants::REFLECTION_CLASSES)*16};
+        // Only intermediate sample batches need to survive until the next dispatch.
+        let accumulation_bytes=if v.spatial_lighting {v.reflection_field_bytes*4} else if chunks>1 {
+            u64::from(w)*u64::from(h)*u64::from(constants::REFLECTION_CLASSES)*16
+        } else {16};
         gpu_memory::storage_binding(&d.limits(), "reflection accumulation", accumulation_bytes,
             "reduce resolution or request fewer samples")?;
         let accumulation=s.transients.buffer(d,"reflection accumulation",accumulation_bytes,wgpu::BufferUsages::STORAGE);
@@ -134,7 +131,7 @@ impl Resources {
             entry(6, wgpu::BindingResource::TextureView(&s.environment.brdf)),
             entry(7, cluster_config.as_entire_binding()),
             entry(8, cluster_lights.as_entire_binding()),
-            entry(9, wgpu::BindingResource::TextureView(&s.environment.ltc)),
+            entry(9, wgpu::BindingResource::TextureView(&s.scattering_fits)),
             entry(11, wgpu::BindingResource::TextureView(color)),
             entry(12, wgpu::BindingResource::TextureView(receivers)),
             entry(13, wgpu::BindingResource::TextureView(normals)),
@@ -414,10 +411,10 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         let c=id.x-14u;var samples=ReflectionSlots(slots,uint2(2u),int2(0),f,c);
         ReflectionSite site;uint index;var correction=0.;
         while(samples.next(slots,records,film,f,site,index)) {correction+=select(site.world_specular,-1.,0.);}
-        let coverage=reflection_guide(guides,uint2(2u),int2(0),c).coverage;
+        let coverage=asfloat(guides[reflection_guide_at(0u,c)]);
         result[id.x]=float4(correction/(float(f.sampling.w)*coverage),0.,0.,0.);return;
     }
-    if (id.x==13u) {let g=reflection_guide(guides,uint2(2u),int2(0),1u);result[id.x]=float4(g.normal,g.coverage);return;}
+    if (id.x==13u) {result[id.x]=float4(0.,0.,0.,asfloat(guides[reflection_guide_at(0u,1u)]));return;}
     if (id.x>=10u) {
         let payload=float2(select(id.x==11u,0.,31.),select(id.x==12u,16.,15.)*32.);
         result[id.x]=float4(float(surface_reflection_traceable(payload)),0.,0.,0.);return;
@@ -443,16 +440,18 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
             pipelines::buffer_entry(2,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true}),
             record_fields_entry(3,true),
             pipelines::buffer_entry(4,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true})];
-        let pipeline=crate::medium::test_pipeline(&r,source,&crate::medium::Native::default(),&entries,(1,1,1))?;
+        let (pipeline,errors)=crate::medium::test_loop_pipeline(&r,source,&crate::medium::Native::default(),&entries,(1,1,1))?;
         let stride=(VISIBILITY_KEY_WORDS+1) as usize;
         let pixels=4usize;
         let keys=VISIBILITY_KEY_WORDS as usize;
-        let mut words=vec![0u32;pixels*((VISIBILITY_SLOTS as usize+1)*stride+2)];
+        let mut words=vec![0u32;1+pixels*((VISIBILITY_SLOTS as usize+1)*stride+2)];
         let mut records=vec![0u32;pixels*(VISIBILITY_SLOTS as usize+1)*VISIBILITY_REFLECTION_WORDS as usize];
         let half2=|a,b|u32::from(half::f16::from_f32(a).to_bits())|(u32::from(half::f16::from_f32(b).to_bits())<<16);
         // Rough and smooth lobes, a neighboring pixel filling only this
         // pixel's uncovered sample, and one World-excluded overflow entry.
-        let pool=pixels*(VISIBILITY_SLOTS as usize*stride+1);
+        let capacity_word=pixels*(VISIBILITY_SLOTS as usize*stride+1);
+        words[capacity_word]=pixels as u32;
+        let pool=capacity_word+1;
         words[pixels*VISIBILITY_SLOTS as usize*stride]=1;
         for (record,at,mask,z,roughness) in [(0,0,7,0.5f32,992f32),(1,stride,8,0.75f32,0f32),
             (VISIBILITY_SLOTS as usize,VISIBILITY_SLOTS as usize*stride,127,0.5f32,0f32),
@@ -468,7 +467,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         records[grazing]=1f32.to_bits();records[grazing+2]=1e-5f32.to_bits();
         records[grazing+3]=(-0.5f32-crate::sampling::offset(6,7)[0]+1e-5*0.625).to_bits();records[grazing+5]=half2(31.,0.);
         let classes=constants::REFLECTION_CLASSES as usize;
-        let mut guide_words=vec![0u32;pixels*classes*VISIBILITY_REFLECTION_GUIDE_WORDS as usize];
+        let mut guide_words=vec![0u32;pixels*classes];
         // The final pixel's direct record is index 3, not dense-slot index 12.
         // Do not add a slot key: the merged fixture must keep its original coverage.
         let compact=records[..VISIBILITY_REFLECTION_WORDS as usize].to_vec();
@@ -478,14 +477,8 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         records[direct+25]=half2(10.,4.);
         records[direct+27]=half2(11.,5.);
         records[direct+VISIBILITY_REFLECTION_WORDS as usize-1]=half2(2.,3.);
-        let guide_at=|pixel,c|(pixel*classes+c)*VISIBILITY_REFLECTION_GUIDE_WORDS as usize;
-        for pixel in 0..pixels {for c in 0..classes {
-            let at=guide_at(pixel,c);
-            guide_words[at+3]=1f32.to_bits();
-        }}
-        for (pixel,c,depth,coverage) in [(0,0,0.25f32,5f32/7.),(0,1,0.875,1./7.),(1,0,0.5,1.),(1,1,0.1,0.)] {
-            let at=guide_at(pixel,c);
-            guide_words[at+3]=depth.to_bits();guide_words[at+5]=coverage.to_bits();
+        for (pixel,c,coverage) in [(0,0,5f32/7.),(0,1,1./7.),(1,0,1.),(1,1,0.)] {
+            guide_words[pixel*classes+c]=coverage.to_bits();
         }
         let guides=crate::init(d,"reflection guide fixture",bytemuck::cast_slice(&guide_words),wgpu::BufferUsages::STORAGE);
         let input=crate::init(d,"reflection slot fixture",bytemuck::cast_slice(&words),wgpu::BufferUsages::STORAGE);
@@ -504,7 +497,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         let output=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:None,size:u64::from(groups)*16,
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
-            entry(0,input.as_entire_binding()),entry(1,output.as_entire_binding()),entry(2,guides.as_entire_binding()),entry(3,wgpu::BindingResource::BufferArray(&record_fields)),entry(4,film.as_entire_binding())]});
+            entry(0,input.as_entire_binding()),entry(1,output.as_entire_binding()),entry(2,guides.as_entire_binding()),entry(3,wgpu::BindingResource::BufferArray(&record_fields)),entry(4,film.as_entire_binding()),entry(5,errors.as_entire_binding())]});
         let values=compute_vec4(&r,&pipeline,&bind,&output,groups)?;
         for value in &values[..3] {
             // Packed response reconstruction can round one ULP below unity on NVIDIA.
@@ -521,7 +514,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         assert_eq!(values[10][0],1.,"nonzero packed response must be traced and counted");
         assert_eq!(values[11][0],0.,"zero packed response must not contribute reflective coverage");
         assert_eq!(values[12][0],1.,"rough response remains traceable without a roughness cutoff");
-        assert_eq!(values[13],[0.,0.,1.,1./7.],"World-excluded coverage was lost");
+        assert_eq!(values[13][3],1./7.,"World-excluded coverage was lost");
         assert_eq!(values[14][0],-1.,"World-enabled correction was diluted by an excluded slot");
         assert_eq!(values[15][0],0.,"World-excluded black hit subtracted World radiance");
         assert!((values[17][0]-1.).abs()<1e-6 && (values[17][1]-1.).abs()<1e-6);
@@ -860,7 +853,7 @@ float response(uint test,Closure c,ReflectionBsdf state,float3 view,float3 direc
         }
         value["materials"]["source"]["inputs"]["emission_luminance"]=serde_json::json!(30);
         let mut broad=crate::test_scene(value.clone(), std::path::Path::new("."))?;
-        broad.apply_settings(tiny.render.settings.clone(),"test")?;
+        broad.apply_settings(tiny.render.settings.clone())?;
         let render=|scene:Scene| -> Result<Vec<[f32;4]>> {
             let mut installed=r.install(scene,path.parent().unwrap())?;
             let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
@@ -892,7 +885,14 @@ float response(uint test,Closure c,ReflectionBsdf state,float3 view,float3 direc
         let specialized=installed.render_frame(&r, &mut specialized, 0.)?;
         // No specialized bit: retain every texture, lobe and light capability.
         let full=crate::forward_variant::FeatureMask::from(crate::materials::SHADING_LAYERS | crate::materials::SHADING_METAL);
-        installed.reflections=Some(pipeline(&r,&installed.pipelines,full,&crate::pipelines::VariantCompile::Inline)?);
+        let mode = pipelines::VariantCompile::Inline;
+        let kernel = pipelines::ProgramKernel::Reflections {
+            features: full, emitter_profiles: !installed.emitter_profiles.is_empty(),
+        };
+        let recipe = pipelines::KernelRecipe::declare(
+            &r, &installed.pipelines, kernel, &Default::default(), &mode, "hardware reflections",
+        );
+        installed.reflections = Some(installed.pipelines.install_hit(&r, recipe, &mode)?);
         let mut generic=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
         let generic=installed.render_frame(&r, &mut generic, 0.)?;
         crate::test_linear::assert_linear_eq(specialized.linear_rgba.as_ref().expect("linear readback"), generic.linear_rgba.as_ref().expect("linear readback"));

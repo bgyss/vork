@@ -18,7 +18,7 @@ static double milliseconds(void) {
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
 
-typedef struct {
+typedef struct NvSession {
     void *cuda, *library, *encoder;
     CUcontext context;
     CUexternalMemory memory;
@@ -78,19 +78,43 @@ void vork_nv_drop(NvSession *s) {
     free(s);
 }
 
+static const char *loader_error(void) {
+    const char *detail = dlerror();
+    return detail ? detail : "no loader diagnostic";
+}
+
 /* Called after Vulkan device creation. Keep the libraries loaded between
- * CUDA initialization and native session attachment. */
-NvSession *vork_nv_prepare(int *error) {
+ * CUDA initialization and native session attachment. Write loader diagnostics
+ * before cleanup can overwrite them. */
+NvSession *vork_nv_prepare(char *error, size_t error_size) {
     NvSession *s = calloc(1, sizeof(*s));
-    *error = -1;
-    if (!s) return NULL;
+    if (!s) {
+        snprintf(error, error_size, "could not allocate NVENC session");
+        return NULL;
+    }
     s->cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!s->cuda) {
+        snprintf(error, error_size, "could not load libcuda.so.1: %s", loader_error());
+        goto fail;
+    }
     s->library = dlopen("libnvidia-encode.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!s->cuda || !s->library) goto fail;
+    if (!s->library) {
+        snprintf(error, error_size,
+                 "could not load libnvidia-encode.so.1: %s "
+                 "(install libnvidia-encode-<driver> for the installed NVIDIA driver branch)",
+                 loader_error());
+        goto fail;
+    }
     tcuInit *init = (tcuInit *)dlsym(s->cuda, "cuInit");
-    if (!init) goto fail;
-    *error = GPU_CALL(VORK_CUDA, init(0));
-    if (*error) goto fail;
+    if (!init) {
+        snprintf(error, error_size, "could not resolve cuInit in libcuda.so.1: %s", loader_error());
+        goto fail;
+    }
+    int status = GPU_CALL(VORK_CUDA, init(0));
+    if (status) {
+        snprintf(error, error_size, "cuInit returned status %d", status);
+        goto fail;
+    }
     return s;
 fail:
     vork_nv_drop(s);

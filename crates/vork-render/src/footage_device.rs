@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use crate::footage::Video;
 use anyhow::{Context, Result, ensure};
 use std::{ffi::c_void, ptr::NonNull};
@@ -49,7 +50,7 @@ pub(super) fn select_frame(
                 _ => anyhow::bail!("native decoder ended before picture {}", *next),
             }
             if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                eprintln!("canvas movie native decode ordinal={}", *next);
+                let _ = writeln!(std::io::stderr(), "canvas movie native decode ordinal={}", *next);
             }
             let stamp = if *sought || (cfg!(vork_nvdecode) && position >= 0) {
                 vork_media::PictureStamp::PacketPosition(position)
@@ -119,6 +120,7 @@ mod tests {
     use crate::{footage::Source, footage_canvas::CanvasDecoder};
 
     #[cfg(vork_nvdecode)]
+    #[cfg(vork_private_tests)]
     #[test]
     #[ignore = "requires NVDEC, FFmpeg with libx264 and the Vulkan wait-injection layer"]
     fn nvdec_interop_reports_hung_fence() -> Result<()> {
@@ -130,7 +132,7 @@ mod tests {
             "-c:v", "libx264", "-threads", "2", "-colorspace", "bt709", "-color_range", "tv",
         ]).arg(&path).status()?.success(), "encode NVDEC fixture");
         let Source::Video(video) = Source::open(&path)? else { unreachable!() };
-        std::fs::File::create("inject-wait-hang")?;
+        let _marker = crate::arm_hung_fence()?;
         let mut reader = Reader::open(&gpu.device, &gpu.queue, &video)?;
         let error = reader.frame(0).expect_err("the hung transfer must fail");
         assert!(error.is::<crate::failure::GpuLost>(), "{error:#}");
@@ -303,7 +305,7 @@ mod tests {
         ensure!(raw.status.success() && raw.stdout.len() == 24 * stride, "Main10 software reference");
         let Source::Video(video) = Source::open(&path)? else { unreachable!() };
         let mut canvas = Reader::open(&gpu.device, &gpu.queue, &video)?;
-        let mut deep = DeepReader::open(&video, uuid)?;
+        let mut deep = DeepReader::open(&video, uuid, &gpu.device)?;
         for i in (0..24).chain([1, 17, 0]) {
             let expected = &raw.stdout[i * stride..(i + 1) * stride];
             let components = deep.frame(&video, i)?.into_rgba16();
@@ -345,7 +347,7 @@ mod tests {
             let raw = reference.args(["-fps_mode", "passthrough", "-pix_fmt", "rgba64le", "-f", "rawvideo", "-"]).output()?;
             ensure!(raw.status.success(), "decode AVI reference");
             let Source::Video(video) = Source::open(&path)? else { unreachable!() };
-            let mut reader = DeepReader::open(&video, uuid)?;
+            let mut reader = DeepReader::open(&video, uuid, &gpu.device)?;
             // AVI omits packet PTS. libxvid also packs two VOPs in a chunk.
             for i in (0..24).chain([3, 15, 2, 28, 0]) {
                 let image = reader.frame(&video, i).with_context(|| format!("{codec} frame {i}"))?.into_rgba16();

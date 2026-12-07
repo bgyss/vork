@@ -45,6 +45,7 @@ pub enum NodeProperty {
     Scale,
     Visibility(Ray),
     MorphWeight(String),
+    RigWeight(String),
     Color,
     Temperature,
     Energy,
@@ -111,6 +112,7 @@ const STYLE_PROPERTIES: &[(&str, &str, StyleInterpolation)] = &[
     ("text-align", "text", StyleInterpolation::Discrete),
     ("direction", "text", StyleInterpolation::Discrete),
     ("white-space", "text", StyleInterpolation::Discrete),
+    ("tab-size", "text", StyleInterpolation::Discrete),
     ("word-break", "text", StyleInterpolation::Discrete),
     ("line-break", "text", StyleInterpolation::Discrete),
     ("width", "text", StyleInterpolation::Number),
@@ -198,6 +200,7 @@ impl NodeProperty {
             P::Rotation => one("rotation"),
             P::Scale => one("scale"),
             P::Visibility(ray) => one(RAYS.iter().find(|(_, r)| r == ray).unwrap().0),
+            P::RigWeight(name) => vec!["rig".into(), name.clone(), "weight".into()],
             P::MorphWeight(name) => vec!["morph_weights".into(), name.clone()],
             P::Color => one("color"),
             P::Temperature => one("temperature"),
@@ -322,6 +325,45 @@ impl Scene {
         Ok(tracks)
     }
 
+    /// Visit pose channels and clips by borrowed node address during static mesh selection.
+    /// Full track validation stays with scene loading. A query needs no scene-wide name index.
+    #[doc(hidden)]
+    pub fn visit_pose_sources(&self, mut visit: impl FnMut(&str, Option<&str>, bool) -> Result<()>) -> Result<()> {
+        fn track(owner: &str, path: &[String], visit: &mut impl FnMut(&str, Option<&str>, bool) -> Result<()>) -> Result<()> {
+            let (selector, property) = match path {
+                [nodes, selector, rest @ ..] if nodes == "nodes" => (Some(selector.as_str()), rest),
+                _ => (None, path),
+            };
+            if let Some(property) = property.first()
+                && (transform_property(property).is_some() || property == "morph_weights") {
+                visit(owner, selector, false)?;
+            }
+            Ok(())
+        }
+        fn owned(nodes: &[Node], visit: &mut impl FnMut(&str, Option<&str>, bool) -> Result<()>) -> Result<()> {
+            for node in nodes {
+                for layer in &node.animation {
+                    if let Some(clip) = &layer.clip { visit(&clip.target, None, true)?; }
+                    for authored in layer.tracks.iter().flatten() {
+                        let (target,index) = track_owner(node, &authored.path)?;
+                        track(&target.name, &authored.path[index..], visit)?;
+                    }
+                }
+                owned(&node.children, visit)?;
+            }
+            Ok(())
+        }
+        for layer in &self.animation {
+            if let Some(clip) = &layer.clip { visit(&clip.target, None, true)?; }
+            for authored in layer.tracks.iter().flatten() {
+                if let [area,node,path @ ..] = authored.path.as_slice() && area == "nodes" {
+                    track(node, path, &mut visit)?;
+                }
+            }
+        }
+        owned(&self.nodes, &mut visit)
+    }
+
     /// Every track's target, per layer in track order (resolved once).
     pub fn track_targets(&self) -> Result<Vec<Vec<TrackTarget>>> {
         self.track_targets_in(&self.nodes_by_name())
@@ -341,15 +383,15 @@ impl Scene {
             .collect()
     }
     pub(super) fn nodes_by_name(&self) -> NodeIndex<'_> {
-        fn visit<'a>(nodes: &'a [Node], out: &mut NodeIndex<'a>) {
+        fn visit<'a>(nodes: &'a [Node], canvas: bool, out: &mut NodeIndex<'a>) {
             for node in nodes {
-                let (id, _) = out.push(node);
-                visit(&node.children, out);
+                let (id, _) = out.push(node, canvas);
+                visit(&node.children, node.composition.as_ref().map_or(canvas, |c| c.space == Space::Canvas), out);
                 out.end[id] = out.nodes.len();
             }
         }
         let mut out = NodeIndex::default();
-        visit(&self.nodes, &mut out);
+        visit(&self.nodes, self.is_canvas(), &mut out);
         out
     }
     fn resolve_target(
@@ -402,7 +444,7 @@ impl Scene {
                     return Ok(TrackTarget::Text { node: name.into(), unit, index, property });
                 }
                 let property = node_property(path, 2)?;
-                self.check_node_property(path, node, &property)?;
+                self.check_node_property(path, node, &property, nodes.canvas[nodes.names[name]])?;
                 Ok(TrackTarget::Node {
                     node: name.into(),
                     property,
@@ -495,6 +537,7 @@ impl Scene {
         path: &[String],
         node: &Node,
         property: &NodeProperty,
+        canvas: bool,
     ) -> Result<()> {
         use NodeProperty as P;
         let applies = match (&node.kind, property) {
@@ -509,6 +552,13 @@ impl Scene {
                 ensure!(matches!(node.active, Active::On(_)), "track {}: node {:?}: active is a window, a constant; key a boolean active instead", display_path(path), node.name);
                 true
             }
+            (_, P::RigWeight(name)) => {
+                node.rig
+                    .iter()
+                    .filter(|r| r.name.as_ref() == Some(name))
+                    .count()
+                    == 1
+            }
             (_, P::AudioGain) => node.audio.is_some(),
             (_, P::Speed) => {
                 let time = node.time.as_ref().with_context(|| format!("track {}: node {:?}: time.speed keys a node with a time", display_path(path), node.name))?;
@@ -516,7 +566,8 @@ impl Scene {
                 true
             }
             (NodeKind::Mesh { geometry, .. }, P::MorphWeight(name)) => {
-                let morphs = &self.geometry[geometry].morphs;
+                let morphs = &self.geometry.get(geometry).with_context(|| format!("track {}: node {:?}: {}", display_path(path), node.name,
+                    diagnostics::unknown("geometry", geometry, self.geometry.keys().map(String::as_str))))?.morphs;
                 ensure!(
                     morphs.contains_key(name),
                     "track {}: segment 3: {}",
@@ -540,9 +591,9 @@ impl Scene {
             (NodeKind::Light { shape, .. }, P::Width | P::Height) => {
                 matches!(shape, LightShape::Rectangle | LightShape::Ellipse)
             }
-            (_, P::Style(p)) => self.is_canvas() && p.applies(node),
+            (_, P::Style(p)) => canvas && p.applies(node),
             (_, P::Opacity) => {
-                ensure!(self.is_canvas(), "track {}: opacity is a 2D canvas field", display_path(path));
+                ensure!(canvas, "track {}: opacity is a 2D canvas field", display_path(path));
                 true
             }
             (NodeKind::Text { .. }, P::Fill | P::Stroke | P::StrokeWidth) => true,
@@ -1053,10 +1104,25 @@ fn speed_curve_nonnegative(track: &Track, values: &[serde_json::Value]) -> bool 
 pub struct NodeOwnedLayer<'a> {
     /// Child indices from the root: the pre-order address of the owning node.
     pub path: Vec<usize>,
+    /// Position in the owner's animation list.
+    pub ordinal: usize,
     pub owner: &'a Node,
     pub layer: &'a NodeLayer,
     pub targets: Vec<TrackTarget>,
 }
+/// Resolve the child hops shared by validation and borrowed pose queries.
+fn track_owner<'a>(owner: &'a Node, path: &[String]) -> Result<(&'a Node,usize)> {
+    let mut node = owner;
+    let mut index = 0;
+    while path.get(index).map(String::as_str) == Some("children") {
+        let name = segment(path, index+1, "a child node name")?;
+        node = node.children.iter().find(|child| child.name == name)
+            .ok_or_else(|| bad_segment(path,index+1,"child node",node.children.iter().map(Node::as_str_name).filter(|n| !n.is_empty())))?;
+        index += 2;
+    }
+    Ok((node,index))
+}
+
 impl Scene {
     /// Every node-owned layer in pre-order, its tracks resolved as the owner's
     /// paths: `["translation"]`, `["children", name, ...]` (A3). Named nodes only.
@@ -1069,10 +1135,10 @@ impl Scene {
         fn visit<'a>(scene: &'a Scene, list: &'a [Node], path: &mut Vec<usize>, nodes: &NodeIndex<'_>, out: &mut Vec<NodeOwnedLayer<'a>>) -> Result<()> {
             for (index, node) in list.iter().enumerate() {
                 path.push(index);
-                for layer in &node.animation {
+                for (ordinal, layer) in node.animation.iter().enumerate() {
                     scene.validate_owned_layer(node, layer)?;
                     let targets = layer.tracks.iter().flatten().map(|track| scene.resolve_relative(node, &track.path, nodes)).collect::<Result<Vec<_>>>()?;
-                    out.push(NodeOwnedLayer { path: path.clone(), owner: node, layer, targets });
+                    out.push(NodeOwnedLayer { path: path.clone(), ordinal, owner: node, layer, targets });
                 }
                 visit(scene, &node.children, path, nodes, out)?;
                 path.pop();
@@ -1098,15 +1164,8 @@ impl Scene {
     /// ownership: a node never keys its own clock; `active` and `time.speed` are
     /// keyed by the parent (one `children` hop) or the scene.
     fn resolve_relative(&self, owner: &Node, path: &[String], nodes: &NodeIndex<'_>) -> Result<TrackTarget> {
-        let mut node = owner;
-        let mut index = 0;
-        let mut hops = 0;
-        while path.get(index).map(String::as_str) == Some("children") {
-            let name = segment(path, index + 1, "a child node name")?;
-            node = node.children.iter().find(|child| child.name == name).ok_or_else(|| bad_segment(path, index + 1, "child node", node.children.iter().map(|c| c.as_str_name()).filter(|n| !n.is_empty())))?;
-            index += 2;
-            hops += 1;
-        }
+        let (node,index) = track_owner(owner,path)?;
+        let hops = index / 2;
         ensure!(path.first().map(String::as_str) != Some("nodes"), "track {}: a node's paths start at the node: [\"translation\"] or [\"children\", name, ...]", display_path(path));
         ensure!(path.get(index).map(String::as_str) != Some("materials"), "track {}: materials are keyed from the scene's animation: [\"materials\", name, \"inputs\", input]; name the material", display_path(path));
         ensure!(!node.name.is_empty(), "track {}: name the node it keys", display_path(path));
@@ -1124,21 +1183,40 @@ impl Node {
     fn as_str_name(&self) -> &str { &self.name }
 }
 
+fn transform_property(name: &str) -> Option<NodeProperty> {
+    match name {
+        "translation" => Some(NodeProperty::Translation),
+        "rotation" => Some(NodeProperty::Rotation),
+        "scale" => Some(NodeProperty::Scale),
+        _ => None,
+    }
+}
+
 /// The node property starting at segment `index`, with per-segment errors.
 fn node_property(path: &[String], index: usize) -> Result<NodeProperty> {
     use NodeProperty as P;
     let name = segment(path, index, "a node property")?;
+    if let Some(property) = transform_property(name) {
+        end(path,index+1)?;
+        return Ok(property);
+    }
     let property = match name {
         "target" => P::Target,
-        "translation" => P::Translation,
-        "rotation" => P::Rotation,
-        "scale" => P::Scale,
         "visible" => P::Visibility(Ray::All),
         "visible_camera" => P::Visibility(Ray::Camera),
         "visible_shadow" => P::Visibility(Ray::Shadow),
         "visible_diffuse" => P::Visibility(Ray::Diffuse),
         "visible_glossy" => P::Visibility(Ray::Glossy),
         "visible_transmission" => P::Visibility(Ray::Transmission),
+        "rig" => {
+            let record = segment(path, index + 1, "a rig record name")?;
+            ensure!(
+                segment(path, index + 2, "weight")? == "weight",
+                "rig tracks address weight"
+            );
+            end(path, index + 3)?;
+            return Ok(P::RigWeight(record.into()));
+        }
         "morph_weights" => {
             let morph = segment(path, index + 1, "a morph name")?;
             end(path, index + 2)?;
@@ -1576,6 +1654,26 @@ mod style_target_tests {
             "animation":[{"tracks":[{"path":["nodes","n",field],"keys":[[0,a],[1,b]]}]}]}))?)
     }
     #[test]
+    fn nested_canvas_targets_resolve_before_and_after_partitioning() -> Result<()> {
+        for interpolation in ["LINEAR", "STEP", "CUBICSPLINE"] {
+            let scene: Scene = serde_json::from_value(json!({"version":2, "nodes":[
+                {"name":"screen","composition":{"space":"2d"},"children":[
+                    {"type":"text","name":"title","content":"off","font":"font.ttf","animation":[{"tracks":[
+                        {"path":["content"],"keys":[[0,"off"],[1,"on"]],"interpolation":interpolation}]}]},
+                    {"type":"path","name":"cursor"}]}],
+                "animation":[{"tracks":[
+                    {"path":["nodes","cursor","d"],"keys":[[0,"M0 0H1"],[1,"M0 0H2"]]},
+                    {"path":["nodes","cursor","opacity"],"keys":[[0,0],[1,1]]}]}]}))?;
+            let canvas = scene.composition_scene("screen", [64, 32])?;
+            for document in [&scene, &canvas] {
+                let tracks = document.resolved_tracks()?;
+                assert_eq!(tracks.len(), 3);
+                assert!(matches!(tracks[2].0.interpolation, Interpolation::Step));
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn all_path_styles_share_the_target_table() {
         for (field,a,b) in [
             ("d",json!("M0 0H10V10Z"),json!("M0 0H20V30Z")),
@@ -1591,7 +1689,8 @@ mod style_target_tests {
         ] {
             let s=scene(json!({"type":"path","name":"n"}),field,a,b).unwrap();
             assert!(s.track_targets().unwrap()[0][0].style_interpolation().is_some(),"{field}");
-            assert!(matches!(s.animation[0].tracks.as_ref().unwrap()[0].interpolation,Interpolation::Linear));
+            assert_eq!(matches!(s.animation[0].tracks.as_ref().unwrap()[0].interpolation,Interpolation::Step),
+                matches!(field, "fill-rule" | "stroke-linecap" | "stroke-linejoin" | "paint-order"), "{field}");
         }
     }
     #[test]

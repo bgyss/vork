@@ -68,7 +68,7 @@ impl EffectPlan {
             implicit: crate::splats::present(scene) || scene.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit)),
             indirect,
             ray_indirect,
-            studio_contact: scene.render.settings.studio_clay.is_some(),
+            studio_contact: scene.render.settings.studio_contact_enabled(),
             reflections: matches!(
                 integrator.reflections(),
                 Some(vork_scene::Reflections::Auto | vork_scene::Reflections::Ray)

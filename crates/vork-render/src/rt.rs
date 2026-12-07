@@ -53,6 +53,8 @@ pub(crate) fn gi_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         ..pipelines::texture_entry(22, wgpu::TextureSampleType::Uint, false)
     });
     entries.push(pipelines::buffer_entry(21,compute,wgpu::BufferBindingType::Storage {read_only:true}));
+    entries.push(pipelines::environment_texture_entry(23));
+    entries.push(pipelines::buffer_entry(24,compute,wgpu::BufferBindingType::Storage {read_only:true}));
     for e in &mut entries {
         e.visibility = compute;
     }
@@ -190,7 +192,7 @@ fn hit_record(
         record[reg::HIT_POINT_CHANNELS]=u32::from(draw.layout.custom);
         record[reg::HIT_POINT_ATTRIBUTES]=attributes;
         record[reg::HIT_POINT_ATTRIBUTE_STRIDE]=splat.stride;
-        record[reg::HIT_GEOMETRY_KIND]=if splat.sphere {reg::HIT_KIND_SPHERE} else {reg::HIT_KIND_GAUSSIAN};
+        record[reg::HIT_GEOMETRY_KIND]=splat.primitive.hit_kind();
         record[reg::HIT_POINT_REST]=points;
         record[reg::HIT_PRIMITIVE_START]=draw.primitive_start;
         return record;
@@ -221,16 +223,21 @@ fn hit_record(
     let uv_count = layout.uv.iter().filter(|&&p| p != constants::VERTEX_DEFAULT_UV).map(|&p| u32::from(p) + 1).max().unwrap_or(0);
     let color = surface + 2 * uv_count;
     let custom = color + if layout.color { 4 } else { 0 };
+    // Pulled draws read the compact pose rows through one shape's connectivity.
+    debug_assert!(!draw.pulled_points || layout.points, "pulled points use the compact point layout");
+    let points = if draw.pulled_points { reg::HIT_TRIANGLE_POINTS_SHARED }
+        else if layout.points { reg::HIT_TRIANGLE_POINTS_COMPACT } else { reg::HIT_TRIANGLE_POINTS_NONE };
     [
         positions,
         base,
-        stride,
+        // HIT_TRIANGLE_ADDRESS, by the points field below.
+        if draw.pulled_points { (draw.indices.size() / 4) as u32 } else { stride },
         indices,
         (draw.index_offset / 4) as u32,
         attributes,
         if layout.points {0} else {(draw.attribute_offset() / 4) as u32},
         (layout.attribute_stride() / 4) as u32,
-        normal | tangent << 8 | rest << 16 | u32::from(deformed) << 24 | u32::from(layout.points) << 26,
+        normal | tangent << 8 | rest << 16 | if deformed { reg::HIT_TRIANGLE_DEFORMED } else { 0 } | points,
         uv(0) | uv(1) << 8 | (if layout.color { color } else { NONE }) << 16 | (if layout.custom > 0 { custom } else { NONE }) << 24,
         0, // Primitive offset within the authored draw.
     ]
@@ -379,7 +386,7 @@ pub(crate) fn ray_indirect(scene: &Scene) -> bool {
 // or visibility, since captures and secondary rays can see other receivers.
 fn surface_transport_required(scene:&Scene)->bool {
     fn any(nodes:&[vork_scene::v2::Node])->bool {
-        nodes.iter().any(|node| !matches!(&node.kind,NodeKind::Node{} | NodeKind::Camera{..} | NodeKind::Light{..}) || any(&node.children))
+        nodes.iter().any(|node| !matches!(&node.kind,NodeKind::Node{..} | NodeKind::Camera{..} | NodeKind::Light{..}) || any(&node.children))
     }
     any(&scene.nodes)
 }
@@ -431,38 +438,21 @@ pub(crate) fn may_refract(scene: &Scene) -> bool {
 /// Device creation precedes compiled program capabilities. Reserve queries for
 /// possible solid SSS or RGB connections; installation refines unknown programs.
 pub(crate) fn possible_transport_queries(scene: &Scene) -> bool {
-    possible_material_queries(scene, false)
-}
-
-fn possible_material_queries(scene: &Scene, reserve_previs_path: bool) -> bool {
-    // Native emission can request raster ray lighting after installation. Keep
-    // pure unlit displays on the device without a ray runtime; imports/programs
-    // already reserve queries conservatively above/below.
-    fn default_receiver(nodes: &[Node]) -> bool {
-        nodes.iter().any(|node| matches!(&node.kind, NodeKind::Mesh {materials,..} if materials.is_empty())
-            || default_receiver(&node.children))
-    }
-    let mut source = false;
-    let mut receiver = scene.render.settings.emissive_ray_lighting && default_receiver(&scene.nodes);
-    let mut used_materials = None;
-    let queries = scan_material_queries(scene, programs::candidate_surface_materials(scene).map(|(name, _)| name.as_str()), |name, record, inputs| {
-        let Some(record) = record else {return true;};
-        if record.spatial_subsurface() {return true;}
-        if scene.render.settings.scalar_coverage_only && reserve_previs_path && record.previs_requires_path(inputs)
-            && used_materials.get_or_insert_with(|| programs::mesh_material_names(scene)).contains(name) {
-            return true;
-        }
-        if scene.render.settings.emissive_ray_lighting {
-            let record=materials::openpbr_pending(scene,Some(name),inputs,record);
-            if !record.zero_opacity() {
-                source |= record.emits();
-                receiver |= record.emission_receiver_mask() != 0;
+    let needs_queries = || -> Result<bool> {
+        let animated = materials::animated_inputs(scene)?;
+        let empty = Default::default();
+        for (name, material) in programs::candidate_surface_materials(scene) {
+            if material.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr {
+                return Ok(true);
+            }
+            let inputs = animated.get(name).unwrap_or(&empty);
+            if materials::openpbr_values(scene, Some(name), inputs, |_| Ok(0))?.spatial_subsurface() {
+                return Ok(true);
             }
         }
-        false
-    });
-    if queries.unwrap_or(true) {return true;}
-    may_refract(scene) || (scene.render.settings.emissive_ray_lighting && source && receiver && surface_transport_required(scene))
+        Ok(false)
+    };
+    needs_queries().unwrap_or(true) || may_refract(scene)
 }
 
 /// Thin and solid camera interfaces both need scene boundary transport.
@@ -480,10 +470,11 @@ pub(crate) fn automatic_refraction_supported(_device_type: wgpu::DeviceType, fea
 pub(crate) fn resolve_refraction(scene: &mut Scene, device_type: wgpu::DeviceType, features: wgpu::Features) {
     if !scene.render.settings.integrator.raster().is_some_and(|r| r.refraction == vork_scene::Refraction::Auto) {return;}
     let transmission = may_refract(scene);
+    let staged_screen = scene.render.settings.staged_refraction;
     if let Some(raster) = scene.render.settings.integrator.raster_mut() {
         raster.refraction = if !transmission {
             vork_scene::Refraction::Environment
-        } else if automatic_refraction_supported(device_type, features) {
+        } else if !staged_screen && automatic_refraction_supported(device_type, features) {
             vork_scene::Refraction::Ray
         } else {
             vork_scene::Refraction::Screen
@@ -523,13 +514,19 @@ pub(crate) fn automatic_reflections_requested(scene: &Scene) -> bool {
 
 /// Compute trace effects become known when Slang compiles the programs at install. Until then a compute program
 /// that can reach `trace` (by name, or through a file or import not read here) reserves ray queries.
-fn may_trace(program: &vork_scene::v2::Program) -> bool {
-    program.is_compute() && program.source.as_ref().is_none_or(|source| source.contains("trace")
+pub(crate) fn may_trace(program: &vork_scene::v2::Program) -> bool {
+    program.is_compute() && program.source.as_deref().is_none_or(source_may_trace)
+}
+
+/// Whether Slang `source` can reach `trace`: by name, or through an include or
+/// an import other than vork, whose text is not read here.
+pub(crate) fn source_may_trace(source: &str) -> bool {
+    source.contains("trace")
         || source.contains('#')
         || source.match_indices("import").any(|(at, word)| {
             let name = source[at + word.len()..].split(';').next().unwrap_or("").trim();
             name != "vork"
-        }))
+        })
 }
 
 /// What drawing `scene` needs from the device: what its own space needs, and what each of its parts needs (a
@@ -545,7 +542,7 @@ pub(crate) fn device_needs(scene: &Scene) -> Result<crate::DeviceNeeds> {
     let canvas = scene.is_canvas();
     let approximate = crate::raster_admission::approximates(scene);
     let mut needs = crate::DeviceNeeds {
-        ray_queries: !canvas && ((!approximate && scene.propagation.is_some()) || scene.programs.values().any(may_trace) || uses_rays(scene) || possible_material_queries(scene, !approximate) || automatic_refraction(scene)
+        ray_queries: !canvas && ((!approximate && scene.propagation.is_some()) || scene.programs.values().any(may_trace) || uses_rays(scene) || possible_transport_queries(scene) || automatic_refraction(scene)
             || automatic_reflections_requested(scene) || automatic_indirect_requested(scene)),
         prefer_layered_captures: canvas && scene.animation.iter().flat_map(|layer| layer.tracks.iter().flatten()).any(capture_track),
     };
@@ -585,11 +582,6 @@ pub(crate) fn ray_shadows(scene: &Scene) -> bool {
         || scene.render.settings.integrator.subsurface_method().is_some()
 }
 
-/// CPU rendering is explicit; never fall back from a GPU to software.
-pub(crate) fn cpu_requested() -> Result<bool> {
-    Ok(crate::selected_gpu()? == Some(crate::GpuSelection::Cpu))
-}
-
 #[derive(Debug)]
 pub(crate) struct NoSupportedGpu;
 
@@ -605,20 +597,44 @@ fn adapter_help() -> &'static str {
     } else if cfg!(target_os = "windows") {
         "No supported ray-tracing GPU. For slow CPU rendering, install a Vulkan loader and a recent Mesa lavapipe Vulkan driver (with its ICD manifest), then set VORK_GPU=cpu (or --gpu cpu). Windows CPU rendering has not been qualified."
     } else {
-        "No supported ray-tracing GPU (NVIDIA, or AMD on a Vulkan driver with ray queries such as Mesa RADV). For slow CPU rendering, install recent Mesa Vulkan drivers (mesa-vulkan-drivers on Debian/Ubuntu; mesa-vulkan-drivers or vulkan-swrast elsewhere) and set VORK_GPU=cpu (or --gpu cpu)."
+        "No eligible hardware Vulkan adapter with the required renderer features. For slow CPU rendering, install recent Mesa Vulkan drivers (mesa-vulkan-drivers on Debian/Ubuntu; mesa-vulkan-drivers or vulkan-swrast elsewhere) and set VORK_GPU=cpu (or --gpu cpu)."
     }
 }
 
-pub(crate) fn require_adapter(info: &wgpu::AdapterInfo, features: wgpu::Features) -> Result<()> {
-    let software = cfg!(any(test, feature = "test-support")) || cpu_requested()?;
-    let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY | HIT_BUFFER_FEATURES;
-    if !features.contains(required) || (!software && info.device_type == wgpu::DeviceType::Cpu) {
-        return Err(anyhow::anyhow!(
-            "Adapter {} ({:?}) requires ray queries and storage buffer arrays; missing {:?}.",
+pub(crate) fn check_adapter_requirements(
+    info: &wgpu::AdapterInfo, features: wgpu::Features, required: wgpu::Features, allow_cpu: bool,
+) -> Result<()> {
+    if !features.contains(required) {
+        return Err(anyhow::Error::new(crate::NoEligibleAdapter(format!(
+            "Adapter {} ({:?}) is missing required features {:?}.",
             info.name, info.backend, required - features,
-        ).context(NoSupportedGpu));
+        ))).context(NoSupportedGpu));
+    }
+    if info.device_type == wgpu::DeviceType::Cpu && !allow_cpu {
+        return Err(anyhow::Error::new(crate::NoEligibleAdapter(format!(
+            "Adapter {} ({:?}) renders on the CPU. Select --gpu cpu to use software rendering.",
+            info.name, info.backend,
+        ))).context(NoSupportedGpu));
     }
     Ok(())
+}
+
+#[test]
+fn capable_cpu_reports_the_opt_in_when_hardware_is_required() {
+    let info = wgpu::AdapterInfo {
+        name: "software device".into(), vendor: 0, device: 0, device_type: wgpu::DeviceType::Cpu,
+        device_pci_bus_id: String::new(), driver: String::new(), driver_info: String::new(),
+        backend: wgpu::Backend::Vulkan, subgroup_min_size: 32, subgroup_max_size: 32,
+        transient_saves_memory: false,
+    };
+    let features = wgpu::Features::EXPERIMENTAL_RAY_QUERY | HIT_BUFFER_FEATURES;
+    let error = check_adapter_requirements(&info, features, features, false).unwrap_err();
+    assert!(error.is::<NoSupportedGpu>());
+    let cause = error.root_cause().to_string();
+    assert!(cause.contains("software device") && cause.contains("--gpu cpu"), "{cause}");
+    assert!(check_adapter_requirements(&info, features, features, true).is_ok());
+    let missing = check_adapter_requirements(&info, HIT_BUFFER_FEATURES, features, true).unwrap_err();
+    assert!(missing.root_cause().to_string().contains("RAY_QUERY"));
 }
 
 /// Ray techniques are explicit scene choices; a device without ray queries is an
@@ -672,11 +688,13 @@ fn triangles(
         index_format: Some(wgpu::IndexFormat::Uint32),
         index_count: Some(index_count),
         // Alpha-tested draws yield candidates the shaders test against the
-        // material cutoff; every other caster is opaque.
+        // material cutoff. Object-filtered queries can also force opaque
+        // triangles to become candidates; require single delivery in both cases.
         flags: if alpha_tested {
             wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
         } else {
             wgpu::AccelerationStructureGeometryFlags::OPAQUE
+                | wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
         },
     }
 }
@@ -742,6 +760,7 @@ pub(crate) struct Rays {
     pub(crate) subsurface: u32,
     /// Offset of per-solid records (constants::PATH_SOLID_WORDS each).
     pub(crate) occupancy_solids: u32,
+    pub(crate) occupancy_solid_count: u32,
     /// Offset of the path camera film inverse CDF in the shared ray table.
     pub(crate) film_filter: u32,
     /// Per draw; None for deformed draws, whose BLAS are frame-private.
@@ -797,19 +816,19 @@ impl ComputeSnapshot {
                 ensure!(!node.dynamic && !draw.evaluated() && !crate::compute::places_instances(source,&node.node),
                     "compute trace requires immutable target geometry; object {public} can change or depends on compute; select a static collider with object_id");
                 ensure!(draw.implicit.is_none(),"compute trace does not yet support implicit target geometry");
-                ensure!(draw.procedural_points.as_ref().is_none_or(|shape|shape.sphere),"compute trace does not support Gaussian point targets; select a mesh collider with object_id");
+                ensure!(draw.procedural_points.as_ref().is_none_or(|shape|shape.primitive.analytic()),"compute trace does not support Gaussian point targets; select a mesh collider with object_id");
                 // Match transport's installed mask, including its auxiliary
                 // opaque/solid categories, without evaluating a hit material.
                 let determinant=record.model.determinant();
                 let mut mask=if determinant==0. || !determinant.is_finite() || !record.model.is_finite() {0} else {record.metadata[1]};
-                if !materials[draw.material].transparent && mask&constants::RAY_DIFFUSE!=0 {mask|=constants::RAY_GI_OCCLUDER;}
+                if gi_occluder(draw, &materials[draw.material], false) && mask&constants::RAY_DIFFUSE!=0 {mask|=constants::RAY_GI_OCCLUDER;}
                 if solids.owners.get(object as usize).is_some_and(|id|absorbing.contains(id)) && mask&constants::RAY_SHADOW!=0 {mask|=constants::RAY_SHADOW_SOLID;}
                 if filters.iter().any(|f|f.mask as u32&mask!=0 && f.object.is_none_or(|id|id==public)) {
                     selected.push((draw_id,object));
                 }
             }
         }
-        let rays=Rays::new(r,draws,&selected,objects,&[],true,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],false,None)?;
+        let rays=Rays::new(r,draws,&selected,objects,&[],true,false,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],false,None)?;
         let packed=gpu_objects(objects);
         let object_buffer=init(&r.device,"compute query objects",bytemuck::cast_slice(&packed),wgpu::BufferUsages::STORAGE);
         let tlas=r.device.create_tlas(&wgpu::CreateTlasDescriptor {label:Some("compute query snapshot"),max_instances:rays.instances.len().max(1) as u32,flags:BUILD_FLAGS,update_mode:wgpu::AccelerationStructureUpdateMode::Build});
@@ -818,7 +837,10 @@ impl ComputeSnapshot {
             encoder.build_acceleration_structures(std::iter::empty(),std::iter::once(&tlas));
         } else {
             let instances:Vec<_>=rays.instances.iter().enumerate().map(|(slot,&(draw,object))|(object,!materials[draws[draw].material].transparent,255,rays.shadow_solids[slot],rays.blas[draw].as_ref().expect("static query BLAS").clone())).collect();
-            let poses:Vec<_>=rays.instances.iter().zip(&rays.point_rows).map(|(&(draw,_),row)|row.map(|row|(rays.points[draw].as_ref().unwrap().rest_poses.clone(),row*8+4))).collect();
+            let poses:Vec<_>=rays.instances.iter().zip(&rays.point_rows).map(|(&(draw,_),row)|row.map(|row| {
+                let shape=rays.points[draw].as_ref().unwrap();
+                shape.pose(shape.rest_poses.clone(),row*8+4,row)
+            })).collect();
             let placement=crate::gpu_tlas::Placement::with_points(r,&object_buffer,&instances,&rays.placement_pipeline,&poses,&rays.instance_options)?;
             placement.encode(&mut encoder,&tlas, false);
         }
@@ -901,6 +923,13 @@ struct PointShape {
     count: u32,
     indices: u32,
     rest_poses: wgpu::Buffer,
+    /// Disc rows: u, v and normal per row, three vec4s each.
+    frames: Option<wgpu::Buffer>,
+}
+impl PointShape {
+    fn pose(&self, poses: wgpu::Buffer, word: u32, row: u32) -> crate::gpu_tlas::PointPose {
+        crate::gpu_tlas::PointPose {poses, word, frame: self.frames.as_ref().map(|frames| (frames.clone(), row * 3))}
+    }
 }
 fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<PointShape>>> {
     let mut shared=std::collections::HashMap::new();
@@ -908,10 +937,11 @@ fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<Poin
         if draw.procedural_points.is_some() {return Ok(None);}
         let Some(mesh)=draw.exit_geometry.as_ref().filter(|mesh|!mesh.point_centers.is_empty()) else {return Ok(None)};
         let count=mesh.point_centers.len();
-        ensure!(mesh.vertices.len()%count==0 && mesh.indices.len()%count==0,"invalid repeated point topology");
-        let vertices=mesh.vertices.len()/count;
-        let indices=mesh.indices.len()/count;
-        let positions:Vec<_>=mesh.vertices[..vertices].iter().map(|v|v.NORMAL).collect();
+        let repeats = if mesh.shared_point_shape { 1 } else { count };
+        ensure!(mesh.vertices.len()%repeats==0 && mesh.indices.len()%repeats==0,"invalid repeated point topology");
+        let vertices=mesh.vertices.len()/repeats;
+        let indices=mesh.indices.len()/repeats;
+        let positions:Vec<_>=crate::points::template(mesh,vertices)?.into_iter().map(|(offset,_)|offset).collect();
         let connectivity=&mesh.indices[..indices];
         let mut hash=blake3::Hasher::new();hash.update(bytemuck::cast_slice(&positions));hash.update(bytemuck::cast_slice(connectivity));hash.update(&[u8::from(draw.ray_nonopaque)]);
         let key=hash.finalize();
@@ -929,7 +959,15 @@ fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<Poin
         ensure!(mesh.point_widths.len()==count,"point widths lost during shape installation");
         let poses:Vec<_>=mesh.point_centers.iter().zip(&mesh.point_widths).flat_map(|(center,width)|[[center[0],center[1],center[2],*width];2]).collect();
         let rest_poses=init(&r.device,"authored point endpoints",bytemuck::cast_slice(&poses),wgpu::BufferUsages::STORAGE);
-        Ok(Some(PointShape {blas:built,count:count.try_into()?,indices:indices.try_into()?,rest_poses}))
+        let frames=(!mesh.point_normals.is_empty()).then(|| {
+            let frames:Vec<_>=mesh.point_normals.iter().flat_map(|&normal| {
+                let normal=Vec3::from(normal);
+                let (u,v)=crate::points::disc_frame(normal);
+                [u.extend(0.),v.extend(0.),normal.extend(0.)].map(|axis|axis.to_array())
+            }).collect();
+            init(&r.device,"authored point disc frames",bytemuck::cast_slice(&frames),wgpu::BufferUsages::STORAGE)
+        });
+        Ok(Some(PointShape {blas:built,count:count.try_into()?,indices:indices.try_into()?,rest_poses,frames}))
     }).collect()
 }
 
@@ -940,8 +978,13 @@ fn checked_placement_count(counts:impl IntoIterator<Item=u32>,limit:u32)->Result
     Ok(total)
 }
 
+// Diffuse continuation and connection rays share this membership across geometry types.
+fn gi_occluder(draw: &install::Draw, material: &Material, full_coverage: bool) -> bool {
+    !material.transparent && !(full_coverage && draw.ray_nonopaque && material.fractional_coverage)
+}
+
 pub(crate) fn uses_evaluated_coverage(draw: &install::Draw, material: &Material) -> bool {
-    draw.computed && draw.procedural_points.is_none() && draw.curves.is_none()
+    (draw.computed || draw.pulled_points) && draw.procedural_points.is_none() && draw.curves.is_none()
         && material.ray_coverage_uses_corners
         && material.closest_coverage != materials::ClosestCoverage::Full
 }
@@ -1007,6 +1050,41 @@ pub(crate) fn draw_table(r: &Renderer, draws: &[install::Draw]) -> Result<(wgpu:
     draw_table_with_history(r, draws, r.adapter_info.device_type == wgpu::DeviceType::Cpu)
 }
 
+fn field_root_limit(dims: [u32; 3]) -> u32 {
+    // The ray starts in one cell and can cross each sample plane once.
+    // Each trilinear restriction yields at most four rounded endpoints or
+    // bracketed roots. The bounding box can contribute two more crossings.
+    let cells = 1 + dims.into_iter().map(u64::from).sum::<u64>();
+    u32::try_from(4 * cells + 2).unwrap_or(u32::MAX)
+}
+
+// Mixed walks add the AS crossing allowance and two phase transitions to
+// this word. Oversized theoretical sums may still complete on every ray.
+fn packed_field_visit_limit(visits: u64) -> u32 {
+    let maximum = u32::MAX - vork_slang::registry::RAY_QUERY_CROSSING_ALLOWANCE - 2;
+    visits.min(u64::from(maximum)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_field_budget_saturates_before_mixed_walk_additions() {
+    let limit = u32::MAX - vork_slang::registry::RAY_QUERY_CROSSING_ALLOWANCE - 2;
+    let visits = (u64::from(field_root_limit([32768, 2, 2])) + 1) * 32768;
+    assert!(visits > u64::from(u32::MAX));
+    assert_eq!(packed_field_visit_limit(visits), limit);
+    assert_eq!(packed_field_visit_limit(3), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn field_root_budget_checks_all_axes_before_narrowing() {
+    assert_eq!(field_root_limit([3, 5, 7]), 66);
+    let last = (u32::MAX - 6) / 4;
+    assert_eq!(field_root_limit([last - 2, 1, 1]), 4 * last + 6);
+    assert_eq!(field_root_limit([last - 1, 1, 1]), u32::MAX);
+    assert_eq!(field_root_limit([u32::MAX; 3]), u32::MAX);
+}
+
 pub(crate) fn draw_table_with_history(r: &Renderer, draws: &[install::Draw], history: bool) -> Result<(wgpu::Buffer, Vec<HitBuffer>)> {
     let pages = hit_pages(r, draws)?;
     let slot_words = constants::RAY_SLOT_WORDS;
@@ -1040,6 +1118,7 @@ pub(crate) fn draw_table_with_history(r: &Renderer, draws: &[install::Draw], his
                 words.extend([slot, span.offset, span.first, span.count]);
             }
             words.push(intern_buffer(&mut buffers,HitBuffer::Static(field.acceleration.buffer.clone())));
+            words.push(field_root_limit(field.dims));
         }
         if let Some(tree) = &draw.exit_bvh {
             words[slot_words * i] = intern_buffer(&mut buffers, HitBuffer::Static(tree.clone()));
@@ -1053,7 +1132,7 @@ pub(crate) fn draw_table_with_history(r: &Renderer, draws: &[install::Draw], his
     );
     admit_static_hit_buffers(&r.device.limits(), &buffers)?;
     crate::gpu_memory::storage_binding(&r.device.limits(), "camera draw table", words.len() as u64 * 4, "reduce geometry or instance count")?;
-    let table = init(&r.device, "decoupled draw table", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE);
+    let table = init(&r.device, "decoupled draw table", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     // A binding array needs one element even without draws.
     r.errors.check()?;
     if buffers.is_empty() {
@@ -1067,6 +1146,7 @@ fn alpha_table(
     materials: &[Material],
     instances: &[(usize, u32)],
     hits: bool,
+    full_coverage: bool,
     point_rows: &[Option<u32>],
     points: &[Option<PointShape>],
     film_radius: Option<f32>,
@@ -1128,13 +1208,16 @@ fn alpha_table(
                     // Resolve its pose and attribute row once, when building the hit table.
                     let poses=record[1]+2;
                     record[1]=poses+row*10;
-                    record[2]=poses+shape.count*10;
+                    record[vork_slang::registry::HIT_TRIANGLE_ADDRESS]=poses+shape.count*10;
                     record[6]+=row*record[7];
                 } else {
                     record[4]+=first;
                 }
-                record[8]|=1<<25;
-                record[10]=first/3;
+                record[vork_slang::registry::HIT_GEOMETRY_KIND]|=vork_slang::registry::HIT_TRIANGLE_POINT_ROW;
+                if shape.frames.is_some() {
+                    record[vork_slang::registry::HIT_GEOMETRY_KIND] |= vork_slang::registry::HIT_TRIANGLE_DISC_FRAME;
+                }
+                record[vork_slang::registry::HIT_PRIMITIVE_START]=first/3;
             }
             words.extend(record);
             start
@@ -1147,12 +1230,18 @@ fn alpha_table(
         buffers.len(),
         constants::RAY_HIT_BUFFERS
     );
-    let implicit_offset=words.len() as u32;
     let fields:Vec<_>=instances.iter().enumerate().filter(|(_, (d,_))|draws[*d].implicit.is_some()).collect();
+    // Aggregate root visits for a straight ray. Reserve one terminal visit per
+    // field and two query/field phase transitions in the mixed traversal.
+    // Compute the largest sum here so additions in every shader fit uint.
+    let total_limit_word = words.len();
+    words.push(0);
+    let implicit_offset = u32::try_from(words.len())?;
+    let mut root_visits = 0u64;
     words.resize(words.len()+fields.len()*3,0);
     for (row,&(instance,&(draw,object))) in fields.iter().enumerate() {
         let field=draws[draw].implicit.as_ref().unwrap();
-        let descriptor=words.len() as u32;
+        let descriptor=u32::try_from(words.len()).context("implicit descriptor exceeds the ray table range")?;
         words[implicit_offset as usize+row*3..implicit_offset as usize+row*3+3].copy_from_slice(&[instance as u32,object,descriptor]);
         words.extend(field.dims);
         words.push(field.spans.len() as u32);
@@ -1161,7 +1250,12 @@ fn alpha_table(
             words.extend([slot,span.offset,span.first,span.count]);
         }
         words.push(intern_buffer(buffers,HitBuffer::Static(field.acceleration.buffer.clone())));
+        let roots = field_root_limit(field.dims);
+        // Ray descriptors extend the shared grid descriptor with GI membership.
+        words.extend([roots, u32::from(gi_occluder(&draws[draw], &materials[draws[draw].material], full_coverage))]);
+        root_visits = root_visits.saturating_add(u64::from(roots) + 1);
     }
+    words[total_limit_word] = packed_field_visit_limit(root_visits);
     admit_static_hit_buffers(&r.device.limits(), buffers)?;
     ensure!(buffers.len()<=constants::RAY_HIT_BUFFERS as usize,"implicit grids exceed hit-buffer capacity");
     let implicit=[implicit_offset,fields.len() as u32,words.len() as u32,implicit_sources.len() as u32];
@@ -1190,11 +1284,9 @@ fn alpha_table(
     if !subsurface_ids.is_empty() {
         words.extend(instances.iter().map(|&(_,object)|subsurface_ids[object as usize]));
     }
-    if !solids.is_empty() {
-        // Bounds on open or deforming interiors can admit every point.
-        let can_evict=solids.iter().any(|s|s.lo!=Vec3::splat(f32::NEG_INFINITY) || s.hi!=Vec3::splat(f32::INFINITY));
-        words.extend([u32::from(can_evict),solids.len() as u32]);
-    }
+    // Occupancy reads the count even for an empty solid set.
+    let can_evict=solids.iter().any(|s|s.lo!=Vec3::splat(f32::NEG_INFINITY) || s.hi!=Vec3::splat(f32::INFINITY));
+    words.extend([u32::from(can_evict),u32::try_from(solids.len())?]);
     let bounds_offset = words.len() as u32;
     words.extend(solids.iter().flat_map(|s| -> [u32; constants::PATH_SOLID_WORDS] {
         [s.lo.x.to_bits(), s.lo.y.to_bits(), s.lo.z.to_bits(), s.hi.x.to_bits(), s.hi.y.to_bits(), s.hi.z.to_bits(), s.row]
@@ -1218,7 +1310,9 @@ fn alpha_table(
         } else {(NO_ALPHA,0)};
         ensure!(buffers.len()<=constants::RAY_HIT_BUFFERS as usize,"shadow bounds exceed ray hit-buffer capacity");
         let table=words.len() as u32;
-        words.extend([unbounded.len() as u32,bounds_offset,identities,buffer,count]);
+        let unbounded_count = u32::try_from(unbounded.len())?;
+        let visits = u32::try_from(u64::from(unbounded_count) + u64::from(count))?;
+        words.extend([unbounded_count,bounds_offset,identities,buffer,count,visits]);
         words.extend(unbounded);
         words[constants::RAY_SHADOW_TABLE_WORD]=table;
     }
@@ -1247,7 +1341,23 @@ fn alpha_table(
 // Intern geometry sets independently of their instance transforms. Repeated
 // opaque assemblies retain shared BLAS instead of duplicating geometry per instance.
 type GeometryKey = (wgpu::Buffer,wgpu::Buffer,u64,u64,u32,u32,u64,bool);
-pub(crate) type StaticBlas = std::collections::HashMap<Vec<GeometryKey>, wgpu::Blas>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StaticTriangles {
+    Buffers(GeometryKey),
+    Source { digest: blake3::Hash, first_triangle: u32, indices: u32, vertices: u32, stride: u64, nonopaque: bool },
+}
+
+pub(crate) type StaticBlas = std::collections::HashMap<Vec<StaticTriangles>, wgpu::Blas>;
+
+fn static_triangles(draw: &install::Draw) -> StaticTriangles {
+    match draw.triangle_source {
+        Some(digest) => StaticTriangles::Source {
+            digest, first_triangle: draw.primitive_start, indices: draw.count,
+            vertices: draw.vertex_count, stride: draw.layout.vertex_stride(), nonopaque: draw.ray_nonopaque,
+        },
+        None => StaticTriangles::Buffers(geometry_key(draw)),
+    }
+}
 
 fn geometry_key(draw: &install::Draw) -> GeometryKey {
     (draw.vertices.clone(),draw.indices.clone(),draw.vertex_offset,draw.index_offset,
@@ -1286,9 +1396,8 @@ fn ray_candidate_primitives(draw: &install::Draw, point_shape: Option<&PointShap
     if let Some(curves) = &draw.curves { return curves.ray_primitive_bound(); }
     u64::from(point_shape.map_or((draw.count / 3).max(draw.vertex_count), |shape| shape.indices / 3).max(1))
 }
-/// How many times a traversal may hand one primitive to a ray query. Builders
-/// with spatial splits reference a primitive from several leaves, and the APIs
-/// allow any non-opaque candidate to be repeated; this headroom covers that.
+/// Headroom for repeated candidate delivery, including repeated references from
+/// spatial splits. Vulkan specifies no maximum repetition for procedural boxes.
 const RAY_QUERY_REPEATED_DELIVERY: u64 = 4;
 fn candidate_allowance(primitives: u64) -> u32 {
     let scene = primitives.saturating_mul(RAY_QUERY_REPEATED_DELIVERY);
@@ -1296,7 +1405,7 @@ fn candidate_allowance(primitives: u64) -> u32 {
 }
 
 fn emitter_primitive_count(draw: &install::Draw, point_shape: Option<&PointShape>, row: Option<u32>) -> u32 {
-    if draw.procedural_points.as_ref().is_some_and(|points| points.sphere) {
+    if draw.procedural_points.as_ref().is_some_and(|points| points.primitive.analytic()) {
         draw.vertex_count
     } else {
         point_shape.filter(|_| row.is_some()).map_or(draw.count, |shape| shape.indices) / 3
@@ -1306,7 +1415,7 @@ fn emitter_primitive_count(draw: &install::Draw, point_shape: Option<&PointShape
 impl Rays {
     pub(crate) fn prepare_triangles(&self, r: &Renderer, draws: &[install::Draw],
         materials: &[Material], index: usize, replacement: &install::Draw, kept_history: bool) -> Result<Option<TriangleEdit>> {
-        if self.emitter_weights.as_ref().is_some_and(|p| !p.subtrees.is_empty()) || self.hit_record_words[index].is_none() || self.blas[index].is_none()
+        if self.emitter_weights.as_ref().is_some_and(|p| p.has_directory) || self.hit_record_words[index].is_none() || self.blas[index].is_none()
             || !self.visibility_groups.is_empty() || self.points[index].is_some() {
             return Ok(None);
         }
@@ -1392,9 +1501,8 @@ impl Rays {
         }
         self.candidate_primitives = edit.candidate_primitives;
     }
-    /// The candidate walks' trip limit (frame.integrator.y): every candidate the
-    /// installed scene can deliver along one ray, so a finite scene never
-    /// exhausts it; never below RAY_QUERY_CANDIDATE_ALLOWANCE.
+    /// Scene-sized work allowance in frame.integrator.y. Procedural repeats
+    /// beyond the budget refuse the frame by site.
     pub(crate) fn candidate_allowance(&self) -> u32 { candidate_allowance(self.candidate_primitives) }
 }
 impl Rays {
@@ -1405,6 +1513,7 @@ impl Rays {
         objects: &[Object],
         static_casters: &[(usize, u32)],
         hits: bool,
+        full_coverage: bool,
         materials: &[Material],
         integrator: &vork_scene::Integrator,
         film_radius: Option<f32>,
@@ -1428,7 +1537,7 @@ impl Rays {
         // shape. Placement and all per-instance hit records belong to this install.
         let mut unique = StaticBlas::new();
         let mut schedule = |records: Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor)>| {
-            let key: Vec<_> = records.iter().map(|(draw,_)| geometry_key(&draws[*draw])).collect();
+            let key: Vec<_> = records.iter().map(|(draw,_)| static_triangles(&draws[*draw])).collect();
             if planned.insert(key.clone()) {
                 if let Some(old) = retained.as_ref().and_then(|(old,_)| old.get(&key)) {
                     unique.insert(key.clone(), old.clone());
@@ -1483,7 +1592,7 @@ impl Rays {
         let compact_flags = BUILD_FLAGS | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
         let mut budget = 0;
         struct Build {
-            key: Vec<GeometryKey>,
+            key: Vec<StaticTriangles>,
             records: Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor)>,
             sizes: wgpu::BlasGeometrySizeDescriptors,
             original: u64,
@@ -1638,9 +1747,9 @@ impl Rays {
             })?
         } else { vec![0, 0, 0] };
         let weights = path || probe_emitters || gi_emitters || shared_emitter_sources;
-        let (top, subtrees) = if weights && topology[0] != 0 {
-            crate::emitters::share_subtrees(&mut topology, draws, &ray_instances)?
-        } else { (0, Vec::new()) };
+        let area_layout = if weights && topology[0] != 0 {
+            Some(crate::emitters::share_subtrees(&mut topology, draws, &ray_instances, &point_rows, &d.limits())?)
+        } else { None };
         let absorbing=ray_instances.iter().filter_map(|&(draw,object)| {
             let solid=solid_owners.get(object as usize).copied().unwrap_or(NO_ALPHA);
             (draws[draw].implicit.is_none() && materials[draws[draw].material].solid_absorption && solid!=NO_ALPHA).then_some(solid)
@@ -1651,7 +1760,7 @@ impl Rays {
         let mut shadow_bounds=crate::shadow_containment::Plan::new(r,solids,&absorbing,objects,draws,solid_owners)?;
         let walk_slots = subsurface_walk_slots(&ray_instances, subsurface_ids,
             |draw| materials[draws[draw].material].subsurface);
-        let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
+        let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, full_coverage, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
         let instance_options=ray_instances.iter().map(|&(draw,object)| {
             let material=&materials[draws[draw].material];
             let solid_exit=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA)
@@ -1680,11 +1789,12 @@ impl Rays {
             opaque: draws.iter().all(|draw| !materials[draw.material].may_filter_connection() && draw.procedural_points.is_none() && draw.curves.is_none()),
             emitters,
             probe_emitters,
-            emitter_weights:crate::emitter_weights::Plan::new(r,emitters,top,subtrees)?,
+            emitter_weights: area_layout.map(|layout| crate::emitter_weights::Plan::new(r, emitters, layout)).transpose()?,
             boundaries,
             object_boundaries,
             subsurface,
             occupancy_solids,
+            occupancy_solid_count: u32::try_from(solids.len())?,
             film_filter,
             blas,
             hit_record_words,
@@ -1763,7 +1873,7 @@ impl FrameRays {
         // Own BLAS by the complete geometry identity, not just the pose leader.
         let owners = evaluated_owners(&s.draws);
         let sphere_blas:Vec<_>=s.draws.iter().map(|draw|{
-            if !draw.evaluated() || !draw.procedural_points.as_ref().is_some_and(|shape|shape.sphere) {return None;}
+            if !draw.evaluated() || !draw.procedural_points.as_ref().is_some_and(|shape|shape.primitive.analytic()) {return None;}
             let size=wgpu::BlasAabbGeometrySizeDescriptor {count:draw.vertex_count,flags:wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION};
             let blas=d.create_blas(&wgpu::CreateBlasDescriptor {label:Some("evaluated point spheres"),flags:BUILD_FLAGS,update_mode:wgpu::AccelerationStructureUpdateMode::Build},
                 wgpu::BlasGeometrySizeDescriptors::Aabbs {descriptors:vec![size.clone()]});
@@ -1798,8 +1908,7 @@ impl FrameRays {
                         .or(installed.blas[draw].as_ref())
                         .or_else(||deformed[owners[draw]].as_ref().map(|(_,b)|b)).expect("ray instance BLAS");
                     let material = &s.materials[s.draws[draw].material];
-                    let rejected = s.full_coverage_masks != 0 && s.draws[draw].ray_nonopaque && material.fractional_coverage;
-                    let gi_occluder = !material.transparent && !rejected;
+                    let gi_occluder = gi_occluder(&s.draws[draw], material, s.full_coverage_masks != 0);
                     let visibility = if s.draws[draw].implicit.is_some() {
                         0
                     } else if !s.plan.effects.trace && material.closest_coverage == materials::ClosestCoverage::Empty && s.draws[draw].procedural_points.is_none() {
@@ -1810,8 +1919,9 @@ impl FrameRays {
                     (object,gi_occluder,visibility,installed.shadow_solids[slot],blas.clone())
                 }).collect();
                 let point_poses:Vec<_>=installed.instances.iter().zip(&installed.point_rows).map(|(&(draw,_),row)|row.map(|row| {
-                    if let Some(g)=deforms[draw].as_ref().filter(|g|g.point_domain.is_some()) {(g.output.buffer.clone(),(g.output.offset/4) as u32+2+row*10)}
-                    else {(deforms[draw].as_ref().and_then(|g|g.point_poses.as_ref()).unwrap_or(&installed.points[draw].as_ref().unwrap().rest_poses).clone(),row*8+4)}
+                    let shape=installed.points[draw].as_ref().unwrap();
+                    if let Some(g)=deforms[draw].as_ref().filter(|g|g.point_domain.is_some()) {shape.pose(g.output.buffer.clone(),(g.output.offset/4) as u32+2+row*10,row)}
+                    else {shape.pose(deforms[draw].as_ref().and_then(|g|g.point_poses.as_ref()).unwrap_or(&shape.rest_poses).clone(),row*8+4,row)}
                 })).collect();
                 if !installed.walk_slots.is_empty() {
                     let slots = &installed.walk_slots;
@@ -2113,29 +2223,6 @@ fn surface_stages_required(nodes:&[Node], stages:&std::collections::BTreeMap<Str
     })
 }
 
-/// Scan the caller's effective bindings once. Reservation also uses each record
-/// for emission and scattering, and treats unknown implementations conservatively.
-pub(crate) fn scan_material_queries<'a>(scene: &Scene, bindings: impl IntoIterator<Item = &'a str>,
-    mut requires: impl FnMut(&str, Option<materials::OpenPbrRecord>, &std::collections::BTreeSet<String>) -> bool) -> Result<bool> {
-    let animated = materials::animated_inputs(scene)?;
-    let empty = Default::default();
-    for name in bindings {
-        let inputs = animated.get(name).unwrap_or(&empty);
-        let record = match scene.materials[name].implementation() {
-            vork_scene::v2::MaterialImplementation::OpenPbr => Some(materials::openpbr_values(scene, Some(name), inputs, |_| Ok(0))?),
-            vork_scene::v2::MaterialImplementation::Source(_) => None,
-        };
-        if requires(name, record, inputs) {return Ok(true);}
-    }
-    Ok(false)
-}
-
-#[cfg(test)]
-fn previs_requires_path<'a>(scene: &Scene, used_materials: impl IntoIterator<Item = &'a str>) -> Result<bool> {
-    if !scene.render.settings.scalar_coverage_only {return Ok(false);}
-    scan_material_queries(scene, used_materials, |_, record, inputs| record.is_some_and(|r| r.previs_requires_path(inputs)))
-}
-
 pub(crate) fn resolve_empty_receivers(scene: &mut Scene, stages: &std::collections::BTreeMap<String,crate::programs::Stages>) {
     if !surface_stages_required(&scene.nodes, &stages) {
         if let Some(raster)=scene.render.settings.integrator.raster_mut() {
@@ -2190,8 +2277,9 @@ mod transport_owner_tests {
 
     #[test]
     fn adapter_admission_names_all_missing_features() -> Result<()> {
-        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
-        let error = require_adapter(&renderer.adapter_info, wgpu::Features::empty()).unwrap_err();
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY | HIT_BUFFER_FEATURES;
+        let error = check_adapter_requirements(&renderer.adapter_info, wgpu::Features::empty(), required, true).unwrap_err();
         let error = crate::failure::setup(error);
         let message = crate::failure::diagnostic(&error);
         for name in ["EXPERIMENTAL_RAY_QUERY", "BUFFER_BINDING_ARRAY", "STORAGE_RESOURCE_BINDING_ARRAY"] {
@@ -2242,22 +2330,6 @@ mod transport_owner_tests {
     }
 
     #[test]
-    fn scalar_table_alpha_does_not_promote_other_materials() -> Result<()> {
-        let mut scene:Scene=vork_scene::v2::from_test_value(serde_json::json!({"version":2,
-            "nodes":[{"type":"camera"}],
-            "materials":{"opaque":{},"alpha":{"inputs":{"geometry_opacity":0.35}}}}))?;
-        scene.render.settings=vork_scene::Settings { scalar_coverage_only: true, emissive_ray_lighting: true, ..Default::default() };
-        assert!(!previs_requires_path(&scene,["opaque","alpha"])?);
-        let mut keyed=vork_scene::v2::from_test_value::<Scene>(serde_json::json!({"version":2,
-            "nodes":[{"type":"camera"}],
-            "animation":[{"tracks":[{"path":["materials","alpha","inputs","geometry_opacity"],"keys":[[0,0.35],[1,0.7]]}]}]}))?;
-        scene.animation=std::mem::take(&mut keyed.animation);
-        assert!(previs_requires_path(&scene,["opaque","alpha"])?);
-        assert!(!previs_requires_path(&scene,["opaque"])?);
-        Ok(())
-    }
-
-    #[test]
     fn approximating_raster_omits_propagation_from_device_needs() -> Result<()> {
         let mut document: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/previs-keyed-opacity.json"))?;
         document.as_object_mut().unwrap().remove("animation");
@@ -2265,7 +2337,7 @@ mod transport_owner_tests {
             "struct Inputs {}; PropagationStep propagation(PropagationContext c, Inputs i) { PropagationStep s; s.direction=c.direction; s.distance=0.125; return s; }"}});
         let needs = |document, approximate_path_looks| -> Result<bool> {
             let mut scene = crate::test_scene(document, Path::new("."))?;
-            scene.render.settings = vork_scene::Settings { scalar_coverage_only: true, emissive_ray_lighting: true, approximate_path_looks, ..Default::default() };
+            scene.render.settings = vork_scene::Settings { approximate_path_looks, ..Default::default() };
             Ok(device_needs(&scene)?.ray_queries)
         };
         assert!(!needs(document.clone(), true)?);
@@ -2274,96 +2346,4 @@ mod transport_owner_tests {
         assert!(needs(document, false)?);
         Ok(())
     }
-
-    #[test]
-    fn approximating_raster_omits_bound_keyed_opacity_from_device_needs() -> Result<()> {
-        let document = serde_json::from_str(include_str!("../tests/fixtures/previs-keyed-opacity.json"))?;
-        let mut keyed = crate::test_scene(document, Path::new("."))?;
-        keyed.render.settings = vork_scene::Settings { scalar_coverage_only: true, emissive_ray_lighting: true, ..Default::default() };
-
-        let mut constant = keyed.clone();
-        constant.animation.clear();
-        assert!(!device_needs(&constant)?.ray_queries);
-
-        let mut unused = keyed.clone();
-        let NodeKind::Mesh { materials, .. } = &mut unused.nodes[0].kind else { unreachable!("fixture sphere") };
-        materials.clear();
-        assert!(!device_needs(&unused)?.ray_queries);
-
-        assert!(!possible_transport_queries(&keyed));
-        assert!(device_needs(&keyed)?.ray_queries);
-        keyed.render.settings.approximate_path_looks = true;
-        assert!(!device_needs(&keyed)?.ray_queries);
-        keyed.render.settings.integrator.raster_mut().unwrap().reflections = vork_scene::Reflections::Ray;
-        assert!(device_needs(&keyed)?.ray_queries, "ray reflections still need queries");
-        Ok(())
-    }
-
-    #[test]
-    fn previs_emission_reserves_queries_only_for_possible_receivers() -> Result<()> {
-        let mut scene=crate::test_scene(serde_json::json!({"version":2,
-            "materials":{"source":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1}}},
-            "nodes":[{"type":"camera"},{"type":"mesh","geometry":{"std":"sphere"},"materials":["source"]}]}),Path::new("."))?;
-        scene.render.settings=vork_scene::v2::Settings::for_strategy(vork_scene::ProfileStrategy::Previs,Default::default());
-        assert!(!device_needs(&scene)?.ray_queries,"a pure unlit display needs no ray runtime");
-        scene.materials.get_mut("source").unwrap().inputs.insert("base_weight".into(),serde_json::from_value(serde_json::json!(1))?);
-        assert!(device_needs(&scene)?.ray_queries,"native emissive receivers need the ray runtime before installation");
-        scene.materials.get_mut("source").unwrap().inputs.insert("base_weight".into(),serde_json::from_value(serde_json::json!(0))?);
-        let mut default_receiver=scene.nodes[1].clone();
-        if let NodeKind::Mesh {materials,..}=&mut default_receiver.kind {materials.clear();}
-        scene.nodes.push(default_receiver);
-        assert!(device_needs(&scene)?.ray_queries,"the default material also receives emission");
-        scene.materials.get_mut("source").unwrap().inputs.insert("emission_luminance".into(),serde_json::from_value(serde_json::json!(0))?);
-        assert!(!possible_transport_queries(&scene),"non-emissive previs keeps its original geometry usage");
-        assert!(!device_needs(&scene)?.ray_queries,"non-emissive receivers need no additional ray runtime");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn previs_scalar_coverage_retains_emission_and_controls() -> Result<()> {
-        let r = crate::test_renderer()?;
-        for (background, overlapping, cutoff) in [(false,false,None),(true,false,None),(false,true,None),(false,false,Some(0.5)),(false,false,Some(0.2))] {
-            let mut document:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/previs-scalar-alpha.json"))?;
-            document["render"]["resolution"]=serde_json::json!([32,32]);
-            if background {document["nodes"].as_array_mut().unwrap().remove(1);}
-            if overlapping {document["materials"]["back"]["inputs"]["geometry_opacity"]=0.6.into();}
-            if let Some(cutoff)=cutoff {document["materials"]["front"]["inputs"]["alpha_cutoff"]=cutoff.into();}
-            let mut outputs=Vec::new();
-            for continuous in [false,true] {
-                let mut document=document.clone();
-                if continuous {
-                    for material in document["materials"].as_object_mut().unwrap().values_mut() {
-                        material["opacity"]="transmittance".into();
-                    }
-                }
-                let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-                scene.render.settings=vork_scene::Settings { scalar_coverage_only: true, emissive_ray_lighting: true, ..Default::default() };
-                scene.render.settings.samples=512;
-                let mut installed=r.install(scene,Path::new("."))?;
-                assert!(!installed.render.settings.integrator.is_path());
-                let mut frame=installed.create_frame_slot(&r,crate::frame::ReadbackPrecision::Float)?;
-                let output=installed.render_frame(&r,&mut frame,0.)?;
-                assert!(!output.ids.is_empty());
-                assert!(output.depth_f32.as_ref().unwrap().iter().all(|v|v.is_finite()));
-                assert!(output.normals_f32.as_ref().unwrap().iter().flatten().all(|v|v.is_finite()));
-                outputs.push(output.linear_rgba.unwrap());
-            }
-            // Coverage and continuous composition converge in scene-linear space.
-            // Independent visibility samples retain Bernoulli noise; compare the
-            // interior mean and RMSE, rather than requiring matching sample hashes.
-            for c in 0..3 {
-                let mut bias=0.;let mut squared=0.;let mut maximum=0_f64;
-                for y in 8..24 {for x in 8..24 {
-                    let delta=f64::from(outputs[0][y*32+x][c]-outputs[1][y*32+x][c]);
-                    bias+=delta;squared+=delta*delta;maximum=maximum.max(delta.abs());
-                }}
-                eprintln!("previs alpha: background={background}, overlap={overlapping}, cutoff={cutoff:?}, channel={c}: bias={}, RMSE={}, max={maximum}",bias/256.,(squared/256.).sqrt());
-                assert!((bias/256.).abs()<0.015 && (squared/256.).sqrt()<0.06 && maximum<0.2,
-                    "background={background}, overlap={overlapping}, cutoff={cutoff:?}, channel={c}: bias={}, RMSE={}, max={maximum}",bias/256.,(squared/256.).sqrt());
-            }
-        }
-        Ok(())
-    }
-
 }

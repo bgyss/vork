@@ -182,6 +182,7 @@ pub(crate) fn layout_paragraphs_with<M: TextMeasurer>(
                 indent_start: para.format.start_indent(true),
                 indent_end: para.format.indent_right,
                 space_px: None,
+                ..Default::default()
             }];
         }
         laid_out.push(LaidOutParagraph {

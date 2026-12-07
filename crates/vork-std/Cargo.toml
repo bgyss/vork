@@ -5,8 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
+vork-slang = { path = "../vork-slang" }
+vork-manifold = { path = "../../vendor/manifold" }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-rational = "0.4"
+num-traits = "0.2"
 vork-inputs = { path = "../vork-inputs" }
 vork-scene = { path = "../vork-scene" }
+vork-usd = { path = "../vork-usd" }
 # Text layout and glyph outlines: Moda's text engine (crates/moda-text), shared with the 2D canvas.
 moda-text = { path = "../moda-text" }
 # Moda's path code: std/extrude reads SVG path data as Moda's path commands and flattens them as Moda's extrusion does.
@@ -17,6 +25,7 @@ anyhow = "1"
 glam = {version="0.30",features=["serde"]}
 image = {version="0.25",default-features=false,features=["png","jpeg","hdr","exr","tiff"]}
 blake3 = "1"
+bytemuck = "1"
 exr = { version="1.74",default-features=false }
 tempfile = "3"
 rquickjs = "0.12.2"
@@ -31,5 +40,13 @@ lyon_tessellation = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+[features]
+# Counters tests read; absent from ordinary builds.
+test-support = []
+
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = "1"
+vork-slang = { path = "../vork-slang" }

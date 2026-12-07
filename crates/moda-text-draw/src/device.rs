@@ -1,6 +1,7 @@
 //! device.rs — excerpt of moda-engine's `GpuContext`: the device and queue the text pipelines draw with (see
 //! PROVENANCE.md).
 
+use std::io::Write as _;
 #[derive(Clone)]
 pub struct GpuContext<'a> {
     pub device: wgpu::Device,
@@ -190,7 +191,7 @@ pub fn wait_with_retries(device: &wgpu::Device, submission: Option<wgpu::Submiss
         match poll(device, wgpu::PollType::Wait { submission_index: submission.clone(), timeout: None }) {
             Ok(_) => return Ok(()),
             Err(wgpu::PollError::Timeout) => {
-                eprintln!("moda-engine: warn: readback poll timed out (slow frame); retry {}/{timeout_retries}", attempt + 1);
+                let _ = writeln!(std::io::stderr(), "moda-engine: warn: readback poll timed out (slow frame); retry {}/{timeout_retries}", attempt + 1);
             }
             Err(error) => return Err(error.into()),
         }

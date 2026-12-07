@@ -4,6 +4,7 @@ import { generateSchemaTypes } from './generate-schema.mjs';
 
 execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['scripts/sync-version', ...(process.argv.includes('--check') ? ['--check'] : [])], {cwd: new URL('../..', import.meta.url), stdio:'inherit'});
 
+execFileSync(process.execPath, ["packages/ts/generate-sim.mjs", ...process.argv.slice(2)], {cwd: new URL("../..", import.meta.url), stdio:"inherit"});
 // Regenerate the shared std implementation and helper signatures from SDK owners.
 execFileSync(process.execPath, ['packages/ts/generate-std.mjs', ...(process.argv.includes('--check') ? ['--check'] : [])], {
   cwd: new URL('../..', import.meta.url), stdio:'inherit',
@@ -19,12 +20,13 @@ execFileSync('cargo', ['run', '--quiet', '-p', 'vork-scene', '--example', 'gener
 });
 const schemaText = readFileSync(new URL('scene.schema.json', import.meta.url), 'utf8');
 const types = await generateSchemaTypes(JSON.parse(schemaText));
-for (const [file, value] of [['src/schema.ts', types]]) {
-  if (process.argv.includes('--check')) {
-    if (readFileSync(new URL(file, import.meta.url), 'utf8') !== value) {
-      throw new Error(`${file} is stale; run npm run generate`);
-    }
-  } else writeFileSync(new URL(file, import.meta.url), value);
+const schemaOutput = new URL('src/schema.ts', import.meta.url);
+if (process.argv.includes('--check')) {
+  if (readFileSync(schemaOutput, 'utf8') !== types) {
+    throw new Error('src/schema.ts is stale; run npm run generate');
+  }
+} else {
+  writeFileSync(schemaOutput, types);
 }
 
 execFileSync(process.execPath, ['packages/ts/generate-resource-slots.mjs', ...(process.argv.includes('--check') ? ['--check'] : [])], {cwd: new URL('../..', import.meta.url), stdio: 'inherit'});

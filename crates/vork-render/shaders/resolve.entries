@@ -1,4 +1,10 @@
 resolve_color compute
+resolve_color_single compute
 post_source compute
+post_source_single compute
 resolve_fused compute
 resolve_fused_single compute
+studio_bounds compute
+studio_bounds_single compute
+studio_trace compute
+studio_trace_single compute

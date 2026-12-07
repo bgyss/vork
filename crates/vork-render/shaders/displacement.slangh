@@ -18,6 +18,8 @@ static Evaluation evaluation;
 [[vk::binding(7,2)]] RWStructuredBuffer<float> previous_output : register(u12);
 // Per-job bounds contain ordered min/max XYZ; word 6 flags nonfinite evaluation.
 uint float_key(float v) {let b=asuint(v);return (b&0x80000000u)!=0u ? ~b : (b^0x80000000u);}
+bool finite_f32(float v) {return (asuint(v)&0x7f800000u)!=0x7f800000u;}
+bool finite3(float3 v) {return all((asuint(v)&uint3(0x7f800000u))!=uint3(0x7f800000u));}
 float source_word(uint at,uint pose) {if(pose==0u || evaluation.deforming==0u) return current_source[evaluation.addresses.x+at];
     return previous_source[(at/10u)*20u+(pose-1u)*10u+at%10u];}
 float3 source_vector(uint at,uint pose) {return float3(source_word(at,pose),source_word(at+1u,pose),source_word(at+2u,pose));}
@@ -27,7 +29,7 @@ uint evaluation_count() {return evaluation.count/max(evaluation.point_vertices,1
 uint attribute_stride() {return 1u+VORK_ATTRIBUTES;}
 [shader("compute")][numthreads(1,1,1)] void initialize(uint3 id:SV_DispatchThreadID) {
     evaluation=evaluations[id.z*3u];if(evaluation.object_header.y==0u)return;
-    for(uint a=0u;a<3u;a++){evaluation_scratch[evaluation.addresses.w+a]=float_key(asfloat(0x7f800000u));evaluation_scratch[evaluation.addresses.w+a+3u]=float_key(asfloat(0xff800000u));}
+    for(uint a=0u;a<3u;a++){evaluation_scratch[evaluation.addresses.w+a]=0xffffffffu;evaluation_scratch[evaluation.addresses.w+a+3u]=0u;}
     evaluation_scratch[evaluation.addresses.w+6]=0u;
 }
 [shader("compute")][numthreads(REG_DEFORM_GROUP,1,1)] void evaluate(uint3 id:SV_DispatchThreadID) {
@@ -49,8 +51,10 @@ uint attribute_stride() {return 1u+VORK_ATTRIBUTES;}
     let normal=evaluation.point_vertices!=0u ? float3(0.) : dot(local_normal,local_normal)>0. ? normalize(local_normal) : float3(0.,1.,0.);
     let record=material_records[evaluation.material];
     let offset=displacement_dispatch(record.tag.x,local_position,normal,pose==0u ? evaluation.time : evaluation.previous_time,record.tag.w);
-    let result=(evaluation.point_vertices!=0u ? float3(0.) : p)+mul(float4(offset,0.),evaluation.to_stream).xyz;
-    if(any((asuint(result)&uint3(0x7f800000u))==uint3(0x7f800000u))) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
+    let raw_result=(evaluation.point_vertices!=0u ? float3(0.) : p)+mul(float4(offset,0.),evaluation.to_stream).xyz;
+    let result_valid=finite3(raw_result);
+    if(!result_valid) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
+    let result=evaluation.point_vertices==0u && !result_valid ? float3(0.) : raw_result;
     for(uint a=0u;a<3u;a++) {
         evaluation_scratch[evaluation.addresses.z+(pose*evaluation_count()+vertex)*3u+a]=asuint(result[a]);
         if(pose==0u && evaluation.point_vertices==0u) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(result[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(result[a]),ignored);}
@@ -62,74 +66,88 @@ uint attribute_stride() {return 1u+VORK_ATTRIBUTES;}
     if(evaluation.point_vertices!=0u) {
         let center=asfloat(uint3(topology[vertex*4u],topology[vertex*4u+1u],topology[vertex*4u+2u]))+position(vertex,pose);
         let diameter=asfloat(topology[vertex*4u+3u]);let radius=diameter*0.5;
-        let lo=center-radius;let hi=center+radius;
-        let valid=all((asuint(lo)&uint3(0x7f800000u))!=uint3(0x7f800000u)) && all((asuint(hi)&uint3(0x7f800000u))!=uint3(0x7f800000u));
+        // A path disc (header 2) is flat along its authored normal; points::disc_bound_extent
+        // is the one definition: r times the length of the other two normal components
+        // (sqrt(1-n_i²) cancels to zero for a near-axis normal), padded outward by 2^-20.
+        var extent=float3(radius);
+        if(evaluation.object_header.w==2u) {
+            let at=evaluation_count()*4u+vertex*3u;
+            let n=asfloat(uint3(topology[at],topology[at+1u],topology[at+2u]));
+            extent=radius*float3(length(n.yz),length(n.xz),length(n.xy))+(abs(center)+radius)*(1./1048576.);
+        }
+        let lo=center-extent;let hi=center+extent;
+        let valid=finite3(center) && finite_f32(diameter) && finite3(lo) && finite3(hi);
         if(!valid) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
+        let safe_center=valid ? center : float3(0.);
+        let safe_lo=valid ? lo : float3(0.);
+        let safe_hi=valid ? hi : float3(0.);
         if(pose==0u) {
-            for(uint a=0u;a<3u;a++) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(lo[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(hi[a]),ignored);}
-            for(uint a=0u;a<10u;a++) current_output[evaluation.addresses.y+2u+vertex*10u+a]=0.;
-            for(uint a=0u;a<3u;a++) current_output[evaluation.addresses.y+2u+vertex*10u+a]=valid ? center[a] : 0.;
+            for(uint a=0u;a<3u;a++) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(safe_lo[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(safe_hi[a]),ignored);}
             let base=evaluation.addresses.y+2u+vertex*10u;
-            let sphere=evaluation.object_header.w!=0u;
+            for(uint a=0u;a<10u;a++) current_output[base+a]=0.;
+            for(uint a=0u;a<3u;a++) current_output[base+a]=safe_center[a];
+            let sphere=evaluation.object_header.w!=0u; // any analytic path row: sphere or disc
             current_output[base+3u]=valid ? (sphere ? radius : diameter) : 0.;
             if(sphere) for(uint a=0u;a<3u;a++) {
-                current_output[base+4u+a]=valid ? lo[a] : 0.;
-                current_output[base+7u+a]=valid ? hi[a] : 0.;
+                current_output[base+4u+a]=safe_lo[a];
+                current_output[base+7u+a]=safe_hi[a];
             }
         } else {
-            for(uint a=0u;a<10u;a++) previous_output[evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u+a]=0.;
-            for(uint a=0u;a<3u;a++) previous_output[evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u+a]=valid ? center[a] : 0.;
-            previous_output[evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u+3u]=valid ? diameter : 0.;
+            let base=evaluation.addresses.y*2u+vertex*20u+(pose-1u)*10u;
+            for(uint a=0u;a<10u;a++) previous_output[base+a]=0.;
+            for(uint a=0u;a<3u;a++) previous_output[base+a]=safe_center[a];
+            previous_output[base+3u]=valid ? diameter : 0.;
         }
         return;
     }
-    let p=evaluation.point_vertices!=0u ? source_vector(vertex*10u,pose)+position(vertex/max(evaluation.point_vertices,1u),pose) : position(vertex,pose);
-    if(any((asuint(p)&uint3(0x7f800000u))==uint3(0x7f800000u))) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
-    if(evaluation.point_vertices!=0u && pose==0u) {
-        for(uint a=0u;a<3u;a++) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(p[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(p[a]),ignored);}
-    }
+    let p=position(vertex,pose);
     var normal=source_vector(vertex*10u+3u,pose);
     var tangent=source_vector(vertex*10u+6u,pose);
     var sign=source_word(vertex*10u+9u,pose);
-    if(evaluation.point_vertices==0u) {
-        // Fit the displacement differential on each source triangle, extending it
-        // by identity perpendicular to that surface. Average differentials, not
-        // normals: the resulting Jacobian perturbs even deliberately authored frames.
-        var dx=float3(0.);var dy=float3(0.);var dz=float3(0.);var weight=0.;
-        let offsets=topology[0];let faces=offsets+evaluation.count+1u;
-        for(uint row=topology[offsets+vertex];row<topology[offsets+vertex+1u];row++) {
-            let triangle=topology[faces+row]*3u+1u;
-            let a=topology[triangle];let b=topology[triangle+1u];let c=topology[triangle+2u];
-            let pa=source_vector(a*10u,pose);
-            let e1=source_vector(b*10u,pose)-pa;let e2=source_vector(c*10u,pose)-pa;
-            let area=cross(e1,e2);let area2=dot(area,area);
-            if(area2>0.) {
-                let w=sqrt(area2);
-                let dual1=cross(e2,area)/area2;let dual2=cross(area,e1)/area2;
-                let da=position(a,pose)-pa;
-                let d1=(position(b,pose)-source_vector(b*10u,pose))-da;
-                let d2=(position(c,pose)-source_vector(c*10u,pose))-da;
-                dx+=w*(d1*dual1.x+d2*dual2.x);
-                dy+=w*(d1*dual1.y+d2*dual2.y);
-                dz+=w*(d1*dual1.z+d2*dual2.z);weight+=w;
-            }
-        }
-        // Preserve the exact original frame for zero gradient (including translation).
-        if(weight>0. && (any(dx!=0.) || any(dy!=0.) || any(dz!=0.))) {
-            let x=float3(1.,0.,0.)+dx/weight;
-            let y=float3(0.,1.,0.)+dy/weight;
-            let z=float3(0.,0.,1.)+dz/weight;
-            let n=normal.x*cross(y,z)+normal.y*cross(z,x)+normal.z*cross(x,y);
-            let t=tangent.x*x+tangent.y*y+tangent.z*z;
-            let b=sign*cross(normal,tangent);
-            let transformed_b=b.x*x+b.y*y+b.z*z;
-            if(dot(n,n)>0.) normal=normalize(n);
-            let orthogonal=t-normal*dot(normal,t);
-            if(dot(orthogonal,orthogonal)>0.) tangent=normalize(orthogonal);
-            sign=dot(cross(normal,tangent),transformed_b)<0. ? -1. : 1.;
+    // Fit the displacement differential on each source triangle, extending it
+    // by identity perpendicular to that surface. Average differentials, not
+    // normals: the resulting Jacobian perturbs even deliberately authored frames.
+    var dx=float3(0.);var dy=float3(0.);var dz=float3(0.);var weight=0.;
+    let offsets=topology[0];let faces=offsets+evaluation.count+1u;
+    for(uint row=topology[offsets+vertex];row<topology[offsets+vertex+1u];row++) {
+        let triangle=topology[faces+row]*3u+1u;
+        let a=topology[triangle];let b=topology[triangle+1u];let c=topology[triangle+2u];
+        let pa=source_vector(a*10u,pose);
+        let e1=source_vector(b*10u,pose)-pa;let e2=source_vector(c*10u,pose)-pa;
+        let area=cross(e1,e2);let area2=dot(area,area);
+        if(area2>0.) {
+            let w=sqrt(area2);
+            let dual1=cross(e2,area)/area2;let dual2=cross(area,e1)/area2;
+            let da=position(a,pose)-pa;
+            let d1=(position(b,pose)-source_vector(b*10u,pose))-da;
+            let d2=(position(c,pose)-source_vector(c*10u,pose))-da;
+            dx+=w*(d1*dual1.x+d2*dual2.x);
+            dy+=w*(d1*dual1.y+d2*dual2.y);
+            dz+=w*(d1*dual1.z+d2*dual2.z);weight+=w;
         }
     }
-    if(any((asuint(normal)&uint3(0x7f800000u))==uint3(0x7f800000u)) || any((asuint(tangent)&uint3(0x7f800000u))==uint3(0x7f800000u))) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
+    // Preserve the exact original frame for zero gradient (including translation).
+    if(!finite3(dx) || !finite3(dy) || !finite3(dz) || !finite_f32(weight)) {
+        uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);
+    } else if(weight>0. && (any(dx!=0.) || any(dy!=0.) || any(dz!=0.))) {
+        let x=float3(1.,0.,0.)+dx/weight;
+        let y=float3(0.,1.,0.)+dy/weight;
+        let z=float3(0.,0.,1.)+dz/weight;
+        let n=normal.x*cross(y,z)+normal.y*cross(z,x)+normal.z*cross(x,y);
+        let t=tangent.x*x+tangent.y*y+tangent.z*z;
+        let b=sign*cross(normal,tangent);
+        let transformed_b=b.x*x+b.y*y+b.z*z;
+        if(dot(n,n)>0.) normal=normalize(n);
+        let orthogonal=t-normal*dot(normal,t);
+        if(dot(orthogonal,orthogonal)>0.) tangent=normalize(orthogonal);
+        sign=dot(cross(normal,tangent),transformed_b)<0. ? -1. : 1.;
+    }
+    if(!finite3(normal) || !finite3(tangent) || !finite_f32(sign)) {
+        uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);
+        normal=float3(0.,0.,1.);
+        tangent=float3(1.,0.,0.);
+        sign=1.;
+    }
     for(uint a=0u;a<3u;a++) {output_word(vertex*10u+a,pose,p[a]);output_word(vertex*10u+3u+a,pose,normal[a]);output_word(vertex*10u+6u+a,pose,tangent[a]);}
     output_word(vertex*10u+9u,pose,sign);
 }

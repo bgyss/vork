@@ -4,16 +4,21 @@
 //! The embedded engine has no host bindings, filesystem or network access.
 pub mod scatter;
 pub mod terrain;
+pub mod modelling;
 mod expand;
-pub use expand::{expand_scene, expand_scene_with, load_scene};
+pub use expand::{Erosion, Expansion, Packed, PackedColumns, PackedGeometry, expand_geometry_with, expand_scene, expand_scene_with, load_scene, pack_terrain};
 pub mod environment;
+pub mod sim;
 mod extrude;
+pub mod operation_graph;
 pub mod moda;
 mod sky;
 mod skin_curves;
 pub use skin_curves::{SKIN_CURVES_PROGRAM, SURFACE_CURVES_PROGRAM};
 mod sweep;
 mod text;
+#[cfg(test)]
+mod test_heap;
 pub use text::input_help as text_input_help;
 
 use anyhow::{Context, Result};

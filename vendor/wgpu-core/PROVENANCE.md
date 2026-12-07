@@ -71,3 +71,6 @@ pre-pass retains its position immediately before the pass body. Remove when
 upstream elides empty pre-pass buffers.
 
 Native Metal command-buffer codes and fence-wait OOM reach the loss callback and the polling caller with a typed cause.
+
+Local allocation hint: device_create_texture_with_memory forwards the selected
+HAL memory flags after ordinary texture validation.

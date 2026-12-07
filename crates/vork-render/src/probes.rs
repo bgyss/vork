@@ -301,6 +301,17 @@ impl StorageRecipe {
     }
 }
 impl Storage {
+    #[cfg(all(test, vork_private_tests))]
+    pub(crate) fn invalidate_lookup_stencils(&self, queue: &wgpu::Queue) {
+        // Force the unsupported-stencil camera fallback without changing the
+        // capture rays, resident dictionary or per-frame candidate allowance.
+        let bricks = self.recipe.metadata[0].field[0] as usize;
+        for index in 1..=bricks {
+            let offset = index * std::mem::size_of::<Grid>() + std::mem::offset_of!(Grid, bias) + 3 * 4;
+            queue.write_buffer(&self.grid_buffer, offset as u64, &f32::MAX.to_le_bytes());
+        }
+    }
+
     fn retire(&self) {
         for buffer in [&self.grid_buffer,&self.batches,&self.traced,&self.sums,&self.irradiance[0],&self.irradiance[1],&self.visibility[0],&self.visibility[1]] {buffer.destroy();}
     }
@@ -311,12 +322,36 @@ impl Storage {
          entry(first+2, self.grid_buffer.as_entire_binding())]
     }
 }
-/// The probe update's trace and gather pipelines and their layouts; `vork setup`
-/// creates them through this constructor too.
-pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, features:crate::forward_variant::FeatureMask, variants:&pipelines::VariantCompile) -> Result<(wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::BindGroupLayout,wgpu::BindGroupLayout)> {
+pub(crate) struct ProbePipelines {
+    trace: wgpu::ComputePipeline,
+    gather: wgpu::ComputePipeline,
+    choose: wgpu::ComputePipeline,
+    directional_trace: wgpu::ComputePipeline,
+    directional_gather: wgpu::ComputePipeline,
+    filter: wgpu::ComputePipeline,
+    update_layout: wgpu::BindGroupLayout,
+    read_layout: wgpu::BindGroupLayout,
+}
+
+pub(crate) fn kernels(features: crate::forward_variant::FeatureMask) -> [pipelines::ProgramKernel; 2] {
+    [false, true].map(|directional| pipelines::ProgramKernel::Probes { features, directional })
+}
+
+pub(crate) fn declare_pipelines(r: &Renderer, p: &CachedPipelines, kernels: [pipelines::ProgramKernel; 2],
+    captured: &pipelines::KernelInputs, mode: &pipelines::VariantCompile,
+) -> [pipelines::KernelRecipe; 2] {
+    let [trace, directional] = kernels;
+    [
+        pipelines::KernelRecipe::declare(r, p, trace, captured, mode, "probe volume trace"),
+        pipelines::KernelRecipe::declare(r, p, directional, captured, mode, "local directional capture"),
+    ]
+}
+
+/// These pipelines can compile before the scene's receiver field has GPU resources.
+pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, recipes: [pipelines::KernelRecipe; 2]) -> Result<ProbePipelines> {
     let d = &r.device;
-    let requested = pipelines::ProgramKernel::Probes { features, directional: false };
-    let layout = pipelines.compute_layout(d, requested, "probe update layout");
+    let [trace_recipe, directional_recipe] = recipes;
+    let layout = trace_recipe.layout(d, pipelines);
     let pipeline = |label, module: &wgpu::ShaderModule, entry| r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
@@ -325,17 +360,19 @@ pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, features:crat
         compilation_options: Default::default(),
         cache: r.compiler.cache(),
     });
-    let kernel=pipelines.drawn_kernel(requested,variants,&r.compiler);
-    let trace = pipelines.build_kernel(&r.compiler, kernel, &layout, "probe volume trace", None)?;
+    let (trace, directional_trace) = std::thread::scope(|scope| {
+        let directional = scope.spawn(|| directional_recipe.build_selected(&r.compiler, pipelines, &layout));
+        let trace = trace_recipe.build_selected(&r.compiler, pipelines, &layout);
+        let directional_trace = pipelines::join(directional);
+        Ok::<_, anyhow::Error>((trace?, directional_trace?))
+    })?;
     let update_layout = trace.get_bind_group_layout(0);
     let read_layout = trace.get_bind_group_layout(2);
     let gather = pipeline("probe volume gather", &native::shader_module(d, &native::PROBE_UPDATE_GATHER), native::PROBE_UPDATE_GATHER.entry);
-    let kernel=pipelines.drawn_kernel(pipelines::ProgramKernel::Probes {features,directional:true},variants,&r.compiler);
-    let directional_trace = pipelines.build_kernel(&r.compiler, kernel, &layout, "local directional capture", None)?;
     let choose=pipeline("choose directional capture positions",&native::shader_module(d,&native::PROBE_UPDATE_CHOOSE),native::PROBE_UPDATE_CHOOSE.entry);
     let directional_gather=pipeline("gather directional captures",&native::shader_module(d,&native::PROBE_UPDATE_DIRECTIONAL_GATHER),native::PROBE_UPDATE_DIRECTIONAL_GATHER.entry);
     let filter=pipeline("filter directional captures",&native::shader_module(d,&native::PROBE_UPDATE_FILTER),native::PROBE_UPDATE_FILTER.entry);
-    Ok((trace,gather,choose,directional_trace,directional_gather,filter,update_layout,read_layout))
+    Ok(ProbePipelines {trace, gather, choose, directional_trace, directional_gather, filter, update_layout, read_layout})
 }
 
 impl Volume {
@@ -351,7 +388,7 @@ impl Volume {
         })
     }
 
-    pub(crate) fn new(r: &Renderer, pipelines: &CachedPipelines, mut field: Field, bounces: u32, timed: bool, exposure_samples:u32, animated_shutter:bool, dependencies: vork_slang::ProgramDependencies, geometry_timed:bool, linear:bool, features:crate::forward_variant::FeatureMask, variants:&pipelines::VariantCompile) -> Result<Self> {
+    pub(crate) fn new(r: &Renderer, pipelines: ProbePipelines, mut field: Field, bounces: u32, timed: bool, exposure_samples:u32, animated_shutter:bool, dependencies: vork_slang::ProgramDependencies, geometry_timed:bool, linear:bool) -> Result<Self> {
         let d = &r.device;
         // A timed shutter must integrate the exposure's capture budget, rather
         // than multiply the entire bake by the number of camera time strata.
@@ -361,7 +398,7 @@ impl Volume {
         let demand = std::sync::Arc::new(std::sync::Mutex::new(Demand {capacity:field.header.count().max(1),..Default::default()}));
         let grid=field.header;
         let capacity=field.header.count().max(1);
-        let (trace,gather,choose,directional_trace,directional_gather,filter,update_layout,read_layout) = self::pipelines(r, pipelines, features, variants)?;
+        let ProbePipelines {trace, gather, choose, directional_trace, directional_gather, filter, update_layout, read_layout} = pipelines;
         #[cfg(test)]
         let batch_stride = d.limits().min_uniform_buffer_offset_alignment.max(16);
         let recipe=std::sync::Arc::new(StorageRecipe::new(d,field.clone(),capacity,linear)?);
@@ -631,11 +668,11 @@ pub(crate) struct Slot {
 // Geometry/coverage inputs use the same submission-ordered tracker as lighting.
 // Lights and World cannot change capture distances; camera/image/time are added
 // only through the installed material dependency contract by the caller.
-pub(crate) fn geometry_key(objects:&[Object],time:Option<f32>)->Vec<u8> {
+pub(crate) fn geometry_key<'a>(objects: impl IntoIterator<Item = &'a Object>,time:Option<f32>)->Vec<u8> {
     key(objects,&[],&Uniform::zeroed(),time)
 }
 
-pub(crate) fn key(objects: &[Object], lights: &[Light], uniform: &Uniform, time: Option<f32>) -> Vec<u8> {
+pub(crate) fn key<'a>(objects: impl IntoIterator<Item = &'a Object>, lights: &[Light], uniform: &Uniform, time: Option<f32>) -> Vec<u8> {
     let mut key = Vec::new();
     for o in objects {
         key.extend_from_slice(bytemuck::bytes_of(&o.model));

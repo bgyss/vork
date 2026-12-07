@@ -30,6 +30,22 @@ pub mod resource;
 pub mod trace;
 pub use {life::WaitIdleError, resource::Device};
 
+/// Native layout inputs shared by creation and target recipe enumeration.
+pub fn native_layout_entries(
+    entries: &[wgt::BindGroupLayoutEntry],
+    features: wgt::Features,
+    variable: bool,
+) -> Result<(Vec<wgt::BindGroupLayoutEntry>, hal::BindGroupLayoutFlags), binding_model::CreateBindGroupLayoutError> {
+    let map = bgl::EntryMap::from_entries(entries)?;
+    Ok((map.values().copied().collect(), native_layout_flags(features, variable)))
+}
+
+fn native_layout_flags(features: wgt::Features, variable: bool) -> hal::BindGroupLayoutFlags {
+    let mut flags = crate::conv::bind_group_layout_flags(features);
+    flags.set(hal::BindGroupLayoutFlags::VARIABLE_TEXTURE_COUNT, variable);
+    flags
+}
+
 pub const SHADER_STAGE_COUNT: usize = hal::MAX_CONCURRENT_SHADER_STAGES;
 // Should be large enough for the largest possible texture row. This
 // value is enough for a 16k texture with float4 format.

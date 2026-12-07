@@ -51,29 +51,34 @@ pub(crate) fn read(r: impl BufRead, available: u64) -> Result<Cloud> {
     let read = |r: &mut dyn Read, b: &mut [u8]| -> Result<()> {
         r.read_exact(b).context("SPZ payload is corrupt or truncated; re-export the capture")
     };
-    for p in &mut cloud.positions {
-        for c in p {
+    let total = cloud.metadata.count as usize;
+    for _ in 0..total {
+        let mut p = [0.; 3];
+        for c in &mut p {
             let mut b = [0; 3]; read(&mut r, &mut b)?;
             let signed = i32::from_le_bytes([b[0], b[1], b[2], if b[2] & 128 != 0 {255} else {0}]);
             *c = signed as f32 * scale;
         }
+        push(&mut cloud.positions, total, p)?;
     }
-    for alpha in &mut cloud.opacities {
-        let mut b = [0]; read(&mut r, &mut b)?; *alpha = f32::from(b[0]) / 255.;
+    for _ in 0..total {
+        let mut b = [0]; read(&mut r, &mut b)?;
+        push(&mut cloud.opacities, total, f32::from(b[0]) / 255.)?;
     }
-    for dc in &mut cloud.harmonics[0] {
+    for _ in 0..total {
         let mut b = [0; 3]; read(&mut r, &mut b)?;
-        *dc = b.map(|v| (f32::from(v) / 255. - 0.5) / 0.15);
+        push(&mut cloud.harmonics[0], total, b.map(|v| (f32::from(v) / 255. - 0.5) / 0.15))?;
     }
-    for s in &mut cloud.scales {
+    for _ in 0..total {
         let mut b = [0; 3]; read(&mut r, &mut b)?;
-        *s = b.map(|v| (f32::from(v) / 16. - 10.).exp());
+        push(&mut cloud.scales, total, b.map(|v| (f32::from(v) / 16. - 10.).exp()))?;
     }
-    for q in &mut cloud.rotations {
+    for _ in 0..total {
+        let mut q = [0.; 4];
         if header.version == 2 {
             let mut b = [0; 3]; read(&mut r, &mut b)?;
             let xyz = b.map(|v| f32::from(v) / 127.5 - 1.);
-            *q = [xyz[0], xyz[1], xyz[2], (1. - xyz.iter().map(|v| v*v).sum::<f32>()).max(0.).sqrt()];
+            q = [xyz[0], xyz[1], xyz[2], (1. - xyz.iter().map(|v| v*v).sum::<f32>()).max(0.).sqrt()];
         } else {
             let mut b = [0; 4]; read(&mut r, &mut b)?;
             let mut bits = u32::from_le_bytes(b);
@@ -87,11 +92,12 @@ pub(crate) fn read(r: impl BufRead, available: u64) -> Result<Cloud> {
             ensure!(norm <= 1., "invalid SPZ packed rotation; re-export the capture");
             q[largest] = (1. - norm).sqrt();
         }
+        push(&mut cloud.rotations, total, q)?;
     }
-    for i in 0..cloud.metadata.count as usize {
+    for _ in 0..total {
         for coefficient in cloud.harmonics.iter_mut().skip(1) {
             let mut b = [0; 3]; read(&mut r, &mut b)?;
-            coefficient[i] = b.map(|v| (f32::from(v) - 128.) / 128.);
+            push(coefficient, total, b.map(|v| (f32::from(v) - 128.) / 128.))?;
         }
     }
     // Reading EOF also verifies gzip's checksum and declared uncompressed size.

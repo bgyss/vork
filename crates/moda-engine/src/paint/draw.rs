@@ -11,6 +11,7 @@
 //!   pattern pipeline (mask rides group 3),
 //! - bind groups are cached per (texture key, sampler kind).
 
+use std::io::Write as _;
 use std::collections::{HashMap, HashSet};
 
 use moda_scene::paint::{ImageMagFilter, ImageMinFilter, ImageSampler, ImageWrap};
@@ -435,8 +436,7 @@ impl PatternTextureCache {
             let max_dim = device.limits().max_texture_dimension_2d;
             let oversized = image.width.max(image.height) > max_dim;
             if oversized {
-                eprintln!(
-                    "moda-engine: WARN: pattern texture '{key}' ({}×{}) exceeds the device \
+                let _ = writeln!(std::io::stderr(), "moda-engine: WARN: pattern texture '{key}' ({}×{}) exceeds the device \
                      max_texture_dimension_2d ({max_dim}); rendering a transparent placeholder",
                     image.width, image.height
                 );

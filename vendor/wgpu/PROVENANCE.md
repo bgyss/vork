@@ -59,3 +59,7 @@ RequestDeviceError exposes the native core cause through core_error() so a
 caller can distinguish device loss during admission from a recoverable refusal.
 
 Device polling forwards the typed reason from core together with the driver diagnostic.
+
+Local allocation hint: Device::create_texture_with_dedicated_memory passes a targeted
+preference through normal texture validation and residency tracking. The Vulkan
+HAL uses it for large integer material textures.

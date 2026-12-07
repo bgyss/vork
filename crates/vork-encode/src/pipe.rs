@@ -1,7 +1,7 @@
 //! Bounded ordered handoff: pipe backpressure overlaps the next GPU readback.
 use anyhow::{Context, Result};
 use std::{
-    io::{Read, Write},
+    io::Write,
     process::{Child, ChildStderr, ChildStdin},
     sync::mpsc,
     thread,
@@ -65,36 +65,21 @@ impl Drop for Writer {
 }
 
 /// Drain stderr concurrently so ffmpeg cannot block behind its diagnostic pipe.
-pub(crate) struct Diagnostics(thread::JoinHandle<std::io::Result<Vec<u8>>>);
+pub(crate) struct Diagnostics(thread::JoinHandle<vork_inputs::DiagnosticTail>);
 impl Diagnostics {
-    pub(crate) fn new(mut stderr: ChildStderr) -> Result<Self> {
+    pub(crate) fn new(stderr: ChildStderr) -> Result<Self> {
         Ok(Self(
             thread::Builder::new()
                 .name("vork-ffmpeg-stderr".into())
-                .spawn(move || {
-                    let mut tail = std::collections::VecDeque::new();
-                    let mut chunk = [0; super::constants::FFMPEG_STDERR_BYTES];
-                    loop {
-                        let count = stderr.read(&mut chunk)?;
-                        if count == 0 {
-                            break;
-                        }
-                        tail.extend(&chunk[..count]);
-                        let excess = tail
-                            .len()
-                            .saturating_sub(super::constants::FFMPEG_STDERR_BYTES);
-                        tail.drain(..excess);
-                    }
-                    Ok(tail.into_iter().collect())
-                })?,
+                .spawn(move || vork_inputs::DiagnosticTail::read(stderr))?,
         ))
     }
     fn finish(self) -> Result<String> {
-        let bytes = self
+        let tail = self
             .0
             .join()
-            .map_err(|_| anyhow::anyhow!("ffmpeg stderr reader panicked"))??;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|_| anyhow::anyhow!("ffmpeg stderr reader panicked"))?;
+        Ok(tail.text())
     }
 }
 pub(crate) fn finish(
@@ -113,7 +98,7 @@ pub(crate) fn finish(
         let message = format!(
             "ffmpeg failed ({status}): {}\n{}",
             super::constants::FFMPEG_REQUIREMENT,
-            diagnostics.trim()
+            diagnostics
         );
         return match write_result {
             Err(error) => Err(error).context(message),

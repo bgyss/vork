@@ -23,6 +23,8 @@ public float surface_encode_visibility(float payload, uint mask) {
 public bool surface_world_specular(float encoded) {return encoded>=0.;}
 public float surface_specular_payload(float encoded) {return select(encoded<0.,-encoded-REG_WORLD_SPECULAR_OFFSET,encoded);}
 
+public bool casts_shadow(uint visibility) {return (visibility&REG_RAY_SHADOW)!=0u;}
+
 public bool light_receives(uint contribution, uint selection, uint groups) {
     return (contribution&REG_LIGHT_LINK_ALL)!=0u || links_intersect(selection,groups);
 }

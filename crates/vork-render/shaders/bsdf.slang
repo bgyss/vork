@@ -84,7 +84,7 @@ Layers layers<V:IVariant>(Closure c, float3 view, float coat_albedo=-1.) {
         l.scale=l.coat_energy*l.darkening*coat_absorption(c.coat_color,c.coat_weight,l.coat_path+coat_mean_path(c.coat_ior));
         let coat_roughness=specular_roughness(c.coat_roughness);
         let uv=ltc_uv(float2(coat_roughness,sqrt(1.-min(nv,1.))));
-        let amplitude=ltc_amplitude.SampleLevel(env_sampler,uv,0.);
+        let amplitude=ltc_fit(uv);
         l.coat_fresnel=l.coat_f0*amplitude.x+(1.-l.coat_f0)*amplitude.y;
     }
     if (V.layered && V.has_fuzz && c.fuzz_weight>0.) {
@@ -131,7 +131,7 @@ float3 surface_emission(Closure c,Layers l) {
 // src/ltc/README.md). Three 32² planes in the amplitude texture's blue channel.
 float fuzz_coefficient(float nv, float roughness, float2 tile) {
     let uv=(ltc_uv(float2(nv,roughness),REG_LTC_SIZE*.5)+tile)*.5;
-    return ltc_amplitude.SampleLevel(env_sampler,uv,0.).z;
+    return ltc_fit(uv).z;
 }
 float fuzz_albedo(float nv, float roughness) {
     return fuzz_coefficient(nv,roughness,float2(0.,1.));
@@ -189,10 +189,11 @@ float3 transport_probabilities(Closure c, float3 view, out float coat_probabilit
     let transmission=max(c.transmission_weight*(1.-c.base_metalness),0.);
     // Fresnel-weight transmitting surfaces without removing rough-interface
     // support across the macro-normal critical angle (microfacets may transmit).
-    var f=fresnel(max(dot(c.geometry_normal,view),0.),dielectric_ior(c));
-    if (c.thin_film_weight>0.) {f=dot(film_dielectric(max(dot(c.geometry_normal,view),0.),dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness),REG_LUMINANCE)*c.thin_film_weight+f*(1.-c.thin_film_weight);}
-    var reflected=f;
-    if (c.geometry_thin_walled) {reflected=lerp(f,sheet_reflectance(f),c.transmission_weight);f=sheet_reflectance(f);}
+    let cosine=max(dot(c.geometry_normal,view),0.);
+    float3 single;
+    let interface_f=dielectric_reflectance(c,cosine,c.geometry_thin_walled,single);
+    var f=dot(interface_f,REG_LUMINANCE);
+    let reflected=c.geometry_thin_walled ? dot(lerp(single,interface_f,c.transmission_weight),REG_LUMINANCE) : f;
     if (c.specular_roughness>0.) {f=clamp(f,.05,.95);}
     // Reserve samples in proportion to reflected energy for opaque dielectrics
     // too. Treating specular_weight=1 as unit reflectance wastes most paths on
@@ -212,7 +213,290 @@ float3 transport_probabilities(Closure c, float3 view) {
 }
 // Retain direction-independent transport work across sampling and both NEE
 // strategies. Directional response and joint event PDFs stay with each query.
-struct TransportPreparation { float3 probabilities; float coat_probability; float3 diffuse; float coat_albedo; float3 metal_compensation; float3 smooth_normal; float bump_alpha_squared; float3 interface_normal; int emitter_side; };
+// Couple the unescaped flux on both sides with a separable reciprocal lobe.
+// Optical phase space has measure n^2 cos(theta) dOmega. Consequently the
+// opposite hemisphere contributes eta^2 times its mean deficit to the split.
+struct GlassReturn { float probability; float reflect_probability; float3 normalization; };
+float glass_deficit(Closure c,float3 direction,float eta) {
+    if (c.specular_roughness_anisotropy>0.) {
+        return brushed_directional_deficit(mul(direction,microfacet_frame(c)),c.specular_roughness,
+            c.specular_roughness_anisotropy,eta,c.geometry_thin_walled);
+    }
+    let mu=abs(dot(c.geometry_normal,direction));
+    let energy=dielectric_directional_terms(mu,c.specular_roughness,eta);
+    return c.geometry_thin_walled ? energy.z : energy.y;
+}
+#ifndef VORK_NO_FILM
+// Each atlas texel stores four coefficients of the loss on a GGX VNDF draw:
+// D = E[1 - R] + E[(1 - F) (R - T)], with R/T the Smith escape weights.
+// The bake integrates geometry against the linear Fresnel basis. Only the
+// optical values at the knots depend on the film's index, thickness or colour.
+float film_ior_knot(uint index) {
+    let last=REG_COATED_FILM_IOR-1u;
+    return index<REG_COATED_FILM_IOR_HALF
+        ? REG_COATED_FILM_IOR_KNOTS[index] : 1.-REG_COATED_FILM_IOR_KNOTS[last-index];
+}
+void film_ior_weights(float eta,out uint first,out float4 weights) {
+    let q=eta/(1.+eta);
+    let low=min(q,1.-q);
+    uint i=0u;
+    [loop] while(i<REG_COATED_FILM_IOR_HALF-2u && low>REG_COATED_FILM_IOR_KNOTS[i+1u]) ++i;
+    let interval=q<=.5 ? i : (REG_COATED_FILM_IOR-2u)-i;
+    first=min(max(interval,1u)-1u,REG_COATED_FILM_IOR-4u);
+    let knots=float4(film_ior_knot(first),film_ior_knot(first+1u),
+        film_ior_knot(first+2u),film_ior_knot(first+3u));
+    // Cubic interpolation resolves the change in masked transmission close
+    // to index matching. These weights are shared by the directional and
+    // mean lookups, so averaging commutes with IOR interpolation.
+    let d=q-knots;
+    let a=knots.x-knots.yzw;
+    let b=knots.y-knots.xzw;
+    let c=knots.z-knots.xyw;
+    let e=knots.w-knots.xyz;
+    weights=float4(d.y*d.z*d.w/(a.x*a.y*a.z),d.x*d.z*d.w/(b.x*b.y*b.z),
+        d.x*d.y*d.w/(c.x*c.y*c.z),d.x*d.y*d.z/(e.x*e.y*e.z));
+}
+struct FilmDeficitLookup {
+    float3 inverse_extent;
+    float roughness;
+    float anisotropy;
+    float grazing_anisotropy;
+    uint ior_first;
+    float4 ior_weights;
+    float mu;
+    float grazing_mu;
+    float grazing_mean_scale;
+    float grazing_tail;
+    float grazing_tail_mean;
+    float azimuth;
+};
+FilmDeficitLookup film_deficit_lookup(Closure c, float3 direction) {
+    let local=abs(mul(direction,microfacet_frame(c)));
+    let azimuth=any(local.xy!=float2(0.)) ? atan2(local.y,local.x) : 0.;
+    uint first;float4 weights;
+    film_ior_weights(dielectric_ior(c),first,weights);
+    let mu=saturate(local.z);
+    let roughness=saturate(c.specular_roughness);
+    let alpha=specular_alpha(roughness);
+    let floor_alpha=specular_alpha(0.);
+    let roughness_intervals=float(REG_COATED_FILM_ROUGHNESS-1u);
+    let first_rough=1./roughness_intervals;
+    let first_rough_alpha=first_rough*first_rough;
+    let grazing_end=float(REG_COATED_FILM_GRAZING_END_ROW);
+    let mu_intervals=float(REG_COATED_FILM_MU-1u);
+    let anisotropy_intervals=float(REG_COATED_FILM_ANISOTROPY-1u);
+    var row=roughness*roughness_intervals;
+    var normalized_mu=mu;
+    var grazing_anisotropy=0.;
+    var grazing_mu=0.;
+    var grazing_mean_scale=0.;
+    var grazing_tail=1.;
+    var grazing_tail_mean=0.;
+    if(row<grazing_end) {
+        if(alpha<first_rough_alpha) row=(alpha-floor_alpha)/(first_rough_alpha-floor_alpha);
+        // Align narrow GGX lobes in x=mu/(25*alpha) before blending.
+        // The fit at roughness .2 uses x=mu and the ordinary cosine grid.
+        // The minor GGX axis can hit the alpha floor before the major
+        // one. Use the actual axes so that changing the physical aspect
+        // ratio does not shift or average away the grazing peak.
+        let axes=microfacet_alpha(c);
+        let grazing_limit=float(REG_COATED_FILM_GRAZING_LIMIT);
+        let grazing_scale=float(REG_COATED_FILM_GRAZING_SCALE);
+        let width=min(grazing_limit*sqrt(.5*dot(axes,axes)),1.);
+        grazing_anisotropy=anisotropy_intervals*(1.-sqrt(saturate(axes.y/axes.x)));
+        normalized_mu=saturate(mu/width);
+        let scale=grazing_scale/grazing_limit;
+        let ratio=scale/(scale+normalized_mu);
+        let limit_ratio=grazing_scale/(grazing_scale+grazing_limit);
+        grazing_mu=mu_intervals*saturate((1.-ratio*ratio)/(1.-limit_ratio*limit_ratio));
+        // Use the inverse-square GGX tail beyond x=1. Its projected
+        // integral is the last directional knot times 2*width^2*log(1/width).
+        let tail_ratio=width/max(width,mu);
+        grazing_tail=tail_ratio*tail_ratio;
+        grazing_mean_scale=width*width;
+        grazing_tail_mean=-2.*grazing_mean_scale*log(width);
+    }
+    return FilmDeficitLookup(1./scattering_fit_extent(),row,
+        saturate(c.specular_roughness_anisotropy)*anisotropy_intervals,grazing_anisotropy,first,weights,
+        pow(normalized_mu,2./float(REG_COATED_FILM_MU_MEASURE_POWER))*mu_intervals,grazing_mu,grazing_mean_scale,grazing_tail,grazing_tail_mean,azimuth*(2.*float(REG_COATED_FILM_AZIMUTH_SPANS)/REG_PI));
+}
+float3 film_deficit_tile(FilmDeficitLookup fit,uint ior,uint aniso,uint group) {
+    let tile=(ior*REG_COATED_FILM_ANISOTROPY+aniso)*REG_COATED_FILM_GROUPS+group;
+    return float3((tile%REG_COATED_FILM_COLUMNS)*REG_COATED_FILM_TILE_WIDTH,
+        (tile/REG_COATED_FILM_COLUMNS%REG_COATED_FILM_ROWS)*REG_COATED_FILM_ROUGHNESS,
+        REG_SCATTERING_FIT_BASE_DEPTH+(tile/REG_COATED_FILM_TILES_PER_SLAB)*REG_COATED_FILM_AZIMUTH)+.5;
+}
+float4 film_deficit_sample(FilmDeficitLookup fit,float3 tile,float column,float row,float plane) {
+    return scattering_fits.SampleLevel(env_sampler,
+        (tile+float3(column,row,plane))*fit.inverse_extent,0.);
+}
+float4 film_deficit_texel<let mean:bool,let grazing:bool>(FilmDeficitLookup fit,float3 tile,float plane) {
+    let grazing_end=float(REG_COATED_FILM_GRAZING_END_ROW);
+    let mean_column=float(REG_COATED_FILM_MU);
+    let row=grazing ? min(fit.roughness,grazing_end-1.) : max(fit.roughness,grazing_end);
+    let column=mean ? mean_column : (grazing ? fit.grazing_mu : fit.mu);
+    let value=film_deficit_sample(fit,tile,column,row,plane);
+    if(!grazing && fit.roughness>=grazing_end) return value;
+    if(!mean) return value*fit.grazing_tail;
+    let tail=film_deficit_sample(fit,tile,mean_column,row,float(REG_COATED_FILM_TAIL_PLANE));
+    return value*fit.grazing_mean_scale+tail*fit.grazing_tail_mean;
+}
+// Mean terms integrate the same angular interpolant as directional terms.
+[noinline]
+float4 film_deficit_patch<let mean:bool,let grazing:bool>(FilmDeficitLookup fit,float3 tile) {
+    let anisotropy=grazing ? fit.grazing_anisotropy : fit.anisotropy;
+    if(mean || anisotropy==0.) return film_deficit_texel<mean,grazing>(fit,tile,0.);
+    let sector=min(uint(fit.azimuth),REG_COATED_FILM_AZIMUTH_SPANS-1u);
+    let t=saturate(fit.azimuth-float(sector));
+    let s=1.-t;
+    let plane=float(sector*3u);
+    let a=film_deficit_texel<false,grazing>(fit,tile,plane);
+    let b=film_deficit_texel<false,grazing>(fit,tile,plane+1.);
+    let c=film_deficit_texel<false,grazing>(fit,tile,plane+2.);
+    let d=film_deficit_texel<false,grazing>(fit,tile,plane+3.);
+    return (s*s*s)*a+(3.*s*s*t)*b+(3.*s*t*t)*c+(t*t*t)*d;
+}
+float4 film_deficit_index<let mean:bool,let grazing:bool>(FilmDeficitLookup fit,uint ior,uint group) {
+    let anisotropy=grazing ? fit.grazing_anisotropy : fit.anisotropy;
+    let lo=min(uint(anisotropy),REG_COATED_FILM_ANISOTROPY-2u);
+    let t=anisotropy-float(lo);
+    let a=film_deficit_patch<mean,grazing>(fit,film_deficit_tile(fit,ior,lo,group));
+    if(t==0.) return a;
+    let b=film_deficit_patch<mean,grazing>(fit,film_deficit_tile(fit,ior,lo+1u,group));
+    return lerp(a,b,t);
+}
+float4 film_deficit_ior_sum<let mean:bool,let grazing:bool>(FilmDeficitLookup fit,uint group) {
+    var result=float4(0.);
+    [loop] for(uint i=0u;i<4u;i++) {
+        let weight=fit.ior_weights[i];
+        if(abs(weight)>1e-6) result+=weight*film_deficit_index<mean,grazing>(fit,fit.ior_first+i,group);
+    }
+    return result;
+}
+float4 film_deficit_coefficients<let mean:bool>(FilmDeficitLookup fit,uint group) {
+    let grazing_end=float(REG_COATED_FILM_GRAZING_END_ROW);
+    if(fit.roughness>=grazing_end) return film_deficit_ior_sum<mean,false>(fit,group);
+    let grazing=film_deficit_ior_sum<mean,true>(fit,group);
+    let last_grazing=grazing_end-1.;
+    if(fit.roughness<=last_grazing) return grazing;
+    let rough=film_deficit_ior_sum<mean,false>(fit,group);
+    return lerp(grazing,rough,fit.roughness-last_grazing);
+}
+float film_facet_cosine(float u,float eta) {
+    let low=u*u;
+    return eta<1. ? sqrt(max(1.-eta*eta*(1.-low*low),0.)) : low;
+}
+// Integral of the unit-mean Airy transmission over phase with fixed
+// interface amplitudes. Reduce the end phase before evaluating atan.
+float2 film_transmission_phase_integral(float phase,float2 product) {
+    let periods=floor((phase+REG_PI)/REG_TAU);
+    let reduced=phase-periods*REG_TAU;
+    let angle=.5*reduced;
+    return periods*REG_TAU+2.*atan2((1.-product)*sin(angle),(1.+product)*cos(angle));
+}
+[noinline]
+float3 film_return_transmission(Closure c,float u,float eta) {
+    let cosine=film_facet_cosine(u,eta);
+    let transmission=1.-dielectric_reflectance(c,cosine,false);
+    if(vork_path_wavelength<=0.) return transmission;
+
+    // Monochromatic fringes can run faster than the angular knots. Average
+    // the Airy transmission across the knot footprint, holding the slowly
+    // varying interface amplitudes at the centre. The main lobes still use
+    // exact point Fresnel. RGB already averages wavelengths in its observer.
+    let lower=film_facet_cosine(max(0.,u-.65/15.),eta);
+    let upper=film_facet_cosine(min(1.,u+.65/15.),eta);
+    let film_ior2=c.thin_film_ior*c.thin_film_ior;
+    let centre2=film_ior2-1.+cosine*cosine;
+    if(centre2<=0.) return transmission;
+    let lower2=max(0.,film_ior2-1.+lower*lower);
+    let upper2=max(0.,film_ior2-1.+upper*upper);
+    let scale=2.*REG_TAU*1000.*c.thin_film_thickness/vork_path_wavelength;
+    let phase0=scale*sqrt(lower2);
+    let phase1=scale*sqrt(upper2);
+    let span=phase1-phase0;
+    if(!(span>1.) || !isfinite(span)) return transmission;
+    let cf=sqrt(centre2)/c.thin_film_ior;
+    let cb=sqrt(max(0.,1.-(1.-cosine*cosine)/(eta*eta)));
+    let f=film_interface(cosine,eta,c.thin_film_ior,cf,cb);
+    let product=clamp(f.r12*f.r23,float2(-.999999),float2(.999999));
+    let dc=(1.-f.r12*f.r12)*(1.-f.r23*f.r23)/(1.-product*product);
+    let integral=film_transmission_phase_integral(phase1,product)
+        -film_transmission_phase_integral(phase0,product);
+    let filtered=.5*dot(dc,integral/span);
+    let bare=1.-fresnel(cosine,eta);
+    let coating=lerp(bare,saturate(filtered),film_coverage(c));
+    return lerp(transmission,float3(coating),saturate((span-1.)*.5));
+}
+[noinline]
+void film_glass_deficits<let directional:bool,let mean:bool>(Closure c,float3 direction,
+    out float3 deficit,out float3 average) {
+    let eta=dielectric_ior(c);
+    let fit=film_deficit_lookup(c,direction);
+    deficit=float3(0.);
+    average=float3(0.);
+    [loop] for(uint group=0u;group<4u;group++) {
+        let direction_loss=directional ? film_deficit_coefficients<false>(fit,group) : float4(0.);
+        let mean_loss=mean ? film_deficit_coefficients<true>(fit,group) : float4(0.);
+        [loop] for(uint i=0u;i<4u;i++) {
+            let knot=group*4u+i;
+            var transmission=float3(1.);
+            if(knot!=0u) {
+                // The angle in the lower-index medium resolves the
+                // square-root cusp on the transmitting side of the TIR edge.
+                transmission=film_return_transmission(c,float(knot)/15.,eta);
+            }
+            deficit+=direction_loss[i]*transmission;
+            average+=mean_loss[i]*transmission;
+        }
+    }
+    deficit=saturate(deficit);
+    average=saturate(average);
+}
+#endif
+GlassReturn glass_return(Closure c,float3 view) {
+    GlassReturn result={};
+    let eta=dielectric_ior(c);
+    if (c.transmission_weight<=0. || c.base_metalness>=1. || c.specular_roughness==0. || eta==1.) return result;
+#ifndef VORK_NO_FILM
+    if (!c.geometry_thin_walled && film_coverage(c)>0.) {
+        float3 deficit,same;
+        film_glass_deficits<true,true>(c,view,deficit,same);
+        let budget=c.transmission_weight*(1.-c.base_metalness)*deficit;
+        result.probability=min(dot(budget,REG_LUMINANCE),.99);
+        if (result.probability<=0.) return result;
+        float3 unused,other;
+        let reverse=exiting_closure(c,-c.geometry_normal);
+        film_glass_deficits<false,true>(reverse,-view,unused,other);
+        let total=same+eta*eta*other;
+        result.normalization=budget/max(total,float3(1e-20));
+        result.reflect_probability=saturate(dot(result.normalization*same,REG_LUMINANCE)/dot(budget,REG_LUMINANCE));
+        return result;
+    }
+#endif
+    let deficit=glass_deficit(c,view,eta);
+    float same,other;
+    if (c.specular_roughness_anisotropy>0.) {
+        let means=brushed_mean_deficits(c.specular_roughness,c.specular_roughness_anisotropy,eta,c.geometry_thin_walled);
+        same=means.x;other=means.y;
+    } else {
+        same=dielectric_mean_deficit(c.specular_roughness,eta,c.geometry_thin_walled);
+        other=c.geometry_thin_walled ? same : dielectric_mean_deficit(c.specular_roughness,1./eta,false);
+    }
+    let budget=c.transmission_weight*(1.-c.base_metalness)*deficit;
+    if (same<=0. || budget<=0.) return result;
+    result.probability=min(budget,.99);
+    if (c.geometry_thin_walled) {
+        result.reflect_probability=sheet_reflectance(fresnel(2./3.,eta));
+        result.normalization=budget/same;
+    } else {
+        let total=same+eta*eta*other;
+        result.reflect_probability=same/total;
+        result.normalization=budget/total;
+    }
+    return result;
+}
+struct TransportPreparation { GlassReturn glass; float3 probabilities; float coat_probability; float3 diffuse; float coat_albedo; float3 metal_compensation; float3 smooth_normal; float bump_alpha_squared; float3 interface_normal; int emitter_side; };
 // Rotate an invalid mapped interface normal toward the incident face until
 // its mirror ray is above that face (Cycles' geometric reflection criterion).
 // In the face-normal plane R.z=Iz*cos(2 theta)+Ix*sin(2 theta). Solve the
@@ -241,7 +525,8 @@ TransportPreparation transport_prepare<V:IVariant=Unspecialized>(Closure c, floa
     let deviation=abs(dot(smooth_normal,c.geometry_normal));
     // Estevez, Lecocq & Stein (Ray Tracing Gems, ch. 12), Eq. 2.
     let bump_alpha_squared=clamp((1.-deviation*deviation)/max(8.*deviation*deviation,1e-20),0.,1.);
-    return TransportPreparation(probabilities,coat_probability,direct_diffuse(base_c,view),coat,transport_metal_compensation(base_c,view),smooth_normal,bump_alpha_squared,base_c.geometry_normal,0);
+    let glass=glass_return(base_c,view);
+    return TransportPreparation(glass,probabilities,coat_probability,direct_diffuse(base_c,view),coat,transport_metal_compensation(base_c,view),smooth_normal,bump_alpha_squared,base_c.geometry_normal,0);
 }
 TransportPreparation transport_prepare<V:IVariant=Unspecialized>(Closure c, float3 view, bool coat_albedo=false) {
     // Closure-only queries have no separate face: retain the authored interface.
@@ -266,9 +551,7 @@ bool transport_shared_interface(Closure c) {
 }
 float transport_interface_reflection(Closure c,float3 view,float3 h,int emitter_side) {
     if (emitter_side!=0) {return emitter_side>0 ? 1. : 0.;}
-    var f=fresnel(max(dot(view,h),0.),dielectric_ior(c));
-    if (c.thin_film_weight>0.) {f=lerp(f,dot(film_dielectric(max(dot(view,h),0.),dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness),REG_LUMINANCE),c.thin_film_weight);}
-    if (c.geometry_thin_walled) {f=sheet_reflectance(f);}
+    let f=dot(dielectric_reflectance(c,max(dot(view,h),0.),c.geometry_thin_walled),REG_LUMINANCE);
     let reflection=max(lerp(f*max(dot(c.specular_color,REG_LUMINANCE),0.),c.specular_weight,c.base_metalness),0.);
     let transmission=max(c.transmission_weight*(1.-c.base_metalness)*(1.-f),0.);
     return reflection+transmission>0. ? reflection/(reflection+transmission) : 0.;
@@ -306,7 +589,8 @@ Closure transport_coat_closure(Closure c) {
 float transport_pdf_mask(Closure c, float3 view, float3 direction, uint mask, TransportPreparation prepared) {
     let p=prepared.probabilities;
     let q=prepared.coat_probability;
-    var pdf=(1.-q)*select((mask&REG_RAY_DIFFUSE)!=0u,p.x*(dot(c.geometry_normal,direction)>0. ? 1.-thin_diffuse_probability(c) : thin_diffuse_probability(c))*abs(dot(c.geometry_normal,direction))/REG_PI,0.);
+    let primary=(1.-q)*(1.-prepared.glass.probability);
+    var pdf=primary*select((mask&REG_RAY_DIFFUSE)!=0u,p.x*(dot(c.geometry_normal,direction)>0. ? 1.-thin_diffuse_probability(c) : thin_diffuse_probability(c))*abs(dot(c.geometry_normal,direction))/REG_PI,0.);
     // A diffuse-only connection has no competing microfacet event.
     if (mask==REG_RAY_DIFFUSE) {return pdf;}
     let base=transport_interface_closure(c,prepared);let n=base.geometry_normal;let nl=dot(n,direction);
@@ -314,11 +598,17 @@ float transport_pdf_mask(Closure c, float3 view, float3 direction, uint mask, Tr
         let coat=transport_coat_closure(c);let h=normalize(view+direction);
         pdf+=q*microfacet_distribution(coat,h)*transport_visible_scale(coat,view)/4.;
     }
-    if (nl<=0.) {return pdf+(1.-q)*select((mask&REG_RAY_TRANSMISSION)!=0u,transport_transmission_probability(base,view,direction,p,prepared.emitter_side)*transport_transmission(base,view,direction,layers<Unspecialized>(c,view,prepared.coat_albedo)).pdf,0.);}
+    if (prepared.glass.probability>0.) {
+        let reflected=nl>0.;
+        let event=reflected ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION;
+        let branch=reflected ? prepared.glass.reflect_probability : 1.-prepared.glass.reflect_probability;
+        if ((mask&event)!=0u) pdf+=(1.-q)*prepared.glass.probability*branch*abs(nl)/REG_PI;
+    }
+    if (nl<=0.) {return pdf+primary*select((mask&REG_RAY_TRANSMISSION)!=0u,transport_transmission_probability(base,view,direction,p,prepared.emitter_side)*transport_transmission(base,view,direction,layers<Unspecialized>(c,view,prepared.coat_albedo)).pdf,0.);}
     let h=normalize(view+direction);
     let d=microfacet_distribution(base,h);
     let reflection=transport_shared_interface(base) ? (1.-p.x)*transport_interface_reflection(base,view,h,prepared.emitter_side) : p.y;
-    return pdf+(1.-q)*select((mask&REG_RAY_SPECULAR)!=0u,reflection*(d*transport_visible_scale(base,view)/4.),0.);
+    return pdf+primary*select((mask&REG_RAY_SPECULAR)!=0u,reflection*(d*transport_visible_scale(base,view)/4.),0.);
 }
 float transport_pdf_mask(Closure c, float3 view, float3 direction, uint mask) {
     return transport_pdf_mask(c,view,direction,mask,transport_prepare(c,view));
@@ -344,13 +634,15 @@ TransmissionResponse transport_transmission(Closure c, float3 view, float3 direc
         let a=specular_alpha(c.specular_roughness);
         f*=microfacet_visibility(c,view,direction)/max(smith_visibility(max(dot(n,view),.0001),abs(dot(n,direction)),a,1e-20),1e-30);
     }
-    if (c.thin_film_weight>0.) {
-        let base_f=fresnel(abs(dot(view,h)),dielectric_ior(c));
-        var film_f=lerp(float3(base_f),film_dielectric(abs(dot(view,h)),dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness),c.thin_film_weight);
-        var original_f=base_f;
-        if (c.geometry_thin_walled) {film_f=2.*film_f/(1.+film_f);original_f=sheet_reflectance(base_f);}
+#ifndef VORK_NO_FILM
+    if (film_coverage(c)>0.) {
+        let cosine=abs(dot(view,h));
+        let base_f=fresnel(cosine,dielectric_ior(c));
+        let original_f=c.geometry_thin_walled ? sheet_reflectance(base_f) : base_f;
+        let film_f=dielectric_reflectance(c,cosine,c.geometry_thin_walled);
         transmission_scale=(1.-film_f)/max(1.-original_f,1e-20);
     }
+#endif
     if (result.pdf>0.) {
         result.pdf*=transport_visible_scale(c,view)*abs(dot(view,h))/dot(n,h);
     }
@@ -380,7 +672,30 @@ float3 transport_eval_mask(Closure c, float3 view, float3 direction, uint mask, 
     let diffuse_mask=dot(c.geometry_normal,direction)>0. ? mask&REG_RAY_DIFFUSE : 0u;
     let layer=layer_direct<Unspecialized>(l,layer_c,view,direction,mask&REG_RAY_SPECULAR)
         +bump*layer_direct<Unspecialized>(l,layer_c,view,direction,diffuse_mask);
-    return transmitted+l.throughput*(coat_scale(l,c,direction,false)*specular+coat_scale(l,c,direction,behind)*diffuse)+layer;
+    var multiple=float3(0.);
+    if (any(prepared.glass.normalization>float3(0.))) {
+        let reflected=ni>0.;
+        let event=reflected ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION;
+        if ((mask&event)!=0u) {
+            let eta=dielectric_ior(base_c);
+            let reverse_eta=reflected || c.geometry_thin_walled ? eta : 1./eta;
+            float3 exit_deficit;
+#ifndef VORK_NO_FILM
+            if (!c.geometry_thin_walled && film_coverage(base_c)>0.) {
+                // Convert the film's index and thickness to the other medium's units.
+                let exit_c=reflected ? base_c : exiting_closure(base_c,-base_c.geometry_normal);
+                float3 unused;
+                film_glass_deficits<true,false>(exit_c,direction,exit_deficit,unused);
+            } else
+#endif
+            {exit_deficit=glass_deficit(base_c,direction,reverse_eta);}
+            let split=c.geometry_thin_walled ? (reflected ? prepared.glass.reflect_probability : 1.-prepared.glass.reflect_probability) : 1.;
+            let tint=reflected ? c.specular_color : surface_transmission_tint(base_c);
+            // In radiance mode eta^-2 cancels the transmission phase-space factor.
+            multiple=l.throughput*coat_scale(l,c,direction,!reflected)*tint*(prepared.glass.normalization*exit_deficit*split*abs(ni)/REG_PI);
+        }
+    }
+    return multiple+transmitted+l.throughput*(coat_scale(l,c,direction,false)*specular+coat_scale(l,c,direction,behind)*diffuse)+layer;
 }
 float3 transport_eval_mask(Closure c, float3 view, float3 direction, uint mask) {
     return transport_eval_mask(c,view,direction,mask,transport_prepare(c,view));
@@ -392,17 +707,14 @@ float3 transport_eval(Closure c, float3 view, float3 direction) {
 float3 transport_delta_transmittance(Closure c,float3 view,TransportPreparation prepared) {
     let base=transport_interface_closure(c,prepared);
     let n=prepared.interface_normal;
-    var interface_fresnel=fresnel(max(dot(n,view),0.),dielectric_ior(base));
-    if (base.geometry_thin_walled) {interface_fresnel=sheet_reflectance(interface_fresnel);}
-    var transmitted=float3(1.-interface_fresnel);
-    if (c.thin_film_weight>0. && c.thin_film_thickness>0.) {
-        var film_f=film_dielectric(max(dot(n,view),0.),dielectric_ior(base),c.thin_film_ior,c.thin_film_thickness);
-        if (base.geometry_thin_walled) {film_f=2.*film_f/(1.+film_f);}
-        transmitted=lerp(transmitted,1.-film_f,c.thin_film_weight);
+    var transmitted=1.-dielectric_reflectance(base,max(dot(n,view),0.),base.geometry_thin_walled);
+#ifndef VORK_NO_FILM
+    if (film_coverage(base)>0.) {
         // Equal exterior/substrate IOR is a direction delta even when the
         // reflecting film is rough. Reserve its integrated reflected energy.
         if (dielectric_ior(base)==1. && base.specular_roughness>0.) {transmitted=1.-surface_directional_albedo(base,view,base.geometry_thin_walled);}
     }
+#endif
     let l=layers<Unspecialized>(c,view,prepared.coat_albedo);
     return surface_transmission_tint(base)
         *base.transmission_weight*(1.-base.base_metalness)*transmitted*l.crossing*l.throughput;
@@ -471,12 +783,13 @@ BsdfSample transport_continuous_weight(Closure c,float3 view,BsdfSample result,T
     return result;
 }
 
-BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPreparation prepared,out bool continuous) {
+BsdfSample transport_sample<let null_only:bool=false>(Closure c, float3 view, float3 random, TransportPreparation prepared,out bool continuous) {
     continuous=false;
     BsdfSample result={};let p=prepared.probabilities;let n=prepared.interface_normal;
     let q=prepared.coat_probability;
     let coat_selected=random.z<q;
     if (coat_selected) {
+        if (null_only) return result;
         let coat=transport_coat_closure(c);
         if (dot(coat.geometry_normal,view)<=0.) {return result;}
         result.event=REG_RAY_SPECULAR;
@@ -491,14 +804,24 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
     } else {
         let base=transport_interface_closure(c,prepared);
         random.z=(random.z-q)/max(1.-q,1e-20);
+        // A null interface has zero glass-return probability and no rough BTDF.
+        if (!null_only && random.z<prepared.glass.probability) {
+            let reflected=random.z<prepared.glass.probability*prepared.glass.reflect_probability;
+            let radius=sqrt(random.x);let phi=REG_TAU*random.y;
+            result.direction=basis_direction(reflected ? n : -n,float3(radius*cos(phi),radius*sin(phi),sqrt(1.-random.x)));
+            result.event=reflected ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION;
+            continuous=true;return result;
+        }
+        if (!null_only) random.z=(random.z-prepared.glass.probability)/(1.-prepared.glass.probability);
         if (random.z<p.x) {
+            if (null_only) return result;
             let radius=sqrt(random.x);let phi=REG_TAU*random.y;
             let back=thin_diffuse_probability(c);
             let selected=random.z/max(p.x,1e-20);
             let normal=selected<back ? -c.geometry_normal : c.geometry_normal;
             result.direction=basis_direction(normal,float3(radius*cos(phi),radius*sin(phi),sqrt(1.-random.x)));
             result.event=REG_RAY_DIFFUSE;
-        } else if (transport_shared_interface(base)) {
+        } else if (!null_only && transport_shared_interface(base)) {
             let h=transport_visible_normal(base,view,random.xy);
             let reflection=transport_interface_reflection(base,view,h,prepared.emitter_side);
             if ((random.z-p.x)/(1.-p.x)<reflection) {
@@ -509,15 +832,17 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
                 if (dot(result.direction,result.direction)==0. || dot(n,result.direction)>=0.) {return BsdfSample();}
             }
         } else if (random.z<p.x+p.y) {
+            if (null_only) return result;
             let h=transport_visible_normal(base,view,random.xy);
             result.direction=reflect(-view,h);result.event=REG_RAY_SPECULAR;
         } else if (p.z>0.) {
             let eta=1./dielectric_ior(base);
-            if (transport_rough_transmission(base)) {
+            if (!null_only && transport_rough_transmission(base)) {
                 let h=transport_visible_normal(base,view,random.xy);
                 if (dot(view,h)<=0.) {return result;}
                 result.direction=transport_transmission_direction(base,view,h);result.event=REG_RAY_TRANSMISSION;
                 if (dot(result.direction,result.direction)==0. || dot(n,result.direction)>=0.) {return result;}
+                if (prepared.glass.probability>0.) {continuous=true;return result;}
                 let response=transport_transmission(base,view,result.direction,layers<Unspecialized>(c,view,prepared.coat_albedo));
                 result.pdf=(1.-q)*p.z*response.pdf;
                 if (result.pdf>0.) {result.weight=response.value/result.pdf;}

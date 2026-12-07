@@ -1,18 +1,18 @@
 {
-  "version": 4,
-  "base": "std/final",
-  "raster": {
-    "filtering": "whole_image_oidn",
-    "fallback_samples": 32,
-    "diffuse_gi": "auto",
-    "reflections": "auto",
-    "refraction": "auto",
-    "shadows": "auto"
+  "version": 5,
+  "description": "Approximates physical shading with raster visibility and one diffuse bounce, one glossy bounce and up to twelve transmission bounces. Omits media and lens blur, draws hair as lit curves.",
+  "primary": "raster",
+  "shading": "material",
+  "secondary": {
+    "bounces": 12,
+    "diffuse": {"bounces": 1},
+    "glossy": {"bounces": 1},
+    "transmission": {"bounces": 12}
   },
-  "settings": {
-    "samples": 8,
-    "seed": 0,
-    "denoise": true
+  "sampling": {
+    "samples": "auto",
+    "auto_samples": 8,
+    "fallback_samples": 32
   },
-  "description": "Final rendering with scene-ray lighting and whole-image OIDN or a 32-sample film fallback."
+  "reconstruct": "auto"
 }

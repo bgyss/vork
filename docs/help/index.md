@@ -1,21 +1,31 @@
-vork — 2D and 3D rendering from scene JSON.
-
+vork renders 2D and 3D scene JSON on the GPU. On a new machine, run vork setup.
 FIRST IMAGE
+<!-- help-example first-image -->
 vork init my-shot
 cd my-shot
+vork check scene.json
 vork render scene.json --out shot.png
-Edit scene.json and render again. See vork help init for SDK scaffolds.
-GPU and CPU requirements: vork help limits. Source builds: vork help build.
+vork ask scene.json '[{"node":"blue","read":"screen"}]'
+<!-- /help-example -->
+Inspect shot.png and the sphere’s screen bounds. Edit scene.json and repeat.
+<!-- help-example skills -->
 Authoring skill: vork skills add
+<!-- /help-example -->
 
 TOPICS
-Start: init, sdk, check, ask, contract, upgrade
-Scene: nodes, composition, text, path, mesh, asset, cameras, lights, materials
-Assets and effects: geometry, curves, buffers, images, paint, fog, programs, std, fluid, smoke, cloth, blender
-Motion and compositing: animation, springs, sequences, captions, compositor, light-paths
-Delivery: render, profiles, outputs, camera-json, parallel-mp4, export
-Setup and diagnostics: build, limits, errors, diagnostics
-Use vork help TOPIC [--all], vork help LIB MODULE, or vork help field PATH. For the scene reference, use vork help --all.
+Start: init, examples, sdk, contract, check, ask, upgrade
+2D canvas: composition, text, path, paint, images
+3D: nodes, mesh, asset, geometry, cameras, lights, materials, curves, buffers
+Shading and effects: programs, std, blender, toon, fog, fluid, cloth
+Motion: animation, springs, sequences, captions, sound, audio
+Compositing: compositor, light-paths
+Geometry builders: geo, geo/boolean, geo/bevel, geo/terrain, geo/scatter
+Simulation: sim, sim/rigid, sim/soft, sim/smoke
+Render: profiles, render, session, outputs, camera-json
+Delivery: parallel-mp4, export, take
+Troubleshooting: limits, diagnostics, errors, build
+Use vork help TOPIC [--all] (e.g. vork help 2d), vork help field PATH,
+or vork help --all for the scene reference.
 
 <!-- all -->
 RENDERING
@@ -31,14 +41,15 @@ for delivery (default), std/path for full bounce lighting. See vork help profile
 Call overrides: vork help render.
 
 COMMANDS
+vork write-scene SCENE|- --output FILE [--base-dir DIR]    Save JSON and packed buffer sidecars
 vork check SCENE|- [--profile P] [--shaders]    Validate on CPU
 vork ask SCENE QUESTIONS|-                    Read values without rendering
 vork export SCENE --out ASSET.glb [--root NODE] [--at SECONDS]
 vork std FUNCTION JSON    JSON argument and result; '-' reads stdin
 vork setup                Install OpenVDB support, check GPU/tools and warm common pipelines
-vork setup --all          Warm all bundled programs, profiles and fixed pipelines, including Vulkan medium first outputs, without a shader time limit
+vork setup --all          Warm all bundled programs, profiles and fixed pipelines, including Vulkan medium first outputs, without a shader time limit; then installs the OpenUSD reader (a failed download warns)
+vork setup --usd          Install only the OpenUSD reader for USD import; fails if it cannot
 vork setup --skip-warmup  Install OpenVDB support and check GPU/tools; --verbose shows raw encoder probes
-2D canvas: vork help nodes, then vork help composition, vork help text, vork help path.
 
 CONVENTIONS
 Units: metres, seconds, radians; lens/sensor mm; linear Rec.709.
@@ -86,6 +97,7 @@ Node {
   children: node[] = []
   clip-path: node-name|null; 2D; that node's shape, in this node's coordinates, clips this node; it is not painted itself
   composition: composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent
+  extras: object|null; free-form JSON for tools, such as their own IDs; rendering ignores it; read back with ask field nodes.NAME.extras; a session open that changes only extras keeps the installation (reuse: reused)
   filter: string|null; 2D; blur(), brightness(), contrast(), drop-shadow(), grayscale(), hue-rotate(), invert(), opacity(), saturate(), sepia(); nonzero lengths require px; blur length is the Gaussian standard deviation before transforms
   isolation: auto|isolate = auto
   mask: node-name|null; 2D; that node's picture, in this node's coordinates, masks this node; it is not painted itself
@@ -93,6 +105,7 @@ Node {
   mix-blend-mode: normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity = normal
   name: string = ""; globally unique, including imported nodes
   opacity: number = 1; 2D; 0..1; the node's picture, children included, placed once
+  rig: ordered IK records; target and optional pole are scene nodes
   rotation: [x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ) = [0,0,0,1]
   scale: [x,y,z] = [1,1,1]; any zero world-scale component hides geometry, including children
   target: node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation
@@ -129,12 +142,13 @@ Light (type: light) {
   medium: material-name|inline material|null; environment only; authored medium program for world fog
   shape: sun|point|spot|rectangle|ellipse|environment
   size: number = 1; only rectangle or ellipse lights; rectangle full side, ellipse diameter; size_y sets the second axis
+  spread: full emission angle in radians for rectangle and ellipse lights = 3.1415927; narrowing preserves power and softens the edge
 }
 
 Text (type: text, canvas) {
   content: string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines
   fill: "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material} = #000
-  font: file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family
+  font: file-path|file-path[]; scene-relative .ttf/.otf/.ttc/.otc; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family
   width: number|null; px; lines wrap and align in it; null = no wrapping
 }
 
@@ -145,10 +159,11 @@ Path (type: path, canvas) {
 
 Material {
   buffer.buffer: buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored
+  coverage.object_index: array of object IDs selected before the four-rank cutoff; ID 0 selects background
   double_sided: bool = true
   extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted
   geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time
-  inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}} = {}
+  inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}} = {}
   opacity: coverage|transmittance|null = null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration
   priority: integer = 0; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only
   program: program-name|inline program|<library>/<module> = std/openpbr
@@ -185,8 +200,10 @@ Shapes are centred, in metres. See vork help std --all.
 Scene geometry: {std: NAME, ...options}; omit name: the table key or inline position owns identity.
 
 <!-- generated-shapes:end -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.8.0/packages/ts/scene.schema.json"
-vork init adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
+<!-- member scene.$schema -->
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.0/packages/ts/scene.schema.json"
+The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
+<!-- /member -->
 
 UPDATE NOTICES
 Installed vork packages check npm for stable updates at most daily after commands and cache the result.

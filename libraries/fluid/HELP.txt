@@ -1,6 +1,6 @@
 fluid: APIC/FLIP liquid, wetting and whitewater. Use from vork.fluid import build
-(vork help sdk). Start with a coarse grid, small particle budget and --at 0;
-first compile can take minutes. Later runs reuse cached shaders. --at T replays ticks to T. Reduce grid size and
+(vork help sdk). Start with a coarse grid, small particle budget and --at 0.
+Later runs reuse cached shaders. --at T replays ticks to T. Reduce grid size and
 pressure iterations for cheaper simulation; resolution only changes render work.
 build() returns geometry["water"] using buffers["surface"] and
 geometry["floor_film"] using buffers["film_surface"]. With whitewater_budget > 0,
@@ -17,9 +17,13 @@ GPU modules: #include "fluid/config.slang", "fluid/solver.slang",
 "fluid/reconstruction.slang", "fluid/surface.slang", "fluid/film.slang",
 "fluid/whitewater.slang". Exact capacity and distance fallback use reconstruction;
 solver and reconstruction share the volume integral in "fluid/volume.slang".
-Includes deliberately share the
-program's generated buffer accessors. Declare struct Inputs {int stage=0;}; in
-the wrapper, before inclusion. No fluid kernel primitive or scheduler.
+Includes share the program's generated buffer accessors. Each program declares
+struct Inputs {}; and #define FLUID_PASS fluid_bin_clear (its named pass), then
+includes the module, which defines compute and reaches only that pass. Wrappers
+without FLUID_PASS select the pass from an int stage input, as before 0.9; surface
+and film have one pass and run it. All read the module's one pass table
+(fluid/entry.slang): a pass name outside it does not compile, and vork refuses a
+stage outside it when it loads the scene.
 
 Physical controls: extent (domain half-size, metres), scale (metres/solver unit),
 gravity (m/s², downward Y), surface_tension (N/m), density (kg/m³), particle_budget

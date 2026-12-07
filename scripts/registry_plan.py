@@ -11,13 +11,19 @@ import argparse
 import base64
 import hashlib
 import json
+from email.parser import BytesParser
+import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import sys
 import subprocess
+import tarfile
+import tempfile
 import time
 from urllib.parse import quote
+import zipfile
 
 from release_platforms import NPM_MAIN, NPM_NATIVE
 
@@ -28,6 +34,7 @@ REGISTRY_REQUEST_TIMEOUT = 60
 NPM_PACKAGES = (*NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
 PYPI_PROJECTS = ('vork',)
 PACKAGES = NPM_PACKAGES + PYPI_PROJECTS
+NPM_WORKFLOW_REF = 'voyager-so/vork/.github/workflows/registry-publish.yml@'
 
 
 class Mismatch(Exception):
@@ -38,8 +45,76 @@ class RegistryUnavailable(Exception):
     """A transient registry response."""
 
 
+def load_manifest(path, expected):
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise Mismatch(f'Tested manifest SHA-256 {actual} differs from the approved {expected}')
+    manifest = json.loads(data)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('files'), dict):
+        raise Mismatch('Invalid tested manifest')
+    return manifest
+
+
+def check_sha256(file, expected):
+    with file.open('rb') as stream:
+        actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if actual != expected:
+        raise Mismatch(f'{file.name}: sha256 {actual} is not the tested {expected}')
+
+
+def check_destination(file, row):
+    try:
+        if row['registry'] == NPM_REGISTRY:
+            found = False
+            with tarfile.open(file, 'r|gz') as archive:
+                for entry in archive:
+                    # npm strips the archive root before reading package.json.
+                    name = entry.name.lstrip('/')
+                    while name.startswith('./'):
+                        name = name[2:]
+                    if posixpath.normpath(name.partition('/')[2]) != 'package.json':
+                        continue
+                    if found or entry.name != 'package/package.json' or not entry.isfile():
+                        raise Mismatch(f'{file.name}: expected one regular package/package.json')
+                    metadata = json.load(archive.extractfile(entry))
+                    found = True
+            if not found:
+                raise Mismatch(f'{file.name}: missing package/package.json')
+            if not isinstance(metadata, dict):
+                raise Mismatch(f'{file.name}: invalid package.json')
+            names, versions = [metadata.get('name')], [metadata.get('version')]
+            config = metadata.get('publishConfig', {})
+            if (not isinstance(config, dict)
+                    or any(key.endswith('registry') and value != NPM_REGISTRY
+                           for key, value in config.items())):
+                raise Mismatch(f'{file.name}: publishConfig conflicts with the approved npm registry')
+        else:
+            with zipfile.ZipFile(file) as wheel:
+                entries = [entry for entry in wheel.namelist() if entry.endswith('.dist-info/METADATA')]
+                if len(entries) != 1 or not re.fullmatch(r'[^/]+\.dist-info/METADATA', entries[0]):
+                    raise Mismatch(f'{file.name}: expected one wheel METADATA')
+                metadata = BytesParser().parsebytes(wheel.read(entries[0]), headersonly=True)
+            names = [re.sub(r'[-_.]+', '-', name).lower() for name in metadata.get_all('Name', [])]
+            versions = metadata.get_all('Version', [])
+    except (tarfile.TarError, zipfile.BadZipFile, ValueError, EOFError) as error:
+        raise Mismatch(f'{file.name}: invalid package metadata: {error}') from error
+    if names != [row['package']] or versions != [row['version']]:
+        raise Mismatch(f'{file.name}: embedded name/version differs from approved '
+                       f'{row["package"]} {row["version"]}')
+
+
+def stage_package(row, directory, staging):
+    file = staging / row['file']
+    shutil.copyfile(Path(directory) / row['file'], file)
+    check_sha256(file, row['sha256'])
+    check_destination(file, row)
+    file.chmod(0o400)
+    return file
+
+
 def classify(name, version):
-    """(registry, package) for a registry artifact of this version, else None."""
+    """Return the registry destination. Native seed downloads are GitHub-only release assets."""
     for package in NPM_PACKAGES:
         if name == package.lstrip('@').replace('/', '-') + f'-{version}.tgz':
             return 'npm', package
@@ -50,7 +125,7 @@ def classify(name, version):
 
 
 def plan(directory, manifest, version):
-    """Verified rows for every tested registry file in directory, in publication order."""
+    """Verify tested bytes and embedded destinations, then return rows in publication order."""
     directory = Path(directory)
     if manifest.get('version') != version:
         raise Mismatch(f'tested manifest is for version {manifest.get("version")}, not {version}')
@@ -66,13 +141,16 @@ def plan(directory, manifest, version):
     for name, expected in sorted(tested.items()):
         if name not in present:
             continue
-        actual = hashlib.sha256((directory / name).read_bytes()).hexdigest()
-        if actual != expected:
-            problems.append(f'{name}: sha256 {actual} is not the tested {expected}')
-            continue
         registry, package = classify(name, version)
-        rows.append(dict(package=package, version=version, file=name, sha256=actual,
-                         registry=NPM_REGISTRY if registry == 'npm' else PYPI_REGISTRY))
+        row = dict(package=package, version=version, file=name, sha256=expected,
+                   registry=NPM_REGISTRY if registry == 'npm' else PYPI_REGISTRY)
+        try:
+            check_sha256(directory / name, expected)
+            check_destination(directory / name, row)
+        except Mismatch as error:
+            problems.append(str(error))
+            continue
+        rows.append(row)
     if problems:
         raise Mismatch('Registry files are not the tested files:\n  ' + '\n  '.join(problems))
     rows.sort(key=lambda row: PACKAGES.index(row['package']))
@@ -127,8 +205,11 @@ def npm_dist(row, timeout=REGISTRY_REQUEST_TIMEOUT):
 
 
 def npm_digests(file):
-    data = file.read_bytes()
-    digests = {algorithm: hashlib.new(algorithm, data) for algorithm in ('sha1', 'sha256', 'sha384', 'sha512')}
+    digests = {algorithm: hashlib.new(algorithm) for algorithm in ('sha1', 'sha256', 'sha384', 'sha512')}
+    with file.open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''):
+            for digest in digests.values():
+                digest.update(data)
     integrity = {f'{algorithm}-{base64.b64encode(digest.digest()).decode("ascii")}'
                  for algorithm, digest in digests.items()}
     return digests['sha1'].hexdigest(), integrity
@@ -187,16 +268,34 @@ def publish_npm(rows, directory, visibility_timeout=NPM_VISIBILITY_TIMEOUT):
     """Publish in dependency order, waiting before any dependant can upload."""
     npm_rows = sorted((row for row in rows if row['registry'] == NPM_REGISTRY),
                       key=lambda row: NPM_PACKAGES.index(row['package']))
+    with tempfile.TemporaryDirectory(prefix='registry-npm-') as tmp:
+        staged = {row['file']: stage_package(row, directory, Path(tmp)) for row in npm_rows}
+        publish_staged_npm(npm_rows, staged, visibility_timeout)
+
+
+def npm_oidc_environment():
+    names = ('PATH', 'CI', 'GITHUB_ACTIONS', 'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF',
+             'GITHUB_SERVER_URL', 'GITHUB_REPOSITORY', 'GITHUB_REPOSITORY_ID', 'GITHUB_REPOSITORY_OWNER_ID',
+             'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF', 'RUNNER_ENVIRONMENT',
+             'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def publish_staged_npm(npm_rows, staged, visibility_timeout):
     digests_by_file = {}
-    directory = Path(directory).resolve()
     for row in npm_rows:
         spec = f'{row["package"]}@{row["version"]}'
-        file = directory / row['file']
+        file = staged[row['file']]
         digests = digests_by_file[row['file']] = npm_digests(file)
         dist = npm_dist(row)
         if dist is None:
+            env = npm_oidc_environment() | {'HOME': str(file.parent)}
             subprocess.run(['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
-                            '--tag', 'latest', '--provenance', '--registry', NPM_REGISTRY], check=True)
+                            '--tag', 'latest', '--registry', NPM_REGISTRY,
+                            '--prefix', str(file.parent),
+                            '--userconfig', str(file.parent / 'user.npmrc'),
+                            '--globalconfig', str(file.parent / 'global.npmrc')],
+                           cwd=file.parent, env=env, check=True)
         else:
             verify_npm_digest(spec, dist, digests)
             print(f'ALREADY PUBLISHED: {spec} (matches tested tarball)', flush=True)
@@ -215,36 +314,44 @@ def publish_npm(rows, directory, visibility_timeout=NPM_VISIBILITY_TIMEOUT):
 
 def prepare_pypi(rows, directory, output):
     """Stage verified wheels whose exact filenames are absent from PyPI."""
-    pending = []
-    for row in rows:
-        if row['registry'] != PYPI_REGISTRY:
-            continue
-        spec = f'{row["package"]}=={row["version"]}'
-        metadata = registry_json(f'https://pypi.org/pypi/{row["package"]}/{row["version"]}/json')
-        if metadata is None:
-            pending.append(row['file'])
-            continue
-        files = metadata.get('urls')
-        if not isinstance(files, list) or any(not isinstance(file, dict) for file in files):
-            raise Mismatch(f'Invalid PyPI metadata for {spec}')
-        existing = next((file for file in files if file.get('filename') == row['file']), None)
-        if existing is None:
-            pending.append(row['file'])
-            continue
-        digests = existing.get('digests')
-        if not isinstance(digests, dict) or digests.get('sha256') != row['sha256']:
-            raise Mismatch(f'PyPI sha256 for {row["file"]} differs from the tested wheel')
-        print(f'ALREADY PUBLISHED: {row["file"]} (matches tested wheel)', flush=True)
-    if pending:
-        output.mkdir()
-        for name in pending:
-            shutil.copyfile(Path(directory) / name, output / name)
+    wheels = [row for row in rows if row['registry'] == PYPI_REGISTRY]
+    output.mkdir(mode=0o700)
+    try:
+        for row in wheels:
+            stage_package(row, directory, output)
+        for row in wheels:
+            if pypi_has_wheel(row):
+                (output / row['file']).unlink()
+        if not any(output.iterdir()):
+            output.rmdir()
+    except Exception:
+        shutil.rmtree(output)
+        raise
+
+
+def pypi_has_wheel(row):
+    spec = f'{row["package"]}=={row["version"]}'
+    metadata = registry_json(f'https://pypi.org/pypi/{row["package"]}/{row["version"]}/json')
+    if metadata is None:
+        return False
+    files = metadata.get('urls')
+    if not isinstance(files, list) or any(not isinstance(file, dict) for file in files):
+        raise Mismatch(f'Invalid PyPI metadata for {spec}')
+    existing = next((file for file in files if file.get('filename') == row['file']), None)
+    if existing is None:
+        return False
+    digests = existing.get('digests')
+    if not isinstance(digests, dict) or digests.get('sha256') != row['sha256']:
+        raise Mismatch(f'PyPI sha256 for {row["file"]} differs from the tested wheel')
+    print(f'ALREADY PUBLISHED: {row["file"]} (matches tested wheel)', flush=True)
+    return True
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--dist', type=Path, required=True, help='directory holding the registry files')
     p.add_argument('--manifest', type=Path, required=True, help='tested manifest with sha256 per file')
+    p.add_argument('--manifest-sha256', required=True, help='tested manifest SHA-256 from the approved release record')
     p.add_argument('--version', required=True)
     p.add_argument('--format', choices=('text', 'json'), default='text')
     action = p.add_mutually_exclusive_group()
@@ -258,14 +365,20 @@ def main():
     if a.npm_visibility_timeout <= 0:
         p.error('--npm-visibility-timeout must be positive')
     try:
-        rows = plan(a.dist, json.loads(a.manifest.read_text()), a.version)
+        if a.publish_npm:
+            env = npm_oidc_environment()
+            if (env.get('GITHUB_ACTIONS') != 'true' or env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+                    or not env.get('GITHUB_WORKFLOW_REF', '').startswith(NPM_WORKFLOW_REF)
+                    or not env.get('ACTIONS_ID_TOKEN_REQUEST_URL') or not env.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')):
+                raise Mismatch('npm publication requires OIDC from the approved registry-publish deployment')
+        rows = plan(a.dist, load_manifest(a.manifest, a.manifest_sha256), a.version)
         if a.publish_npm:
             publish_npm(rows, a.dist, a.npm_visibility_timeout)
             return
         if a.prepare_pypi:
             prepare_pypi(rows, a.dist, a.prepare_pypi)
             return
-    except (Mismatch, RegistryUnavailable, subprocess.SubprocessError, OSError) as error:
+    except (Mismatch, RegistryUnavailable, subprocess.SubprocessError, OSError, ValueError) as error:
         print(f'REFUSED: {error}', file=sys.stderr)
         sys.exit(2)
     if a.format == 'json':

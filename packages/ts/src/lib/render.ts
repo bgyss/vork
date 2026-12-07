@@ -1,13 +1,15 @@
 import type { OutputDestination } from '../schema.js';
 import { engine, launchError } from './engine.js';
 import {callKeys} from './call-keys.js';
-import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, extname, join, sep } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { checkOptions } from './validate.js';
 
 export interface RenderOptions {
+  /** Worker GPU memory allowance in MiB. */
+  gpuMemoryMiB?: number;
   /** MP4, MOV, one still .png, PNG/control directory or %06d.exr frames; several render together. */
   out: string | OutputDestination | (string | OutputDestination)[];
   /** Still time in seconds. */
@@ -50,69 +52,28 @@ export interface RenderResult {
  * Options are render-time choices; the scene file is unchanged.
  */
 export function render(scene: string, options: RenderOptions): RenderResult {
+  const args = renderArguments(scene, options);
+  const directory = mkdtempSync(join(tmpdir(), 'vork-render-'));
   try {
-    execFileSync(engine(), renderArguments(scene, options), { stdio: ['ignore', 'inherit', 'inherit'] });
-  } catch (error) {
-    launchError(error);
-  }
-  const exposure: RenderResult['exposure'] = [];
-  const warnings = new Map<string, RenderWarning>();
-  for (const destination of Array.isArray(options.out) ? options.out : [options.out]) {
-    const output = typeof destination === 'string' ? destination : destination.file;
-    const metadata = JSON.parse(readFileSync(completionRecord(output, options.frameStart, options.frameEnd), 'utf8'));
-    for (const warning of metadata.warnings) warnings.set(JSON.stringify(warning), warning);
-    if (metadata.exposure != null) exposure.push({output, exposure: metadata.exposure});
-  }
-  return {exposure, warnings: [...warnings.values()]};
-}
-/** The meta.json a finished render of `output` wrote (vork help outputs, Sidecars). */
-function completionRecord(output: string, frameStart?: number, frameEnd?: number): string {
-  const directory = output.endsWith('/') || output.endsWith(sep);
-  const extension = extname(output).toLowerCase();
-  const file = !directory && ['.png','.mp4','.mov','.wav','.exr'].includes(extension);
-  let name = basename(output);
-  const folder = file ? dirname(output) : output;
-  if ((!file || extension === '.exr') && (frameStart !== undefined || frameEnd !== undefined)) {
-    // A range of a sequence is a chunk: FIRST-LAST takes the frame number's place.
-    const parts = (file ? `${name}.meta.json` : '%06d.meta.json').split('%06d');
-    const first = String(frameStart ?? 0).padStart(6, '0');
-    if (frameEnd !== undefined) return join(folder, parts.join(`${first}-${String(frameEnd).padStart(6, '0')}`));
-    // The chunk ran to the clip's end and cleared every other record starting at FIRST.
-    const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const [head = '', ...rest] = parts;
-    const pattern = new RegExp(`^${escape(head)}${first}-(\\d{6,})${rest.map((part, i) => (i ? `${first}-\\1` : '') + escape(part)).join('')}$`);
-    let records = readdirSync(folder || '.').filter((entry) => pattern.test(entry));
-    if (records.length > 1) {
-      // A whole export of a different EXR pattern can look like a chunk.
-      records = records.filter((entry) => {
-        const key = createHash('sha256').update(entry).digest('hex');
-        const bounds = Buffer.alloc(8);
-        bounds.writeUInt32LE(frameStart ?? 0);
-        const last = Number(pattern.exec(entry)![1]);
-        if (last > 0xffffffff) return false;
-        bounds.writeUInt32LE(last, 4);
-        const identity = Buffer.concat([Buffer.from('vork output record 1\0' + (file ? name : '') + '\0'), bounds]);
-        try {
-          return readFileSync(join(folder, '.vork-record-' + key)).equals(identity);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-          throw error;
-        }
-      });
+    const path = join(directory, 'report.json');
+    try {
+      execFileSync(engine(), [...args, '--report-file', path], { stdio: ['ignore', 'inherit', 'inherit'] });
+    } catch (error) {
+      launchError(error);
     }
-    const [record, ...others] = records;
-    if (record === undefined || others.length) throw new Error(`expected one completion record for ${output} from frame ${frameStart}`);
-    return join(folder, record);
+    const report: Pick<RenderResult, 'warnings'> & Partial<Pick<RenderResult, 'exposure'>> =
+      JSON.parse(readFileSync(path, 'utf8'));
+    const warnings = new Map(report.warnings.map(warning => [JSON.stringify(warning), warning]));
+    return { exposure: report.exposure ?? [], warnings: [...warnings.values()] };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
-  const index = name.indexOf('%06d');
-  if (index >= 0) name = name.slice(0,index).replace(/[._-]+$/, '') + name.slice(index+4);
-  const sidecar = name.startsWith('.') && !name.slice(1).includes('.') ? 'meta.json' : `${name}.meta.json`;
-  return file ? join(folder, sidecar) : join(output, 'meta.json');
 }
 /** The `vork render` command line for a scene file and options. */
 function renderArguments(scene: string, options: RenderOptions): string[] {
-  checkOptions(options, ['out','at','frameStart','frameEnd','profile','set','channels']);
+  checkOptions(options, ['gpuMemoryMiB','out','at','frameStart','frameEnd','profile','set','channels']);
   const args = ['render', scene];
+  if (options.gpuMemoryMiB !== undefined) args.push('--gpu-memory-mib', String(options.gpuMemoryMiB));
   for (const out of Array.isArray(options.out) ? options.out : [options.out]) args.push('--out', typeof out === 'string' ? out : JSON.stringify(out));
   if (options.at !== undefined) args.push('--at', String(options.at));
   if (options.frameStart !== undefined) args.push('--frame-start', String(options.frameStart));

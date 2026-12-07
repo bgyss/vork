@@ -11,14 +11,19 @@ struct AreaStep {uint4 value;uint4 emission;uint4 tree;uint4 support;}; // suppo
 [[vk::binding(13,0)]] ConstantBuffer<AreaStep> area_step : register(b8);
 // wgpu Metal binding arrays are one argument buffer of resource handles.
 #ifdef VORK_METAL
-[[vk::binding(0,3)]] ParameterBlock<RayHitBuffersTable> source_hit_buffers : register(b10);
+[[vk::binding(0,3)]] ParameterBlock<RayHitBuffersTable> source_hit_buffers : register(b11);
 
 #else
-[[vk::binding(0,3)]] StructuredBuffer<uint> source_hit_buffers[REG_RAY_HIT_BUFFERS] : register(t10);
+[[vk::binding(0,3)]] StructuredBuffer<uint> source_hit_buffers[REG_RAY_HIT_BUFFERS] : register(t11);
 
 #endif
 typedef RayGeometry AreaGeometry;
 uint area_index(uint3 group,uint lane) {return (group.y*area_step.value.w+group.x)*REG_EMITTER_WEIGHT_GROUP+lane;}
+// Approximate sphere area under a nonuniform transform for row selection.
+float sphere_selection_area(float radius, float4x4 model) {
+    let stretch=(length(cross(model[0].xyz,model[1].xyz))+length(cross(model[0].xyz,model[2].xyz))+length(cross(model[1].xyz,model[2].xyz)))/3.;
+    return 4.*REG_PI*radius*radius*stretch;
+}
 [shader("compute")][numthreads(REG_EMITTER_WEIGHT_GROUP,1,1)]
 void areas(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     let i=area_index(group,lane);if(i>=area_step.value.z) {return;}
@@ -35,7 +40,28 @@ void areas(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     } else if(i<count) {
         let p=mesh_top_placement<AreaGeometry>(geometry,base,i);
         let object=source_words[p.record+1u];
-        if(p.subtree!=0u) {
+        if(p.point_row()) {
+            let instance=source_words[p.record];
+            let record=instance_hit_record<AreaGeometry>(geometry,instance);
+            let pose=hit_vec4<AreaGeometry>(geometry,source_words[record],source_words[record+1u]);
+            let attributes=source_words[record+5u];
+            let normal=hit_vec3<AreaGeometry>(geometry,attributes,source_words[record+6u]+4u);
+            let model=object_model(object);
+            center=mul(float4(pose.xyz,1.),model).xyz;
+            let radius=pose.w*.5;
+            if(any(normal!=float3(0.))) {
+                area=disc_emitter_area(radius,normal,(float3x3)model,(float3x3)object_normal(object));
+            } else {
+                // Mean axis area stretch is only the row's selection weight.
+                // The conditional PDF always uses the selected triangle's area.
+                area=sphere_selection_area(radius,model);
+            }
+        } else if(p.point_source()) {
+            // Authored point placements already include the point's radius and frame.
+            let model=object_model(object);
+            center=model[3].xyz;
+            area=p.point_disc() ? REG_PI*length(cross(model[0].xyz,model[1].xyz)) : sphere_selection_area(1.,model);
+        } else if(p.shared_guide()) {
             let stride=2u*emitter_mesh_leaves(p.count);
             let root=p.subtree+1u;
             let localCenter=float3(source_weights[root+stride],source_weights[root+2u*stride],source_weights[root+3u*stride]);

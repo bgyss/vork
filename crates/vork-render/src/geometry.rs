@@ -63,6 +63,11 @@ pub(crate) struct Geometry {
     pub(crate) point_centers: Vec<[f32; 3]>,
     #[serde(skip)]
     pub(crate) point_widths: Vec<f32>,
+    /// Unit disc normals, one per point; empty for spheres.
+    #[serde(skip)]
+    pub(crate) point_normals: Vec<[f32; 3]>,
+    #[serde(skip)]
+    pub(crate) shared_point_shape: bool,
     #[serde(skip)]
     pub(crate) refinement: Option<std::sync::Arc<crate::subdivision::Refinement>>,
     pub(crate) vertices: Vec<Vertex>,
@@ -73,8 +78,82 @@ pub(crate) struct Geometry {
     pub(crate) bounds: (Vec3, Vec3),
     /// Bit n: the source has TEXCOORD_n.
     pub(crate) uv_sets: u8,
-    pub(crate) attributes: std::collections::BTreeMap<String, Vec<[f32; 4]>>,
+    /// Rows follow the shared shape's point domain, or the vertex domain for a mesh.
+    pub(crate) attributes: vork_std::modelling::Named<Vec<[f32; 4]>>,
 }
+impl Geometry {
+    /// Replay the material-point splits on each imported primitive. Local
+    /// corner IDs keep UV and material seams independent, while vertex_ids
+    /// make both sides read the identical deformed position.
+    pub(crate) fn refine_soft_visual(&mut self, edges: &vork_std::sim::SoftEdges) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let source = std::mem::take(&mut self.indices);
+        let primitive_ids = std::mem::take(&mut self.primitive_ids);
+        let mut corners = std::collections::BTreeMap::new();
+        for (tri, &primitive) in source.chunks_exact(3).zip(&primitive_ids) {
+            let mut stack = vec![[tri[0], tri[1], tri[2]]];
+            while let Some(ids) = stack.pop() {
+                let mut split = None;
+                for i in 0..3 {
+                    let a = self.vertex_ids[ids[i] as usize] as usize;
+                    let b = self.vertex_ids[ids[(i + 1) % 3] as usize] as usize;
+                    let key = [a.min(b), a.max(b)];
+                    if let Some(&(mid, len)) = edges.get(&key) {
+                        if split.is_none_or(|(l, k, _, _)| (len, key) > (l, k)) {
+                            split = Some((len, key, mid, i));
+                        }
+                    }
+                }
+                let Some((_, _, mid, i)) = split else {
+                    self.indices.extend(ids);
+                    self.primitive_ids.push(primitive);
+                    continue;
+                };
+                let [a, b, c] = [ids[i], ids[(i + 1) % 3], ids[(i + 2) % 3]];
+                let key = [a.min(b), a.max(b)];
+                let next = if let Some(&id) = corners.get(&key) {
+                    id
+                } else {
+                    let id = u32::try_from(self.vertices.len())
+                        .context("soft draw exceeds u32 indexing")?;
+                    let (a, b) = (a as usize, b as usize);
+                    let va = self.vertices[a];
+                    let vb = self.vertices[b];
+                    let mut v = va;
+                    // Vertex is packed f32 data, including both UV sets and color.
+                    for ((out, left), right) in
+                        bytemuck::cast_slice_mut::<Vertex, f32>(std::slice::from_mut(&mut v))
+                            .iter_mut()
+                            .zip(bytemuck::cast_slice::<Vertex, f32>(std::slice::from_ref(
+                                &va,
+                            )))
+                            .zip(bytemuck::cast_slice::<Vertex, f32>(std::slice::from_ref(
+                                &vb,
+                            )))
+                    {
+                        *out = 0.5 * (*left + *right);
+                    }
+                    v.NORMAL = Vec3::from(v.NORMAL).normalize_or_zero().to_array();
+                    let tangent = Vec3::from_slice(&v.TANGENT).normalize_or_zero();
+                    v.TANGENT = tangent.extend(va.TANGENT[3]).to_array();
+                    self.vertices.push(v);
+                    self.vertex_ids.push(mid as u64);
+                    for values in self.attributes.values_mut() {
+                        values.push(std::array::from_fn(|j| 0.5 * (values[a][j] + values[b][j])));
+                    }
+                    corners.insert(key, id);
+                    id
+                };
+                stack.push([next, b, c]);
+                stack.push([a, next, c]);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Decode a generated triangle mesh with a shape-specific cached vertex layout.
 pub(crate) fn decode_cached_mesh<PackedVertex: Pod>(
     payload: &[u8],
@@ -175,6 +254,8 @@ impl Geometry {
             refinement: self.refinement.clone(),
             point_centers: self.point_centers.clone(),
             point_widths: self.point_widths.clone(),
+            point_normals: self.point_normals.clone(),
+            shared_point_shape: self.shared_point_shape,
             vertices: sources.iter().map(|&i| self.vertices[i]).collect(),
             vertex_ids: sources.iter().filter_map(|&i| self.vertex_ids.get(i).copied()).collect(),
             indices: self.indices.iter().map(|&i| remap[i as usize]).collect(),
@@ -196,6 +277,8 @@ impl Geometry {
             refinement: None,
             point_centers: Vec::new(),
             point_widths: Vec::new(),
+            point_normals: Vec::new(),
+            shared_point_shape: false,
             primitive_ids: (0..(indices.len()/3) as u32).collect(),
             vertex_ids: Vec::new(),
             vertices,
@@ -280,6 +363,27 @@ pub(crate) struct VertexLayout {
     pub(crate) stored_custom: u8,
 }
 impl VertexLayout {
+    pub(crate) fn with_geometry_attributes(
+        mut self,
+        full_point_layout: bool,
+        keep_all_slots: bool,
+        names: &[String],
+        has_column: impl FnMut(&String) -> bool,
+    ) -> Self {
+        if full_point_layout {
+            self.uv = [0, 1];
+            self.color = true;
+        }
+        self.custom = names.len() as u8;
+        // Immutable streams may omit absent trailing slots.
+        self.stored_custom = if self.deform || keep_all_slots {
+            self.custom
+        } else {
+            names.iter().rposition(has_column).map_or(0, |slot| (slot + 1) as u8)
+        };
+        self
+    }
+
     /// Fetch layouts emitted by packing, for setup's built-in driver registry.
     pub(crate) fn builtin_layouts(custom: u8) -> Vec<Self> {
         let absent = constants::VERTEX_DEFAULT_UV;
@@ -350,11 +454,21 @@ impl VertexLayout {
             + u64::from(self.stored_custom) * 16)
             .max(4)
     }
+    pub(crate) fn stream_bytes(self, vertices: usize, indices: usize) -> Result<[u64; 3]> {
+        let bytes = |count: usize, stride| {
+            (count as u64).checked_mul(stride).context("geometry byte demand overflow")
+        };
+        Ok([
+            bytes(vertices, self.vertex_stride())?,
+            bytes(vertices, self.attribute_stride())?,
+            bytes(indices, size_of::<u32>() as u64)?,
+        ])
+    }
     pub(crate) fn pack(
         self,
         vertices: &[Vertex],
         names: &[String],
-        custom: &std::collections::BTreeMap<String, Vec<[f32; 4]>>,
+        custom: &vork_std::modelling::Named<Vec<[f32; 4]>>,
     ) -> (Vec<u8>, Vec<u8>) {
         let mut changing = Vec::with_capacity(vertices.len() * self.vertex_stride() as usize);
         let mut attributes = Vec::with_capacity(vertices.len() * self.attribute_stride() as usize);
@@ -471,6 +585,17 @@ impl GeometryPage {
             indices: Vec::new(),
         }
     }
+
+    /// The final bytes and usages used for both device reservation and upload.
+    pub(crate) fn streams(&self, rays: bool) -> [(&'static str, &[u8], wgpu::BufferUsages); 3] {
+        use wgpu::BufferUsages as Usage;
+        let ray_input = crate::rt::geometry_usage(rays);
+        [
+            ("scene static attributes", &self.attributes, Usage::VERTEX | Usage::STORAGE),
+            ("scene static vertices", &self.vertices, Usage::VERTEX | Usage::STORAGE | ray_input),
+            ("scene static indices", bytemuck::cast_slice(&self.indices), Usage::INDEX | Usage::STORAGE | ray_input),
+        ]
+    }
 }
 
 /// Native skin bindings reference the already-evaluated installed node worlds.
@@ -517,7 +642,7 @@ mod native_deformation_tests {
             TEXCOORD_0:[0.;2], TEXCOORD_1:[0.;2], pad:[0.;2],
             COLOR_0:[1.;4], TANGENT:[0.;4] };
         let names = vec!["present".into(), "absent".into(), "other mesh".into()];
-        let values = std::collections::BTreeMap::from([("present".into(),vec![[0.1,0.2,0.3,0.4];2])]);
+        let values = vork_std::modelling::Named::from([("present".into(),vec![[0.1,0.2,0.3,0.4];2])]);
         let mut layout = VertexLayout::for_vertices(&[vertex;2],false);
         layout.custom=3;layout.stored_custom=1;
         let (_, bytes)=layout.pack(&[vertex;2],&names,&values);

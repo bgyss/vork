@@ -15,7 +15,7 @@ class VersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run([sys.executable, str(ROOT / 'scripts/package-release'),
                                      '--binary', sys.executable, '--platform', 'linux-x64',
-                                     '--output', tmp, '--slang-toolchain', tmp, '--oidn-toolchain', tmp],
+                                     '--output', tmp, '--slang-toolchain', tmp, '--oidn-toolchain', tmp, '--take-io', tmp],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('does not match Cargo version', result.stderr)

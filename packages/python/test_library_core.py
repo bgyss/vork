@@ -1,12 +1,28 @@
 import copy
+import tempfile
 import unittest
 
 import vork
-from vork.sim.contract import _resolve_inputs
-from vork.assembly import assemble, resource_name
+import json
+from pathlib import Path
+from vork._assembly import assemble, resource_name
 
 
 class LibraryCore(unittest.TestCase):
+    def test_geo_reads_saved_operands_and_adds_to_live_scene(self):
+        scene = {'version': 2, 'nodes': [], 'geometry': {'box': {'std': 'box'}}}
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = vork.write_scene(scene, Path(directory) / 'snapshot.json')
+            # This resource belongs to the live scene and cannot be sent as JSON.
+            unrelated = {'data': object()}
+            scene['buffers'] = {'unrelated': unrelated}
+            result = vork.geo.bevel(scene, 'soft', input='box', width=0.1, scene_path=snapshot)
+            self.assertEqual(result['added']['geometry'], ['soft_mesh'])
+            self.assertIn('soft_mesh', scene['geometry'])
+            self.assertIs(scene['buffers']['unrelated'], unrelated)
+            self.assertIn('hill_mesh', vork.geo.terrain(scene, 'hill',
+                          height=[[0, 0], [0, 1]], spacing=1)['added']['geometry'])
+
     def test_assembly(self):
         scene = {'version': 2, 'nodes': []}
         for name in ['hill', 'island']:
@@ -30,13 +46,18 @@ class LibraryCore(unittest.TestCase):
                 assemble(scene, 'hill', {'nodes': [{'name': 'hill_' + bad}]})
 
     def test_contract(self):
-        scene = {'version': 2, 'nodes': [], 'simulation': {'dt': '1/120'}}
-        opts = _resolve_inputs(scene, name='dust', domain={'size': [1, 2, 1],
-            'resolution': [8, 16, 8], 'origin': [0, 0, 0]}, source={'buffer': 'points', 'rate': 0},
-            collider=['floor'], force={'program': 'gust'})
-        self.assertEqual((opts['dt'], opts['gravity'], opts['seed']), ('1/120', [0, -9.81, 0], 1))
-        for invalid in [{'dt': '1/0'}, {'source': {'buffer': 'b', 'node': 'n'}}, {'gravity': 9},
-                        {'domain': dict(opts['domain'], resolution=[8, 8, 8])}, {'seed': -1},
-                        {'force': {}}, {'collider': [1]}, {'drag': float('nan')}]:
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'dust:'):
-                _resolve_inputs(scene, name='dust', **invalid)
+        cases = Path(__file__).resolve().parents[2] / 'libraries/sim/smoke/contract-cases.json'
+        for i, case in enumerate(json.loads(cases.read_text())):
+            scene = {'version': 2, 'nodes': []} | case.get('scene', {})
+            with self.subTest(case=case):
+                options = dict(name='gas' + str(i), **case['options'])
+                if 'error' in case:
+                    with self.assertRaisesRegex(ValueError, case['error']):
+                        vork.sim.smoke(scene, **options)
+                else:
+                    result = vork.sim.smoke(scene, **options)
+                    self.assertIn(options['name'] + '_density', result['added']['buffers'])
+                    self.assertEqual(scene['simulation']['t0'], 0)
+                    if 'steps' in case:
+                        expected = [options['name'] + '_' + step for step in case['steps']]
+                        self.assertEqual(scene['simulation']['steps'][:len(expected)], expected)

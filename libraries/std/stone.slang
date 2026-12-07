@@ -38,8 +38,11 @@ Closure surface(ShadingContext context, Inputs inputs) {
     float4 grain_sample = mineral(42.0*p + 9.2);
     float crystal = crystal_sample.x;
     float grain = grain_sample.x;
-    float seam = abs(sin(dot(p, float3(8.7, 19.3, 7.2)) + 2.1*weather));
-    float vein = (1-smoothstep(0.06, 0.27, seam)) * smoothstep(0.54, 0.80, crystal);
+    // Break and bend the vein in the same local volume as the mineral detail.
+    // It follows the stone around the side as the instance rotates.
+    float seam = abs(sin(dot(p, float3(8.7, 19.3, 7.2)) + 5.0*weather + 0.7*crystal));
+    float vein = (1-smoothstep(0.06, 0.27, seam))
+        * smoothstep(0.54, 0.80, crystal) * smoothstep(0.30, 0.58, weather);
     float3 tint = read_attribute(inputs.tint, context).value;
     float3 stone = tint * (0.48 + 0.72*weather + 0.39*crystal + 0.20*grain) + vein*0.10;
     float growth = smoothstep(0.56, 0.73, weather + 0.32*(crystal-0.5) + 0.17*(grain-0.5))

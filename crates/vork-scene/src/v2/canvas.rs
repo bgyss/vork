@@ -708,6 +708,7 @@ impl Scene {
                     match value {
                         Input::Channel(binding) => ensure!(binding.channel == KernelChannel::Color,
                             "{at}: channel {} is a 3D world's; a 2D canvas has color", binding.channel.token()),
+                        Input::Coverage(_) => bail!("{at}: object coverage requires a 3D world"),
                         Input::Aov(binding) => bail!("{at}: AOV {} is a 3D world's; a 2D canvas has color", binding.aov),
                         Input::Texture(binding) => ensure!(scene.images.get(&binding.image).is_none_or(|image| image.file.is_some()),
                             "{at}: image {} is rendered; a 2D canvas's compositor reads image files", binding.image),
@@ -1028,6 +1029,26 @@ mod tests {
         assert_eq!(owned[1].targets[0], TrackTarget::Text { node: "title".into(), unit: TextUnit::Glyphs, index: 0, property: UnitProperty::Opacity });
         assert!(load(serde_json::json!([{"path":["nodes","title","active"],"keys":[[0,true]]}])).is_ok());
     }
+    #[test]
+    fn benchmark_headline_accepts_its_four_word_tracks() {
+        let title = serde_json::json!({
+            "version": 2, "composition": {"space": "2d"},
+            "nodes": [{"type":"text", "name":"h", "content":"Write less.\nRemember more.",
+                      "white-space":"pre-line", "font":"unused.otf"}],
+            "animation": [{"tracks": [{"path":["nodes","h","words",4,"opacity"], "keys":[[0,1]]}]}]
+        });
+        let error = Scene::from_json(title.to_string().as_bytes()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.ends_with(
+            r#"node "h" has 4 words; index 4 is past the end"#),
+            "{message}");
+        let mut fixed = title;
+        fixed["animation"][0]["tracks"] = serde_json::json!((0..4).map(|index| serde_json::json!({
+            "path": ["nodes", "h", "words", index, "opacity"], "keys": [[0, 1]]
+        })).collect::<Vec<_>>());
+        assert!(Scene::from_json(fixed.to_string().as_bytes()).is_ok());
+    }
+
     #[test]
     fn glyph_word_and_line_tracks_resolve_and_refuse_in_one_line() {
         let scene = load(serde_json::json!([

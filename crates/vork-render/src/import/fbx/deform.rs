@@ -73,36 +73,33 @@ pub(super) fn attributes(
                 .unwrap_or(0)
         });
         for set in 0..max_weights.div_ceil(4) {
-            let offset = g.bytes.len();
+            let mut joints = Vec::with_capacity(points.len());
             let mut weights = Vec::with_capacity(points.len());
             for &p in points {
                 let mut w = [0.; 4];
-                for (i, weight) in w.iter_mut().enumerate() {
+                let mut j = [0u16; 4];
+                for (i, (weight, joint)) in w.iter_mut().zip(&mut j).enumerate() {
                     let index = set * 4 + i;
-                    let mut joint = 0u16;
                     if let Some(sub) = refined {
                         let range = &sub.skin_cluster_ranges[p as usize];
                         if index < range.num_weights as usize {
                             let inf = &sub.skin_cluster_weights[range.weight_begin as usize + index];
-                            joint = inf.index as u16;
+                            *joint = inf.index as u16;
                             *weight = inf.weight as f32;
                         }
                     } else {
                         let v = skin.vertices[p as usize];
                         if index < v.num_weights as usize {
                             let inf = skin.weights[v.weight_begin as usize + index];
-                            joint = inf.cluster_index as u16;
+                            *joint = inf.cluster_index as u16;
                             *weight = inf.weight as f32;
                         }
                     }
-                    g.bytes.extend(joint.to_le_bytes());
                 }
+                joints.push(j);
                 weights.push(w);
             }
-            prim["attributes"][format!("JOINTS_{set}")] = json!(g.accessors.len());
-            g.accessors.push(json!({"bufferView":g.views.len(),"componentType":5123,"type":"VEC4","count":points.len()}));
-            g.views
-                .push(json!({"buffer":0,"byteOffset":offset,"byteLength":g.bytes.len()-offset}));
+            prim["attributes"][format!("JOINTS_{set}")] = json!(g.joints(&joints));
             prim["attributes"][format!("WEIGHTS_{set}")] =
                 json!(g.attribute(&weights, "VEC4", false));
         }
@@ -398,8 +395,8 @@ pub(super) fn animations(
                     .as_ref()
                     .and_then(|p| ids.get(&p.element.typed_id))
                     .map_or(DMat4::IDENTITY, |&p| worlds[p]);
-                let (s, r, t) = local_trs(n, parent);
-                worlds[id] = parent * DMat4::from_scale_rotation_translation(s, r, t);
+                let ((s, r, t), sheared) = local(n, parent);
+                worlds[id] = parent * sheared.unwrap_or_else(|| DMat4::from_scale_rotation_translation(s, r, t));
             }
         }
         for (frame, &time) in times.iter().enumerate() {

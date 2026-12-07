@@ -1,0 +1,13 @@
+boolean(scene, name, operation, inputs)
+Combine two or more closed solids in their listed order. Union combines their volumes, intersection keeps their common volume, and difference subtracts every later solid from the first.
+An input names a geometry or a static imported node such as car/Wheel or car/#3. Imported selectors follow asset node overrides (see vork help nodes). The object form puts the name in geometry and applies optional translation, rotation and scale after the asset placement and imported transforms.
+Operands that only touch have an empty intersection, and a union joined only along an edge or at a point is refused because its boundary would pinch; overlap them or move them apart. Where faces coincide, the earlier operand's face is kept.
+Use closed, outward-oriented meshes. Cutter walls use the cutter's face material. Bind result materials in operand order. Within an imported operand, bind used source materials in source-index order, then the unassigned slot if present.
+
+<!-- help-example builder -->
+<!-- geo-example -->
+<!-- /help-example -->
+
+Pass - as the argument to read JSON from stdin.
+Large buffers are written to content-named binary sidecars in the working directory.
+Use --output FILE to write the JSON reply and its sidecar beside FILE.

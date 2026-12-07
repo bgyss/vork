@@ -1,9 +1,17 @@
 //! glTF document compatibility and geometry conversion into static upload pages.
+pub(crate) mod bindings;
+pub(crate) use bindings::NodeMaterialSlots;
 pub(crate) mod fbx;
 pub(crate) mod identity;
+mod geometry;
+mod images;
+pub(crate) use images::{ImageIndices, ImageUse};
+pub(crate) mod usd;
 use anyhow::{Context, Result, bail, ensure};
 
 use std::path::Path;
+
+pub(crate) type SoftVisuals = std::collections::BTreeMap<String, vork_std::sim::SoftVisual>;
 
 /// Imported glTF positions are already right-handed, Y-up and in meters.
 pub(crate) fn transform(parent: glam::Mat4, local: glam::Mat4) -> glam::Mat4 {
@@ -28,38 +36,135 @@ pub(crate) fn open_published(path: &Path, files: Option<&crate::asset_revision::
 }
 
 pub(crate) fn open_for_install(path: &Path, files: Option<&crate::asset_revision::SourceFiles>, animation: bool) -> Result<gltf::Gltf> {
+    open_with_soft_visuals(path, files, animation, None)
+}
+
+pub(crate) fn open_with_soft_visuals(
+    path: &Path,
+    files: Option<&crate::asset_revision::SourceFiles>,
+    animation: bool,
+    soft_visuals: Option<&SoftVisuals>,
+) -> Result<gltf::Gltf> {
+    if usd::is_file(path) {
+        let name = files.map_or_else(||path.to_owned(), |files|files.authored_name(path));
+        let bytes = if let Some(files)=files {files.source(&name).read()?}else{vork_inputs::bytes(&name)?.to_vec()};
+        return usd::open(&name, &bytes, files, animation, soft_visuals);
+    }
+    if let Some(files) = files && files.export.is_some() {
+        let source = files.source(path);
+        let bytes = source.read()?;
+        if fbx::is_file(path) { return fbx::open_resolved(&bytes, path, Some(files), animation); }
+        check_extension(path)?;
+        let gltf = crate::failure::contain("the glTF parser", || from_slice(&bytes))?;
+        warn_source_features(&gltf.document, path);
+        return Ok(gltf);
+    }
     if fbx::is_file(path) {
         let authored = files.map(|files| files.authored_name(path));
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut crate::source_file(path)?, &mut bytes)?;
+        let bytes = if let Some(snapshot) = vork_inputs::ExportBytes::current() {
+            snapshot.read_regular(path)?
+        } else {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut crate::source_file(path)?, &mut bytes)?;
+            bytes.into()
+        };
         return fbx::open_resolved(&bytes, authored.as_deref().unwrap_or(path), files, animation);
     }
     open(path)
 }
 
-pub(crate) fn open_with(path: &Path, open: impl FnOnce() -> std::io::Result<std::fs::File>) -> Result<gltf::Gltf> {
+pub(crate) fn open_with<R: std::io::Read>(path: &Path, open: impl FnOnce() -> std::io::Result<R>) -> Result<gltf::Gltf> {
     check_extension(path)?;
-    let bytes = (|| -> Result<Vec<u8>> {
+    let bytes = (|| -> Result<std::sync::Arc<[u8]>> {
+        if let Some(files) = vork_inputs::ExportBytes::current() { return Ok(files.read_regular(path)?); }
         let mut file = open()?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        Ok(bytes)
+        Ok(bytes.into())
     })().with_context(|| format!("read {}", path.display()))?;
+    if usd::is_file(path) { return usd::open(path, &bytes, None, true, None); }
     if fbx::is_file(path) { return fbx::open(&bytes, path); }
     let gltf = crate::failure::contain("the glTF parser", || from_slice(&bytes))?;
-    warn_instancing(&gltf.document,path);
+    warn_source_features(&gltf.document,path);
     Ok(gltf)
 }
 
-fn check_extension(path: &Path) -> Result<()> {
+pub(crate) fn check_extension(path: &Path) -> Result<()> {
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
-        ensure!(extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") || fbx::is_file(path),
-            "unsupported asset format .{extension}: {}; supported formats are glTF/GLB, FBX, SPZ and Gaussian PLY", path.display());
+        ensure!(extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") || fbx::is_file(path) || usd::is_file(path),
+            "unsupported asset format .{extension}: {}; supported formats are glTF/GLB, FBX, USD, SPZ and Gaussian PLY", path.display());
     }
     Ok(())
 }
 
-fn warn_instancing(document: &gltf::Document,path: &Path) {
+/// The files the imported asset or clip at `path` reads beside itself (glTF buffers
+/// and images, FBX textures, USD layers), resolved as source admission resolves them.
+/// A Gaussian splat reads none.
+pub(crate) fn asset_dependencies(path: &Path, usage: ImageUse, files: &crate::asset_revision::SourceFiles,
+    open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Dependencies> {
+    if crate::splats::is_file(path) { return Ok(Default::default()); }
+    if usd::is_file(path) && files.is_published() { return usd::published_dependencies(path, files); }
+    validate_file(usage, path, path.parent().unwrap_or(Path::new(".")), open)
+}
+
+/// The files the scene's imported assets and clips read beside themselves: each
+/// distinct asset slot of the scene's resource traversal, resolved once.
+pub(crate) fn scene_dependencies(scene: &vork_scene::Scene, base: &Path) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
+    let assets: std::collections::BTreeSet<_> = scene.resource_paths().into_iter()
+        .filter(|(_, read)| *read == vork_scene::v2::ResourceRead::Asset).map(|(file, _)| base.join(file)).collect();
+    let mut files = std::collections::BTreeSet::new();
+    for path in assets {
+        let dependencies = asset_dependencies(&path, ImageUse::ExportDependencies, &Default::default(), |path| crate::source_file(path))?;
+        files.extend(dependencies.required);
+        files.extend(dependencies.optional_images);
+    }
+    Ok(files)
+}
+
+pub(crate) fn warn_source_features(document: &gltf::Document, path: &Path) {
+    // Low-level readers are shared with character export. Render admission also
+    // reports alternates specific to the renderer.
+    warn_source_features_for(ImageUse::ExportDependencies, document, path);
+}
+
+fn warn_source_features_for(usage: ImageUse, document: &gltf::Document, path: &Path) {
+    use gltf::mesh::Mode;
+    let mut skipped = std::collections::BTreeMap::<&str, usize>::new();
+    for primitive in document.meshes().flat_map(|mesh| mesh.primitives())
+        .filter(|primitive| !is_triangle_primitive(primitive))
+    {
+        let mode = match primitive.mode() {
+            Mode::Points => "POINTS",
+            Mode::Lines => "LINES",
+            Mode::LineLoop => "LINE_LOOP",
+            Mode::LineStrip => "LINE_STRIP",
+            _ => unreachable!("triangle modes were filtered out"),
+        };
+        *skipped.entry(mode).or_default() += 1;
+    }
+    if !skipped.is_empty() {
+        let modes = skipped.keys().copied().collect::<Vec<_>>().join(", ");
+        crate::warnings::dropped(
+            "gltf_primitive_mode",
+            serde_json::json!({"file": crate::warnings::source_name(path), "skipped": skipped}),
+            format!("skipped unsupported glTF primitives ({modes}); export them as triangle meshes to render them."),
+        );
+    }
+
+    for extension in document.extensions_used().filter(|name| usage.ignores_alternate(name)) {
+        crate::warnings::dropped(
+            "gltf_alternate_texture",
+            serde_json::json!({"file": crate::warnings::source_name(path), "extension": extension}),
+            format!("skipped {extension} texture alternatives; using their core glTF image sources."),
+        );
+    }
+    if document.extensions_used().any(|name| name == "KHR_animation_pointer") {
+        crate::warnings::dropped(
+            "gltf_animation_pointer",
+            serde_json::json!({"file": crate::warnings::source_name(path), "extension": "KHR_animation_pointer"}),
+            "skipped KHR_animation_pointer channels; ordinary node animation is supported.".into(),
+        );
+    }
     for node in document.nodes() {
         if node.extension_value("EXT_mesh_gpu_instancing").is_some() {
             crate::warnings::dropped("gltf_instancing", serde_json::json!({"file":crate::warnings::source_name(path),"node":node.index(),"name":node.name(),"extension":"EXT_mesh_gpu_instancing"}),
@@ -76,8 +181,28 @@ pub(crate) struct Dependencies {
 
 /// Source admission needs the GLB document and BIN extent, not the BIN payload.
 /// Installation still uses `open` and the original buffer loader.
-pub(crate) fn validate_file(path: &Path,base: &Path, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Dependencies> {
+pub(crate) fn validate_file(usage: ImageUse, path: &Path,base: &Path, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Dependencies> {
     check_extension(path)?;
+    if usd::is_file(path) {
+        let bytes = if let Some(files) = vork_inputs::ExportBytes::current() {
+            files.read_regular(path)?.to_vec()
+        } else {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut open(path)?, &mut bytes)?;
+            bytes
+        };
+        return usd::dependencies(path, &bytes, |p| Ok(vork_inputs::bytes(p)?.to_vec()));
+    }
+    if let Some(files) = vork_inputs::ExportBytes::current() {
+        let bytes = files.read_regular(path).with_context(|| format!("read {}", path.display()))?;
+        if fbx::is_file(path) {
+            return Ok(Dependencies { optional_images: fbx::dependencies(&bytes, path, base)?, ..Default::default() });
+        }
+        let (gltf, bin_length) = crate::failure::contain("the glTF parser", ||
+            source_document(&mut std::io::Cursor::new(&*bytes), bytes.len() as u64))?;
+        warn_source_features_for(usage, &gltf.document, path);
+        return Ok(Dependencies { required: validate_sources(usage, &gltf.document, bin_length, base)?, ..Default::default() });
+    }
     let mut file=open(path).with_context(||format!("read {}",path.display()))?;
     if fbx::is_file(path) {
         let mut bytes=Vec::new();
@@ -87,8 +212,8 @@ pub(crate) fn validate_file(path: &Path,base: &Path, open: impl FnOnce(&Path) ->
     let length=file.metadata().with_context(||format!("read {}",path.display()))?.len();
     let (gltf,bin_length)=crate::failure::contain("the glTF parser",||source_document(&mut file,length))
         .map_err(|error|if error.is::<std::io::Error>() {error.context(format!("read {}",path.display()))} else {error})?;
-    warn_instancing(&gltf.document,path);
-    Ok(Dependencies { required: validate_sources(&gltf.document,bin_length,base)?, ..Default::default() })
+    warn_source_features_for(usage, &gltf.document, path);
+    Ok(Dependencies { required: validate_sources(usage, &gltf.document,bin_length,base)?, ..Default::default() })
 }
 
 fn source_document(reader: &mut (impl std::io::Read+std::io::Seek),length: u64) -> Result<(gltf::Gltf,Option<u64>)> {
@@ -158,18 +283,49 @@ fn source_document(reader: &mut (impl std::io::Read+std::io::Seek),length: u64) 
     Ok((from_slice(&json_glb)?,chunks.get(1).map(|&(size,_)|size)))
 }
 
+pub(crate) fn external(uri: &str, base: &Path) -> Result<Option<std::path::PathBuf>> {
+    if uri.starts_with("data:") { return Ok(None); }
+    if let Some(path) = uri.strip_prefix("file:") {
+        // Keep the existing working-directory-relative file: spelling.
+        if !path.starts_with('/') && !Path::new(path).is_absolute() {
+            return Ok(Some(urlencoding::decode(path).context("correct the percent-encoded file URI")?.as_ref().into()));
+        }
+        let url = url::Url::parse(uri).context("invalid glTF file URI")?;
+        let path = url.to_file_path().map_err(|()| anyhow::anyhow!(
+            "glTF file URI must name a local path: {uri}"
+        ))?;
+        return Ok(Some(path));
+    }
+    ensure!(!uri.contains(':'), "unsupported glTF URI scheme: {uri}; use a local file or data URI");
+    Ok(Some(base.join(urlencoding::decode(uri).context("correct the percent-encoded URI")?.as_ref())))
+}
+
+pub(crate) fn file_uri(path: &Path) -> Result<String> {
+    let path = std::path::absolute(path)?;
+    url::Url::from_file_path(&path)
+        .map(String::from)
+        .map_err(|()| anyhow::anyhow!("cannot represent {} as a file URI", path.display()))
+}
+
+pub(crate) fn external_data(
+    uri: &str,
+    base: Option<&Path>,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<gltf::buffer::Data> {
+    let path = external(uri, base.unwrap_or_else(|| Path::new(".")))?
+        .context("external glTF URI requires a path")?;
+    // Report a malformed URI even when this import has no filesystem base.
+    // A valid URI still needs a base before it can reach the filesystem.
+    base.ok_or(gltf::Error::ExternalReferenceInSliceImport)?;
+    let mut bytes = read(&path).map_err(gltf::Error::Io)?;
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    Ok(gltf::buffer::Data(bytes))
+}
+
 /// Check filesystem facts without loading buffer payloads or decoding images.
 /// Match gltf's URI resolution and four-byte buffer padding. Missing sampled
 /// images retain the installer's magenta substitution; other I/O errors refuse.
-fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path) -> Result<Vec<std::path::PathBuf>> {
-    fn external(uri: &str, base: &Path) -> Result<Option<std::path::PathBuf>> {
-        if uri.starts_with("data:") { return Ok(None); }
-        if let Some(path) = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")) {
-            return Ok(Some(path.into()));
-        }
-        ensure!(!uri.contains(':'), "unsupported glTF URI scheme: {uri}; use a local file or data URI");
-        Ok(Some(base.join(urlencoding::decode(uri).context("correct the percent-encoded URI")?.as_ref())))
-    }
+fn validate_sources(usage: ImageUse, gltf: &gltf::Document, bin_length: Option<u64>, base: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut errors = Vec::new();
     let mut files = Vec::new();
     for buffer in gltf.buffers() {
@@ -179,7 +335,7 @@ fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path)
                 gltf::buffer::Source::Uri(uri) => match external(uri, base)? {
                     Some(path) => {
                         // Use the importer's error type, retaining its failure category.
-                        let length = crate::source_file(&path).and_then(|file| file.metadata()).map_err(|error| {
+                        let length = crate::asset_revision::regular_size(&path).map_err(|error| {
                             let missing = error.kind() == std::io::ErrorKind::NotFound;
                             let error = anyhow::Error::new(gltf::Error::Io(error));
                             if missing {
@@ -187,7 +343,7 @@ fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path)
                                 let reference = vork_scene::v2::diagnostics::file_reference(&field, uri, &path);
                                 error.context(format!("{reference}: restore the buffer file or correct its URI/byteLength"))
                             } else { error }
-                        })?.len();
+                        })?;
                         files.push(path);
                         length
                     }
@@ -210,12 +366,13 @@ fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path)
             errors.push(error.context(format!("glTF buffer {} ({source}): restore the buffer file or correct its URI/byteLength", buffer.index())));
         }
     }
-    for image in gltf.images() {
+    let images = ImageIndices::for_document(gltf, usage);
+    for image in gltf.images().filter(|image| images.slot(image.index()).is_some()) {
         let gltf::image::Source::Uri {uri,..} = image.source() else {continue};
         let result = (|| -> Result<()> {
             let Some(path) = external(uri, base)? else {return Ok(())};
             files.push(path.clone());
-            match crate::source_file(&path) {
+            match crate::asset_revision::regular_size(&path) {
                 Ok(_) => {},
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
                 Err(error) => return Err(gltf::Error::Io(error).into()),
@@ -237,21 +394,43 @@ pub(crate) fn buffers(
     base: Option<&Path>,
     blob: Option<Vec<u8>>,
 ) -> Result<Vec<gltf::buffer::Data>> {
+    buffers_in(document, base, blob, &Default::default())
+}
+
+pub(crate) fn buffers_in(document: &gltf::Document, base: Option<&Path>, mut blob: Option<Vec<u8>>,
+    inputs: &crate::asset_revision::SourceFiles) -> Result<Vec<gltf::buffer::Data>> {
     let bin_length = blob.as_ref().map(|bytes| bytes.len() as u64);
     crate::failure::contain("the glTF buffer reader", || {
-        match gltf::import_buffers(document, base, blob) {
+        let result = document.buffers().map(|buffer| {
+            let data = match buffer.source() {
+                gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:") => {
+                    external_data(uri, base, |path| match &inputs.export {
+                        Some(files) => files.read(path).map(|bytes| bytes.to_vec()),
+                        None => std::fs::read(path),
+                    })?
+                }
+                source => gltf::buffer::Data::from_source_and_blob(source, None, &mut blob)?,
+            };
+            if data.len() < buffer.length() {
+                return Err(gltf::Error::BufferLength { buffer: buffer.index(),
+                    expected: buffer.length(), actual: data.len() }.into());
+            }
+            Ok(data)
+        }).collect::<Result<Vec<_>>>();
+        match result {
             // A sidecar can disappear after admission. Recover its URI and
             // resolved path from the same dependency walk used for admission.
-            Err(gltf::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(diagnostic) = validate_sources(document, bin_length, base.unwrap_or(Path::new(".")))
+            Err(error) if inputs.export.is_none() && error.downcast_ref::<gltf::Error>().is_some_and(|error|
+                matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)) => {
+                if let Err(diagnostic) = validate_sources(ImageUse::Render, document, bin_length, base.unwrap_or(Path::new(".")))
                     && diagnostic.downcast_ref::<gltf::Error>().is_some_and(|error|
                         matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound))
                 {
                     return Err(diagnostic);
                 }
-                Err(gltf::Error::Io(error).into())
+                Err(error)
             }
-            result => Ok(result?),
+            result => result,
         }
     })
 }
@@ -296,8 +475,8 @@ fn check_glb(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Blender can emit texCoord=-1 for a missing UV-map selection. Omission has
-/// the glTF default TEXCOORD_0 meaning. Keep every other validation error intact.
+/// Parse the core document, with a fallback for extensions that gltf-json
+/// cannot represent. Blender's unset texCoord uses the glTF default.
 pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
     let text = vork_scene::diagnostics::without_bom(bytes);
     ensure!(!bytes.starts_with(b"Kaydara FBX Binary")
@@ -316,11 +495,41 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
     };
     let (json, blob) = if glb {
         let glb = gltf::binary::Glb::from_slice(bytes)?;
-        (glb.json.into_owned(), glb.bin.map(|b| b.into_owned()))
+        (glb.json, glb.bin)
     } else {
-        (bytes.to_vec(), None)
+        (std::borrow::Cow::Borrowed(bytes), None)
     };
-    let mut json: serde_json::Value = serde_json::from_slice(&json)?;
+    let mut json: serde_json::Value = match serde_json::from_slice(&json) {
+        Ok(json) => json,
+        Err(_) => return Err(original.into()),
+    };
+    if let Some(required) = json.get("extensionsRequired").and_then(serde_json::Value::as_array) {
+        let unsupported = required.iter().filter_map(serde_json::Value::as_str)
+            .filter(|name| !gltf::json::extensions::ENABLED_EXTENSIONS.contains(name)
+                && !crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(name)).collect::<std::collections::BTreeSet<_>>();
+        if !unsupported.is_empty() {
+            bail!("glTF requires unsupported extension(s): {}. Re-export the asset without these extensions, with core glTF geometry, PNG/JPEG textures and node animation.",
+                unsupported.into_iter().collect::<Vec<_>>().join(", "));
+        }
+    }
+    // Pointer channels use path "pointer" and omit node, a shape gltf-json
+    // cannot represent. Keep ordinary channels and the original clip indices.
+    let mut removed_pointer = false;
+    if json.get("extensionsUsed").and_then(serde_json::Value::as_array)
+        .is_some_and(|used| used.iter().any(|extension| extension == "KHR_animation_pointer"))
+        && let Some(animations) = json.get_mut("animations").and_then(serde_json::Value::as_array_mut)
+    {
+        for animation in animations {
+            if let Some(channels) = animation.get_mut("channels").and_then(serde_json::Value::as_array_mut) {
+                let count = channels.len();
+                channels.retain(|channel| {
+                    channel.pointer("/target/path").and_then(serde_json::Value::as_str) != Some("pointer")
+                        || channel.pointer("/target/extensions/KHR_animation_pointer").is_none()
+                });
+                removed_pointer |= channels.len() != count;
+            }
+        }
+    }
     fn absent_uv(value: &mut serde_json::Value) -> bool {
         let mut changed = false;
         match value {
@@ -356,26 +565,23 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
         });
         implemented = required.len() != before;
     }
-    if !(absent_uv(&mut json) | implemented) {
+    if !(absent_uv(&mut json) | implemented | removed_pointer) {
         return Err(original.into());
     }
     let mut gltf = gltf::Gltf::from_slice(&serde_json::to_vec(&json)?)?;
-    gltf.blob = blob;
+    gltf.blob = blob.map(std::borrow::Cow::into_owned);
     check_document(gltf)
 }
 
-/// gltf-json validates indices and byteStride's range but none of the following:
-/// image sources (`Image::source` unwraps a missing uri or mimeType), accessor
-/// types per use (gltf's readers match only the types glTF allows, else
-/// `unreachable!`), byteStride against the element, and views and accessors
-/// against the bytes they address (refused rather than let gltf's readers drop
-/// truncated data).
-fn check_document(gltf: gltf::Gltf) -> Result<gltf::Gltf> {
+fn check_node_forest(document: &gltf::Document) -> Result<()> {
     // Validate every component, including nodes outside the selected scene.
     // An explicit DFS stack also keeps validation safe for deep hierarchies.
-    let mut state = vec![0u8; gltf.nodes().len()];
-    for root in gltf.nodes() {
-        let mut stack = vec![(root, false)];
+    let node_count = document.nodes().len();
+    let mut state = vec![0u8; node_count];
+    let mut has_parent = vec![false; node_count];
+    let mut stack = Vec::new();
+    for root in document.nodes() {
+        stack.push((root, false));
         while let Some((node, leaving)) = stack.pop() {
             let index = node.index();
             if leaving {
@@ -383,12 +589,43 @@ fn check_document(gltf: gltf::Gltf) -> Result<gltf::Gltf> {
                 continue;
             }
             ensure!(state[index] != 1, "glTF node hierarchy contains a cycle at node {index}");
-            if state[index] == 2 { continue; }
+            if state[index] == 2 {
+                continue;
+            }
             state[index] = 1;
             stack.push((node.clone(), true));
-            stack.extend(node.children().map(|child| (child, false)));
+            for child in node.children() {
+                let child_index = child.index();
+                ensure!(!has_parent[child_index],
+                    "glTF node {child_index} has more than one incoming child edge");
+                has_parent[child_index] = true;
+                stack.push((child, false));
+            }
         }
     }
+    let mut last_root_scene = vec![None; node_count];
+    for scene in document.scenes() {
+        let scene_index = scene.index();
+        for root in scene.nodes() {
+            let index = root.index();
+            ensure!(!has_parent[index], "glTF scene {scene_index} root node {index} has a parent");
+            ensure!(last_root_scene[index] != Some(scene_index),
+                "glTF scene {scene_index} lists root node {index} more than once");
+            last_root_scene[index] = Some(scene_index);
+        }
+    }
+    Ok(())
+}
+
+/// gltf-json validates indices and byteStride's range but none of the following:
+/// the node forest, image sources (`Image::source` unwraps a missing uri or mimeType),
+/// accessor types per use (gltf's readers match only the types glTF allows, else
+/// `unreachable!`), byteStride against the element, and views and accessors
+/// against the bytes they address (refused rather than let gltf's readers drop
+/// truncated data). Every importer's document passes here: glTF files, and the
+/// FBX and OpenUSD lowerings, so install can rely on these rules.
+fn check_document(gltf: gltf::Gltf) -> Result<gltf::Gltf> {
+    check_node_forest(&gltf.document)?;
     check_accessor_types(&gltf.document)?;
     for (index, image) in gltf.document.as_json().images.iter().enumerate() {
         match (&image.buffer_view, &image.uri) {
@@ -470,23 +707,47 @@ fn check_accessor_types(document: &gltf::Document) -> Result<()> {
             if let Some(indices) = primitive.indices() {
                 check(&format!("{what} indices"), indices, &[Scalar], &[U8, U16, U32])?;
             }
+            // glTF requires every attribute and morph target of a primitive to
+            // hold one element per vertex; install reads them by vertex index.
+            // This walk is the one owner of that rule for every importer. A
+            // wrong type anywhere in the primitive is reported before a count.
+            let vertices = primitive.get(&Semantic::Positions).map(|positions| positions.count());
+            let mut miscounted = None;
+            let mut per_vertex = |name: &dyn std::fmt::Display, accessor: &gltf::Accessor| {
+                if miscounted.is_none() && vertices.is_some_and(|vertices| accessor.count() != vertices) {
+                    miscounted = Some(anyhow::anyhow!(
+                        "glTF {what} {name}: accessor {} has {} elements for {} vertices; glTF requires one per vertex",
+                        accessor.index(),
+                        accessor.count(),
+                        vertices.unwrap_or_default()
+                    ));
+                }
+            };
             for (semantic, accessor) in primitive.attributes() {
-                let (dimensions, types): (&[_], &[_]) = match semantic {
-                    Semantic::Positions | Semantic::Normals => (&[Vec3], &[F32]),
-                    Semantic::Tangents => (&[Vec4], &[F32]),
-                    Semantic::Colors(_) => (&[Vec3, Vec4], &[U8, U16, F32]),
-                    Semantic::TexCoords(_) => (&[Vec2], &[U8, U16, F32]),
-                    Semantic::Joints(_) => (&[Vec4], &[U8, U16]),
-                    Semantic::Weights(_) => (&[Vec4], &[U8, U16, F32]),
+                let allowed: Option<(&[_], &[_])> = match semantic {
+                    Semantic::Positions | Semantic::Normals => Some((&[Vec3], &[F32])),
+                    Semantic::Tangents => Some((&[Vec4], &[F32])),
+                    Semantic::Colors(_) => Some((&[Vec3, Vec4], &[U8, U16, F32])),
+                    Semantic::TexCoords(_) => Some((&[Vec2], &[U8, U16, F32])),
+                    Semantic::Joints(_) => Some((&[Vec4], &[U8, U16])),
+                    Semantic::Weights(_) => Some((&[Vec4], &[U8, U16, F32])),
                     // Application attributes: install checks the types it reads.
-                    _ => continue,
+                    _ => None,
                 };
-                check(&format!("{what} {semantic:?}"), accessor, dimensions, types)?;
+                if let Some((dimensions, types)) = allowed {
+                    check(&format!("{what} {semantic:?}"), accessor.clone(), dimensions, types)?;
+                }
+                per_vertex(&format_args!("{semantic:?}"), &accessor);
             }
             for (target, morph) in primitive.morph_targets().enumerate() {
-                for accessor in [morph.positions(), morph.normals(), morph.tangents()].into_iter().flatten() {
-                    check(&format!("{what} morph target {target}"), accessor, &[Vec3], &[F32])?;
+                for (name, accessor) in [("POSITION", morph.positions()), ("NORMAL", morph.normals()), ("TANGENT", morph.tangents())] {
+                    let Some(accessor) = accessor else { continue };
+                    check(&format!("{what} morph target {target}"), accessor.clone(), &[Vec3], &[F32])?;
+                    per_vertex(&format_args!("morph target {target} {name}"), &accessor);
                 }
+            }
+            if let Some(error) = miscounted {
+                return Err(error);
             }
         }
     }
@@ -505,7 +766,13 @@ fn check_accessor_types(document: &gltf::Document) -> Result<()> {
     }
     for skin in document.skins() {
         if let Some(matrices) = skin.inverse_bind_matrices() {
+            let (index, count, joints) = (matrices.index(), matrices.count(), skin.joints().len());
             check(&format!("skin {} inverse bind matrices", skin.index()), matrices, &[Mat4], &[F32])?;
+            ensure!(
+                count >= joints,
+                "glTF skin {}: inverse bind matrices accessor {index} has {count} elements for {joints} joints; glTF requires one per joint",
+                skin.index()
+            );
         }
     }
     Ok(())
@@ -514,6 +781,39 @@ fn check_accessor_types(document: &gltf::Document) -> Result<()> {
 use super::*;
 use crate::install::Draw;
 
+pub(crate) fn is_triangle_primitive(primitive: &gltf::Primitive<'_>) -> bool {
+    use gltf::mesh::Mode::*;
+    matches!(primitive.mode(), Triangles | TriangleStrip | TriangleFan)
+}
+
+/// The number of output triangles for a validated triangle primitive.
+pub(crate) fn triangle_count(mode: gltf::mesh::Mode, indices: usize) -> Result<usize> {
+    use gltf::mesh::Mode::*;
+    match mode {
+        Triangles => {
+            ensure!(indices % 3 == 0, "invalid glTF {mode:?} indices");
+            Ok(indices / 3)
+        }
+        TriangleStrip | TriangleFan => {
+            ensure!(indices >= 3, "invalid glTF {mode:?} indices");
+            Ok(indices - 2)
+        }
+        _ => bail!("unsupported glTF primitive mode {mode:?}"),
+    }
+}
+
+/// Map an output triangle to indices in the source stream, including its winding.
+pub(crate) fn triangle_corners(mode: gltf::mesh::Mode, triangle: usize) -> [usize; 3] {
+    use gltf::mesh::Mode::*;
+    match mode {
+        Triangles => [triangle * 3, triangle * 3 + 1, triangle * 3 + 2],
+        TriangleStrip if triangle % 2 == 0 => [triangle, triangle + 1, triangle + 2],
+        TriangleStrip => [triangle + 1, triangle, triangle + 2],
+        TriangleFan => [0, triangle + 1, triangle + 2],
+        _ => unreachable!("triangle mode was checked"),
+    }
+}
+
 pub(crate) struct TrianglePositions {
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
@@ -521,10 +821,9 @@ pub(crate) struct TrianglePositions {
 
 impl TrianglePositions {
     pub fn read(primitive: &gltf::Primitive<'_>, buffers: &[gltf::buffer::Data]) -> Result<Self> {
-        ensure!(
-            primitive.mode() == gltf::mesh::Mode::Triangles,
-            "only triangle primitives are supported"
-        );
+        use gltf::mesh::Mode::*;
+        let mode = primitive.mode();
+        ensure!(is_triangle_primitive(primitive), "unsupported glTF primitive mode {mode:?}");
         let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
         let positions: Vec<_> = reader
             .read_positions()
@@ -534,44 +833,239 @@ impl TrianglePositions {
             .read_indices()
             .map(|indices| indices.into_u32().collect())
             .unwrap_or_else(|| (0..positions.len() as u32).collect());
+        let count = triangle_count(mode, indices.len())?;
         ensure!(
-            indices.len() % 3 == 0
-                && indices
-                    .iter()
-                    .all(|&index| (index as usize) < positions.len()),
-            "invalid triangle indices"
+            indices.iter().all(|&index| (index as usize) < positions.len()),
+            "invalid glTF {mode:?} indices"
         );
+        let indices = if mode == Triangles {
+            indices
+        } else {
+            (0..count).flat_map(|i| triangle_corners(mode, i).map(|corner| indices[corner])).collect()
+        };
         Ok(Self { positions, indices })
+    }
+}
+
+/// Preorder of the glTF scene installed for a placement, with each node's depth.
+pub(crate) struct SelectedNodes(Vec<(usize, usize)>);
+
+impl SelectedNodes {
+    pub(crate) fn new(doc: &gltf::Document) -> Result<Self> {
+        let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("glTF has no scene")?;
+        let mut stack: Vec<_> = scene.nodes().map(|node| (node.index(), 0)).collect();
+        stack.reverse();
+        let mut nodes = Vec::new();
+        while let Some((index, depth)) = stack.pop() {
+            nodes.push((index, depth));
+            if let Some(children) = &doc.as_json().nodes[index].children {
+                stack.extend(children.iter().rev().map(|child| (child.value(), depth + 1)));
+            }
+        }
+        Ok(Self(nodes))
+    }
+
+    pub(super) fn nodes<'a>(&'a self, doc: &'a gltf::Document) -> impl Iterator<Item = (gltf::Node<'a>, usize)> {
+        self.0.iter().map(|&(index, depth)| (doc.nodes().nth(index).unwrap(), depth))
+    }
+
+    pub(crate) fn primitives<'a>(&'a self, doc: &'a gltf::Document)
+        -> impl Iterator<Item = (usize, gltf::Primitive<'a>)>
+    {
+        self.nodes(doc).flat_map(|(node, _)| {
+            let index = node.index();
+            node.mesh().into_iter().flat_map(move |mesh| mesh.primitives().filter(is_triangle_primitive).map(move |p| (index, p)))
+        })
     }
 }
 
 pub(crate) struct GeometryUpload<'a> {
     pub(crate) node_name: &'a str,
+    pub(crate) soft_visuals: Option<&'a SoftVisuals>,
     pub(crate) attribute_names: &'a [String],
     pub(crate) evaluated_layout: bool,
     pub(crate) stream_layout: bool,
     /// Per material: alpha-tested in a ray scene (empty without ray techniques).
     pub(crate) asset: Option<usize>,
     pub(crate) animated: bool,
+    pub(crate) usd: bool,
     pub(crate) r: &'a Renderer,
     /// The scene traces rays, so geometry buffers are also BLAS inputs.
     pub(crate) rays: bool,
+    pub(crate) retained: bool,
     pub(crate) buffers: &'a [gltf::buffer::Data],
     pub(crate) draws: &'a mut Vec<Draw>,
     pub(crate) object: u32,
+    pub(crate) node_slots: &'a NodeMaterialSlots,
     pub(crate) material_map: &'a [usize],
     pub(crate) materials: &'a [materials::PendingMaterial],
     pub(crate) default: usize,
-    pub(crate) pages: &'a mut Vec<crate::geometry::GeometryPage>,
+    pub(crate) pages: &'a mut GeometryPages,
     pub(crate) placeholder: &'a wgpu::Buffer,
     pub(crate) min: &'a mut Vec3,
     pub(crate) max: &'a mut Vec3,
-    pub(crate) meshes: std::collections::HashMap<usize, std::ops::Range<usize>>,
-    pub(crate) path: Vec<(usize, String)>,
+    pub(crate) rigid_primitives: &'a mut std::collections::HashMap<(usize, usize, [u32; 2]), usize>,
+    pub(crate) path: NodePath,
 }
+/// A draw's glTF ancestry. Each node links to its parent's path, so a chain
+/// of nested meshes keeps one link per node instead of a copy of every
+/// ancestor per draw.
+#[derive(Clone, Default)]
+pub(crate) struct NodePath(Option<std::sync::Arc<NodeLink>>);
+
+struct NodeLink {
+    parent: NodePath,
+    node: (usize, String),
+    len: usize,
+}
+
+impl Drop for NodeLink {
+    // Unlink iteratively: a deep chain would otherwise drop recursively.
+    fn drop(&mut self) {
+        let mut parent = self.parent.0.take();
+        while let Some(link) = parent {
+            parent = match std::sync::Arc::try_unwrap(link) {
+                Ok(mut link) => link.parent.0.take(),
+                Err(_) => None,
+            };
+        }
+    }
+}
+
+impl NodePath {
+    pub(crate) fn child(&self, index: usize, name: String) -> Self {
+        Self(Some(std::sync::Arc::new(NodeLink { parent: self.clone(), node: (index, name), len: self.len() + 1 })))
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |link| link.len)
+    }
+    /// The draw's own node.
+    pub(crate) fn last(&self) -> Option<&(usize, String)> {
+        self.0.as_deref().map(|link| &link.node)
+    }
+    /// The draw's node, then each ancestor up to the root.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &(usize, String)> {
+        std::iter::successors(self.0.as_deref(), |link| link.parent.0.as_deref()).map(|link| {
+            #[cfg(test)]
+            LINK_VISITS.with(|visits| visits.set(visits.get() + 1));
+            &link.node
+        })
+    }
+    /// Root first.
+    pub(crate) fn nodes(&self) -> Vec<&(usize, String)> {
+        let mut nodes = self.ancestors().collect::<Vec<_>>();
+        nodes.reverse();
+        nodes
+    }
+    /// Identifies this node's link: draws of one imported node share it.
+    /// Zero for the empty path.
+    pub(crate) fn identity(&self) -> usize {
+        self.0.as_ref().map_or(0, |link| std::sync::Arc::as_ptr(link) as usize)
+    }
+}
+
+/// A value each imported node inherits from its ancestors, resolved once per
+/// node, parent first, however many draws share that ancestry. Resolving a
+/// draw walks only the links not resolved yet, so a set of draws costs one
+/// step per distinct node plus one per draw.
+pub(crate) struct Inherited<T> {
+    /// By (scope, link identity). The held link keeps its address from being reused.
+    values: std::collections::HashMap<(usize, usize), (std::sync::Arc<NodeLink>, T)>,
+}
+
+impl<T> Default for Inherited<T> {
+    fn default() -> Self {
+        Self { values: Default::default() }
+    }
+}
+
+impl<T: Clone> Inherited<T> {
+    /// `path`'s value in `scope` (the vork node whose overrides apply): `root`
+    /// above the imported root, then `step(parent value, node's own path)` down
+    /// to the draw's node.
+    pub(crate) fn resolve<E>(
+        &mut self,
+        scope: usize,
+        path: &NodePath,
+        root: impl FnOnce() -> Result<T, E>,
+        mut step: impl FnMut(&T, &NodePath) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut pending = Vec::new();
+        let mut link = path.0.as_ref();
+        let mut value = loop {
+            let Some(current) = link else { break root()? };
+            #[cfg(test)]
+            LINK_VISITS.with(|visits| visits.set(visits.get() + 1));
+            if let Some((_, value)) = self.values.get(&(scope, std::sync::Arc::as_ptr(current) as usize)) {
+                break value.clone();
+            }
+            pending.push(current);
+            link = current.parent.0.as_ref();
+        };
+        for current in pending.into_iter().rev() {
+            value = step(&value, &NodePath(Some(current.clone())))?;
+            self.values.insert(
+                (scope, std::sync::Arc::as_ptr(current) as usize),
+                (current.clone(), value.clone()),
+            );
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ancestry links walked on this thread, so tests can bound the work a
+    /// deep chain costs.
+    pub(crate) static LINK_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl FromIterator<(usize, String)> for NodePath {
+    /// From the root down.
+    fn from_iter<I: IntoIterator<Item = (usize, String)>>(nodes: I) -> Self {
+        nodes.into_iter().fold(Self::default(), |path, (index, name)| path.child(index, name))
+    }
+}
+
+impl PartialEq for NodePath {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+            _ => self.len() == other.len() && self.ancestors().eq(other.ancestors()),
+        }
+    }
+}
+impl Eq for NodePath {}
+impl std::fmt::Debug for NodePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.nodes()).finish()
+    }
+}
+
+/// Joint influence sets must be paired and numbered from zero (JOINTS_0 and
+/// WEIGHTS_0 up to JOINTS_n-1 and WEIGHTS_n-1). Checked before the per-vertex
+/// influence table is sized, so a high set number cannot size it alone.
+fn influence_sets(semantics: impl Iterator<Item = gltf::Semantic>) -> Result<usize> {
+    let (mut joints, mut weights) = (Vec::new(), Vec::new());
+    for semantic in semantics {
+        match semantic {
+            gltf::Semantic::Joints(set) => joints.push(set),
+            gltf::Semantic::Weights(set) => weights.push(set),
+            _ => {}
+        }
+    }
+    joints.sort_unstable();
+    weights.sort_unstable();
+    for (expected, &set) in joints.iter().enumerate() {
+        ensure!(set as usize == expected, "skin influence set JOINTS_{expected} is missing (the mesh names JOINTS_{set}); number the sets from 0 without gaps");
+    }
+    ensure!(joints == weights, "skin influence sets must pair JOINTS_n with WEIGHTS_n (JOINTS {joints:?}, WEIGHTS {weights:?})");
+    Ok(joints.len())
+}
+
 /// Packed geometry is a storage binding for camera and ray-hit reconstruction,
 /// even when the same allocation also feeds vertex/index fetch.
-fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, bytes: [u64; 3]) -> Result<u64> {
+pub(crate) fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, bytes: [u64; 3]) -> Result<u64> {
     let limit = limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size));
     for (name, demand) in ["geometry vertices", "geometry attributes", "geometry indices"].into_iter().zip(bytes) {
         crate::gpu_memory::storage_binding(limits, name, demand, "reduce the geometry buffer size")
@@ -579,10 +1073,56 @@ fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, bytes: [u64; 3
     }
     Ok(limit)
 }
+/// Expanded points own exact-sized pages. Only the remaining pages participate
+/// in the ordinary mesh packing search.
+#[derive(Default)]
+pub(crate) struct GeometryPages {
+    pub(crate) pages: Vec<crate::geometry::GeometryPage>,
+    reusable: Vec<usize>,
+}
+
+impl GeometryPages {
+    fn pack(
+        &mut self, layout: crate::geometry::VertexLayout, vertices: Vec<u8>, attributes: Vec<u8>,
+        indices: &[u32], limit: usize, expanded_points: bool,
+    ) -> (usize, u64, u64) {
+        use crate::geometry::GeometryPage;
+        if expanded_points {
+            let page = self.pages.len();
+            self.pages.push(GeometryPage { layout, vertices, attributes, indices: indices.to_vec() });
+            return (page, 0, 0);
+        }
+        let page = self.reusable.iter().rev().copied().find(|&index| {
+            let page = &self.pages[index];
+            page.layout == layout
+                && page.vertices.len() + vertices.len() <= limit
+                && page.attributes.len() + attributes.len() <= limit
+                && (page.indices.len() + indices.len()) * 4 <= limit
+        }).unwrap_or_else(|| {
+            let index = self.pages.len();
+            self.pages.push(GeometryPage::new(layout));
+            self.reusable.push(index);
+            index
+        });
+        let data = &mut self.pages[page];
+        let vertex_offset = data.vertices.len() as u64;
+        let index_offset = (data.indices.len() * 4) as u64;
+        data.vertices.extend_from_slice(&vertices);
+        data.attributes.extend_from_slice(&attributes);
+        data.indices.extend_from_slice(indices);
+        (page, vertex_offset, index_offset)
+    }
+}
+
 impl GeometryUpload<'_> {
+    fn material_id(&self, node: usize, source: Option<usize>) -> usize {
+        self.node_slots.slot(node, source).map_or(self.default, |slot| self.material_map[slot])
+    }
+
     pub(crate) fn upload(
         &mut self,
         geometry: &std::sync::Arc<crate::geometry::Geometry>,
+        expanded_points: Option<(&crate::points::ExpandedMemory, &mut crate::points::ExpandedBudget)>,
         deform: Option<Deform>,
         material: usize,
         node: (usize, String),
@@ -593,7 +1133,7 @@ impl GeometryUpload<'_> {
         // Streams with more corners than vertices already provide index reuse.
         // Do not rehash their complete tuples on every install: large imported
         // meshes commonly have no further duplicates, so that only adds startup.
-        let indexed = if deform.is_none() && !self.evaluated_layout && geometry.refinement.is_none()
+        let indexed = if expanded_points.is_none() && deform.is_none() && !self.evaluated_layout && geometry.refinement.is_none()
             && geometry.indices.len() <= geometry.vertices.len() {
             geometry.indexed().map(std::sync::Arc::new)
         } else { None };
@@ -607,55 +1147,52 @@ impl GeometryUpload<'_> {
             ..
         } = geometry.as_ref();
         let bounds = *bounds;
-        let mut layout = crate::geometry::VertexLayout::for_vertices(vertices, deform.is_some() || self.evaluated_layout);
-        if self.stream_layout || (self.evaluated_layout && !geometry.point_centers.is_empty()) { layout.uv = [0,1]; layout.color = true; layout.points = !geometry.point_centers.is_empty(); }
-        layout.custom = self.attribute_names.len() as u8;
-        // Read-only meshes need no per-vertex copies of absent trailing fields.
-        // Raster fetch uses its zero stream; ray reconstruction already bounds
-        // each named read by attribute_stride. Evaluated layouts retain all slots
-        // because later stages can publish fields absent from the source.
-        layout.stored_custom = if layout.deform || self.stream_layout || geometry.refinement.is_some() {
-            layout.custom
-        } else {
-            self.attribute_names.iter().rposition(|name| attributes.contains_key(name))
-                .map_or(0, |slot| (slot + 1) as u8)
-        };
+        let layout = expanded_points.as_ref().map(|(memory, _)| memory.layout).unwrap_or_else(|| {
+            let has_points = !geometry.point_centers.is_empty();
+            let full_layout = self.stream_layout || (self.evaluated_layout && has_points);
+            let mut layout = crate::geometry::VertexLayout::for_vertices(vertices, deform.is_some() || self.evaluated_layout)
+                .with_geometry_attributes(full_layout, self.stream_layout || geometry.refinement.is_some(),
+                    self.attribute_names, |name| attributes.contains_key(name));
+            layout.points = full_layout && has_points;
+            layout
+        });
         if vertices.is_empty() || indices.is_empty() {
             return Ok(());
         }
 
-        let byte_count = |count: usize, stride: u64| (count as u64).checked_mul(stride).context("geometry byte demand overflow");
-        let binding_limit = admit_geometry_streams(&self.r.device.limits(), self.node_name, [
-            byte_count(vertices.len(), layout.vertex_stride())?,
-            byte_count(vertices.len(), layout.attribute_stride())?,
-            byte_count(indices.len(), std::mem::size_of::<u32>() as u64)?,
-        ])?;
-        let (packed_vertices, packed_attributes) =
-            layout.pack(vertices, self.attribute_names, attributes);
+        let is_expanded_points = expanded_points.is_some();
+        if let Some((memory, budget)) = expanded_points {
+            budget.admit_upload(self.node_name, memory,
+                crate::subdivision::host_headroom(), || crate::residency::available(&self.r.device), self.r.device_memory)?;
+        }
+
+        let point_count = if geometry.shared_point_shape { geometry.point_centers.len() } else { 1 };
+        let virtual_vertices = u32::try_from(vertices.len().checked_mul(point_count).context("point vertex count overflow")?)?;
+        let virtual_indices = u32::try_from(indices.len().checked_mul(point_count).context("point index count overflow")?)?;
+        let streams = layout.stream_bytes(vertices.len(), indices.len())?;
+        let binding_limit = admit_geometry_streams(&self.r.device.limits(), self.node_name, streams)?;
+        let shape_attributes = Default::default();
+        let (packed_vertices, mut packed_attributes) = layout.pack(
+            vertices, self.attribute_names,
+            if geometry.shared_point_shape { &shape_attributes } else { attributes },
+        );
+        // A packed page can move when another mesh is inserted. A built static
+        // BLAS depends on its triangle inputs, independently of their page.
+        let triangle_source = (self.retained && self.rays && !layout.deform).then(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&(packed_vertices.len() as u64).to_le_bytes());
+            hash.update(&packed_vertices);
+            hash.update(bytemuck::cast_slice(indices));
+            hash.finalize()
+        });
         let (vertex_buffer, index_buffer, geometry_page, vertex_offset, index_offset) =
             if !layout.deform {
                 // Bound upload allocations; a scene can exceed one
                 // device buffer even when each primitive fits.
                 let limit = binding_limit.min(constants::STATIC_GEOMETRY_PAGE_BYTES) as usize;
-                let page = self
-                    .pages
-                    .iter()
-                    .rposition(|page| {
-                        page.layout == layout
-                            && page.vertices.len() + packed_vertices.len() <= limit
-                            && page.attributes.len() + packed_attributes.len() <= limit
-                            && (page.indices.len() + indices.len()) * 4 <= limit
-                    })
-                    .unwrap_or_else(|| {
-                        self.pages.push(crate::geometry::GeometryPage::new(layout));
-                        self.pages.len() - 1
-                    });
-                let page_data = &mut self.pages[page];
-                let vertex_offset = page_data.vertices.len() as u64;
-                let index_offset = (page_data.indices.len() * 4) as u64;
-                page_data.vertices.extend_from_slice(&packed_vertices);
-                page_data.attributes.extend_from_slice(&packed_attributes);
-                page_data.indices.extend_from_slice(indices);
+                let (page, vertex_offset, index_offset) = self.pages.pack(
+                    layout, packed_vertices, std::mem::take(&mut packed_attributes), indices, limit, is_expanded_points,
+                );
                 (
                     self.placeholder.clone(),
                     self.placeholder.clone(),
@@ -678,8 +1215,8 @@ impl GeometryUpload<'_> {
                         &self.r.device,
                         "indices",
                         bytemuck::cast_slice(&indices),
-                        wgpu::BufferUsages::INDEX
-                            | wgpu::BufferUsages::STORAGE
+                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE
+                            | if geometry.shared_point_shape { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() }
                             | crate::rt::geometry_usage(self.rays),
                     ),
                     None,
@@ -693,6 +1230,8 @@ impl GeometryUpload<'_> {
             curves: None,
             curve_attribute_stride: 0,
             procedural_points: None,
+            pulled_points: geometry.shared_point_shape,
+            point_placement: None,
             implicit: None,
             sort_order: 0,
             vertices: vertex_buffer,
@@ -721,10 +1260,11 @@ impl GeometryUpload<'_> {
             indices: index_buffer,
             refit_indices: None,
             geometry_page,
+            triangle_source,
             vertex_offset,
             index_offset,
-            count: indices.len() as u32,
-            vertex_count: vertices.len() as u32,
+            count: virtual_indices,
+            vertex_count: virtual_vertices,
             computed: false,
             ray_nonopaque: false,
             ray_corners: None,
@@ -748,10 +1288,21 @@ impl GeometryUpload<'_> {
         Ok(())
     }
 
-    pub(crate) fn visit(&mut self, node: gltf::Node, parent: Mat4) -> Result<()> {
-        self.path
-            .push((node.index(), node.name().unwrap_or("").to_owned()));
-        let transform = transform(parent, Mat4::from_cols_array_2d(&node.transform().matrix()));
+    pub(crate) fn upload_selected(&mut self, doc: &gltf::Document, selected: &SelectedNodes) -> Result<()> {
+        let mut stack: Vec<(NodePath, Mat4)> = Vec::new();
+        for (node, depth) in selected.nodes(doc) {
+            stack.truncate(depth);
+            let (path, parent) = stack.last().cloned().unwrap_or((NodePath::default(), Mat4::IDENTITY));
+            let world = transform(parent, Mat4::from_cols_array_2d(&node.transform().matrix()));
+            self.path = path.child(node.index(), node.name().unwrap_or("").to_owned());
+            stack.push((self.path.clone(), world));
+            self.upload_node(node, world)?;
+        }
+        self.path = NodePath::default();
+        Ok(())
+    }
+
+    fn upload_node(&mut self, node: gltf::Node<'_>, transform: Mat4) -> Result<()> {
         if let Some(mesh) = node.mesh() {
             // Every rigid mesh retains its source object frame, including a
             // single-use mesh. Baking its node transform into vertices changes
@@ -759,62 +1310,59 @@ impl GeometryUpload<'_> {
             // Animated nodes retain their deformation binding.
             let shared = !self.animated
                 && node.skin().is_none()
-                && mesh.primitives().all(|p| p.morph_targets().len() == 0);
-            if shared && let Some(range) = self.meshes.get(&mesh.index()).cloned() {
-                for i in range {
-                    let mut draw = self.draws[i].clone();
-                    draw.local = transform;
-                    draw.gltf_node = (node.index(), node.name().unwrap_or("").to_owned());
-                    draw.gltf_path = self.path.clone();
-                    self.draws.push(draw);
-                }
-                for child in node.children() {
-                    self.visit(child, transform)?;
-                }
-                self.path.pop();
-                return Ok(());
-            }
+                && mesh.primitives().filter(is_triangle_primitive).all(|p| p.morph_targets().len() == 0);
             let draw_start = self.draws.len();
-            for prim in mesh.primitives() {
+            for prim in mesh.primitives().filter(is_triangle_primitive) {
+                let material = self.material_id(node.index(), prim.material().index());
+                let uv_sources = self.materials[material].uv_sources;
+                // USD keeps composed bindings per occurrence. Independently
+                // bound prototype meshes still reference the same accessors.
+                let key = if self.usd {
+                    (usize::MAX, prim.get(&gltf::Semantic::Positions).context("USD primitive positions")?.index(), uv_sources)
+                } else {
+                    (mesh.index(), prim.index(), uv_sources)
+                };
+                let soft_visual = self.soft_visuals.and_then(|paths| paths.get(node.name().unwrap_or("")));
+                let reusable = shared && soft_visual.is_none();
+                if reusable && let Some(&index) = self.rigid_primitives.get(&key) {
+                    let mut draw = self.draws[index].clone();
+                    draw.material = material;
+                    draw.material_slot = prim.material().index();
+                    draw.local = transform;
+                    draw.object = self.object;
+                    draw.instances = self.object..self.object + 1;
+                    draw.gltf_node = (node.index(), node.name().unwrap_or("").to_owned());
+                    draw.gltf_path.clone_from(&self.path);
+                    *self.min = self.min.min(draw.bounds.0);
+                    *self.max = self.max.max(draw.bounds.1);
+                    self.draws.push(draw);
+                    continue;
+                }
                 let TrianglePositions { positions, indices } = TrianglePositions::read(&prim, self.buffers)?;
                 let reader = prim.reader(|b| Some(&self.buffers[b.index()]));
                 let supplied_normals = reader.read_normals();
                 let generate_flat = supplied_normals.is_none();
                 let normals = supplied_normals.map(|values|values.collect::<Vec<_>>())
                     .unwrap_or_else(||vec![[0.;3];positions.len()]);
-                let material = prim.material().index()
-                    .map_or(self.default, |i| self.material_map[i]);
-                let uv_sources = self.materials[material].uv_sources;
                 let mut uv = vec![[[0.; 2]; 2]; positions.len()];
                 let mut uv_sets = 0;
                 for (set, source) in uv_sources.into_iter().enumerate() {
                     if let Some(values) = reader.read_tex_coords(source) {
-                        let values: Vec<_> = values.into_f32().collect();
-                        ensure!(
-                            values.len() == positions.len(),
-                            "mismatched TEXCOORD_{source} length"
-                        );
-                        for (uv, value) in uv.iter_mut().zip(values) {
+                        for (uv, value) in uv.iter_mut().zip(values.into_f32()) {
                             uv[set as usize] = value;
                         }
                         uv_sets |= 1 << set;
                     }
                 }
-                ensure!(
-                    normals.len() == positions.len(),
-                    "mismatched vertex normals"
-                );
                 let colors = reader
                     .read_colors(0)
                     .map(|c| c.into_rgba_f32().collect::<Vec<_>>())
                     .unwrap_or_else(|| vec![[1.; 4]; positions.len()]);
-                ensure!(colors.len() == positions.len(), "mismatched vertex colours");
                 let tangents = reader
                     .read_tangents()
                     .map(|v| v.collect::<Vec<_>>())
                     .unwrap_or_else(|| vec![[0.; 4]; positions.len()]);
-                ensure!(tangents.len() == positions.len(), "mismatched tangents");
-                let mut bound_attributes=std::collections::BTreeMap::new();
+                let mut bound_attributes=vork_std::modelling::Named::default();
                 for name in self.attribute_names {
                     let Some((semantic,accessor))=prim.attributes().find(|(s,_)|s.to_string()==*name) else {continue;};
                     let values:Vec<[f32;4]>=match semantic {
@@ -832,7 +1380,6 @@ impl GeometryUpload<'_> {
                             }
                         }
                     };
-                    ensure!(values.len()==positions.len(),"attribute {name}: count differs from POSITION");
                     bound_attributes.insert(name.clone(),values);
                 }
                 let source_count = positions.len();
@@ -857,20 +1404,18 @@ impl GeometryUpload<'_> {
                     let joint_count = node.skin().map_or(1, |s| s.joints().len());
                     ensure!(joint_count > 0, "skin has no joints");
                     let sets = if node.skin().is_some() {
-                        prim.attributes()
-                            .filter_map(|(s, _)| {
-                                if let gltf::Semantic::Joints(i) = s {
-                                    Some(i as usize + 1)
-                                } else {
-                                    None
-                                }
-                            })
-                            .max()
-                            .unwrap_or(0)
+                        influence_sets(prim.attributes().map(|(semantic, _)| semantic))?
                     } else {
                         1
                     };
                     ensure!(sets > 0, "skinned mesh requires joint influences");
+                    let influence_bytes = (local_vertices.len() as u64)
+                        .checked_mul(sets as u64)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<Influence>() as u64))
+                        .context("joint influence byte demand overflow")?;
+                    crate::gpu_memory::storage_binding(&self.r.device.limits(), "joint influences", influence_bytes,
+                        "reduce the joint influence sets or split the skinned mesh")
+                        .with_context(|| format!("node {:?}, skin", self.node_name))?;
                     let mut influences = vec![
                         Influence {
                             JOINTS_0: [0; 4],
@@ -896,10 +1441,6 @@ impl GeometryUpload<'_> {
                             .context("missing WEIGHTS set")?
                             .into_f32()
                             .collect();
-                        ensure!(
-                            joints.len() == source_count && weights.len() == source_count,
-                            "mismatched skin attributes"
-                        );
                         for i in 0..local_vertices.len() {
                             let index=source_index(i);
                             let joints=joints[index];let weights=weights[index];
@@ -951,7 +1492,14 @@ impl GeometryUpload<'_> {
                 let vertex_transform = if shared { Mat4::IDENTITY } else { transform };
                 let normal = crate::inverse_or_identity(vertex_transform).transpose();
                 let mut bounds = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-                let vertex_ids = if self.evaluated_layout {
+                let vertex_ids = if soft_visual.is_some() {
+                    let extra=prim.extras().as_ref().context("missing USD source-point identities")?;
+                    #[derive(serde::Deserialize)]
+                    struct SourcePoints { source_points:Vec<u32> }
+                    let points:SourcePoints=serde_json::from_str(extra.get())?;
+                    ensure!(points.source_points.len()==source_count,"USD corner-to-point count mismatch");
+                    (0..local_vertices.len()).map(|i|u64::from(points.source_points[source_index(i)])).collect()
+                } else if self.evaluated_layout {
                     let accessor=(prim.get(&gltf::Semantic::Positions).unwrap().index() as u64)<<32;
                     (0..local_vertices.len()).map(|i|accessor|source_index(i) as u64).collect()
                 } else {Vec::new()};
@@ -964,10 +1512,12 @@ impl GeometryUpload<'_> {
                     vertex.TANGENT=vertex_transform.transform_vector3(Vec3::from_slice(&vertex.TANGENT[..3]))
                         .extend(vertex.TANGENT[3]*vertex_transform.determinant().signum()).to_array();
                 }
-                let geometry = crate::geometry::Geometry {
+                let mut geometry = crate::geometry::Geometry {
                     refinement: None,
                     point_centers: Vec::new(),
                     point_widths: Vec::new(),
+                    point_normals: Vec::new(),
+                    shared_point_shape: false,
                     primitive_ids: (0..(indices.len()/3) as u32).collect(),
                     vertices,
                     vertex_ids,
@@ -976,15 +1526,26 @@ impl GeometryUpload<'_> {
                     uv_sets,
                     attributes: bound_attributes,
                 };
+                if let Some(visual) = soft_visual {
+                    // Skin and morph buffers share the original vertex numbering.
+                    // Otherwise the point ID and corner attributes suffice to weld.
+                    if deform.is_none() && let Some(indexed) = geometry.indexed() {
+                        geometry = indexed;
+                    }
+                    geometry.refine_soft_visual(&visual.edges)?;
+                }
+                let index = self.draws.len();
                 self.upload(
                     &std::sync::Arc::new(geometry),
+                    None,
                     deform,
                     material,
                     (node.index(), node.name().unwrap_or("").to_owned()),
                     if shared { transform } else { Mat4::IDENTITY },
                 )?;
-                if let Some(draw) = self.draws.last_mut() {
+                if let Some(draw) = self.draws.get_mut(index) {
                     draw.material_slot = prim.material().index();
+                    if reusable { self.rigid_primitives.insert(key, index); }
                 }
             }
             let generated_bounds = self.draws[draw_start..].iter().fold(
@@ -994,15 +1555,7 @@ impl GeometryUpload<'_> {
             for draw in &mut self.draws[draw_start..] {
                 draw.generated_bounds = generated_bounds;
             }
-            if shared {
-                self.meshes
-                    .insert(mesh.index(), draw_start..self.draws.len());
-            }
         }
-        for child in node.children() {
-            self.visit(child, transform)?;
-        }
-        self.path.pop();
         Ok(())
     }
 }

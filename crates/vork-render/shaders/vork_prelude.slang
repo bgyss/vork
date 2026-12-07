@@ -8,6 +8,7 @@ import vork_constants;
 import variant;
 import vork_visibility;
 import vork_sampling;
+#include "shadow_terminator_layout.slang"
 // Shared CPU/WGSL frame and light ABI for forward shading and cluster culling.
 // shadow_links: caster mask/all, receiver-link enable; w is reserved.
 // sampling: x/y are sampling-table offsets (render samples, motion taps); z is the visibility film-offset table;
@@ -53,7 +54,14 @@ bool camera_cluster_base(float3 position, Frame f, ClusterConfig config, out uin
 struct Light { uint shadow_offsets[REG_LIGHT_SHADOW_OFFSET_WORDS]; float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 projection; };
 
 uint2 vork_dimensions(Texture2D<float4> t) { uint w,h;t.GetDimensions(w,h);return uint2(w,h); }
-struct AoSurface { int2 pixel; uint object; float depth; float3 position; float3 normal; float view_depth; };
+// Keep the receiver's diffuse World link alongside its object through GI reconstruction.
+uint ao_receiver_key(uint object,bool receives_world) {return (object<<1u)|uint(receives_world);}
+uint ao_receiver_object(uint key) {return key>>1u;}
+bool ao_receiver_world(uint key) {return (key&1u)!=0u;}
+bool diffuse_world_received(Frame f,uint groups) {
+    return (f.environment_links.x&REG_RAY_DIFFUSE)!=0u && light_receives(f.environment_links.x,f.environment_links.y,groups);
+}
+struct AoSurface { int2 pixel; uint key; float depth; float3 position; float3 normal; float view_depth; };
 struct LightValues { float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 projection; };
 __exported import vork_object;
 float4x4 object_normal_matrix(Object object) {
@@ -139,7 +147,7 @@ AoSurface ao_surface(Texture2D<float4> receivers,Texture2D<float4> normals,uint2
     var s=AoSurface(pixel,0u,receiver.w,receiver.xyz,float3(0.,0.,1.),0.);
     if (receiver.w>=1.) {return s;}
     let normal=normals.Load(int3(pixel,0));
-    s.normal=normalize(normal.xyz);s.object=asuint(normal.w);
+    s.normal=normalize(normal.xyz);s.key=asuint(normal.w);
     s.view_depth=-(mul(float4(s.position,1.),view)).z;
     return s;
 }
@@ -156,6 +164,11 @@ LightValues specialized_light<V:IVariant>(Light record) {
         record.params,record.emitter_u,record.emitter_v,record.emission,
         record.projection);
 }
+// Analytic sources a variant can reach. Install gives a key no light kind only
+// when its scene has no analytic light, so light_types 0 folds every per-light
+// loop, and the emitter code inside it, out of the pipeline at creation.
+uint analytic_light_count<V:IVariant>(Frame f) {return V.light_types==0u ? 0u : uint(frame_light_count(f));}
+uint analytic_tree_sources<V:IVariant>(uint root_sources) {return V.light_types==0u ? 0u : root_sources;}
 
 // Adjacent IEEE-754 value in the requested direction. Used for conservative
 // grid-boundary progression instead of a fixed fraction of a screen pixel.
@@ -346,9 +359,21 @@ static float vork_path_wavelength=0.;
 // Fade receiver reconstruction over the triangle's normal cone. Flat faces
 // have no cone and no correction. Away from the smooth horizon ordinary cast
 // shadows retain the actual triangle origin, including concave contact shadows.
+// The reconstruction is on the side of the unit smooth normal `smooth` that
+// `direction` leaves from, as the BSDF classifies it: light transmitted through
+// a sheet starts from the far smooth surface, not from the face that turns
+// toward the light (Cycles' shadow_ray_offset rule).
 float3 surface_shadow_offset(float4 geometry,float3 face,float3 smooth,float3 direction) {
-    let cone=geometry.w;if(cone<=0.) return float3(0.);
-    let nl=dot(smooth,direction);let ng=dot(face,direction);
+    let cone=ShadowTerminatorLayout.normal_cone(geometry);if(cone<=0.) return float3(0.);
+    let side=dot(smooth,direction)>0. ? 1. : -1.;
+    let nl=side*dot(smooth,direction);let ng=side*dot(face,direction);
     let amount=nl<cone ? saturate(2.-(ng+nl)/cone) : saturate(1.-ng/cone);
-    return geometry.xyz*amount;
+    return smooth*(side*(side>0. ? ShadowTerminatorLayout.face_height(geometry) : ShadowTerminatorLayout.far_height(geometry))*amount);
+}
+
+// Scattering through a thin sheet uses its far smooth face. Refraction
+// into a solid starts on the facet so reconstruction cannot skip its exit.
+float3 receiver_offset(float4 geometry,float3 face,float3 smooth,float3 direction,bool thin_walled) {
+    if(dot(smooth,direction)<=0. && !thin_walled) return float3(0.);
+    return surface_shadow_offset(geometry,face,smooth,direction);
 }

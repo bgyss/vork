@@ -183,9 +183,144 @@ pub(crate) fn authored(scene: &mut Scene) -> Result<()> {
     unsupported.refuse()
 }
 
+/// Skip replay when the only consumers of its output are volumes this
+/// profile omits. Scene admission still validates the full simulation.
+pub(crate) fn omits_simulation_replay(scene: &Scene, solver_steps: &BTreeSet<String>) -> bool {
+    use vork_scene::v2::{Geometry, Input, Keys, Topology};
+
+    let Some(sim) = &scene.simulation else { return false; };
+    let authored_steps: BTreeSet<_> = sim.init.iter().chain(&sim.steps)
+        .filter(|step| !solver_steps.contains(*step)).collect();
+    let scheduled = |program: &String| solver_steps.contains(program) || authored_steps.contains(program);
+    // Scene validation requires every simulation write to belong to state.
+    let reads_state = |name: &String| sim.state.contains(name);
+    let geometry_reads_state = |g: &Geometry| g.buffer_dependencies().any(reads_state);
+    let nodes = |visit: &mut dyn FnMut(&Node) -> bool| {
+        let mut pending = scene.nodes.iter().collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            if visit(node) { return true; }
+            pending.extend(&node.children);
+        }
+        false
+    };
+    let mut omitted_materials = BTreeSet::new();
+    let mut retained_materials = BTreeSet::new();
+    let mut state_meshes = BTreeSet::new();
+    nodes(&mut |node| {
+        match &node.kind {
+            NodeKind::Mesh { geometry, materials, .. } => {
+                let geometry = scene.geometry.get(geometry);
+                if geometry.is_some_and(geometry_reads_state) {
+                    state_meshes.insert(node.name.clone());
+                }
+                if geometry.is_some_and(|g| matches!(g.topology, Topology::Volume)) {
+                    omitted_materials.extend(materials.iter().cloned());
+                } else {
+                    retained_materials.extend(materials.iter().cloned());
+                }
+            }
+            NodeKind::Asset { materials, nodes, .. } =>
+                retained_materials.extend(vork_scene::v2::AssetNodeOverrides::material_names(materials, nodes).cloned()),
+            _ => {}
+        }
+        false
+    });
+    if omitted_materials.is_empty() {
+        return false;
+    }
+    !scene.materials.iter().any(|(name, material)| {
+        if scheduled(&material.program) {
+            return false;
+        }
+        material.inputs.values().any(|input| match input {
+            Input::Buffer(binding) => reads_state(&binding.buffer),
+            Input::Grid(binding) => reads_state(&binding.grid)
+                && (!omitted_materials.contains(name) || retained_materials.contains(name)),
+            Input::Geometry(binding) => state_meshes.contains(binding.geometry.as_str()),
+            _ => false,
+        })
+    }) && !scene.geometry.values().any(|g| {
+        !matches!(g.topology, Topology::Volume) && geometry_reads_state(g)
+    }) && !nodes(&mut |node| {
+        let NodeKind::Mesh { instances, skin, .. } = &node.kind else { return false; };
+        instances.as_ref().is_some_and(|i| i.attributes.values().chain(i.count.iter())
+            .chain(i.ids.iter()).any(reads_state))
+            || skin.as_ref().is_some_and(|s| reads_state(&s.inverse_bind_matrices))
+    }) && !scene.animation.iter().flat_map(|layer| layer.tracks.iter().flatten())
+        .any(|track| matches!(&track.keys, Keys::Buffers { times, values } if reads_state(times) || reads_state(values)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulation_replay_requires_a_consumer_outside_omitted_volumes() -> Result<()> {
+        use serde_json::json;
+        let request = json!({"scene":{"version":2,"nodes":[{"type":"camera"}]},
+            "options":{"name":"fire"}});
+        let mut expanded = vork_std::sim::evaluate("smoke", &request.to_string())?["scene"].take();
+        let mut scene: Scene = vork_scene::v2::from_test_value(expanded.clone())?;
+        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
+        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+
+        let material = serde_json::from_value(json!({"program":"std/openpbr",
+            "inputs":{"reader":{"buffer":"fire_density"}}}))?;
+        scene.fields_mut().materials.insert("reader".into(), material);
+        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        expanded["buffers"]["custom_result"] = json!({"type":"u32", "data":[0]});
+        expanded["programs"]["fire_custom"] = json!({
+            "schedule":"simulation", "dispatch":1,
+            "source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { result_store(0, 1u); }"
+        });
+        expanded["materials"]["fire_custom"] = json!({
+            "program":"fire_custom", "inputs":{"result":{"buffer":"custom_result"}}
+        });
+        expanded["simulation"]["steps"].as_array_mut().unwrap().push(json!("fire_custom"));
+        expanded["simulation"]["state"].as_array_mut().unwrap().push(json!("custom_result"));
+        // The simulation also works as an authored schedule without a solver record.
+        expanded["simulation"].as_object_mut().unwrap().remove("solvers");
+        let mut scene: Scene = vork_scene::v2::from_test_value(expanded)?;
+        scene.validate()?;
+        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
+        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+        scene.fields_mut().materials.insert("reader".into(), serde_json::from_value(json!({
+            "program": "std/openpbr", "inputs": {"reader": {"buffer": "custom_result"}}
+        }))?);
+        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_reader_retains_the_simulation_it_depends_on() -> Result<()> {
+        use serde_json::json;
+        let request = json!({"scene":{
+            "version":2,
+            "nodes":[{"type":"camera"},{"type":"node","children":[
+                {"type":"mesh","name":"floor","geometry":"triangle"}
+            ]}],
+            "geometry":{"triangle":{"attributes":{"POSITION":{"type":"vec3","data":[
+                [0,0,0],[1,0,0],[0,0,1]
+            ]}}}},
+            "buffers":{"scratch":{"type":"vec3","data":[[0,0,0]]}},
+            "programs":{"read_mesh":{"schedule":"frame","dispatch":1,
+                "source":"import vork; struct Inputs { Geometry mesh; }; void compute(ComputeContext c, Inputs i) { scratch_store(0, geometry_POSITION_load(i.mesh, 0)); }"}},
+            "materials":{"reader":{"program":"read_mesh",
+                "inputs":{"mesh":{"geometry":"floor"},"scratch":{"buffer":"scratch"}}}}
+        },"options":{"name":"fire"}});
+        let value = vork_std::sim::evaluate("smoke", &request.to_string())?;
+        let mut scene: Scene = vork_scene::v2::from_test_value(value["scene"].clone())?;
+        let volume_node = scene.nodes.iter().find(|node| {
+            matches!(&node.kind, NodeKind::Mesh {geometry, ..}
+                if matches!(scene.geometry[geometry].topology, vork_scene::v2::Topology::Volume))
+        }).unwrap().name.clone();
+        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
+        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+        *scene.fields_mut().materials.get_mut("reader").unwrap().inputs.get_mut("mesh").unwrap() =
+            serde_json::from_value(json!({"geometry":volume_node}))?;
+        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        Ok(())
+    }
 
     #[test]
     fn resolved_approximations_distinguish_unnamed_nested_siblings() -> Result<()> {

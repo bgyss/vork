@@ -13,15 +13,24 @@ pub(crate) struct FileVersion {
 
 impl FileVersion {
     pub(crate) fn read_bound(path: &Path, signal: Option<&vork_inputs::FileSignal>) -> io::Result<Self> {
+        if vork_inputs::ExportBytes::current().is_some() { return Self::read(path); }
         let Some(signal) = signal else { return Self::read(path); };
         let content = blake3::Hasher::new().update_reader(signal.file())?.finalize();
         Ok(Self { target: signal.target().to_owned(), content, binding: None })
     }
     pub fn read(path: &Path) -> io::Result<Self> {
+        if let Some(files) = vork_inputs::ExportBytes::current() {
+            return Ok(Self { target: std::path::absolute(path)?, content: files.digest(path)?, binding: None });
+        }
         let target = path.canonicalize()?;
         let content = observed_content(&target)?;
         Ok(Self { target, content, binding: None })
     }
+}
+
+pub(crate) fn regular_size(path: &Path) -> io::Result<u64> {
+    if let Some(files) = vork_inputs::ExportBytes::current() { return Ok(files.read_regular(path)?.len() as u64); }
+    Ok(crate::source_file(path)?.metadata()?.len())
 }
 
 pub(crate) fn content(path: &Path) -> io::Result<blake3::Hash> {
@@ -37,10 +46,17 @@ pub(crate) fn file_versions(paths: BTreeSet<PathBuf>, opened: &crate::footage::O
 
 /// A source keeps its authored name alongside its private backing or its exact
 /// open failure. Readers use the name for their output and the backing for I/O.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SourceFiles {
+    pub(crate) export: Option<vork_inputs::ExportBytes>,
     bindings: Arc<BTreeMap<PathBuf, SourceFile>>,
     discovered: Option<Arc<Discovered>>,
+}
+
+impl Default for SourceFiles {
+    fn default() -> Self {
+        Self { export: vork_inputs::ExportBytes::current(), bindings: Default::default(), discovered: None }
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +70,7 @@ struct Discovered {
 #[derive(Clone)]
 enum Backing {
     Authored,
+    Export(vork_inputs::ExportBytes),
     Copy(Arc<TempPath>),
     Failed(vork_inputs::ReadError),
 }
@@ -92,6 +109,16 @@ pub(crate) fn temporary_copy(name: &Path) -> io::Result<tempfile::NamedTempFile>
 }
 
 impl SourceFiles {
+    pub(crate) fn for_scene(scene: &vork_scene::Scene) -> Self {
+        let mut files = Self::default();
+        if let Some(snapshot) = &scene.export_snapshot { files.export = Some(snapshot.inputs.clone()); }
+        files
+    }
+
+    pub(crate) fn is_published(&self) -> bool {
+        self.discovered.is_some()
+    }
+
     pub fn publish(&mut self) {
         self.discovered = Some(Arc::new(Discovered {
             origin: vork_inputs::current_dir().ok(),
@@ -139,6 +166,9 @@ impl SourceFiles {
     }
 
     pub(crate) fn source(&self, path: &Path) -> SourceFile {
+        if let Some(export) = &self.export {
+            return SourceFile { name: path.to_owned(), backing: Backing::Export(export.clone()) };
+        }
         let Some(discovered) = &self.discovered else {
             return SourceFile { name: path.into(), backing: Backing::Authored };
         };
@@ -162,22 +192,32 @@ impl SourceFiles {
 impl SourceFile {
     fn backing(&self) -> io::Result<&Path> {
         match &self.backing {
+            Backing::Authored if vork_inputs::ExportBytes::current().is_some() =>
+                Err(io::Error::other(format!("live reader requested during export for {}", self.name.display()))),
             Backing::Authored => Ok(&self.name),
+            Backing::Export(_) => Err(io::Error::other("export readers require captured bytes")),
             Backing::Copy(copy) => Ok(copy),
             Backing::Failed(error) => Err(error.error()),
         }
     }
-    pub fn digest(&self) -> io::Result<blake3::Hash> { content(self.backing()?) }
+    pub fn digest(&self) -> io::Result<blake3::Hash> {
+        if let Backing::Export(files) = &self.backing { return files.digest(&self.name); }
+        content(self.backing()?)
+    }
 
     pub fn media_name(&self, key: PathBuf) -> io::Result<PathBuf> {
         match &self.backing {
             Backing::Authored => self.name.canonicalize(),
+            Backing::Export(files) => Ok(files.canonical(&key).unwrap_or(key)),
             Backing::Copy(_) => Ok(key),
             Backing::Failed(error) => Err(error.error()),
         }
     }
 
     pub fn open_media(&self, name: &Path) -> anyhow::Result<Arc<vork_media::MediaRevision>> {
+        if let Backing::Export(files) = &self.backing {
+            return vork_media::MediaRevision::from_snapshot(name, files.private_file(&self.name)?);
+        }
         vork_media::MediaRevision::open_named(self.backing()?, name)
     }
 
@@ -185,6 +225,7 @@ impl SourceFile {
     /// the same name. Only the authored path is given to its file reader.
     pub fn paint_key(&self) -> io::Result<String> {
         match &self.backing {
+            Backing::Export(_) => Ok(format!("vork-paint:{}:{}", self.digest()?, self.name.display())),
             Backing::Authored => Ok(self.name.canonicalize().unwrap_or_else(|_| self.name.clone()).display().to_string()),
             Backing::Copy(copy) => {
                 let generation = blake3::hash(copy.as_os_str().as_encoded_bytes());
@@ -198,9 +239,26 @@ impl SourceFile {
         key.strip_prefix("vork-paint:").and_then(|binding| binding.split_once(':')).map_or(key, |(_, name)| name)
     }
 
-    pub fn read(&self) -> io::Result<Vec<u8>> { std::fs::read(self.backing()?) }
-    pub fn open_regular(&self) -> io::Result<std::fs::File> { crate::source_file(self.backing()?) }
+    pub fn read(&self) -> io::Result<Vec<u8>> {
+        if let Backing::Export(files) = &self.backing { return Ok(files.read_regular(&self.name)?.to_vec()); }
+        std::fs::read(self.backing()?)
+    }
+    pub fn with_bytes<T>(&self, decode: impl FnOnce(&[u8]) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        if let Backing::Export(files) = &self.backing {
+            return decode(&files.read_regular(&self.name)?);
+        }
+        decode(&self.read()?)
+    }
+    pub fn open_regular(&self) -> io::Result<Box<dyn io::Read>> {
+        if let Backing::Export(files) = &self.backing { return Ok(Box::new(io::Cursor::new(files.read_regular(&self.name)?))); }
+        Ok(Box::new(crate::source_file(self.backing()?)?))
+    }
     pub fn dimensions(&self, upright: bool) -> image::ImageResult<(u32, u32)> {
+        if let Backing::Export(files) = &self.backing {
+            let mut reader = image::ImageReader::new(io::Cursor::new(files.read_regular(&self.name)?));
+            if let Some(format) = image::ImageFormat::from_path(&self.name).ok() { reader.set_format(format); }
+            return if upright { moda_assets::decode::raster_dimensions(reader) } else { reader.into_dimensions() };
+        }
         let path = self.backing()?;
         if upright { moda_assets::decode::upright_dimensions(path) } else { image::image_dimensions(path) }
     }

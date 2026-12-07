@@ -1,0 +1,10 @@
+std/terrain shades a baked geo.terrain mesh. Bind _SLOPE, _CURVATURE, _FLOW,
+_SOIL, _TALUS, _DEPOSITION and _WEAR to the mesh attributes of the same names.
+For layered terrain, also bind _BED and _HARD_WEAR and pass bed_thicknesses
+as an f32 buffer containing the strata thicknesses in authored order, in metres.
+For homogeneous rock, omit the three layer bindings.
+
+Thin cover reveals the underlying bed on worn or steep slopes. The bed sequence
+sets both rock color and roughness. Deep soil on gentler slopes supports muted
+olive ground cover. Flow and deposition sort the fines, while talus at the cliff
+toe has coarser shading relief. Surface detail uses terrain-space metres.

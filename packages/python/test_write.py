@@ -126,13 +126,13 @@ class WriteScene(unittest.TestCase):
                     'inputs': {'data': {'buffer': buffer}, 'texture': {'image': image}, 'density': {'grid': buffer}}}
         scene = {'version': 2, 'nodes': [
             {'type': 'mesh', 'geometry': {'indices': buffer, 'widths': buffer, 'curve_vertex_counts': buffer,
-                'attributes': {'POSITION': buffer}, 'morphs': [{'POSITION': buffer, 'NORMAL': buffer}]},
+                'attributes': {'POSITION': buffer}, 'morphs': {'flex': {'POSITION': buffer, 'NORMAL': buffer}}},
              'materials': [material], 'instances': {'count': buffer, 'attributes': {'x': buffer}},
              'skin': {'inverse_bind_matrices': buffer}},
             {'type': 'light', 'image': image, 'medium': material, 'material': material},
             {'type': 'asset', 'file': 'asset.glb', 'materials': {'slot': material}}],
             'images': {'nested': {'composition':{'compositor':[material]},'render': {}}},
-            'composition':{'space':'3d','compositor':[material]},'render': {'compositor_per_step': [material]},
+            'composition':{'space':'3d','compositor':[material]},
             'animation': [{'tracks': [{'keys': {'times': buffer, 'values': buffer}}]}]}
         with tempfile.TemporaryDirectory() as directory:
             saved = self.read(write_scene(scene, os.path.join(directory, 'out/scene.json'), directory))
@@ -205,7 +205,6 @@ class WriteScene(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(file).st_mode), 0o600)
 
     def test_atomic_publication_and_failure_keep_current_scene(self):
-        from unittest.mock import patch
         from concurrent.futures import ThreadPoolExecutor
         path = os.path.join(self.directory, 'shot.json')
         def scene(n):
@@ -214,9 +213,10 @@ class WriteScene(unittest.TestCase):
         write_scene(scene(0), path)
         snapshots = [self.read(path)]
         before_files = sorted(os.listdir(self.directory))
-        with patch('os.replace', side_effect=OSError('publication failed')):
-            with self.assertRaisesRegex(OSError, 'publication failed'):
-                write_scene(scene(99), path)
+        bad = scene(99)
+        bad['buffers']['x']['dims'] = [1, 1, 1]
+        with self.assertRaisesRegex(ValueError, 'dims product'):
+            write_scene(bad, path)
         self.assertEqual(self.read(path), snapshots[0])
         self.assertEqual(sorted(os.listdir(self.directory)), before_files)
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -231,6 +231,31 @@ class WriteScene(unittest.TestCase):
                 values = struct.unpack('<1024f', f.read())
             self.assertEqual(set(values), {float(snapshot['nodes'][0]['name'])})
 
+    def test_content_addressed_sidecar_is_reused_and_checked(self):
+        fixture = self.read(Path(__file__).resolve().parents[1] / 'test-fixtures/sidecar.json')
+        scene = fixture['scene']
+        path = Path(self.directory) / 'shot.json'
+        old, new = (path.parent / name for name in fixture['names'])
+        write_scene(scene, path)
+        self.assertEqual(self.read(path)['buffers']['samples']['file'], old.name)
+        os.utime(old, (1_000_000_000, 1_000_000_000))
+        written = old.stat()
+        write_scene(scene, path)
+        self.assertEqual(old.stat().st_mtime_ns, written.st_mtime_ns)
+        self.assertEqual(list(path.parent.glob('*.bin')), [old])
+
+        original = old.read_bytes()
+        old.write_bytes(b'\x01' + original[1:])
+        with self.assertRaisesRegex(ValueError, 'invalid existing buffer sidecar'):
+            write_scene(scene, path)
+        old.write_bytes(original)
+
+        scene['buffers']['samples']['data'][0] = fixture['changed_sample']
+        write_scene(scene, path)
+        self.assertEqual(struct.unpack_from('<f', new.read_bytes()), (fixture['changed_sample'],))
+        self.assertEqual(self.read(path)['buffers']['samples']['file'], new.name)
+        self.assertEqual(sorted(path.parent.glob('*.bin')), sorted([old, new]))
+
     def test_resource_paths_are_relative_to_the_scene_and_input_is_unchanged(self):
         scene = {'version': 2, 'images': {'sky': {'file': 'studio.hdr'}},
                  'programs': {'p': {'source': 'import vork;', 'source_origin': 'shaders/main.slang'}},
@@ -244,6 +269,20 @@ class WriteScene(unittest.TestCase):
         self.assertEqual(saved['animation'][0]['clip']['file'], '../walk.glb')
         self.assertEqual(scene['nodes'][0]['children'][0]['file'], 'model.glb')
 
+    def test_node_extras_are_written_as_authored(self):
+        # Names other fields treat as files or buffers mean nothing inside extras.
+        extras = {'vp_id': 'obj_01', 'file': 'model.glb', 'rows': [[0.5, 1]] * 1024,
+                  'nested': {'source_origin': 'a.slang', 'extras': None}}
+        scene = {'version': 2, 'nodes': [{'type': 'camera', 'name': 'cam', 'extras': extras},
+                 {'children': [{'type': 'node', 'name': 'leaf', 'extras': {'tool': {'id': 7}}}]}]}
+        original = copy.deepcopy(scene)
+        path = write_scene(scene, os.path.join(self.directory, 'scenes/shot.json'), self.directory)
+        saved = self.read(path)
+        self.assertEqual(saved['nodes'][0]['extras'], extras)
+        self.assertEqual(saved['nodes'][1]['children'][0]['extras'], {'tool': {'id': 7}})
+        self.assertEqual(list(Path(path).parent.glob('*.bin')), [])
+        self.assertEqual(scene, original)
+
     def test_large_buffers_share_one_little_endian_sidecar(self):
         matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 3, 4, 1]
         scene = {'version': 2, 'nodes': [], 'buffers': {
@@ -256,28 +295,76 @@ class WriteScene(unittest.TestCase):
         path = write_scene(scene, os.path.join(self.directory, 'shot.json'))
         saved = self.read(path)
         self.assertEqual(saved['buffers']['small'], scene['buffers']['small'])
-        self.assertEqual([saved['buffers'][k]['offset'] for k in ('signed', 'unsigned', 'matrices', 'positions')],
-                         [0, 4096, 8192, 12288])
-        sidecar = saved['buffers']['signed']['file']
+        buffers = saved['buffers']
+        self.assertEqual(buffers['signed']['count'], 1024)
+        sidecar = buffers['signed']['file']
         self.assertRegex(sidecar, r'^shot\.json\.buffers\.[0-9a-f-]+\.bin$')
         with open(os.path.join(self.directory, sidecar), 'rb') as f:
             binary = f.read()
         self.assertEqual(len(binary), 16392)
-        self.assertEqual(struct.unpack_from('<i', binary, 0)[0], -1)
-        self.assertEqual(struct.unpack_from('<I', binary, 4096)[0], 0xffffffff)
-        self.assertEqual(struct.unpack_from('<f', binary, 8192 + 12 * 4)[0], 2)
-        self.assertEqual(struct.unpack_from('<f', binary, 12288)[0], struct.unpack('<f', struct.pack('<f', 0.1))[0])
-        # A reused buffer stays alive until it is no longer referenced.
+        self.assertEqual(struct.unpack_from('<i', binary, buffers['signed']['offset'])[0], -1)
+        self.assertEqual(struct.unpack_from('<I', binary, buffers['unsigned']['offset'])[0], 0xffffffff)
+        self.assertEqual(struct.unpack_from('<f', binary, buffers['matrices']['offset'] + 12 * 4)[0], 2)
+        self.assertEqual(struct.unpack_from('<f', binary, buffers['positions']['offset'])[0],
+                         struct.unpack('<f', struct.pack('<f', 0.1))[0])
+        # Saves never delete a sidecar, even one the new scene no longer references.
         write_scene(saved, path, self.directory)
         self.assertEqual(os.path.getsize(os.path.join(self.directory, sidecar)), len(binary))
         write_scene({'version': 2, 'nodes': []}, path)
-        self.assertFalse(os.path.exists(os.path.join(self.directory, sidecar)))
+        self.assertEqual(os.path.getsize(os.path.join(self.directory, sidecar)), len(binary))
 
     def test_invalid_packed_scalars_are_rejected(self):
-        for kind, row in (('u32', -1), ('i32', 2147483648), ('f32', 1e100), ('vec3', [0, 1]), ('u32', 0.5)):
+        invalid = [('u32', -1), ('i32', 2147483648), ('f32', 1e100), ('vec3', [0, 1]),
+                   ('u32', 0.5), ('u32', -1.0), ('u32', 4294967296.0),
+                   ('i32', -0.5), ('i32', -2147483649.0), ('i32', 2147483648.0)]
+        for kind, row in invalid:
             with self.assertRaises(ValueError, msg=kind):
                 write_scene({'version': 2, 'nodes': [], 'buffers': {'bad': {'type': kind, 'data': [row] * 1024}}},
                             os.path.join(self.directory, 'bad.json'))
+
+    def test_integral_floats_pack_into_integer_buffers(self):
+        scene = {'version': 2, 'nodes': [], 'buffers': {
+            'signed': {'type': 'i32', 'data': [-2147483648.0, 2147483647.0] * 512},
+            'unsigned': {'type': 'u32', 'data': [-0.0, 4294967295.0] * 512},
+        }}
+        path = Path(write_scene(scene, Path(self.directory) / 'integers.json'))
+        buffers = self.read(path)['buffers']
+        for name, layout, expected in [
+            ('signed', '<ii', (-2147483648, 2147483647)),
+            ('unsigned', '<II', (0, 4294967295)),
+        ]:
+            buffer = buffers[name]
+            self.assertEqual(buffer['count'], 1024)
+            binary = (path.parent / buffer['file']).read_bytes()
+            self.assertEqual(struct.unpack_from(layout, binary, buffer['offset']), expected)
+
+    def test_foreign_content_named_sidecar_survives_scene_replacement(self):
+        import hashlib
+        directory = Path(self.directory)
+        data = struct.pack('<1024I', *range(1024))
+        sidecar = directory / f'sim.json.buffers.{hashlib.sha256(data).hexdigest()}.bin'
+        sidecar.write_bytes(data)
+        scene = {'version': 2, 'nodes': [], 'buffers': {
+            'shared': {'type': 'u32', 'file': sidecar.name, 'count': 1024},
+        }}
+        for name in ['sim.json', 'shot.json']:
+            write_scene(scene, directory / name, directory)
+        write_scene({'version': 2, 'nodes': []}, directory / 'sim.json', directory)
+        buffer = self.read(directory / 'shot.json')['buffers']['shared']
+        with (directory / buffer['file']).open('rb') as shared:
+            self.assertEqual(list(struct.iter_unpack('<I', shared.read())), [(i,) for i in range(1024)])
+
+    def test_scene_saved_from_another_scenes_json_keeps_its_buffers(self):
+        # Audit 356-1: save A, save B from A's JSON, replace A, decode B.
+        directory = Path(self.directory)
+        a, b = directory / 'a.json', directory / 'b.json'
+        write_scene({'version': 2, 'nodes': [], 'buffers': {'x': {'type': 'u32', 'data': list(range(1024))}}}, a)
+        write_scene(self.read(a), b, directory)
+        write_scene({'version': 2, 'nodes': [], 'buffers': {'x': {'type': 'u32', 'data': [7] * 1024}}}, a)
+        write_scene({'version': 2, 'nodes': []}, a)
+        buffer = self.read(b)['buffers']['x']
+        binary = (directory / buffer['file']).read_bytes()
+        self.assertEqual(list(struct.unpack_from('<1024I', binary, buffer['offset'])), list(range(1024)))
 
     def test_std_shapes_go_to_the_sidecar(self):
         shape = std('rounded_box', name='ball')
@@ -333,7 +420,7 @@ class WriteScene(unittest.TestCase):
                 self.assertEqual(f.read(), 'import vork;')
         self.assertNotEqual(saved['buffers']['x']['file'], 'shot.json.buffers.bin')
 
-    def test_regeneration_cleans_owned_buffers_and_preserves_assets(self):
+    def test_regeneration_keeps_earlier_buffers_and_preserves_assets(self):
         path = os.path.join(self.directory, 'shot.json')
         unrelated = path + '.buffers.00000000-0000-0000-0000-000000000000.bin'
         with open(unrelated, 'w') as f:
@@ -341,7 +428,7 @@ class WriteScene(unittest.TestCase):
         write_scene({'version': 2, 'nodes': [], 'programs': {'keep': {'file': unrelated}}}, path, self.directory)
         for n in range(3):
             write_scene({'version': 2, 'nodes': [], 'buffers': {'x': {'type': 'f32', 'data': [n] * 1024}}}, path)
-            self.assertEqual(len([f for f in os.listdir(self.directory) if f.endswith('.bin')]), 2)
+            self.assertEqual(len([f for f in os.listdir(self.directory) if f.endswith('.bin')]), n + 2)
         saved = self.read(path)
         sidecar = saved['buffers']['x']['file']
         os.symlink(sidecar, os.path.join(self.directory, 'buffer-alias.bin'))

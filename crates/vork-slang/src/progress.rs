@@ -3,43 +3,74 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Setup(&'static str),
+    Render(&'static str),
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => Ok(()),
+            Self::Setup(label) => write!(f, "Setup: {label}"),
+            Self::Render(label) => f.write_str(label),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct State {
-    pub phase: &'static str,
+    pub phase: Phase,
     pub total: usize,
     pub samples_done: Arc<AtomicUsize>,
+    pub simulation: Option<(f64, f64)>,
     pub samples_recorded: usize,
     pub samples_total: usize,
     pub shaders_started: usize,
     pub shaders_done: usize,
     pub pipelines_started: usize,
     pub pipelines_done: usize,
+    /// The extinction majorant path tracing uses in each medium material, per world metre.
+    pub medium_majorants: std::collections::BTreeMap<String, f32>,
 }
 #[derive(Default)]
 struct Storage {
     snapshot: State,
+    simulations: Vec<(std::thread::ThreadId, f64, f64)>,
     install_stages: Vec<(std::thread::ThreadId, &'static str)>,
 }
 
 static STATE: OnceLock<Mutex<Storage>> = OnceLock::new();
 static COMPLETED: AtomicUsize = AtomicUsize::new(0);
 
-pub fn enable(phase: &'static str) {
+pub fn enable(phase: Phase) {
     *STATE.get_or_init(Default::default).lock().unwrap() = Storage {
         snapshot: State { phase, ..Default::default() },
         ..Default::default()
     };
     COMPLETED.store(0, Ordering::Relaxed);
 }
-pub fn phase(phase: &'static str, total: usize) {
+pub fn phase(phase: Phase, total: usize) {
+    update_phase(phase, Some(total));
+}
+/// Change the phase label while keeping the frame tally visible through output.
+pub fn output_phase(phase: Phase) {
+    update_phase(phase, None);
+}
+fn update_phase(phase: Phase, total: Option<usize>) {
     if let Some(state) = STATE.get() {
         let mut storage = state.lock().unwrap();
         let state = &mut storage.snapshot;
         state.phase = phase;
-        state.total = total;
+        if let Some(total) = total {
+            state.total = total;
+            COMPLETED.store(0, Ordering::Relaxed);
+        }
         state.samples_recorded = 0;
         state.samples_total = 0;
-        COMPLETED.store(0, Ordering::Relaxed);
     }
 }
 /// A nested scene install describes its work without resetting the outer
@@ -55,6 +86,52 @@ pub fn install_stage(stage: Option<&'static str>) -> Option<&'static str> {
         state.install_stages.push((thread, name));
     }
     previous
+}
+/// Publish the scene clock while replay is running. Dropping the guard clears
+/// the label on success, refusal, or a retry.
+pub struct SimulationProgress(std::thread::ThreadId);
+pub fn simulation(current: f64, target: f64) -> Option<SimulationProgress> {
+    let mut storage = STATE.get()?.lock().unwrap();
+    let id = std::thread::current().id();
+    storage.simulations.push((id, current, target));
+    Some(SimulationProgress(id))
+}
+impl SimulationProgress {
+    pub fn at(&self, seconds: f64) {
+        let mut storage = STATE.get().unwrap().lock().unwrap();
+        if let Some(entry) = storage.simulations.iter_mut().rev().find(|entry| entry.0 == self.0) {
+            entry.1 = seconds;
+        }
+    }
+}
+impl Drop for SimulationProgress {
+    fn drop(&mut self) {
+        let mut storage = STATE.get().unwrap().lock().unwrap();
+        if let Some(index) = storage.simulations.iter().rposition(|entry| entry.0 == self.0) {
+            storage.simulations.remove(index);
+        }
+    }
+}
+/// An install names every medium majorant it tracks with, replacing the previous scene's.
+pub fn medium_majorants(majorants: impl IntoIterator<Item = (String, f32)>) {
+    if let Some(state) = STATE.get() {
+        state.lock().unwrap().snapshot.medium_majorants = majorants.into_iter().collect();
+    }
+}
+/// Three significant figures, in exponent form outside 0.001..1e6.
+pub fn significant(value: f32) -> String {
+    if value == 0. || !value.is_finite() { return format!("{value}"); }
+    let exponent = value.abs().log10().floor() as i32;
+    if !(-3..6).contains(&exponent) { return format!("{value:.2e}"); }
+    let unit = 10f64.powi(exponent - 2);
+    let rounded = (f64::from(value) / unit).round() * unit;
+    format!("{rounded:.*}", (2 - exponent).max(0) as usize)
+}
+/// A per-frame recertification updates one material's majorant.
+pub fn medium_majorant(material: &str, majorant: f32) {
+    if let Some(state) = STATE.get() {
+        state.lock().unwrap().snapshot.medium_majorants.insert(material.to_owned(), majorant);
+    }
 }
 /// Recording progress is distinct from completed GPU work; never call it samples rendered.
 pub fn sample_pass(recorded: usize, total: usize) {
@@ -80,7 +157,9 @@ pub fn snapshot() -> (State, usize) {
 pub fn snapshot_with_install_stage() -> (State, usize, Option<&'static str>) {
     let storage = STATE.get().expect("progress enabled").lock().unwrap();
     let stage = storage.install_stages.last().map(|&(_, name)| name);
-    (storage.snapshot.clone(), COMPLETED.load(Ordering::Relaxed), stage)
+    let mut snapshot = storage.snapshot.clone();
+    snapshot.simulation = storage.simulations.last().map(|&(_, current, target)| (current, target));
+    (snapshot, COMPLETED.load(Ordering::Relaxed), stage)
 }
 /// Creation events belong to the CLI's process. Producers enqueue a complete
 /// begin/end line at the job boundary; one writer publishes them immediately,
@@ -151,7 +230,8 @@ pub fn finish_events() {
     };
     if let Some(EventWriter::Async { send, worker }) = writer {
         drop(send);
-        worker.join().expect("creation event writer panicked").expect("write creation events");
+        // Events are diagnostics: a reader that closed stderr loses them, and the work goes on.
+        let _ = worker.join().expect("creation event writer panicked");
     }
 }
 fn write_events(receive: std::sync::mpsc::Receiver<String>, mut output: impl std::io::Write) -> std::io::Result<()> {
@@ -184,15 +264,17 @@ impl Drop for Announced {
     }
 }
 /// Write a complete summary line without fragmented writes to redirected pipes.
+/// A reader that closed stderr loses the line; the work it describes goes on.
 pub fn line(mut text: String) {
     text.push('\n');
-    std::io::stderr().lock().write_all(text.as_bytes()).expect("stderr write failed");
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
 fn event_line(id: usize, begin: bool, line: String) {
     if let Some(writer) = EVENT_WRITER.get() {
         match &mut *writer.lock().unwrap() {
-            Some(EventWriter::Async { send, .. }) => send.send(line).expect("creation event writer stopped"),
+            // The writer stops when stderr's reader is gone; the events are then dropped.
+            Some(EventWriter::Async { send, .. }) => { let _ = send.send(line); }
             Some(EventWriter::Journal { dir, stderr }) => {
                 let path = dir.join(format!("active-{id}"));
                 if begin {
@@ -201,7 +283,7 @@ fn event_line(id: usize, begin: bool, line: String) {
                     let _ = std::fs::remove_file(path);
                 }
                 if let Some(EventWriter::Async { send, .. }) = stderr.as_deref() {
-                    send.send(line).expect("creation event writer stopped");
+                    let _ = send.send(line);
                 }
             }
             None => {}
@@ -394,8 +476,8 @@ mod tests {
 
     #[test]
     fn recording_does_not_count_as_a_delivered_frame_and_resets_at_phase_changes() {
-        enable("test");
-        phase("Rendering frames", 2);
+        enable(Phase::Render("test"));
+        phase(Phase::Render("Rendering frames"), 2);
         sample_pass(32, 64);
         let (state, done) = snapshot();
         assert_eq!(done, 0);
@@ -405,7 +487,7 @@ mod tests {
         old_frame.store(64, Ordering::Relaxed);
         assert_eq!(sample_counter().unwrap().load(Ordering::Relaxed), 0);
         completed(1);
-        phase("Finishing output", 0);
+        phase(Phase::Render("Finishing output"), 0);
         let (state, done) = snapshot();
         assert_eq!(done, 0);
         assert_eq!((state.samples_recorded, state.samples_total), (0, 0));

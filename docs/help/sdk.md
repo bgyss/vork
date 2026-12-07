@@ -1,6 +1,7 @@
 SDK
 Use plain TS objects or Python dicts with JSON field names. For a starter see vork help init.
-Use matching SDK and renderer versions.
+Use matching SDK and renderer versions. On render and the Session constructor,
+Python gpu_memory_mib and TypeScript gpuMemoryMiB set the worker GPU memory allowance in MiB.
 Regenerate SDK-written scenes with the matching SDK after upgrading.
 
 Python 3.11+: pip install vork in a venv (Ubuntu system Python: python3-venv).
@@ -18,9 +19,15 @@ Python std(function, **options); TS named builders (e.g. roundedBox, extrude,
 text). Merge returned buffers and geometry maps. See vork help std --all.
 write_scene(scene, path, base_dir) / writeScene(scene, path, baseDir) rebase paths
 and externalize large buffers. Base defaults to cwd; pass the original scene
-directory when moving a loaded scene. Writers preserve explicit $schema; add it yourself.
-Writers retire obsolete generated buffer siblings referenced by the previous JSON;
-unrelated files and symlinks survive. Serialize writes and buffer reads at the same
+directory when moving a loaded scene.
+<!-- member scene.$schema -->
+Scene JSON may include `"$schema": "https://voyager.so/vork/schema/scene.schema.json"` for editor
+completion and validation. This metadata does not affect rendering and is never
+fetched by vork. `vork init` includes it automatically. SDK writers preserve an explicit `$schema`
+but do not insert one.
+<!-- /member -->
+Writers never delete files: buffer sidecars from earlier saves stay, since another
+scene may reference them; remove ones no scene uses yourself. Serialize writes at the same
 destination. Copy JSON and all referenced files together for snapshots. New files
 use 0666 subject to umask; replacement JSON keeps its mode.
 
@@ -30,6 +37,7 @@ SDK render at and environmentImage/environment_image fps take numbers. Scene
 clock fields, CLI --at and --set fps also accept rational strings.
 
 For two looks at the generated starter in one Python process:
+<!-- help-example session-python -->
     import json
     from pathlib import Path
     from vork import Session
@@ -44,6 +52,7 @@ For two looks at the generated starter in one Python process:
         session.render("after.png", profile="std/previs")
 
         session.render("clip.mp4", frame_start=0, frame_end=1, profile="std/previs")
+<!-- /help-example -->
 As with `vork render`, a range accepts a frame directory (no extension or trailing /), `%06d.exr`, `.mp4`, or `.mov`.
 
 Session.render results include revision, reuse, installs and provisional. Edit semantics:

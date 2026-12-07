@@ -95,6 +95,56 @@ impl Session {
     }
 }
 
+/// A request line that is not UTF-8 (a Latin-1 file name, say) is refused like
+/// any malformed request; the session answers it and keeps serving.
+#[test]
+fn a_request_that_is_not_utf8_is_refused_and_the_session_continues() {
+    let mut session = Session::start();
+    let stdin = session.child.stdin.as_mut().unwrap();
+    stdin.write_all(b"{\"id\":1,\"op\":\"open\",\"scene\":\"caf\xe9.json\"}\n").unwrap();
+    stdin.flush().unwrap();
+    let refused = session.read(&serde_json::json!(1));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["kind"], "usage", "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("request is not UTF-8 text"), "{refused}");
+    assert_eq!(session.send(serde_json::json!({"id": 2, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn profile_read_error_names_working_directory() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let source = nested.join("scene.json");
+    std::fs::write(&source, r#"{"version":2,"render":{"duration":1},"nodes":[{"type":"camera"}]}"#).unwrap();
+    std::fs::write(nested.join("look.json"), r#"{"version":1,"base":"std/previs"}"#).unwrap();
+
+    let mut command = Command::new(binary());
+    command.current_dir(&root);
+    let mut session = Session::command(command);
+    let opened = session.send(json!({"id":1,"op":"open","scene":"nested/scene.json"}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    let rejected = session.send(json!({"id":2,"op":"render","profile":"look.json","out":"session.wav"}));
+    assert_eq!(rejected["kind"], "usage", "{rejected}");
+    let expected = format!("read profile look.json (relative to working directory {})", root.display());
+    assert!(rejected["error"].as_str().unwrap().contains(&expected), "{rejected}");
+
+    let one_shot = Command::new(binary()).current_dir(&root)
+        .args(["render", "nested/scene.json", "--profile", "look.json", "--out", "fresh.wav"])
+        .output().unwrap();
+    assert_eq!(one_shot.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&one_shot.stderr);
+    assert!(stderr.contains(&expected), "{stderr}");
+
+    let rendered = session.send(json!({"id":3,"op":"render","profile":"nested/look.json","out":"session.wav"}));
+    assert_eq!(rendered["ok"], true, "{rendered}");
+    assert_eq!(session.send(json!({"id":4,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
 fn assert_open(mut reply: serde_json::Value, expected: serde_json::Value) {
     let preparation = reply.as_object_mut().unwrap().remove("_internal").expect("open preparation");
     assert_eq!(preparation["revision"], expected["revision"]);
@@ -102,37 +152,333 @@ fn assert_open(mut reply: serde_json::Value, expected: serde_json::Value) {
 }
 
 #[test]
-fn check_and_render_admit_the_same_camera_override() {
-    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+fn picture_admission_matches_across_commands() {
     use serde_json::json;
-
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("multiple.json");
-    let out = directory.path().join("side.png");
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("multiple.json");
+    let out = root.path().join("side.png");
     let mut document = scene(140., 0.5);
     document["nodes"].as_array_mut().unwrap().push(
         json!({"type":"camera","name":"side","translation":[1.2,1.1,3.5]}),
     );
     std::fs::write(&source, document.to_string()).unwrap();
-    for op in ["check", "render"] {
-        for camera in [None, Some("side")] {
+    let mut session = Session::start();
+    assert_eq!(session.send(json!({"id":1,"op":"open","scene":source}))["ok"], true);
+    let gpu = std::env::var("VORK_GPU_TESTS").as_deref() == Ok("1");
+    // An ordinary still may seek past duration. Only certified simulation times are bounded.
+    for (profile, settings, at, bad_edit, succeeds) in [
+        (vork_scene::DEFAULT_PROFILE, json!({}), 0, true, false),
+        ("std/previs", json!({}), 0, false, false),
+        ("std/path", json!({"camera":"missing"}), 0, false, false),
+        ("std/unknown", json!({}), 0, false, false),
+        ("std/previs", json!({"camera":"side","fps":12,"resolution":[32,24]}), 2, false, true),
+        ("std/path", json!({"camera":"side","samples":1,"denoise":false}), 0, false, true),
+    ] {
+        if succeeds && !gpu { continue; }
+        let source = if bad_edit { root.path().join("bad-edit.json") } else { source.clone() };
+        let reply = if bad_edit {
+            let mut edited = document.clone();
+            edited["nodes"][2]["energy"] = json!(-1);
+            std::fs::write(&source, edited.to_string()).unwrap();
+            session.send(json!({"id":2,"op":"open","scene":source}))
+        } else {
+            session.send(json!({"id":2,"op":"render","out":out,"profile":profile,"set":settings,"at":at}))
+        };
+        assert_eq!(reply["ok"], succeeds, "{reply}");
+        let pixels = succeeds.then(|| std::fs::read(&out).unwrap());
+        for op in ["check", "render"] {
             let mut command = Command::new(binary());
-            command.arg(op).arg(&source).args(["--profile", "std/previs"]);
-            if op == "render" {
-                command.args(["--at", "0", "--out"]).arg(&out)
-                    .args(["--set", "samples=1", "--set", "denoise=false"]);
+            command.arg(op).arg(&source).args(["--profile", profile]);
+            if op == "render" { command.arg("--out").arg(&out).arg("--at").arg(at.to_string()); }
+            for (key, value) in settings.as_object().unwrap() {
+                command.arg("--set").arg(format!("{key}={value}"));
             }
-            if let Some(name) = camera { command.args(["--set", &format!("camera={name}")]); }
             let output = command.output().unwrap();
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), camera.is_some(), "{op}: {error}");
-            if camera.is_none() { assert!(error.contains("requires render.camera"), "{op}: {error}"); }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), succeeds, "{op}: {stderr}");
+            if !succeeds {
+                let (_, error) = stderr.split_once("Error: ").expect("CLI diagnostic");
+                let error = error.trim_end();
+                let session_error = reply["error"].as_str().expect("session diagnostic");
+                let source_context = format!("load scene {}: ", source.display());
+                let diagnostic = if bad_edit {
+                    assert_eq!(error, format!("{source_context}invalid light radiance"));
+                    error
+                } else if profile == "std/previs" && settings == json!({}) {
+                    assert!(error.contains("requires render.camera"), "{op}: {error}");
+                    error.strip_prefix(&source_context).unwrap_or(error)
+                } else { error };
+                assert_eq!(session_error, diagnostic, "{op}: {settings}");
+            } else if op == "render" {
+                let meta: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(root.path().join("side.png.meta.json")).unwrap()).unwrap();
+                assert_eq!(meta["frames"][0]["camera"], "side");
+                assert_eq!(std::fs::read(&out).unwrap(), *pixels.as_ref().unwrap());
+            }
         }
     }
-    let meta: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("side.png.meta.json")).unwrap(),
-    ).unwrap();
-    assert_eq!(meta["frames"][0]["camera"], "side");
+    if gpu {
+        // Reopen prepares the revision independently of the previous delivery.
+        // An explicit render still validates its range using the overridden rate.
+        let look = json!({"id":3,"op":"render","out":out,"profile":"std/previs",
+            "set":{"camera":"side","fps":12},"frame_start":6,"frame_end":6});
+        let prior = session.send(look.clone());
+        assert_eq!(prior["ok"], true, "{prior}");
+        document["render"]["duration"] = json!(0.25);
+        let shorter = root.path().join("shorter.json");
+        std::fs::write(&shorter, document.to_string()).unwrap();
+        let reopened = session.send(json!({"id":4,"op":"open","scene":shorter}));
+        assert_eq!(reopened["revision"], prior["revision"].as_u64().unwrap() + 1, "{reopened}");
+        let rejected = session.send(look.clone());
+        let cli = Command::new(binary()).arg("render").arg(&shorter).arg("--out").arg(&out)
+            .args(["--profile","std/previs","--set","camera=side","--set","fps=12",
+                "--frame-start","6","--frame-end","6"]).output().unwrap();
+        assert_eq!(cli.status.code(), Some(2), "{rejected}");
+        assert_eq!(rejected["kind"], "usage", "{rejected}");
+        let stderr = String::from_utf8(cli.stderr).unwrap();
+        assert_eq!(rejected["error"], stderr.split_once("Error: ").unwrap().1.trim_end());
+        let mut next_look = look;
+        next_look["frame_start"] = json!(2);
+        next_look["frame_end"] = json!(2);
+        let next = session.send(next_look);
+        assert_eq!(next["revision"], reopened["revision"], "{next}");
+        assert_eq!(next["install_reused"], true, "{next}");
+    }
+    session.send(json!({"id":3,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_camera_override_diagnostic_names_supported_spelling() {
+    use serde_json::json;
+    let mut session = Session::start();
+    for key in ["set.camera", "render.camera"] {
+        let reply = session.send(json!({"id":1,"op":"render","out":"unused.png","set":{(key):"side"}}));
+        assert_eq!(reply["kind"], "usage", "{reply}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(key) && error.contains(r#""set":{"camera":"NAME"}"#), "{reply}");
+    }
+    session.send(json!({"id":2,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_can_select_camera_added_after_an_implicit_look() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut document = scene(140., 0.5);
+    let mut session = Session::start();
+    let opened = session.open(1, &document, root);
+    assert_eq!(opened["ok"], true, "{opened}");
+    let profile = "std/previs";
+    let settings = json!({"samples":1,"denoise":false});
+    let (main, _) = compare_look(&mut session, root, &document, profile, settings.clone(), 0.);
+
+    document["nodes"].as_array_mut().unwrap().push(
+        json!({"type":"camera","name":"side","translation":[1.2,1.1,3.5]}),
+    );
+    let reopened = session.open(2, &document, root);
+    assert_eq!(reopened["revision"], 2, "{reopened}");
+    assert_eq!(reopened["_internal"]["install_count"], 0, "{reopened}");
+
+    let source = root.join("ambiguous.json");
+    std::fs::write(&source, document.to_string()).unwrap();
+    let refused = session.send(json!({"id":3,"op":"render","profile":profile,
+        "out":root.join("ambiguous.png"),"set":settings}));
+    let cli = cold_error(&source);
+    let diagnostic = cli.strip_prefix(&format!("load scene {}: ", source.display())).unwrap_or(&cli);
+    assert_eq!(refused["error"], diagnostic, "{refused}");
+
+    let mut selected = settings.clone();
+    selected["camera"] = json!("side");
+    let (side, render) = compare_look(&mut session, root, &document, profile, selected, 0.);
+    assert_eq!(render["revision"], 2, "{render}");
+    assert_ne!(main, side);
+
+    document["animation"] = json!([{"tracks":[{"path":["render","camera"],"keys":[[0,"cam"]]}]}]);
+    let reopened = session.open(4, &document, root);
+    assert_eq!(reopened["revision"], 3, "{reopened}");
+    let (cut, _) = compare_look(&mut session, root, &document, profile, settings, 0.);
+    assert_eq!(cut, main);
+    session.send(json!({"id":5,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_render_selects_an_unassigned_camera_like_the_cli() {
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut document = scene(140., 0.5);
+    document["nodes"].as_array_mut().unwrap().push(
+        json!({"type":"camera","name":"dbg","translation":[1.2,1.1,3.5]}),
+    );
+    let mut session = Session::start();
+    let open = session.open(1, &document, root);
+    assert_eq!(open["ok"], true, "{open}");
+    let missing = session.send(json!({"id":2,"op":"render","out":root.join("unselected.png")}));
+    let error = missing["error"].as_str().expect("ambiguous camera refusal");
+    assert!(error.contains("--set camera=NAME") && error.contains(r#""set":{"camera":"NAME"}"#), "{error}");
+    if std::env::var("VORK_GPU_TESTS").as_deref() == Ok("1") {
+        let settings = json!({"camera":"dbg","samples":1,"denoise":false});
+        compare_look(&mut session, root, &document, "std/previs", settings.clone(), 0.);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("kept.png.meta.json")).unwrap()).unwrap();
+        assert_eq!(metadata["frames"][0]["camera"], "dbg");
+        let missing = session.send(json!({"id":3,"op":"render","out":root.join("unselected.png")}));
+        assert_eq!(missing["error"], error);
+        document["nodes"][0]["geometry"]["radius"] = json!(0.75);
+        let reopened = session.open(4, &document, root);
+        assert_eq!(reopened["ok"], true, "{reopened}");
+        let (working, _) = compare_look(&mut session, root, &document, "std/previs", settings.clone(), 0.);
+        document["nodes"][0]["materials"] = json!([{"program":{"source":"INVALID SLANG PROGRAM"}}]);
+        let refused = session.open(6, &document, root);
+        assert_eq!(refused["kind"], "scene", "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("program"), "{refused}");
+        let after = session.send(json!({"id":7,"op":"render","out":root.join("after.png"),
+            "at":0,"profile":"std/previs","set":settings}));
+        assert_eq!(after["revision"], reopened["revision"], "{after}");
+        assert_eq!(after["install_reused"], true, "{after}");
+        assert_eq!(std::fs::read(root.join("after.png")).unwrap(), working);
+    }
+    session.send(json!({"id":5,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn audio_only_reopen_does_not_need_a_camera_selection() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    document["nodes"].as_array_mut().unwrap().push(json!({"type":"camera","name":"side"}));
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+    let rendered = session.send(json!({"id":2,"op":"render","out":root.path().join("audio.wav")}));
+    assert_eq!(rendered["ok"], true, "{rendered}");
+    document["nodes"][0]["geometry"]["radius"] = json!(0.75);
+    let reopened = session.open(3, &document, root.path());
+    assert_eq!(reopened["revision"], 2, "{reopened}");
+    assert_eq!(reopened["_internal"]["install_count"], 0, "{reopened}");
+    session.send(json!({"id":4,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn selected_camera_reopen_defers_preparation_after_camera_rename() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut original = scene(140., 0.5);
+    original["nodes"].as_array_mut().unwrap().push(
+        json!({"type":"camera","name":"side","translation":[1.2,1.1,3.5]}),
+    );
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &original, root.path())["ok"], true);
+    let render = |id, camera: &str| json!({"id":id,"op":"render","at":0,"out":root.path().join(format!("{id}.png")),
+        "profile":"std/previs","set":{"camera":camera,"samples":1,"denoise":false}});
+    let first = session.send(render(2, "side"));
+    assert_eq!(first["ok"], true, "{first}");
+
+    // The document passes source admission. The omitted stage is detected by installation.
+    let mut invalid = original.clone();
+    invalid["geometry_stages"] = json!(["deform", "compute"]);
+    invalid["nodes"][0]["materials"] = json!([{"program":{
+        "source":"import vork; struct Inputs {}; float3 displace(DisplacementContext c, Inputs i) { return float3(0, 0, .1 * c.POSITION.x); } Closure surface(ShadingContext c, Inputs i) { return unlit(float3(1, 0, 0)); }"
+    }}]);
+    let reopened = session.open(3, &invalid, root.path());
+    assert_eq!(reopened["ok"], false, "{reopened}");
+    assert!(reopened["error"].as_str().unwrap().contains("geometry_stages omits displace"), "{reopened}");
+    let after = session.send(render(4, "side"));
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(after["revision"], 1, "{after}");
+    assert_eq!(after["install_reused"], true, "{after}");
+
+    original["nodes"][0]["geometry"]["radius"] = json!(0.75);
+    let reopened = session.open(5, &original, root.path());
+    assert_eq!(reopened["revision"], 2, "{reopened}");
+    assert_eq!(reopened["_internal"]["install_count"], 1, "{reopened}");
+    let warm = session.send(render(6, "side"));
+    assert_eq!(warm["install_reused"], true, "{warm}");
+
+    let mut renamed = original;
+    renamed["nodes"][3]["name"] = json!("cam_bowl");
+    renamed["nodes"][4]["name"] = json!("cam_queue");
+    let reopened = session.open(7, &renamed, root.path());
+    assert_eq!(reopened["revision"], 3, "{reopened}");
+    assert_eq!(reopened["_internal"]["install_count"], 0, "{reopened}");
+    let after = session.send(render(8, "cam_queue"));
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(after["revision"], 3, "{after}");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("8.png.meta.json")).unwrap()).unwrap();
+    assert_eq!(metadata["frames"][0]["camera"], "cam_queue");
+
+    let mut unselected = render(9, "cam_queue");
+    unselected["set"].as_object_mut().unwrap().remove("camera");
+    let ambiguous = session.send(unselected.clone());
+    let error = ambiguous["error"].as_str().unwrap();
+    assert!(error.contains("requires render.camera") && error.contains(r#"scene cameras: "cam_bowl", "cam_queue""#),
+        "{ambiguous}");
+    let stale = session.send(render(10, "side"));
+    assert!(stale["error"].as_str().unwrap().contains(r#"unknown camera "side"; scene cameras: "cam_bowl", "cam_queue""#),
+        "{stale}");
+
+    renamed["nodes"][4]["name"] = json!("queue");
+    renamed["render"]["camera"] = json!("cam_bowl");
+    invalid["nodes"][3]["name"] = renamed["nodes"][3]["name"].clone();
+    invalid["nodes"][4]["name"] = renamed["nodes"][4]["name"].clone();
+    invalid["render"]["camera"] = renamed["render"]["camera"].clone();
+    let rejected = session.open(11, &invalid, root.path());
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert!(rejected["error"].as_str().unwrap().contains("geometry_stages omits displace"), "{rejected}");
+    let kept = session.send(render(12, "cam_queue"));
+    assert_eq!(kept["ok"], true, "{kept}");
+    assert_eq!(kept["revision"], 3, "{kept}");
+    assert_eq!(kept["install_reused"], true, "{kept}");
+
+    let reopened = session.open(13, &renamed, root.path());
+    assert_eq!(reopened["revision"], 4, "{reopened}");
+    assert_eq!(reopened["_internal"]["install_count"], 1, "{reopened}");
+    unselected["id"] = json!(14);
+    let authored = session.send(unselected);
+    assert_eq!(authored["ok"], true, "{authored}");
+    assert_eq!(authored["revision"], 4, "{authored}");
+    assert_eq!(authored["install_reused"], true, "{authored}");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("9.png.meta.json")).unwrap()).unwrap();
+    assert_eq!(metadata["frames"][0]["camera"], "cam_bowl");
+    session.send(json!({"id":15,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_seeks_to_the_last_key_with_height_fog_and_no_duration() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut document = scene(140., 0.5);
+    document["render"].as_object_mut().unwrap().remove("duration");
+    document["render"]["fps"] = json!(24);
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "type":"light","shape":"environment","color":[1,1,1],
+        "medium":{"program":"std/height_fog","inputs":{"density":0.2,"falloff":0.4}}
+    }));
+    document["animation"] = json!([{"tracks":[{
+        "path":["nodes","ball","translation"], "keys":[[0,[0,0.5,0]],[14,[0.3,0.5,0]]]
+    }]}]);
+    let mut session = Session::start();
+    let open = session.open(1, &document, root);
+    assert_eq!(open["ok"], true, "{open}");
+    let settings = json!({"samples":1,"denoise":false});
+    let (first, _) = compare_look(&mut session, root, &document, "std/path", settings.clone(), 0.);
+    let (last, reply) = compare_look(&mut session, root, &document, "std/path", settings, 14.);
+    assert_ne!(first, last);
+    assert_eq!(reply["install_reused"], true, "{reply}");
+    session.send(json!({"id":2,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
 }
 
 #[test]
@@ -181,6 +527,36 @@ fn refused_asset_reopen_keeps_the_imported_camera_selectable() {
 }
 
 #[test]
+fn final_session_checks_spare_camera_range_when_selected() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut document = scene(140., 0.5);
+    document["render"]["camera"] = json!("cam");
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "type":"camera", "name":"spare", "translation":[30_000_000, 0, 4]
+    }));
+    let mut session = Session::start();
+    let open = session.open(0, &document, root);
+    assert_eq!(open["ok"], true, "{open}");
+    for (id, camera) in [(1, "cam"), (2, "spare"), (3, "cam")] {
+        let reply = session.send(json!({
+            "id":id, "op":"render", "out":root.join(format!("{id}.png")), "at":0, "profile":"std/final",
+            "set":{"camera":camera,"samples":1,"denoise":false}
+        }));
+        assert_eq!(reply["ok"], camera == "cam", "{reply}");
+        if camera == "spare" {
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains("camera \"spare\"") && error.contains("translation"), "{reply}");
+        }
+    }
+    assert_eq!(session.send(json!({"id":4,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
 fn reused_camera_switch_reports_obstruction_for_float_colour() {
     if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
     use serde_json::json;
@@ -190,7 +566,7 @@ fn reused_camera_switch_reports_obstruction_for_float_colour() {
         let root = directory.path();
         let mut document = json!({"version":2,"render":{"resolution":[32,24],"camera":"front","duration":1},"nodes":[
             {"type":"camera","name":"front","translation":[0,0,4]},
-            {"type":"camera","name":"inside"},
+            {"type":"camera","name":"inside","material":{"program":"std/camera","inputs":{"lens":70}}},
             {"type":"mesh","name":"solid","geometry":{"std":"box","size":[2,2,2]}},
             {"type":"light","shape":"environment","energy":1}
         ]});
@@ -208,7 +584,10 @@ fn reused_camera_switch_reports_obstruction_for_float_colour() {
             let reply = session.send(json!({"id":id,"op":"render","out":out,"at":at,"profile":"std/previs",
                 "set":{"camera":camera,"samples":1,"denoise":false}}));
             assert_eq!(reply["ok"], true, "{reply}");
-            if !exhaust_budget { assert_eq!(reply["install_reused"], id > 1, "{reply}"); }
+            if !exhaust_budget {
+                assert_eq!(reply["install_reused"], id > 1, "{reply}");
+                if id > 1 { assert_eq!(reply["_internal"]["install_ms"], 0, "{reply}"); }
+            }
             let meta: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(root.join(format!("{id}.exr.meta.json"))).unwrap(),
             ).unwrap();
@@ -217,6 +596,453 @@ fn reused_camera_switch_reports_obstruction_for_float_colour() {
             assert_eq!(warning.is_some(), camera == "inside", "{meta}");
         }
         assert_eq!(session.send(json!({"id":4,"op":"close"}))["ok"], true);
+        assert!(session.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn install_warns_only_for_sealed_analytic_lights() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    for (case, expected) in [
+        ("sealed", true), ("unsealed", false), ("glass", false),
+        ("open_shade", false), ("open_can_spot", false), ("spot", true),
+        ("sphere_light", true), ("area_light", true), ("protruding_area", false),
+        ("cutout", false), ("unlinked_caster", false), ("shadow_invisible", false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut document = json!({"version":2,"render":{"resolution":[32,24]},"nodes":[
+            {"type":"camera","name":"view","translation":[0,0,4]},
+            {"type":"mesh","name":"shade","geometry":{"std":"sphere","radius":1,"segments":24,"rings":12}},
+            {"type":"light","name":"key","shape":"point","radius":0,"energy":20}
+        ]});
+        match case {
+            "unsealed" => document["nodes"][2]["translation"] = json!([2,0,0]),
+            "glass" => document["nodes"][1]["materials"] = json!([{"inputs":{"transmission_weight":1}}]),
+            "cutout" => document["nodes"][1]["materials"] = json!([{"inputs":{"geometry_opacity":0.5}}]),
+            "spot" => document["nodes"][2]["shape"] = json!("spot"),
+            "sphere_light" => document["nodes"][2]["radius"] = json!(0.2),
+            "area_light" | "protruding_area" => {
+                document["nodes"][2].as_object_mut().unwrap().remove("radius");
+                document["nodes"][2]["shape"] = json!("rectangle");
+                document["nodes"][2]["size"] = json!(if case == "area_light" { 0.5 } else { 2.5 });
+            }
+            "unlinked_caster" => document["nodes"][2]["shadowed_by"] = json!([]),
+            "shadow_invisible" => document["nodes"][1]["visible_shadow"] = json!(false),
+            "open_shade" | "open_can_spot" => {
+                // Leave -X open, away from both the spot and the diagnostic rays.
+                document["nodes"][1]["geometry"] = json!("open_box");
+                document["buffers"] = json!({
+                    "positions":{"type":"vec3","data":[
+                        [-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+                        [-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]
+                    ]},
+                    "indices":{"type":"u32","data":[
+                        0,2,1, 0,3,2, 0,1,5, 0,5,4, 3,7,6, 3,6,2,
+                        4,5,6, 4,6,7, 1,2,6, 1,6,5
+                    ]}
+                });
+                document["geometry"] = json!({"open_box":{"topology":"triangles",
+                    "attributes":{"POSITION":"positions"},"indices":"indices"}});
+                if case == "open_can_spot" { document["nodes"][2]["shape"] = json!("spot"); }
+            }
+            _ => {}
+        }
+        let source = root.join("scene.json");
+        let out = root.join("render.png");
+        std::fs::write(&source, document.to_string()).unwrap();
+        let result = Command::new(binary()).arg("render").arg(source).args(RENDER_ARGS)
+            .arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && out.is_file(), "{case}: {stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|line| line.contains("sealed inside opaque mesh")).collect();
+        if expected {
+            assert_eq!(lines, [r#"WARNING: Light "key" is sealed inside opaque mesh "shade" and lights nothing outside it. Move the light outside, set visible_shadow: false on "shade", make "shade" transmissive, or give "shade" an emissive material."#], "{case}: {stderr}");
+        } else {
+            assert!(lines.is_empty(), "{case}: {stderr}");
+        }
+    }
+}
+
+/// Indexed triangles with explicit vertex normals for enclosure fixtures.
+#[derive(Default)]
+struct Faces { positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32> }
+
+impl Faces {
+    fn vertex(&mut self, position: [f32; 3], normal: [f32; 3]) -> u32 {
+        self.positions.push(position);
+        self.normals.push(normal);
+        self.positions.len() as u32 - 1
+    }
+
+    /// Six faces with per-face normals, facing out or (for a cavity wall) in.
+    fn flat_box(&mut self, center: [f32; 3], half: f32, inward: bool) {
+        for axis in 0..3 {
+            for side in [-1f32, 1.] {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut normal = [0.; 3];
+                normal[axis] = if inward { -side } else { side };
+                let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(a, b): (f32, f32)| {
+                    let mut p = center;
+                    p[axis] += side * half;
+                    p[u] += a * half;
+                    p[v] += b * half;
+                    self.vertex(p, normal)
+                });
+                let order = if (side < 0.) != inward { [0, 2, 1, 0, 3, 2] } else { [0, 1, 2, 0, 2, 3] };
+                self.indices.extend(order.map(|i| corners[i]));
+            }
+        }
+    }
+
+    /// A closed octahedron with smooth (radial) vertex normals. With `flat`, its
+    /// first face uses its own corners with the face normal.
+    fn octahedron(&mut self, radius: f32, flat: bool) {
+        let base = self.positions.len() as u32;
+        for axis in 0..3 {
+            for side in [1f32, -1.] {
+                let mut p = [0.; 3];
+                p[axis] = side;
+                self.vertex(p.map(|v| v * radius), p);
+            }
+        }
+        for octant in 0..8u32 {
+            let signs = [0, 1, 2].map(|bit| if octant >> bit & 1 == 0 { 1f32 } else { -1. });
+            let corner = |axis: usize| base + axis as u32 * 2 + u32::from(signs[axis] < 0.);
+            let mut face = [corner(0), corner(1), corner(2)];
+            if signs.iter().product::<f32>() < 0. { face.swap(1, 2); }
+            if flat && octant == 0 {
+                let normal = [1. / 3f32.sqrt(); 3];
+                face = face.map(|i| self.vertex(self.positions[i as usize], normal));
+            }
+            self.indices.extend(face);
+        }
+    }
+}
+
+fn sealed_glass_scene() -> serde_json::Value {
+    serde_json::json!({"version":2,"render":{"resolution":[32,24]},"nodes":[
+        {"type":"camera","name":"view","translation":[0,0,4]},
+        {"type":"mesh","name":"bell","geometry":{"std":"sphere","radius":1,"segments":24,"rings":12},
+         "materials":[{"inputs":{"transmission_weight":1}}]},
+        {"type":"mesh","name":"gem","translation":[0.09,0.06,0.07],"geometry":{"std":"sphere","radius":0.15}},
+        {"type":"light","name":"key","shape":"point","radius":0,"energy":20,"translation":[2,0,1]}
+    ]})
+}
+
+#[test]
+fn install_warns_only_for_receivers_sealed_in_solid_glass() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    for (case, expected) in [
+        ("solid_bell", true), ("hollow_bell", true), ("thin_walled", false),
+        ("inside_light", false), ("inside_emitter", false), ("outside_emitter", true),
+        ("world_only", true), ("open_bowl", false), ("unlinked_caster", false),
+        ("camera_hidden", false), ("offscreen", false), ("raster", false),
+        // A sun enables the pane connection for clear flat glass (audit 289 item 6).
+        ("flat_case", true), ("flat_case_sun", false),
+        ("flat_triangle_sun", true), ("triangulated_pane_sun", true),
+        ("disjoint_flat_sun", true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut document = sealed_glass_scene();
+        match case {
+            "thin_walled" => document["nodes"][1]["materials"][0]["inputs"]["geometry_thin_walled"] = json!(true),
+            "inside_light" => document["nodes"][3]["translation"] = json!([0.4,0.2,0.1]),
+            "inside_emitter" | "outside_emitter" => {
+                let x = if case == "inside_emitter" { 0.45 } else { 2. };
+                document["nodes"].as_array_mut().unwrap().push(json!({
+                    "type":"mesh","name":"glow","translation":[x,0.1,0.2],
+                    "geometry":{"std":"sphere","radius":0.07},
+                    "materials":[{"inputs":{"emission_luminance":50,"emission_color":[1,1,1]}}]
+                }));
+            }
+            "world_only" => { document["nodes"].as_array_mut().unwrap().pop(); }
+            "unlinked_caster" => document["nodes"][3]["shadowed_by"] = json!([]),
+            "camera_hidden" => document["nodes"][2]["visible_camera"] = json!(false),
+            "offscreen" => document["nodes"][0]["translation"] = json!([4,0,4]),
+            "open_bowl" | "hollow_bell" => {
+                // For the open case, leave -X open, away from the winding rays.
+                // For the hollow case, close the outside and add a reversed inner wall.
+                let mut positions = vec![
+                    [-1.,-1.,-1.],[1.,-1.,-1.],[1.,1.,-1.],[-1.,1.,-1.],
+                    [-1.,-1.,1.],[1.,-1.,1.],[1.,1.,1.],[-1.,1.,1.],
+                ];
+                let mut indices = vec![
+                    0,2,1, 0,3,2, 0,1,5, 0,5,4, 3,7,6, 3,6,2,
+                    4,5,6, 4,6,7, 1,2,6, 1,6,5,
+                ];
+                if case == "hollow_bell" {
+                    indices.extend([0,4,7, 0,7,3]);
+                    let inside = indices.chunks_exact(3)
+                        .flat_map(|face| [face[0] + 8, face[2] + 8, face[1] + 8])
+                        .collect::<Vec<_>>();
+                    indices.extend(inside);
+                    let inner_positions = positions.iter().map(|p| p.map(|v| v * 0.75)).collect::<Vec<_>>();
+                    positions.extend(inner_positions);
+                }
+                document["nodes"][1]["geometry"] = json!("shell");
+                document["buffers"] = json!({
+                    "positions":{"type":"vec3","data":positions},
+                    "indices":{"type":"u32","data":indices}
+                });
+                document["geometry"] = json!({"shell":{"topology":"triangles",
+                    "attributes":{"POSITION":"positions"},"indices":"indices"}});
+            }
+            "flat_case" | "flat_case_sun" | "flat_triangle_sun" | "triangulated_pane_sun" | "disjoint_flat_sun" => {
+                let mut shell = Faces::default();
+                if case.starts_with("flat_case") {
+                    // A hollow display case: the sun crosses two parallel flat walls.
+                    shell.flat_box([0.; 3], 1., false);
+                    shell.flat_box([0.; 3], 0.75, true);
+                } else {
+                    // Smooth normals, except one flat face or a disjoint flat box.
+                    shell.octahedron(1.2, case != "disjoint_flat_sun");
+                    if case == "triangulated_pane_sun" {
+                        let [a, b, c] = shell.indices[..3].try_into().unwrap();
+                        let center = shell.vertex([1.2 / 3.; 3], shell.normals[a as usize]);
+                        shell.indices.splice(..3, [a, b, center, b, c, center, c, a, center]);
+                    }
+                    if case == "disjoint_flat_sun" { shell.flat_box([3., 0., 0.], 0.3, false); }
+                }
+                document["nodes"][1]["geometry"] = json!("shell");
+                document["nodes"][1]["materials"][0]["inputs"]["specular_roughness"] = json!(0);
+                document["buffers"] = json!({
+                    "positions":{"type":"vec3","data":shell.positions},
+                    "normals":{"type":"vec3","data":shell.normals},
+                    "indices":{"type":"u32","data":shell.indices}
+                });
+                document["geometry"] = json!({"shell":{"topology":"triangles",
+                    "attributes":{"POSITION":"positions","NORMAL":"normals"},"indices":"indices"}});
+                if case.ends_with("_sun") {
+                    document["nodes"].as_array_mut().unwrap().push(json!({"type":"light","name":"sun",
+                        "shape":"sun","energy":3,"rotation":[-0.38268343,0,0,0.92387953]}));
+                }
+            }
+            _ => {}
+        }
+        let source = root.join("scene.json");
+        let out = root.join("render.png");
+        std::fs::write(&source, document.to_string()).unwrap();
+        let profile = if case == "raster" { "std/final" } else { "std/path" };
+        let result = Command::new(binary()).arg("render").arg(source)
+            .args(["--profile", profile, "--set", "samples=1", "--set", "denoise=false"])
+            .arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && out.is_file(), "{case}: {stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|line| line.contains("is inside solid glass")).collect();
+        if expected {
+            assert_eq!(lines, [r#"WARNING: "gem" is inside solid glass "bell" and every light is outside it, so std/path will render it dark or noisy. For a display case, set geometry_thin_walled: true on "bell"; otherwise put a light inside it."#], "{case}: {stderr}");
+        } else {
+            assert!(lines.is_empty(), "{case}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn kept_world_only_warns_for_static_glass_enclosure() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for moved in [None, Some("gem"), Some("bell")] {
+        let mut document = sealed_glass_scene();
+        document["render"]["duration"] = json!(1);
+        if let Some(node) = moved {
+            document["animation"] = json!([{"tracks":[{
+                "path":["nodes",node,"translation"],"keys":[[0,[0.09,0.06,0.07]],[12,[1.5,0.06,0.07]]]
+            }]}]);
+        }
+        let mut session = Session::start();
+        let opened = session.open(0, &document, root);
+        assert_eq!(opened["ok"], true, "{opened}");
+        let [first_warned, last_warned] = [(1, 0), (2, 12)].map(|(id, at)| {
+            let out = root.join(format!("{id}.png"));
+            let reply = session.send(json!({"id":id,"op":"render","out":out,"at":at,"profile":"std/path",
+                "set":{"samples":1,"denoise":false}}));
+            assert_eq!(reply["ok"], true, "{moved:?} frame {at}: {reply}");
+            assert_eq!(reply["install_reused"], id == 2, "{moved:?} frame {at}: {reply}");
+            let meta: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(out.with_extension("png.meta.json")).unwrap()).unwrap();
+            meta["warnings"].as_array().unwrap().iter()
+                .any(|warning| warning["code"] == "object_sealed_in_glass")
+        });
+        session.send(json!({"id":3,"op":"close"}));
+        assert!(session.child.wait().unwrap().success());
+        assert_eq!(last_warned, moved.is_none(), "{moved:?} frame 12");
+        assert_eq!(first_warned, moved.is_none(), "{moved:?} frame 0");
+    }
+}
+
+#[test]
+fn final_reports_missing_lighting_in_receipts() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    let mut room = json!({"version":2,"render":{"resolution":[32,24],"root":"room"},
+        "materials":{"glow":{"inputs":{"emission_luminance":2}}},"nodes":[
+        {"type":"node","name":"room","children":[
+            {"type":"camera","name":"view","translation":[0,0,4]},
+            {"type":"mesh","name":"panel","geometry":{"std":"grid","size":[1,1]},
+             "rotation":{"euler":[std::f32::consts::FRAC_PI_2,0,0]},"materials":["glow"],"light_link_tags":["room"]},
+            {"type":"mesh","name":"second_panel","geometry":{"std":"grid","size":[1,1]},
+             "translation":[0,0,0.5],"rotation":{"euler":[-std::f32::consts::FRAC_PI_2,0,0]},
+             "materials":["glow"],"light_link_tags":["room"]},
+            {"type":"light","name":"dark_world","shape":"environment","energy":0},
+            {"type":"light","name":"key","shape":"point","translation":[0,1,2],"energy":20,"illuminates":["outside"]}
+        ]},
+        {"type":"mesh","name":"outside","geometry":{"std":"box","size":[1,1,1]},
+         "translation":[5,0,0],"light_link_tags":["outside"]}
+    ]});
+    let mut shade = json!({"version":2,"render":{"resolution":[32,24]},"nodes":[
+        {"type":"camera","name":"view","translation":[0,0,4]},
+        {"type":"mesh","name":"shade","geometry":{"std":"sphere","radius":1,"segments":24,"rings":12},
+         "materials":[{"inputs":{"geometry_thin_walled":true,"subsurface_weight":0.8}}]},
+        {"type":"light","name":"bulb","shape":"point","radius":0,"energy":20}
+    ]});
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let check = |case: &str, document: &serde_json::Value, profile: &str, expected: &[&str]| {
+        let mut session = Session::start();
+        let opened = session.open(1, document, root);
+        assert_eq!(opened["ok"], true, "{case}: {opened}");
+        let out = root.join(format!("{case}.png"));
+        let reply = session.send(json!({"id":2,"op":"render","out":out,"at":0,"profile":profile,
+            "set":{"samples":1,"denoise":false}}));
+        assert_eq!(reply["ok"], true, "{case}: {reply}");
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.with_extension("png.meta.json")).unwrap()).unwrap();
+        let observed: Vec<_> = receipt["warnings"].as_array().unwrap().iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .filter(|code| matches!(*code, "raster_emissive_bounces" | "raster_light_through_shade" | "light_sealed_in_mesh"))
+            .collect();
+        session.send(json!({"id":3,"op":"close"}));
+        assert!(session.child.wait().unwrap().success());
+        assert_eq!(observed, expected, "{case}: {receipt}");
+    };
+    check("linked_key_outside_root", &room, "std/final", &["raster_emissive_bounces"]);
+    room["nodes"][0]["children"][4]["illuminates"] = json!(["room"]);
+    check("linked_key_inside_root", &room, "std/final", &[]);
+    room["nodes"][0]["children"].as_array_mut().unwrap().pop();
+    let mut single_panel = room.clone();
+    single_panel["nodes"][0]["children"].as_array_mut().unwrap().remove(2);
+    check("single_emissive_plane", &single_panel, "std/final", &[]);
+    room["render"].as_object_mut().unwrap().remove("root");
+    check("emissive_room_path", &room, "std/path", &[]);
+    check("closed_shade", &shade, "std/final", &["raster_light_through_shade"]);
+    check("closed_shade_path", &shade, "std/path", &[]);
+    shade["nodes"][2]["translation"] = json!([0,0,2]);
+    check("bulb_outside", &shade, "std/final", &[]);
+    shade["nodes"][2].as_object_mut().unwrap().remove("translation");
+    for (factor, value) in [("base_metalness", json!(1)), ("base_weight", json!(0)), ("subsurface_color", json!([0,0,0]))] {
+        shade["nodes"][1]["materials"][0]["inputs"][factor] = value;
+        check(factor, &shade, "std/final", &[]);
+        shade["nodes"][1]["materials"][0]["inputs"].as_object_mut().unwrap().remove(factor);
+    }
+    let mut crowded = shade.clone();
+    // Each unrelated placement consumes an outer and an emitter check.
+    crowded["nodes"].as_array_mut().unwrap().push(json!({
+        "type":"mesh","name":"distant_boxes","geometry":{"std":"box","size":[1,1,1]},
+        "instances":{"attributes":{"TRANSLATION":{"type":"vec3","data":vec![[1000,0,0];8193]}}}
+    }));
+    check("shade_at_scan_limit", &crowded, "std/final", &["raster_light_through_shade"]);
+    shade["nodes"].as_array_mut().unwrap().push(json!({
+        "type":"mesh","name":"housing","geometry":{"std":"sphere","radius":0.5,"segments":24,"rings":12}
+    }));
+    check("nested_opaque_housing", &shade, "std/final", &["light_sealed_in_mesh"]);
+}
+
+#[test]
+fn kept_world_keeps_enclosure_warnings_across_unrelated_edits() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+
+    // Each step edits the open document, renders, and expects (warning, reused install).
+    type Edit = fn(&mut serde_json::Value);
+    let mut glass = json!({"version":2,"render":{"resolution":[32,24]},
+        "materials":{"paint":{"inputs":{"base_color":[0.5,0.5,0.5]}}},
+        // An opaque custom receiver admits an in-place buffer edit.
+        "geometry":{"gem":{"topology":"triangles","indices":"gem_indices",
+            "attributes":{"POSITION":"gem_positions","NORMAL":"gem_normals"}}},
+        "nodes":[
+            {"type":"camera","name":"view","translation":[0,0,4]},
+            {"type":"mesh","name":"bell","geometry":{"std":"sphere","radius":1,"segments":24,"rings":12},
+             "materials":[{"inputs":{"transmission_weight":1}}]},
+            {"type":"mesh","name":"gem","geometry":"gem"},
+            {"type":"light","name":"key","shape":"point","radius":0,"energy":20,"translation":[2,0,1]},
+            {"type":"mesh","name":"side","geometry":{"std":"box","size":[0.3,0.3,0.3]},
+             "translation":[1.6,-0.8,0],"materials":["paint"]}
+        ]});
+    let mut faces = Faces::default();
+    faces.octahedron(0.15, false);
+    for p in &mut faces.positions { p[0] += 0.09; p[1] += 0.06; p[2] += 0.07; }
+    glass["buffers"] = json!({"gem_positions":{"type":"vec3","data":faces.positions},
+        "gem_normals":{"type":"vec3","data":faces.normals},"gem_indices":{"type":"u32","data":faces.indices}});
+    let moved: Edit = |document| {
+        let mut faces = Faces::default();
+        faces.octahedron(0.15, false);
+        for p in &mut faces.positions { p[0] += 2.5; }
+        document["buffers"]["gem_positions"]["data"] = json!(faces.positions);
+    };
+    let glass_steps: [(&str, Edit, bool); 6] = [
+        ("unrelated material", |d| d["materials"]["paint"]["inputs"]["base_color"] = json!([0.2,0.6,0.3]), true),
+        ("light colour and power", |d| { d["nodes"][3]["energy"] = json!(35); d["nodes"][3]["color"] = json!([1,0.8,0.6]); }, true),
+        ("camera", |d| d["nodes"][0]["translation"] = json!([0.05,0.02,4]), true),
+        ("receiver outside the frame", |d| d["nodes"][0]["translation"] = json!([4,0,4]), false),
+        ("receiver back in the frame", |d| d["nodes"][0]["translation"] = json!([0,0,4]), true),
+        ("receiver geometry", moved, false),
+    ];
+    let mut shade = json!({"version":2,"render":{"resolution":[32,24]},
+        "materials":{"paint":{"inputs":{"base_color":[0.5,0.5,0.5]}}},
+        "nodes":[
+            {"type":"camera","name":"view","translation":[0,0,4]},
+            {"type":"mesh","name":"shade","geometry":{"std":"sphere","radius":1,"segments":24,"rings":12}},
+            {"type":"light","name":"key","shape":"point","radius":0,"energy":20},
+            {"type":"mesh","name":"side","geometry":{"std":"box","size":[0.3,0.3,0.3]},
+             "translation":[1.6,-0.8,0],"materials":["paint"]}
+        ]});
+    let shade_steps: [(&str, Edit, bool); 3] = [
+        ("unrelated material", |d| d["materials"]["paint"]["inputs"]["base_color"] = json!([0.2,0.6,0.3]), true),
+        ("light colour and power", |d| { d["nodes"][2]["energy"] = json!(35); d["nodes"][2]["color"] = json!([1,0.8,0.6]); }, true),
+        ("light off", |d| d["nodes"][2]["energy"] = json!(0), false),
+    ];
+    for (code, document, steps) in [
+        ("object_sealed_in_glass", &mut glass, &glass_steps[..]),
+        ("light_sealed_in_mesh", &mut shade, &shade_steps[..]),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut session = Session::start();
+        let mut id = 0;
+        let mut step = |session: &mut Session, document: &serde_json::Value, name: &str| {
+            id += 2;
+            let opened = session.open(id, document, root);
+            assert_eq!(opened["ok"], true, "{code} {name}: {opened}");
+            let out = root.join(format!("{id}.png"));
+            let reply = session.send(json!({"id":id + 1,"op":"render","out":out,"at":0,"profile":"std/path",
+                "set":{"samples":1,"denoise":false}}));
+            assert_eq!(reply["ok"], true, "{code} {name}: {reply}");
+            let meta: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.join(format!("{id}.png.meta.json"))).unwrap()).unwrap();
+            let warned = meta["warnings"].as_array().unwrap().iter().any(|warning| warning["code"] == code);
+            (warned, reply["install_reused"] == true)
+        };
+        assert_eq!(step(&mut session, document, "open"), (true, false), "{code}");
+        for &(name, edit, expected) in steps {
+            edit(document);
+            assert_eq!(step(&mut session, document, name), (expected, true), "{code} {name}");
+            // A fresh installation of the edited document agrees.
+            let mut fresh = Session::start();
+            assert_eq!(step(&mut fresh, document, name).0, expected, "{code} {name}: fresh install");
+            fresh.send(json!({"id":1,"op":"close"}));
+            assert!(fresh.child.wait().unwrap().success());
+        }
+        session.send(json!({"id":1,"op":"close"}));
         assert!(session.child.wait().unwrap().success());
     }
 }
@@ -1484,6 +2310,17 @@ fn canvas_edit_restores_a_movie_matte_hidden_at_the_last_look() {
 
 /// Reopens retain compatible canvas rows and refresh changed external image bytes.
 #[test]
+fn a_canvas_exports_its_color_channel_when_all_channels_are_selected() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[16,16]},
+        "nodes":[{"name":"mark","type":"path","d":"M2 2H12V12H2Z","fill":"red"}]});
+    let expected = cold(dir.path(), &doc, "default");
+    assert_eq!(cold_with(dir.path(), &doc, "all", &["--channels", "all"]), expected);
+}
+
+#[test]
 fn canvas_sessions_reuse_the_document_and_match_one_shot_pictures() {
     if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
         eprintln!("SKIP GPU session test: set VORK_GPU_TESTS=1 on a supported GPU");
@@ -1592,7 +2429,10 @@ fn render_looks(session: &mut Session, root: &Path, doc: &serde_json::Value,
     std::fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
     let mut command = Command::new(binary());
     command.arg("render").arg(path).args(["--profile", profile, "--at", &at.to_string()]);
-    for (key, value) in settings.as_object().unwrap() { command.args(["--set", &format!("{key}={value}")]); }
+    for (key, value) in settings.as_object().unwrap() {
+        let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+        command.args(["--set", &format!("{key}={text}")]);
+    }
     let output = command.arg("--out").arg(fresh).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let result = session.send(serde_json::json!({"id":1,"op":"render","out":kept,"at":at,"profile":profile,"set":settings}));
@@ -1660,9 +2500,6 @@ fn in_place_light_edit_refreshes_delivery_warnings() {
     let warnings = |text: &str| text.lines()
         .filter(|line| ["WARNING: ", "  requested: ", "  dropped: "].iter().any(|prefix| line.starts_with(*prefix)))
         .map(str::to_owned).collect::<Vec<_>>();
-    let metadata = |name| -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
-    };
     let mut doc = scene(80., 0.5);
     doc["nodes"][2]["visible_shadow"] = false.into();
     doc["nodes"][1]["materials"][0]["inputs"]["base_diffuse_roughness"] = 0.4.into();
@@ -1695,8 +2532,31 @@ fn in_place_light_edit_refreshes_delivery_warnings() {
     assert_eq!(emitted, &reference["result"]["warnings"]);
     assert_eq!(emitted[0]["requested"]["node"]["energy"], 200.0);
     assert_eq!(emitted[1], before_warnings[1]);
-    assert_eq!(metadata("kept.png.meta.json"), metadata("fresh.png.meta.json"));
-    assert_eq!(&metadata("kept.png.meta.json")["warnings"], emitted);
+    let render_metadata = |name: &str| {
+        use sha2::{Digest, Sha256};
+
+        let path = root.join(format!("{name}.meta.json"));
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let receipt = meta.as_object_mut().unwrap();
+        assert_eq!(receipt.remove("output"), Some(serde_json::json!([name])));
+        let timings = format!("{name}.timings.json");
+        let Some(serde_json::Value::Array(mut files)) = receipt.remove("files") else {
+            panic!("missing file inventory for {name}");
+        };
+        files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let expected = [name, timings.as_str()].map(|file| {
+            let data = std::fs::read(root.join(file)).unwrap();
+            serde_json::json!({"name": file, "sha256": format!("{:x}", Sha256::digest(data))})
+        });
+        assert_eq!(files, expected, "receipt for {name}");
+        meta
+    };
+    assert_eq!(&render_metadata("before.png")["warnings"], before_warnings);
+    let kept_meta = render_metadata("kept.png");
+    let fresh_meta = render_metadata("fresh.png");
+    assert_eq!(kept_meta, fresh_meta);
+    assert_eq!(&kept_meta["warnings"], emitted);
     let kept_log = std::fs::read_to_string(root.join("kept.log")).unwrap();
     let fresh_log = std::fs::read_to_string(root.join("fresh.log")).unwrap();
     assert_eq!(warnings(&kept_log[before_log.len()..]), warnings(&fresh_log));
@@ -1845,12 +2705,18 @@ fn path_session_reinstalls_for_pinned_clip_and_reuses_it_for_still() {
         "frame_start":0,"frame_end":1,"profile":"std/path","set":{"samples":1,"denoise":false}}));
     assert_eq!(clip["ok"], true, "{clip}");
     assert_eq!(clip["device_reused"], true, "{clip}");
-    assert_eq!(clip["install_reused"], false, "{clip}");
-    assert_eq!(timings("clip/000000-000001.timings.json")["deferred_variants"], 0);
+    // A kept clip pins its executable choice at the request boundary and can
+    // draw from the same installation as the still.
+    assert_eq!(clip["install_reused"], true, "{clip}");
+    let clip_timings = timings("clip/000000-000001.timings.json");
+    let samples = clip_timings["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["variants_pending"].as_bool().unwrap(),
+        samples[1]["variants_pending"].as_bool().unwrap());
     let last = session.send(still(4, "still-again"));
     assert_eq!(last["ok"], true, "{last}");
     assert_eq!(last["install_reused"], true, "{last}");
-    assert_eq!(last["installs"], 2, "{last}");
+    assert_eq!(last["installs"], 1, "{last}");
     let frame = |name: &str| std::fs::read(root.path().join(name).join("000000.png")).unwrap();
     assert_eq!(frame("still"), frame("clip"));
     assert_eq!(frame("clip"), frame("still-again"));
@@ -1863,19 +2729,9 @@ fn changing_explicit_denoise_retains_the_install() {
     if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
     let root = std::env::temp_dir().join(format!("vork-session-delivery-{}",std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let mut session = Session::start();
     let mut doc = scene(1.,0.6);
     doc["nodes"][0]["materials"][0]["inputs"]["emission_luminance"] = 20.into();
     doc["nodes"][0]["materials"][0]["inputs"]["emission_color"] = serde_json::json!([1,0.3,0.1]);
-    assert_eq!(session.open(1,&doc,&root)["ok"],true);
-    let (_, first) = compare_look(&mut session,&root,&doc,"std/path",serde_json::json!({"samples":2,"denoise":true}),0.);
-    let (_, result) = compare_look(&mut session,&root,&doc,"std/path",serde_json::json!({"samples":2,"denoise":false}),0.);
-    assert_eq!(first["report"]["render_settings"]["denoise"],true,"{first}");
-    assert_eq!(result["report"]["render_settings"]["denoise"],false,"{result}");
-    assert_eq!(result["install_reused"],true,"{result}");
-    compare_look(&mut session,&root,&doc,"std/previs",serde_json::json!({}),0.);
-    let (before, previs) = compare_look(&mut session,&root,&doc,"std/previs",serde_json::json!({"denoise":false}),0.);
-    assert_eq!(previs["install_reused"],true,"{previs}");
     let mut hair = scene(140.,0.6);
     hair["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","name":"strands",
         "geometry":{"topology":"curves","attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[0,1,0],[0.05,1.5,0],[0.1,2,0]]}},
@@ -1888,41 +2744,81 @@ fn changing_explicit_denoise_retains_the_install() {
     invalid["nodes"][0]["materials"] = serde_json::json!([{"program": {
         "source": "import vork; struct Inputs {}; float3 displace(DisplacementContext c, Inputs i) { return float3(0, 0, .1 * c.POSITION.x); } Closure surface(ShadingContext c, Inputs i) { return unlit(float3(1, 0, 0)); }"
     }}]);
-    let rejected = session.open(2, &invalid, &root);
-    assert_eq!(rejected["ok"], false, "{rejected}");
-    assert!(rejected["error"].as_str().unwrap().contains("geometry_stages omits displace"), "{rejected}");
-    let (after, prior) = compare_look(&mut session, &root, &doc, "std/previs", serde_json::json!({"denoise":false}), 0.);
-    assert_eq!(before, after);
-    assert_eq!(prior["revision"], 1, "{prior}");
-    assert_eq!(prior["install_reused"], true, "{prior}");
+    let delivery_root = root.join("delivery");
+    let hair_path_root = root.join("hair-path");
+    std::fs::create_dir_all(&delivery_root).unwrap();
+    std::fs::create_dir_all(&hair_path_root).unwrap();
 
-    let opened = session.open(3, &hair, &root);
-    assert_eq!(opened["ok"], true, "{opened}");
-    let fresh = root.join("hair-fresh.png");
-    let kept = root.join("hair-kept.png");
-    let result = render_looks(
-        &mut session, &root, &hair, "std/previs", serde_json::json!({"denoise":false}), 0.,
-        &fresh, &kept,
-    );
-    let picture = std::fs::read(kept).unwrap();
-    assert!(!picture.is_empty());
-    assert_eq!(picture, std::fs::read(fresh).unwrap());
-    let warnings = result["result"]["warnings"].as_array().unwrap();
-    assert!(warnings.iter().any(|warning| {
-        warning["code"] == "raster_approximation"
-            && warning["requested"]["feature"] == "physical hair"
-            && warning["requested"]["node"] == "strands"
-            && warning["dropped"].as_str().is_some_and(|s| s.contains("drawn as lit curves"))
-    }), "{result}");
-    session.send(serde_json::json!({"id":4,"op":"close"}));
-    assert!(session.child.wait().unwrap().success());
-    let mut session = Session::start();
-    assert_eq!(session.open(2,&hair,&root)["ok"],true);
-    let (denoised,_) = compare_look(&mut session,&root,&hair,"std/path",serde_json::json!({"samples":2}),0.);
-    let (raw,_) = compare_look(&mut session,&root,&hair,"std/path",serde_json::json!({"samples":2,"denoise":false}),0.);
-    assert_ne!(denoised,raw);
-    session.send(serde_json::json!({"id":3,"op":"close"}));
-    assert!(session.child.wait().unwrap().success());
+    // The two sessions are independent; overlapping them lets the cold
+    // std/hair Path stage compile run alongside the delivery, rollback, and
+    // Previs checks without changing any scene or assertion.
+    std::thread::scope(|scope| {
+        let hair_path = scope.spawn(|| {
+            let mut session = Session::start();
+            assert_eq!(session.open(2, &hair, &hair_path_root)["ok"], true);
+            let (denoised, _) = compare_look(
+                &mut session, &hair_path_root, &hair, "std/path", serde_json::json!({"samples":2}), 0.,
+            );
+            let (raw, _) = compare_look(
+                &mut session, &hair_path_root, &hair, "std/path", serde_json::json!({"samples":2,"denoise":false}), 0.,
+            );
+            assert_ne!(denoised, raw);
+            session.send(serde_json::json!({"id":3,"op":"close"}));
+            assert!(session.child.wait().unwrap().success());
+        });
+
+        let mut session = Session::start();
+        assert_eq!(session.open(1, &doc, &delivery_root)["ok"], true);
+        let (_, first) = compare_look(
+            &mut session, &delivery_root, &doc, "std/path", serde_json::json!({"samples":2,"denoise":true}), 0.,
+        );
+        let (_, result) = compare_look(
+            &mut session, &delivery_root, &doc, "std/path", serde_json::json!({"samples":2,"denoise":false}), 0.,
+        );
+        assert_eq!(first["report"]["render_settings"]["denoise"], true, "{first}");
+        assert_eq!(result["report"]["render_settings"]["denoise"], false, "{result}");
+        assert_eq!(result["install_reused"], true, "{result}");
+        compare_look(&mut session, &delivery_root, &doc, "std/previs", serde_json::json!({}), 0.);
+        let (before, previs) = compare_look(
+            &mut session, &delivery_root, &doc, "std/previs", serde_json::json!({"denoise":false}), 0.,
+        );
+        assert_eq!(previs["install_reused"], true, "{previs}");
+        let rejected = session.open(2, &invalid, &delivery_root);
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert!(rejected["error"].as_str().unwrap().contains("geometry_stages omits displace"), "{rejected}");
+        let kept_prior = delivery_root.join("prior-kept.png");
+        let prior = session.send(serde_json::json!({
+            "id": 1, "op": "render", "out": &kept_prior, "at": 0., "profile": "std/previs",
+            "set": {"denoise": false}
+        }));
+        assert_eq!(prior["ok"], true, "{prior}");
+        assert_eq!(std::fs::read(&kept_prior).unwrap(), before);
+        assert_eq!(prior["revision"], 1, "{prior}");
+        assert_eq!(prior["install_reused"], true, "{prior}");
+
+        let opened = session.open(3, &hair, &delivery_root);
+        assert_eq!(opened["ok"], true, "{opened}");
+        let fresh = delivery_root.join("hair-fresh.png");
+        let kept = delivery_root.join("hair-kept.png");
+        let result = render_looks(
+            &mut session, &delivery_root, &hair, "std/previs", serde_json::json!({"denoise":false}), 0.,
+            &fresh, &kept,
+        );
+        let picture = std::fs::read(kept).unwrap();
+        assert!(!picture.is_empty());
+        assert_eq!(picture, std::fs::read(fresh).unwrap());
+        let warnings = result["result"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|warning| {
+            warning["code"] == "raster_approximation"
+                && warning["requested"]["feature"] == "physical hair"
+                && warning["requested"]["node"] == "strands"
+                && warning["dropped"].as_str().is_some_and(|s| s.contains("drawn as lit curves"))
+        }), "{result}");
+        session.send(serde_json::json!({"id":4,"op":"close"}));
+        assert!(session.child.wait().unwrap().success());
+
+        hair_path.join().unwrap();
+    });
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2283,6 +3179,7 @@ fn canvas_asks_follow_successful_refreshes_and_replay_rejected_inputs() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 #[ignore = "requires an isolated 32 GiB Linux/glibc L4 host and a cold driver cache"]
+#[cfg(vork_private_tests)]
 fn water_finishes_all_four_profiles_in_one_session() {
     fn idle_anon_kib(session: &Session, step: &str) -> u64 {
         use std::time::{Duration, Instant};
@@ -2330,7 +3227,7 @@ fn water_finishes_all_four_profiles_in_one_session() {
         }
     }
 
-    let scene = Path::new("../../examples/water/scene.json").canonicalize().unwrap();
+    let scene = Path::new("../../examples/water/scene.json").canonicalize().unwrap(); // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
     let output = std::env::temp_dir().join(format!("vork-session-water-{}", std::process::id()));
     std::fs::create_dir(&output).unwrap();
     let mut command = Command::new(binary());
@@ -2475,6 +3372,41 @@ fn embedded_world_observes_imports_across_caption_edits_and_delivery_changes() {
     std::fs::write(&shadow, module("0.8")).unwrap();
     compare_look(&mut session, root, &doc, "std/draft", json!({"resolution":[32,24],"samples":1,"denoise":false}), 0.);
     session.send(json!({"id":9,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn reused_canvas_refuses_to_overwrite_an_embedded_assets_sidecar() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vork-render/tests/fixtures/breadth-uv-1");
+    let texture = root.join("quadrants.png");
+    std::fs::copy(fixture.join("uv.gltf"), root.join("uv.gltf")).unwrap();
+    std::fs::copy(fixture.join("quadrants.png"), &texture).unwrap();
+    let original = std::fs::read(&texture).unwrap();
+    let doc = json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[32,32],"background":"#987654"},
+        "nodes":[{"name":"world","composition":{"space":"3d"},"children":[
+            {"type":"camera","translation":[0,0,4]},
+            {"type":"asset","file":"uv.gltf"}]}]});
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &doc, root)["ok"], true);
+    let render = |session: &mut Session, id, out: &Path| {
+        session.send(json!({"op":"render","id":id,"out":out,"profile":"std/previs",
+            "set":{"samples":1,"denoise":false}}))
+    };
+    assert_eq!(render(&mut session, 2, &root.join("first.png"))["ok"], true);
+    let reused = render(&mut session, 3, &root.join("reused.png"));
+    assert_eq!(reused["ok"], true, "{reused}");
+    assert_eq!(reused["install_reused"], true, "{reused}");
+
+    let reply = render(&mut session, 4, &texture);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("the scene reads"), "{reply}");
+    assert_eq!(std::fs::read(&texture).unwrap(), original);
+    assert_eq!(session.send(json!({"op":"close","id":5}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
 }
 
@@ -2691,15 +3623,16 @@ fn assert_linear_session_rgb(kept: &[f32], fresh: &[f32]) {
     );
 }
 
-#[test]
-fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
-    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
-        return;
-    }
+fn assert_thin_film_edit(
+    field: &str,
+    thickness: u32,
+    weight: u32,
+    coated_value: u32,
+    mut render: impl FnMut(usize, &serde_json::Value) -> (Vec<f32>, Vec<f32>),
+) {
     use serde_json::json;
 
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+    // The film and card are hidden from the opaque camera capture.
     let mut doc = json!({
         "version":2, "render":{"resolution":[8,8],"background":[0,0,0]},
         "geometry":{"quad":{"attributes":{"POSITION":{"type":"vec3",
@@ -2708,8 +3641,8 @@ fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
             "pane":{"inputs":{"base_weight":0,"transmission_weight":1,"geometry_thin_walled":true,
                 "specular_ior":1,"specular_roughness":0}},
             "rear":{"inputs":{"base_weight":0,"transmission_weight":1,"geometry_thin_walled":true,
-                "specular_ior":1.5,"specular_roughness":0,"thin_film_weight":0,
-                "thin_film_ior":2.2,"thin_film_thickness":120}},
+                "specular_ior":1.5,"specular_roughness":0,"thin_film_weight":weight,
+                "thin_film_ior":2.2,"thin_film_thickness":thickness}},
             "card":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1}}
         },
         "nodes":[
@@ -2721,24 +3654,12 @@ fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
             {"type":"light","shape":"environment","energy":0}
         ]
     });
-    let mut session = Session::start();
     let mut uncoated: Option<Vec<f32>> = None;
-    for (index, weight) in [0, 1, 0].into_iter().enumerate() {
-        doc["materials"]["rear"]["inputs"]["thin_film_weight"] = json!(weight);
-        assert_eq!(session.open(index as u32 + 2, &doc, root)["ok"], true);
-        render_looks(
-            &mut session,
-            root,
-            &doc,
-            "std/final",
-            json!({"samples":128,"denoise":false,"seed":17}),
-            0.,
-            &root.join("fresh-%06d.exr"),
-            &root.join("kept-%06d.exr"),
-        );
-        let kept = read_session_exr(root, "kept", 64);
-        assert_linear_session_rgb(&kept, &read_session_exr(root, "fresh", 64));
-        match (weight, &uncoated) {
+    for (index, value) in [0, coated_value, 0].into_iter().enumerate() {
+        doc["materials"]["rear"]["inputs"][field] = json!(value);
+        let (kept, fresh) = render(index, &doc);
+        assert_linear_session_rgb(&kept, &fresh);
+        match (index, &uncoated) {
             (1, Some(bare)) => {
                 let changed = kept
                     .iter()
@@ -2750,15 +3671,216 @@ fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
                     "the rear coating must visibly affect transmission ({changed} samples)"
                 );
             }
-            (0, Some(bare)) => assert_linear_session_rgb(&kept, bare),
+            (2, Some(bare)) => assert_linear_session_rgb(&kept, bare),
             _ => {
                 assert!(kept.iter().all(|v| *v > 0.65), "uncoated sheets must transmit the card");
                 uncoated = Some(kept);
             }
         }
     }
-    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+}
+
+#[test]
+fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut session = Session::start();
+    assert_thin_film_edit("thin_film_weight", 120, 0, 1, |index, doc| {
+        assert_eq!(session.open(index as u32 + 2, doc, root)["ok"], true);
+        render_looks(
+            &mut session,
+            root,
+            doc,
+            "std/path",
+            serde_json::json!({"samples":128,"denoise":false,"seed":17}),
+            0.,
+            &root.join("fresh-%06d.exr"),
+            &root.join("kept-%06d.exr"),
+        );
+        (read_session_exr(root, "kept", 64), read_session_exr(root, "fresh", 64))
+    });
+    assert_eq!(session.send(serde_json::json!({"id":5,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn warm_raster_ray_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use serde_json::json;
+    use vork_render::shot::{
+        Shot,
+        worker::{Reuse, Source, Worker},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // The CLI's Final profile uses a screen capture. Select the ray provider
+    // through the worker's test settings to reach the camera-hidden geometry.
+    // Refraction carries the card's emission directly, without diffuse GI.
+    let shot = Shot {
+        scene: root.join("fresh.json"),
+        at: Some("0".parse().unwrap()),
+        profile: Some(vork_scene::Profile::load("std/final").unwrap()),
+        settings: serde_json::from_value(json!({"samples":128,"denoise":false,"seed":17})).unwrap(),
+        test_techniques: serde_json::from_value(json!({"refraction":"ray","fast_gi":null})).unwrap(),
+        ..Default::default()
+    };
+    let mut worker = Worker::new();
+    let mut fresh = Worker::new();
+    // Zero thickness gives the bare interface while keeping the film capability
+    // installed. Both edits must update the existing raster installation.
+    assert_thin_film_edit("thin_film_thickness", 0, 1, 120, |index, doc| {
+        std::fs::write(&shot.scene, serde_json::to_vec(doc).unwrap()).unwrap();
+        // Drop the reference world between renders. A separate persistent device
+        // lets the reference reuse pipelines without reusing the scene.
+        fresh.close();
+        fresh.open(Source::File(&shot.scene)).unwrap();
+        fresh
+            .render(Shot {
+                out: vec![root.join("fresh-%06d.exr").into()],
+                ..shot.clone()
+            })
+            .unwrap();
+        assert_eq!(fresh.installs(), index as u64 + 1);
+        let opened = worker
+            .open(Source::Document { document: doc.clone(), base: root })
+            .unwrap();
+        let (receipt, _) = worker
+            .render(Shot {
+                out: vec![root.join("kept-%06d.exr").into()],
+                ..shot.clone()
+            })
+            .unwrap();
+        if index > 0 {
+            assert_eq!(opened.reuse, Reuse::Updated);
+            assert_eq!(receipt["install_reused"], true);
+        }
+        (read_session_exr(root, "kept", 64), read_session_exr(root, "fresh", 64))
+    });
+}
+
+#[test]
+fn depth_attachments_draw_the_kept_canvas_and_raster_visibility() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use serde_json::json;
+
+    const WIDTH: usize = 1920;
+    const HEIGHT: usize = 1080;
+    const PATHS: usize = 10_000;
+    let position = |i: usize| (16 + i % 125 * 10, 16 + i / 125 * 10);
+    let paths: Vec<_> = (0..PATHS)
+        .map(|i| {
+            let (x, y) = position(i);
+            json!({
+                "type": "path", "name": format!("m{i}"), "translation": [x, y, 0],
+                "d": "M4 0A4 4 0 1 1 -4 0A4 4 0 1 1 4 0Z", "fill": "#ff0000"
+            })
+        })
+        .collect();
+    let mut document = json!({
+        "version": 2, "composition": {"space": "2d"},
+        "render": {"resolution": [WIDTH, HEIGHT], "background": "#101a2a"},
+        "nodes": [{"name": "field", "children": paths}]
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("first.json"), document.to_string()).unwrap();
+    document["nodes"][0]["children"][PATHS - 1]["fill"] = json!("#0000ff");
+    std::fs::write(root.join("edited.json"), document.to_string()).unwrap();
+
+    let decode = |path: &Path| {
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        decoded.stdout
+    };
+
+    // The many-path canvas renders against a multisampled D24S8 attachment.
+    let mut session = Session::start();
+    let mut pictures = Vec::new();
+    for (id, scene, name) in [
+        (1, Some("first.json"), "first.png"),
+        (3, None, "repeat.png"),
+        (5, Some("edited.json"), "edited.png"),
+    ] {
+        if let Some(scene) = scene {
+            let reply = session.send(json!({"id": id, "op": "open", "scene": root.join(scene)}));
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        let out = root.join(name);
+        let reply = session.send(json!({
+            "id": id + 1, "op": "render", "at": 0, "set": {"seed": 1}, "out": [&out]
+        }));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let pixels = decode(&out);
+        assert_eq!(pixels.len(), WIDTH * HEIGHT * 3);
+        pictures.push(pixels);
+    }
+    session.send(json!({"id": 7, "op": "close"}));
+    assert!(session.child.wait().unwrap().success());
+    let [first, repeat, edited] = pictures.as_slice() else {
+        unreachable!()
+    };
+    assert!(
+        first.chunks_exact(3).any(|pixel| pixel != &first[..3]),
+        "first kept canvas frame is uniform"
+    );
+    assert!(
+        first == repeat,
+        "an unchanged kept canvas rendered differently"
+    );
+    let (x, y) = position(PATHS - 1);
+    let offset = (y * WIDTH + x) * 3;
+    assert_eq!(&first[offset..offset + 3], &[255, 0, 0]);
+    assert_eq!(&edited[offset..offset + 3], &[0, 0, 255]);
+
+    // The starter scene exercises the D32 visibility attachment from #4240.
+    let starter = root.join("starter.json");
+    std::fs::write(&starter, include_str!("../../../examples/first-scene.json")).unwrap();
+    let raster = root.join("raster.png");
+    let rendered = Command::new(binary())
+        .arg("render")
+        .arg(starter)
+        .args([
+            "--profile", "std/previs", "--set", "resolution=320x180",
+            "--set", "samples=2", "--set", "denoise=false",
+        ])
+        .arg("--out")
+        .arg(&raster)
+        .output()
+        .unwrap();
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let pixels = decode(&raster);
+    assert_eq!(pixels.len(), 320 * 180 * 3);
+    let green_patch = |x: usize, y: usize| -> u32 {
+        (y..y + 16)
+            .flat_map(|row| (x..x + 16).map(move |col| (row * 320 + col) * 3 + 1))
+            .map(|offset| u32::from(pixels[offset]))
+            .sum()
+    };
+    assert!(
+        green_patch(152, 82) > green_patch(8, 8) + 12 * 256,
+        "the D32 visibility pass did not draw the starter sphere"
+    );
 }
 
 #[test]
@@ -2783,6 +3905,247 @@ fn rgba8_still_reply_keeps_following_json_framed() {
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
     assert_eq!(session.send(serde_json::json!({"id":3,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn hello_reports_the_protocol_without_ending_the_session() {
+    use serde_json::json;
+    let mut session = Session::start();
+    let hello = session.send(json!({"id":"probe","op":"hello"}));
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(hello["protocol"], 1, "{hello}");
+    let features = hello["features"].as_array().unwrap();
+    for feature in ["rgba8", "supersedes", "progressive", "view", "ray", "extras", "object_index"] {
+        assert!(features.contains(&json!(feature)), "{hello}");
+    }
+    assert!(hello["vork"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")), "{hello}");
+    let refused = session.send(json!({"id":2,"op":"hello","version":1}));
+    assert_eq!(refused["kind"], "usage", "{refused}");
+    // A reply without a revision is not a close: the session keeps serving.
+    assert_eq!(session.send(json!({"id":3,"op":"hello"}))["protocol"], 1);
+    assert_eq!(session.send(json!({"id":4,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn object_index_replies_name_the_node_under_each_pixel_and_keep_the_installation() {
+    use serde_json::json;
+    use std::io::Read;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &scene(140., 0.5), root.path())["ok"], true);
+    // Looking down at the ball from above: the ball fills the centre, the floor the rest.
+    let view = json!({"translation":[0,4,0],"rotation":{"euler":[-1.5707963,0,0]},"lens":35,"fit":"vertical","clip_start":0.05,"clip_end":100});
+    let request = |id: u32, out: serde_json::Value| json!({"id":id,"op":"render","profile":"std/previs","out":out,"view":view,
+        "set":{"resolution":[64,48]}});
+    let ids = |reply: &serde_json::Value, session: &mut Session| -> Vec<u16> {
+        assert_eq!(reply["ok"], true, "{reply}");
+        let meta = &reply["result"]["object_index"];
+        assert_eq!((meta["format"].as_str(), meta["width"].as_u64(), meta["height"].as_u64(), meta["bytes"].as_u64()),
+            (Some("u16"), Some(64), Some(48), Some(64 * 48 * 2)), "{reply}");
+        let mut bytes = vec![0; 64 * 48 * 2];
+        session.replies.read_exact(&mut bytes).unwrap();
+        bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+    };
+    let both = session.send(request(2, json!([{"reply":"rgba8"},{"reply":"object_index"}])));
+    let pixels = read_rgba8(&mut session, &both);
+    assert_eq!(pixels.len(), 64 * 48 * 4);
+    let first = ids(&both, &mut session);
+    let names: std::collections::HashMap<u64, String> = both["result"]["object_index"]["object_ids"].as_array().unwrap().iter()
+        .map(|entry| (entry["pass_index"].as_u64().unwrap(), entry["name"].as_str().unwrap().to_owned())).collect();
+    let name_at = |ids: &[u16], x: usize, y: usize| names.get(&u64::from(ids[y * 64 + x])).cloned().unwrap_or_default();
+    assert_eq!(name_at(&first, 32, 24), "ball", "{both}");
+    assert_eq!(name_at(&first, 1, 1), "floor", "{both}");
+    // Listed in either order, both replies reuse the installation.
+    let again = session.send(request(3, json!([{"reply":"object_index"},{"reply":"rgba8"}])));
+    assert_eq!(read_rgba8(&mut session, &again), pixels);
+    assert_eq!(ids(&again, &mut session), first);
+    assert_eq!(again["installs"], both["installs"], "{again}");
+    // The IDs alone: the same picture of IDs, without pixels.
+    let alone = session.send(request(4, json!({"reply":"object_index"})));
+    assert!(alone["result"]["pixels"].is_null(), "{alone}");
+    assert_eq!(ids(&alone, &mut session), first);
+    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+/// std/camera inputs and placements shared by the view and node-camera renders.
+fn view_cameras() -> [serde_json::Value; 3] {
+    use serde_json::json;
+    [
+        json!({"translation":[0.4,1.1,3.2],"rotation":[-0.08,0.06,0.005,0.995],"lens":35,"fit":"vertical","sensor_height":24,"clip_start":0.05,"clip_end":100}),
+        // Moved and zoomed: an in-place edit of the first.
+        json!({"translation":[-0.6,1.4,2.8],"rotation":{"euler":[-0.2,-0.25,0]},"lens":50,"fit":"vertical","sensor_height":24,"clip_start":0.05,"clip_end":100}),
+        json!({"translation":[0,1,4],"projection":"ortho","fit":"vertical","ortho_scale":2.5,"clip_start":0.05,"clip_end":100}),
+    ]
+}
+
+/// The same camera as a scene node, selected by name.
+fn with_camera_node(document: &serde_json::Value, view: &serde_json::Value) -> serde_json::Value {
+    let mut document = document.clone();
+    let mut inputs = view.as_object().unwrap().clone();
+    let mut node = serde_json::json!({"type":"camera","name":"probe"});
+    for key in ["translation", "rotation"] {
+        if let Some(value) = inputs.remove(key) { node[key] = value; }
+    }
+    node["material"] = serde_json::json!({"program":"std/camera","inputs":inputs});
+    document["nodes"].as_array_mut().unwrap().push(node);
+    document
+}
+
+fn read_rgba8(session: &mut Session, reply: &serde_json::Value) -> Vec<u8> {
+    use std::io::Read;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut bytes = vec![0; reply["result"]["pixels"]["bytes"].as_u64().unwrap() as usize];
+    session.replies.read_exact(&mut bytes).unwrap();
+    bytes
+}
+
+/// Mean and largest absolute channel difference.
+fn rgba8_difference(a: &[u8], b: &[u8]) -> (f64, u8) {
+    assert_eq!(a.len(), b.len());
+    let mean = a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
+    (mean, a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0))
+}
+
+#[test]
+fn view_renders_match_camera_nodes_and_move_without_installing() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let base = scene(140., 0.5);
+    let cameras = view_cameras();
+    for profile in ["std/previs", "std/final", "std/path"] {
+        let render = |id: u32| json!({"id":id,"op":"render","profile":profile,"out":{"reply":"rgba8"},
+            "set":{"samples":4,"seed":3,"denoise":false}});
+        // References: each camera as a node of the document, selected by name.
+        let mut references = Vec::new();
+        let mut session = Session::start();
+        for (i, camera) in cameras.iter().enumerate() {
+            assert_eq!(session.open(1, &with_camera_node(&base, camera), root.path())["ok"], true);
+            let mut request = render(2 + i as u32);
+            request["set"]["camera"] = "probe".into();
+            let reply = session.send(request);
+            references.push(read_rgba8(&mut session, &reply));
+        }
+        assert_eq!(session.send(json!({"id":9,"op":"close"}))["ok"], true);
+        assert!(session.child.wait().unwrap().success());
+
+        let mut session = Session::start();
+        assert_eq!(session.open(1, &base, root.path())["ok"], true);
+        let plain = session.send(render(2));
+        let authored = read_rgba8(&mut session, &plain);
+        let mut replies = Vec::new();
+        for (i, camera) in cameras.iter().enumerate() {
+            let mut request = render(3 + i as u32);
+            request["view"] = camera.clone();
+            let reply = session.send(request);
+            let pixels = read_rgba8(&mut session, &reply);
+            let (mean, max) = rgba8_difference(&pixels, &references[i]);
+            eprintln!("{profile} view {i}: reuse {} installs {} install_ms {} wall_ms {}; mean {mean:.4} max {max} against the node",
+                reply["reuse"], reply["installs"], reply["timing"]["install_ms"], reply["timing"]["wall_ms"]);
+            assert!(mean < 0.05 && max <= 2, "{profile} view {i}: mean {mean} max {max} against the camera node");
+            assert_ne!(pixels, authored, "{profile} view {i} drew the authored camera");
+            replies.push(reply);
+        }
+        // The first view installs once; moving and zooming it is an in-place edit; a
+        // projection change installs again, as the same edit to a camera node would.
+        assert_eq!(replies[0]["reuse"], "reinstalled", "{profile}: {}", replies[0]);
+        assert_eq!(replies[0]["installs"], plain["installs"].as_u64().unwrap() + 1, "{profile}");
+        assert_eq!(replies[1]["reuse"], "updated", "{profile}: {}", replies[1]);
+        assert_eq!(replies[1]["install_reused"], true, "{profile}: {}", replies[1]);
+        assert_eq!(replies[1]["installs"], replies[0]["installs"], "{profile}: {}", replies[1]);
+        assert_eq!(replies[2]["reuse"], "reinstalled", "{profile}: {}", replies[2]);
+        // The open document never contained the view: drawing it again needs no open.
+        let again = session.send(render(7));
+        assert_eq!(read_rgba8(&mut session, &again), authored, "{profile}");
+        assert_eq!(again["revision"], plain["revision"], "{profile}");
+        assert_eq!(session.send(json!({"id":8,"op":"close"}))["ok"], true);
+        assert!(session.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn view_renders_supersede_and_are_superseded_without_installing() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    // Two cameras and no render.camera: only a selection can render it.
+    document["nodes"].as_array_mut().unwrap().push(json!({"type":"camera","name":"side","translation":[3,1,0]}));
+    let [first, moved, _] = view_cameras();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+    let view = |id: u32, camera: &serde_json::Value, samples: u32| json!({"id":id,"op":"render","profile":"std/path",
+        "out":{"reply":"rgba8"},"view":camera,"set":{"samples":samples,"seed":5,"denoise":false}});
+    let supersede = |session: &mut Session, long: serde_json::Value, mut replacement: serde_json::Value| {
+        let (target, by) = (long["id"].clone(), replacement["id"].clone());
+        replacement["supersedes"] = target.clone();
+        session.write(&long);
+        // Let the long render start drawing before it is replaced.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let sent = std::time::Instant::now();
+        session.write(&replacement);
+        let stopped = session.read(&target);
+        eprintln!("render {target} replied {:.0} ms after its replacement was sent", sent.elapsed().as_secs_f64() * 1000.);
+        assert_eq!(stopped["ok"], false, "{stopped}");
+        assert_eq!(stopped["kind"], "superseded", "{stopped}");
+        assert_eq!(stopped["superseded_by"], by, "{stopped}");
+        let replaced = session.read(&by);
+        let pixels = read_rgba8(session, &replaced);
+        (replaced, pixels)
+    };
+    // A view render replaces a long render through a scene camera.
+    let discarded = root.path().join("discarded.png");
+    let (_, first_pixels) = supersede(&mut session, json!({"id":2,"op":"render","profile":"std/path","out":discarded,
+        "set":{"camera":"cam","samples":4096,"denoise":false}}), view(3, &first, 1));
+    assert!(!discarded.exists());
+    let warm = session.send(view(4, &first, 1));
+    assert_eq!(read_rgba8(&mut session, &warm), first_pixels);
+    // A long view render is replaced by a moved view, in place.
+    let (replaced, moved_pixels) = supersede(&mut session, view(5, &first, 4096), view(6, &moved, 1));
+    assert_ne!(moved_pixels, first_pixels);
+    assert_eq!(replaced["reuse"], "updated", "{replaced}");
+    assert_eq!(replaced["install_reused"], true, "{replaced}");
+    assert_eq!(replaced["installs"], warm["installs"], "{replaced}");
+    // Moving back draws the first picture again.
+    let back = session.send(view(7, &first, 1));
+    assert_eq!(read_rgba8(&mut session, &back), first_pixels);
+    assert_eq!(back["installs"], warm["installs"], "{back}");
+    assert_eq!(session.send(json!({"id":8,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn view_progressive_exposure_matches_one_render_and_provisional_is_labelled() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let [camera, ..] = view_cameras();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &scene(140., 0.5), root.path())["ok"], true);
+    let render = |id: u32, samples: u32| json!({"id":id,"op":"render","profile":"std/path","out":{"reply":"rgba8"},
+        "view":camera,"set":{"samples":samples,"seed":17,"denoise":false}});
+    let whole = session.send(render(2, 8));
+    let reference = read_rgba8(&mut session, &whole);
+    let mut prefix = render(3, 1);
+    prefix["sample_budget"] = 8.into();
+    let first = session.send(prefix);
+    assert_eq!(first["result"]["samples"], 1, "{first}");
+    read_rgba8(&mut session, &first);
+    // The continuation inherits the view.
+    let settled = session.send(json!({"id":4,"op":"render","out":{"reply":"rgba8"},"continue_from":3,"set":{"samples":7}}));
+    assert_eq!(settled["result"]["samples"], 8, "{settled}");
+    assert_eq!(read_rgba8(&mut session, &settled), reference);
+    assert_eq!(settled["installs"], whole["installs"], "{settled}");
+    let mut provisional = render(5, 8);
+    provisional["provisional"] = true.into();
+    let early = session.send(provisional);
+    assert_eq!(early["provisional"], true, "{early}");
+    read_rgba8(&mut session, &early);
+    assert_eq!(session.send(json!({"id":6,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
 }
 
@@ -3091,6 +4454,7 @@ fn fixed_stage_audit_excludes_only_authored_environment_bakes() {
             .args(["--profile", "std/previs", "--at", "0"])
             .arg("--out").arg(root.join(format!("{name}.png")))
             .env("VORK_CHECK_FIXED_STAGES", "1")
+            .env("VORK_TRACE_DRIVER_CACHE", "1")
             .output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name}: {stderr}");
@@ -3098,7 +4462,155 @@ fn fixed_stage_audit_excludes_only_authored_environment_bakes() {
             line.starts_with("vork fixed stage ") && line.ends_with(": environment program bake")
         });
         assert_eq!(bake, fixed, "{name}: {stderr}");
+        assert!(stderr.lines().any(|line| line.starts_with("vork driver pipeline ")
+            && line.ends_with(": environment program bake")), "{name}: {stderr}");
     }
+}
+
+fn certified_medium_shutter_scene() -> serde_json::Value {
+    use serde_json::json;
+    let mut document = scene(140., 0.5);
+    document["render"]["duration"] = json!(1);
+    document["render"]["fps"] = json!(10);
+    document["render"]["motion_blur"] = json!({"shutter":1,"position":"center"});
+    document["programs"] = json!({"fog": {"source": "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext ctx, Inputs inputs) { MediumCoefficients m = {}; m.absorption = float3(0.8 + 0.4 * ctx.position.z + 0.01 * ctx.time); return m; }"}});
+    document["materials"] = json!({"fog": {"program": "fog"}});
+    document["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh", "name":"fog", "geometry":{"std":"box", "size":[2,2,2]}, "materials":["fog"]}));
+    document
+}
+
+#[test]
+fn thin_numeric_medium_source_edit_rechecks_spatial_admission() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut document = certified_medium_shutter_scene();
+    let source = |factor| format!("import vork; struct Inputs {{float density;}}; MediumCoefficients medium(MediumContext c, Inputs i) {{
+        MediumCoefficients m = {{}}; m.absorption = float3(i.density * {factor}.0 * max(0.0, 1.0 + c.position.z)); return m; }}");
+    document["materials"]["fog"]["inputs"] = json!({"density": 1.0});
+    let mut session = Session::start();
+    for (id, factor, reused) in [(1, 1, false), (3, 2, true), (5, 200, false)] {
+        document["programs"]["fog"]["source"] = json!(source(factor));
+        let opened = session.open(id, &document, root);
+        assert_eq!(opened["ok"], true, "{opened}");
+        let frame = root.join(format!("edit-{id}.png"));
+        let rendered = session.send(json!({"id":id+1,"op":"render","out":frame,"profile":"std/path",
+            "set":{"samples":1,"denoise":false}}));
+        assert_eq!(rendered["ok"], true, "{rendered}");
+        if id > 1 {
+            assert_eq!(opened["_internal"]["install_count"], u32::from(!reused), "{opened}");
+            if reused { assert_eq!(opened["reuse"], "updated", "{opened}"); }
+        }
+    }
+    session.send(json!({"id":7,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn certified_medium_shutter_admits_only_recorded_times() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let document = certified_medium_shutter_scene();
+    let source = root.join("fog.json");
+    std::fs::write(&source, document.to_string()).unwrap();
+    let cli = Command::new(binary()).arg("render").arg(&source)
+        .args(["--profile", "std/path", "--at", "1.02", "--set", "samples=1", "--set", "denoise=false", "--out"])
+        .arg(root.join("boundary.png")).output().unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root)["ok"], true);
+    let render = |session: &mut Session, id, at, samples| session.send(json!({
+        "id":id, "op":"render", "at":at, "out":root.join(format!("{id}.png")),
+        "profile":"std/path", "set":{"samples":samples,"denoise":false},
+    }));
+    let boundary = render(&mut session, 2, 1.02, 1);
+    assert_eq!(boundary["ok"], true, "{boundary}");
+    assert_eq!(session.send(json!({"id":3,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn certified_medium_shutter_refusal_keeps_the_installation() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let document = certified_medium_shutter_scene();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root)["ok"], true);
+    let render = |session: &mut Session, id, at, samples| session.send(json!({
+        "id":id, "op":"render", "at":at, "out":root.join(format!("{id}.png")),
+        "profile":"std/path", "set":{"samples":samples,"denoise":false},
+    }));
+    let warm = render(&mut session, 2, 0.5, 2);
+    assert_eq!(warm["ok"], true, "{warm}");
+    let refused = render(&mut session, 3, 1.04, 2);
+    let next = render(&mut session, 4, 0.5, 2);
+    assert_eq!(refused["kind"], "usage", "{refused}");
+    assert!(!root.join("3.png").exists());
+    assert_eq!(next["install_reused"], true, "{next}");
+    let error = refused["error"].as_str().unwrap();
+    let sampled_time = error.split_once("medium time ").unwrap().1.split_whitespace().next().unwrap()
+        .parse::<f32>().unwrap();
+    assert!((sampled_time - 1.065).abs() < 1e-6, "{error}");
+
+    let source = root.join("fog.json");
+    std::fs::write(&source, document.to_string()).unwrap();
+    let cli = Command::new(binary()).arg("render").arg(&source)
+        .args(["--profile", "std/path", "--at", "1.04", "--set", "samples=2", "--set", "denoise=false", "--out"])
+        .arg(root.join("refused.png")).output().unwrap();
+    let stderr = String::from_utf8(cli.stderr).unwrap();
+    assert_eq!(cli.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.lines().find_map(|line| line.strip_prefix("Error: ")), Some(error));
+    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn certified_medium_time_refusal_matches_cli_and_keeps_the_session() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut document = scene(140., 0.5);
+    document["render"]["duration"] = 12.into();
+    document["programs"] = json!({"fog": {"source": "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext ctx, Inputs inputs) { MediumCoefficients m = {}; m.absorption = float3(0.8 + 0.4 * ctx.position.z + 0.01 * ctx.time); return m; }"}});
+    document["materials"] = json!({"fog": {"program": "fog"}});
+    document["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh", "name":"fog", "geometry":{"std":"box", "size":[2,2,2]}, "materials":["fog"]}));
+    let source = root.join("fog.json");
+    std::fs::write(&source, document.to_string()).unwrap();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root)["ok"], true);
+    let render = |session: &mut Session, id, at, out: &Path| session.send(json!({
+        "id": id, "op": "render", "out": out, "at": at, "profile": "std/path",
+        "set": {"samples": 1, "denoise": false},
+    }));
+    let good = root.join("good.png");
+    let rendered = render(&mut session, 2, 0, &good);
+    assert_eq!(rendered["ok"], true, "{rendered}");
+
+    let refused = root.join("refused.png");
+    let reply = render(&mut session, 3, 16, &refused);
+    let cli = Command::new(binary()).arg("render").arg(&source)
+        .args(["--profile", "std/path", "--at", "16", "--set", "samples=1", "--set", "denoise=false", "--out"])
+        .arg(&refused).output().unwrap();
+    let stderr = String::from_utf8(cli.stderr).unwrap();
+    assert_eq!(reply["kind"], "usage", "session: {reply}; CLI: {stderr}");
+    assert_eq!(cli.status.code(), Some(2), "{stderr}");
+    let error = reply["error"].as_str().unwrap();
+    assert_eq!(stderr.lines().find_map(|line| line.strip_prefix("Error: ")), Some(error));
+    assert!(error.contains("time 16") && error.contains("[0, 12]") && error.contains("render.duration"), "{error}");
+    assert!(!refused.exists());
+
+    let next = render(&mut session, 4, 1, &good);
+    assert_eq!(next["ok"], true, "{next}");
+    assert_eq!(next["install_reused"], true, "{next}");
+    assert_eq!(session.send(json!({"id": 5, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
 }
 
 #[test]
@@ -3328,4 +4840,179 @@ fn pane_surface_tracks_aggregate_sun_power_and_evaluated_opacity() {
         session.send(json!({"id":3,"op":"close"}));
         assert!(session.child.wait().unwrap().success());
     }
+}
+
+// The Vulkan setup audit records the digest of each fixed Surface raygen.
+#[cfg(target_os = "linux")]
+fn check_surface_response_edit(weight: &str) {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut document = scene(140., 0.5);
+    document["materials"] = serde_json::json!({"paint":{"inputs":{"base_metalness":0.3}}});
+    document["nodes"][0]["materials"] = serde_json::json!(["paint"]);
+    let start = |label: &str| {
+        let log = root.join(format!("{label}.log"));
+        let mut command = Command::new(binary());
+        command.env("VORK_CHECK_FIXED_STAGES", "1")
+            .stderr(std::fs::File::create(&log).unwrap());
+        (Session::command(command), log)
+    };
+    let render = |session: &mut Session, doc: &serde_json::Value| {
+        let opened = session.open(1, doc, root);
+        assert_eq!(opened["ok"], true, "{opened}");
+        let reply = session.send(serde_json::json!({"id":2,"op":"render","at":0,"profile":"std/path",
+            "set":{"samples":1,"denoise":false},"out":root.join("frame.png")}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["installs"].as_u64().unwrap()
+    };
+    let digest = |log: &Path| {
+        let text = std::fs::read_to_string(log).unwrap();
+        text.lines().filter_map(|line| line.split_once(": path stage 0 ("))
+            .last().and_then(|(_, tail)| tail.strip_suffix(')')).expect("fixed Surface digest").to_owned()
+    };
+    let close = |mut session: Session| {
+        session.send(serde_json::json!({"id":3,"op":"close"}));
+        assert!(session.child.wait().unwrap().success());
+    };
+    // The fixed-stage audit reads prepared shader inputs. Prime the fixtures
+    // with ordinary sessions so this test also works with a plain setup cache.
+    let mut prime = Session::start();
+    render(&mut prime, &document);
+    let mut layered_doc = document.clone();
+    layered_doc["materials"]["paint"]["inputs"][weight] = 0.5.into();
+    render(&mut prime, &layered_doc);
+    if weight == "thin_film_weight" {
+        layered_doc["materials"]["paint"]["inputs"][weight] = 0.into();
+        layered_doc["materials"]["paint"]["inputs"]["coat_weight"] = 0.5.into();
+        render(&mut prime, &layered_doc);
+    }
+    close(prime);
+    let (mut editing, log) = start("editing");
+    assert_eq!(render(&mut editing, &document), 1);
+    let narrow = digest(&log);
+    document["materials"]["paint"]["inputs"]["base_metalness"] = 0.6.into();
+    assert_eq!(render(&mut editing, &document), 1);
+    document["materials"]["paint"]["inputs"][weight] = 0.5.into();
+    assert_eq!(render(&mut editing, &document), 2);
+    let widened = digest(&log);
+    close(editing);
+    assert_ne!(narrow, widened, "{weight} must widen Surface");
+    let (mut fresh, fresh_log) = start("fresh");
+    render(&mut fresh, &document);
+    assert_eq!(digest(&fresh_log), widened);
+    close(fresh);
+    if weight == "thin_film_weight" {
+        // Film already had an edit-sensitive variant before the base recipe.
+        document["materials"]["paint"]["inputs"][weight] = 0.into();
+        document["materials"]["paint"]["inputs"]["coat_weight"] = 0.5.into();
+        let (mut layered, layered_log) = start("layered");
+        render(&mut layered, &document);
+        assert_ne!(digest(&layered_log), narrow);
+        close(layered);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod surface_response_edits {
+    #[test] fn coat() { super::check_surface_response_edit("coat_weight"); }
+    #[test] fn fuzz() { super::check_surface_response_edit("fuzz_weight"); }
+    #[test] fn transmission() { super::check_surface_response_edit("transmission_weight"); }
+    #[test] fn subsurface() { super::check_surface_response_edit("subsurface_weight"); }
+    #[test] fn film() { super::check_surface_response_edit("thin_film_weight"); }
+}
+
+#[test]
+fn session_ask_answers_rays_and_node_extras_from_the_open_revision() {
+    use serde_json::json;
+    let document = json!({"version":2,"nodes":[
+        {"type":"mesh","name":"block","geometry":{"std":"box","size":[2,2,2]},"extras":{"vp_id":"obj_block"}},
+        {"type":"camera","name":"cam","translation":[0,0,5]}]});
+    let questions = json!([{"ray":{"origin":[0.5,0.5,5],"direction":[0,0,-1]}}, {"field":"nodes.block.extras.vp_id"}]);
+    let mut session = Session::start();
+    assert_eq!(session.send(json!({"id":1,"op":"open","document":document}))["ok"], true);
+    let reply = session.send(json!({"id":2,"op":"ask","questions":questions}));
+    assert_eq!(reply["answers"], json!([{"node":"block","point":[0.5,0.5,1.0],"normal":[0.0,0.0,1.0],"distance":4.0},"obj_block"]), "{reply}");
+    let mut moved = document.clone();
+    moved["nodes"][0]["translation"] = json!([0,0,-1]);
+    moved["nodes"][0]["extras"]["vp_id"] = json!("obj_moved");
+    assert_eq!(session.send(json!({"id":3,"op":"open","document":moved}))["ok"], true);
+    let reply = session.send(json!({"id":4,"op":"ask","questions":questions}));
+    assert_eq!(reply["revision"], 2, "{reply}");
+    assert_eq!(reply["answers"], json!([{"node":"block","point":[0.5,0.5,0.0],"normal":[0.0,0.0,1.0],"distance":5.0},"obj_moved"]), "{reply}");
+    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_ask_reads_canvas_world_nodes_from_the_open_revision() {
+    use serde_json::json;
+    let mut document = json!({"version":2,"composition":{"space":"2d"},"render":{"resolution":[320,240]},
+        "nodes":[{"name":"world","composition":{"space":"3d"},"children":[
+            {"type":"mesh","name":"block","geometry":{"std":"box","size":[2,2,2]}},
+            {"type":"camera","name":"cam","translation":[0,0,5]}
+        ]}]});
+    let mut command = Command::new(binary());
+    command.env("VORK_GPU", "no-such-device");
+    let mut session = Session::command(command);
+    let ask = |session: &mut Session, id| session.send(json!({"id":id,"op":"ask","questions":[
+        {"node":"block","read":"transform"},{"node":"block","read":"screen"}
+    ]}));
+    assert_eq!(session.send(json!({"id":1,"op":"open","document":document}))["ok"], true);
+    let first = ask(&mut session, 2);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["answers"][0][12], 0.0);
+    document["nodes"][0]["children"][0]["translation"] = json!([1,0,0]);
+    assert_eq!(session.send(json!({"id":3,"op":"open","document":document}))["ok"], true);
+    let second = ask(&mut session, 4);
+    assert_eq!(second["revision"], 2, "{second}");
+    assert_eq!(second["answers"][0][12], 1.0);
+    assert!(second["answers"][1]["box"][0].as_i64().unwrap() > first["answers"][1]["box"][0].as_i64().unwrap());
+    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn extras_edits_keep_the_installation_and_name_their_paths() {
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
+        eprintln!("SKIP GPU session test: set VORK_GPU_TESTS=1 on a supported GPU");
+        return;
+    }
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("vork-session-extras-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut base = scene(140., 0.5);
+    base["nodes"][0]["extras"] = json!({"vp_id":"obj_a"});
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &base, &root)["ok"], true);
+    let first = session.render(2, &root.join("e0.png"));
+    assert_eq!(first["installs"], 1, "{first}");
+
+    // Only tool data changed: nothing is prepared, written or installed.
+    let mut tagged = base.clone();
+    tagged["nodes"][0]["extras"]["vp_id"] = json!("obj_b");
+    tagged["nodes"][1]["extras"] = json!({"vp_id":"obj_floor"});
+    let reply = session.open(3, &tagged, &root);
+    assert_eq!(reply["_internal"]["install_count"], 0, "{reply}");
+    assert_open(reply, json!({"id": 3, "ok": true, "revision": 2, "reuse": "reused",
+        "changed": [["nodes", "ball", "extras", "vp_id"], ["nodes", "floor", "extras"]]}));
+    let again = session.render(4, &root.join("e1.png"));
+    assert_eq!((&again["reuse"], &again["installs"], &again["install_reused"], &again["device_reused"]),
+        (&json!("reused"), &json!(1), &json!(true), &json!(true)), "{again}");
+    assert_eq!(std::fs::read(root.join("e1.png")).unwrap(), std::fs::read(root.join("e0.png")).unwrap());
+
+    // Beside a value edit, extras do not stop the in-place update.
+    let mut dimmer = tagged.clone();
+    dimmer["nodes"][2]["energy"] = json!(60.);
+    dimmer["nodes"][0]["extras"]["note"] = json!("dim");
+    let reply = session.open(5, &dimmer, &root);
+    assert_open(reply, json!({"id": 5, "ok": true, "revision": 3, "reuse": "updated",
+        "changed": [["nodes", "ball", "extras", "note"], ["nodes", "key", "energy"]]}));
+    let updated = session.render(6, &root.join("e2.png"));
+    assert_eq!((&updated["reuse"], &updated["installs"]), (&json!("reused"), &json!(1)), "{updated}");
+    let answers = session.send(json!({"id":7,"op":"ask","questions":[{"field":"nodes.ball.extras"}]}));
+    assert_eq!(answers["answers"], json!([{"vp_id":"obj_b","note":"dim"}]), "{answers}");
+    assert_eq!(session.send(json!({"id":8,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+    std::fs::remove_dir_all(root).unwrap();
 }

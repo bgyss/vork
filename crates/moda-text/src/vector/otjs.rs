@@ -813,7 +813,14 @@ impl OtjsFont {
                             }
                         }
                         Some(LigaAction::Chain(values)) => {
-                            // applySubstitution.js:30-35
+                            // applySubstitution.js:30-35. opentype.js throws when a
+                            // substitution lands past the word's tokens.
+                            if index + values.len() > len {
+                                return Err(ShapeError::Other(format!(
+                                    "font chained-context substitution writes {} glyphs at position {index} of a {len}-glyph word",
+                                    values.len()
+                                )));
+                            }
                             for (offset, v) in values.into_iter().enumerate() {
                                 tokens[start + index + offset].active = Active::G(v);
                             }
@@ -1883,6 +1890,55 @@ mod tests {
         }
         assert_eq!(f1.index(70_000), None);
         assert_eq!(f2.index(70_000), None);
+    }
+
+    /// A 'liga' chained-context lookup whose records substitute more glyphs than
+    /// remain in the word: opentype.js throws there, and so does the port, so
+    /// the font falls back to the general shaper instead of indexing past the word.
+    #[test]
+    fn chained_substitutions_past_the_word_are_errors() {
+        let covers_i = || Coverage::F1 { glyphs: vec![2], ascending: true };
+        let font = OtjsFont {
+            units_per_em: 1000,
+            cmap: [('f' as u32, 1), ('i' as u32, 2)].into_iter().collect(),
+            advances: vec![500; 4],
+            num_glyphs: 4,
+            gsub: Some(LayoutTable {
+                scripts: vec![ScriptRecord {
+                    tag: *b"DFLT",
+                    default_lang_sys: Some(LangSys { feature_indexes: vec![0] }),
+                    lang_sys_records: Vec::new(),
+                }],
+                features: vec![FeatureRecord { tag: *b"liga", lookup_list_indexes: vec![0] }],
+                lookups: vec![
+                    Lookup {
+                        lookup_type: 6,
+                        subtables: vec![GsubSubtable::Chain3 {
+                            backtrack: Vec::new(),
+                            input: vec![covers_i()],
+                            lookahead: Vec::new(),
+                            lookup_records: vec![(0, 1), (0, 1)],
+                        }],
+                    },
+                    Lookup { lookup_type: 1, subtables: vec![GsubSubtable::Single2 { coverage: covers_i(), substitutes: vec![3] }] },
+                ],
+            }),
+            gpos: None,
+            gpos_kern_lookups: None,
+            kerning_pairs: Default::default(),
+            metrics: None,
+            glyf: None,
+            curve_cache: Default::default(),
+            contour_cache: Default::default(),
+            var: None,
+            vertical: None,
+        };
+        // Two glyphs written from the second position of "fii" stay inside the word.
+        assert_eq!(font.string_to_glyphs("fii").unwrap(), vec![1, 3, 3]);
+        for text in ["fi", "fi fi"] {
+            let error = font.string_to_glyphs(text).unwrap_err().message();
+            assert!(error.contains("chained-context substitution writes 2 glyphs at position 1 of a 2-glyph word"), "{error}");
+        }
     }
 
     #[test]

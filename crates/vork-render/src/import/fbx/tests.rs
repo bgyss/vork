@@ -272,7 +272,7 @@ fn missing_external_texture_is_a_dependency() -> Result<()> {
     );
     std::fs::write(&path, file)?;
     let inspect =
-        || super::super::validate_file(&path, directory.path(), |p| std::fs::File::open(p));
+        || super::super::validate_file(crate::import::ImageUse::Render, &path, directory.path(), |p| std::fs::File::open(p));
     let texture = directory.path().join("paint.png");
     std::fs::write(&texture, [])?;
     assert!(
@@ -315,7 +315,7 @@ fn audit158_unused_bad_image_does_not_block_dependency_admission() -> Result<()>
         let _scope = warnings.enter();
         std::fs::write(&path, &unused)?;
         let dependencies =
-            super::super::validate_file(&path, directory.path(), |path| std::fs::File::open(path))?;
+            super::super::validate_file(crate::import::ImageUse::Render, &path, directory.path(), |path| std::fs::File::open(path))?;
         assert!(dependencies.optional_images.contains(&texture));
         assert_eq!(open(unused.as_bytes(), &path)?.images().len(), 0);
         assert!(warnings.snapshot().iter().any(|warning| {
@@ -749,5 +749,144 @@ fn morph_normal_preserves_transverse_component_under_scale() -> Result<()> {
         let x = normals.unwrap().map(|v| v[0].abs()).fold(0., f32::max);
         assert!((x - expected).abs() < 1e-5, "{scale} produced {x}");
     }
+    Ok(())
+}
+
+/// A below A, which stretches X; B drops A's scale (InheritType Rrs), so its
+/// local after A's emitted world is a stretch then a turn. B sits `distance`
+/// source units from A.
+fn compensated(distance: &str) -> String {
+    triangle(1, 2, 1, "0,0,0,100,0,0,0,100,0", "0,1,-3")
+        .replace(
+            r#" Model: 10,"Model::A/%#","Null" { }"#,
+            &format!(
+                r#" Model: 10,"Model::A/%#","Null" {{ Properties70: {{
+ P: "Lcl Scaling","Lcl Scaling","","A",2,1,1
+ }} }}
+ Model: 11,"Model::B","Null" {{ Properties70: {{
+ P: "InheritType","enum","","",2
+ P: "Lcl Rotation","Lcl Rotation","","A",0,0,45
+ P: "Lcl Translation","Lcl Translation","","A",{distance},0,0
+ }} }}"#
+            ),
+        )
+        .replace(" C: \"OO\",73,10\n", " C: \"OO\",11,10\n C: \"OO\",73,11\n")
+}
+
+#[test]
+fn a_joint_that_drops_its_parents_scale_keeps_its_sheared_local_exactly() -> Result<()> {
+    // Rig transforms, import boundary: B's stretch-then-turn local is no
+    // translation, rotation and scale. The importer carries that local as a
+    // matrix: B's world stays the source's rigid frame instead of a silently
+    // decomposed one. Audit 366-9: at 1e9 source units (1e7 m) from A the
+    // comparison once took its tolerance from the translation, passed a unit
+    // linear error and reinstated A's stretch on B.
+    for distance in ["10", "1000000000"] {
+        b_keeps_its_rigid_frame(&compensated(distance)).with_context(|| format!("B at {distance}"))?;
+    }
+    Ok(())
+}
+
+fn b_keeps_its_rigid_frame(file: &str) -> Result<()> {
+    let asset = open(file.as_bytes(), Path::new("inherit.fbx"))?;
+    let doc = &asset.document;
+    let b = doc.nodes().find(|n| n.name().is_some_and(|name| name.ends_with("/B"))).context("node B")?;
+    assert!(matches!(b.transform(), gltf::scene::Transform::Matrix { .. }), "B lost its shear to channels");
+    let mut world = glam::Mat4::from_cols_array_2d(&b.transform().matrix());
+    let mut node = b.index();
+    while let Some(parent) = doc.nodes().find(|n| n.children().any(|c| c.index() == node)) {
+        world = glam::Mat4::from_cols_array_2d(&parent.transform().matrix()) * world;
+        node = parent.index();
+    }
+    // The source's B is rigid (unit conversion is uniform): equal column
+    // lengths, perpendicular columns.
+    let linear = glam::Mat3::from_mat4(world);
+    let lengths = [linear.x_axis.length(), linear.y_axis.length(), linear.z_axis.length()];
+    assert!((lengths[0] - lengths[1]).abs() < 1e-5 * lengths[0] && (lengths[0] - lengths[2]).abs() < 1e-5 * lengths[0], "{linear}");
+    assert!(linear.x_axis.dot(linear.y_axis).abs() < 1e-5 * lengths[0] * lengths[0], "{linear}");
+    // Binding and playback carry the same matrix exactly.
+    let imported = crate::animation::fk::gltf_local(&b);
+    assert!(imported.exact.is_some());
+    Ok(())
+}
+
+#[test]
+fn animating_only_morph_weights_keeps_a_sheared_mesh_node_exact() -> Result<()> {
+    // Audit 366-7: the mesh node Part drops A's stretch (InheritType Rrs) and
+    // turns, so its rest local is a matrix. A take that animates only its
+    // blend-shape weight moves vertices, never the node: the matrix stays
+    // and the weights channel plays on it.
+    let ticks = 46_186_158_000_i64;
+    let file = triangle(1, 2, 1, "0,0,0,100,0,0,0,100,0", "0,1,-3")
+        .replace(
+            r#" Model: 10,"Model::A/%#","Null" { }"#,
+            r#" Model: 10,"Model::A/%#","Null" { Properties70: {
+ P: "Lcl Scaling","Lcl Scaling","","A",2,1,1
+ } }"#,
+        )
+        .replace(
+            r#" Model: 73,"Model::Part","Mesh" { }"#,
+            r#" Model: 73,"Model::Part","Mesh" { Properties70: {
+ P: "InheritType","enum","","",2
+ P: "Lcl Rotation","Lcl Rotation","","A",0,0,45
+ } }"#,
+        )
+        .replace(" C: \"OO\",91,10\n", "")
+        .replace(" C: \"OO\",42,91\n", "")
+        .replace(
+            "Objects: {",
+            &format!(
+                r#"Objects: {{
+ Deformer: 101,"Deformer::Shape","BlendShape" {{ }}
+ Deformer: 102,"SubDeformer::Lift","BlendShapeChannel" {{ FullWeights: *1 {{ a: 100 }} }}
+ Geometry: 103,"Geometry::Lift","Shape" {{
+ Indexes: *1 {{ a: 0 }}
+ Vertices: *3 {{ a: 0,0,100 }}
+ }}
+ AnimationStack: 110,"AnimStack::Smile","" {{ Properties70: {{
+ P: "LocalStart","KTime","Time","",0
+ P: "LocalStop","KTime","Time","",{stop}
+ }} }}
+ AnimationLayer: 111,"AnimLayer::Base","" {{ }}
+ AnimationCurveNode: 112,"AnimCurveNode::DeformPercent","" {{ Properties70: {{
+ P: "d|DeformPercent","Number","","A",0
+ }} }}
+ AnimationCurve: 113,"AnimCurve::","" {{
+ KeyTime: *2 {{ a: 0,{stop} }}
+ KeyValueFloat: *2 {{ a: 0,100 }}
+ KeyAttrFlags: *1 {{ a: 4 }}
+ KeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}
+ KeyAttrRefCount: *1 {{ a: 2 }}
+ }}"#,
+                stop = 2 * ticks
+            ),
+        )
+        .replace(
+            "Connections: {",
+            r#"Connections: {
+ C: "OO",101,42
+ C: "OO",102,101
+ C: "OO",103,102
+ C: "OO",111,110
+ C: "OO",112,111
+ C: "OP",112,102,"DeformPercent"
+ C: "OP",113,112,"d|DeformPercent""#,
+        );
+    let asset = open(file.as_bytes(), Path::new("smile.fbx"))?;
+    let doc = &asset.document;
+    let part = doc.nodes().find(|n| n.mesh().is_some()).context("mesh node")?;
+    let animation = doc.animations().next().context("take")?;
+    let paths: Vec<_> = animation
+        .channels()
+        .filter(|c| c.target().node().index() == part.index())
+        .map(|c| c.target().property())
+        .collect();
+    assert_eq!(paths, [gltf::animation::Property::MorphTargetWeights]);
+    let gltf::scene::Transform::Matrix { matrix } = part.transform() else {
+        anyhow::bail!("animating weights replaced Part's sheared matrix with channels");
+    };
+    let linear = glam::Mat3::from_mat4(glam::Mat4::from_cols_array_2d(&matrix));
+    assert!(linear.x_axis.dot(linear.y_axis).abs() > 0.1, "Part's local is not sheared: {linear}");
+    assert!(crate::animation::fk::gltf_local(&part).exact.is_some());
     Ok(())
 }

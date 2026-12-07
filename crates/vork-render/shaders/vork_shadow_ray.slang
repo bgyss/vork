@@ -1,3 +1,4 @@
+import loop_bound;
 import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
@@ -20,13 +21,13 @@ import vork_fibre_ray;
 internal extern uint shadow_ray_groups(uint index);
 internal extern uint shadow_ray_material(uint index);
 #ifdef VORK_PROGRAM_COVERAGE
-internal extern float3 shadow_ray_fields(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,uint groups,bool all_casters,uint sample_index);
+internal extern RasterShadowVisibility shadow_ray_fields(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,uint groups,bool all_casters,uint sample_index);
 internal extern float3 shadow_ray_contained(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,bool all_casters,uint groups,uint sample_index);
-internal extern float3 shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 world_to_object,RayDesc ray,float distance,uint sample_index,uint sample_count);
+internal extern RasterShadowVisibility shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 world_to_object,RayDesc ray,float distance,uint sample_index,uint sample_count);
 #endif
 import vork_ray_visibility;
 // Triangle representation consumes the connection without resampling its source.
-public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene,RayGeometry geometry,Receiver receiver,LightConnection connection,ConnectionPolicy policy,out float blocker,bool fibre=false) {
+public RasterShadowVisibility ray_connection_transmittance(RaytracingAccelerationStructure scene,RayGeometry geometry,Receiver receiver,LightConnection connection,ConnectionPolicy policy,out float blocker,bool fibre=false) {
     blocker=-1.;
     let world=receiver.world;let normal=receiver.normal;let position_error=receiver.position_error;
     let direction=connection.direction;let distance=connection.distance;let sample_index=receiver.sample_index;
@@ -41,18 +42,21 @@ public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene
     // (sampling.w, 0 elsewhere), as sample_index does.
     let budget=receiver.sample_count;
 #if defined(VORK_FIBRE) && defined(VORK_PROGRAM_COVERAGE)
-    if (fibre) {return fibre_ray_visibility(scene,geometry,ray,all_casters,policy.groups,sample_index,budget)*shadow_ray_contained(scene,geometry,ray,all_casters,policy.groups,sample_index);}
+    if (fibre) {
+        var visibility=fibre_ray_visibility(scene,geometry,ray,all_casters,policy.groups,sample_index,budget);
+        visibility.attenuate(RasterShadowVisibility(shadow_ray_contained(scene,geometry,ray,all_casters,policy.groups,sample_index)));
+        return visibility;
+    }
 #endif
-    var fields=float3(1.);
+    var result=RasterShadowVisibility(float3(1.));
 #ifdef VORK_PROGRAM_COVERAGE
-    fields=shadow_ray_fields(scene,geometry,ray,policy.groups,all_casters,sample_index);
+    result=shadow_ray_fields(scene,geometry,ray,policy.groups,all_casters,sample_index);
 #endif
-    if(!any(fields>float3(0.))) return float3(0.);
+    if(!any(result.diffuse>float3(0.))) return RasterShadowVisibility(float3(0.));
     if (policy.proven_opaque) {
         blocker=opaque_shadow_distance(scene,origin,direction,ray.TMax,REG_RAY_SHADOW);
-        return fields*select(blocker>=0.,0.,1.);
+        return blocker>=0. ? RasterShadowVisibility(float3(0.)) : result;
     }
-    var result=ConnectionVisibility(fields,0u);
 #ifdef VORK_METAL_CURVES
     MetalCurveQuery query;
 #else
@@ -62,24 +66,25 @@ public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene
     let g = geometry;
     float2 pending=float2(ray.TMax,0.);
     RayIntersection candidate;
-    while (pending.x<ray.TMax || query.Proceed()) {
+    for(uint trips=0u;pending.x<ray.TMax || query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_SURFACE_SHADOW)) return RasterShadowVisibility(float3(0.));
         float candidate_distance;
         if (!next_surface_crossing(g,scene,query,policy.ray_mask,ray,pending,candidate,candidate_distance)) continue;
         if (!all_casters && !links_intersect(shadow_ray_groups(candidate.instance_custom_data),policy.groups)) {continue;}
 #ifdef VORK_PROGRAM_COVERAGE
         let transmission=shadow_ray_candidate(scene,geometry,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,sample_index,budget);
 #else
-        let transmission=float3(1.-ray_candidate_opacity<RayGeometry>(geometry,geometry.words,candidate,shadow_ray_material(candidate.instance_custom_data)));
+        let transmission=RasterShadowVisibility(float3(1.-ray_candidate_opacity<RayGeometry>(geometry,geometry.words,candidate,shadow_ray_material(candidate.instance_custom_data))));
 #endif
-        if(any(transmission<float3(1.))) {
+        if(any(transmission.glossy<float3(1.))) {
             let t=candidate_distance;
             blocker=blocker<0. ? t : min(blocker,t);
         }
-        result.transmittance*=transmission;
-        if (!any(result.transmittance>float3(0.))) {return float3(0.);}
+        result.attenuate(transmission);
+        if (!any(result.diffuse>float3(0.))) {return RasterShadowVisibility(float3(0.));}
     }
 #ifdef VORK_PROGRAM_COVERAGE
-    result.transmittance*=shadow_ray_contained(scene,geometry,ray,all_casters,policy.groups,sample_index);
+    result.attenuate(RasterShadowVisibility(shadow_ray_contained(scene,geometry,ray,all_casters,policy.groups,sample_index)));
 #endif
-    return result.transmittance;
+    return result;
 }

@@ -5,15 +5,17 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct NodeIndex<'a> {
     pub nodes: Vec<&'a Node>,
+    pub canvas: Vec<bool>,
     pub names: HashMap<&'a str, usize>,
     /// First address after the subtree, so a parent's children can be walked without a lookup.
     pub end: Vec<usize>,
 }
 
 impl<'a> NodeIndex<'a> {
-    pub fn push(&mut self, node: &'a Node) -> (usize, bool) {
+    pub fn push(&mut self, node: &'a Node, canvas: bool) -> (usize, bool) {
         let id = self.nodes.len();
         self.nodes.push(node);
+        self.canvas.push(canvas);
         self.end.push(id + 1);
         let unique = node.name.is_empty() || self.names.insert(&node.name, id).is_none();
         (id, unique)

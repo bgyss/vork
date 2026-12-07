@@ -8,13 +8,9 @@ pub(crate) const SOFTWARE_CRF: u8 = 18;
 pub(crate) const HARDWARE_BITRATE: u32 = 12_000_000;
 /// quality/performance setting: existing maximum keyframe spacing, in seconds.
 pub(crate) const GOP_SECONDS: u32 = 2;
-/// H.264/libx264 CRF domain upper endpoint (0 is lossless, 51 is lowest quality).
-pub(crate) const MAX_SOFTWARE_CRF: u8 = 51;
 
 /// ffmpeg auto-selects slice workers from available CPUs, independent of H.264 policy.
 pub(crate) const PRORES_THREADS: &str = "0";
-/// Bounded tail retains ffmpeg diagnostics without allowing unbounded stderr growth.
-pub(crate) const FFMPEG_STDERR_BYTES: usize = 16 * 1024;
 
 /// ProRes 4444 preserves an independent alpha plane in MOV on every ffmpeg platform.
 pub const PRORES_PROFILE: &str = "4444";

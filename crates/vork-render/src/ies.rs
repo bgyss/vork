@@ -177,12 +177,12 @@ import vork_constants;
 }
 "#;
         let entries=[crate::pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:true}),crate::pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
-        let pipeline=crate::medium::test_pipeline(&r,source,&Default::default(),&entries, (1, 1, 1))?;
+        let (pipeline,errors) = crate::medium::test_loop_pipeline(&r,source,&Default::default(),&entries, (1, 1, 1))?;
         let d=&r.device;
         let input=init(d,"source IES knots",bytemuck::cast_slice(&data),wgpu::BufferUsages::STORAGE);
         let output=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:160,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let readback=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:160,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-        let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,input.as_entire_binding()),entry(1,output.as_entire_binding())]});
+        let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,input.as_entire_binding()),entry(1,output.as_entire_binding()),entry(2,errors.as_entire_binding())]});
         let mut encoder=d.create_command_encoder(&Default::default());
         {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(10,1,1);}
         encoder.copy_buffer_to_buffer(&output,0,&readback,0,160);let submission=r.queue.submit([encoder.finish()]);

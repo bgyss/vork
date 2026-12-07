@@ -132,7 +132,7 @@
     #[test]
     fn gltf_ior_sentinel_is_refused_before_shading() -> Result<()> {
         // The no-op device runs the actual importer without opening a GPU.
-        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let render_images = Default::default();
         let mut textures = TextureInstaller::new(&renderer, &render_images);
         let witness: serde_json::Value = serde_json::from_str(include_str!(
@@ -143,7 +143,7 @@
             input["materials"][0]["extensions"]["KHR_materials_ior"]["ior"] = serde_json::json!(ior);
             let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
             let material = doc.materials().next().unwrap();
-            let result = install_gltf(&mut textures, &doc, Some(&material), &[], &[]);
+            let result = install_gltf(&mut textures, &doc, Some(&material), &ImportedImages::default());
             if ior < 1. {
                 let error = result.err().expect("glTF IOR sentinel must not enter the shading model");
                 assert_eq!(error.to_string(), "KHR_materials_ior: infinite or sub-unit IOR is unsupported; use a finite ior of at least 1; see vork help upgrade");
@@ -152,7 +152,7 @@
             }
         }
         let doc = gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"}}"#)?.document;
-        assert_eq!(install_gltf(&mut textures, &doc, None, &[], &[])?.record.get("specular_ior"), &[1.5]);
+        assert_eq!(install_gltf(&mut textures, &doc, None, &ImportedImages::default())?.record.get("specular_ior"), &[1.5]);
         Ok(())
     }
 
@@ -176,14 +176,15 @@
         .document;
         let pixels: Vec<_> = (0..16).flat_map(|i| [17, 42, 93, (i * 17) as u8]).collect();
         let key = blake3::hash(&pixels);
-        let images = [gltf::image::Data {
+        let pixels = gltf::image::Data {
             pixels,
             format: gltf::image::Format::R8G8B8A8,
             width: 4,
             height: 4,
-        }.into()];
+        };
+        let images = ImportedImages { indices: import::ImageIndices::All(1), entries: vec![(pixels.into(), key)] };
         for material in doc.materials() {
-            let installed=install_gltf(&mut textures, &doc, Some(&material), &images, &[key])?;
+            let installed=install_gltf(&mut textures, &doc, Some(&material), &images)?;
             assert_eq!(installed.record.tag[0],0,"ordinary glTF stays in the shared material table");
             assert_ne!(installed.record.tag[2]&vork_slang::registry::FLAG_SAMPLE_MATERIAL,0,"textured imports retain covered-sample evaluation");
             assert!(installed.record.bound("base_color"),"imported texture taps stay in the table");
@@ -219,12 +220,12 @@
                 "maps":{"transmission_weight":{"info":{"index":0},"rgb":false,"srgb":false}}}}]
         }"#)?.document;
         let source = doc.materials().next().unwrap();
-        let images = [gltf::image::Data {
+        let pixels = gltf::image::Data {
             pixels: vec![255; 4], format: gltf::image::Format::R8G8B8A8, width: 1, height: 1,
-        }.into()];
-        let keys = [blake3::hash(&[255; 4])];
-        let surface = install_gltf_surface(&mut textures, &doc, Some(&source), &images, &keys,
-            false, Some((std::path::Path::new("glass.fbx"), &[])))?;
+        };
+        let images = ImportedImages { indices: import::ImageIndices::All(1), entries: vec![(pixels.into(), blake3::hash(&[255; 4]))] };
+        let (surface, _) = install_gltf_surface(&mut textures, &doc, Some(&source), &images,
+            false, Some((std::path::Path::new("glass.fbx"), &[])), false)?;
         assert!(surface.record.bound("transmission_weight"));
         assert!(surface.transmissive && surface.transparent);
         assert_eq!(surface.record.tag[2] & vork_slang::registry::FLAG_OPAQUE_BLOCKER, 0);
@@ -293,19 +294,19 @@
                    PendingMaterial::program(1, true).finish().features);
 
         // Adding a material-less glTF must not introduce a single-sided variant.
-        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let render_images = Default::default();
         let mut textures = TextureInstaller::new(&renderer, &render_images);
         let mut input: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/gltf-conventions/s06/witness.gltf"))?;
         let document = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
-        let missing = install_gltf(&mut textures, &document, None, &[], &[])?;
+        let missing = install_gltf(&mut textures, &document, None, &ImportedImages::default())?;
         assert_eq!(missing.record.tag[2] & FLAG_DOUBLE_SIDED, 0);
         let features = missing.finish().features;
         input["materials"] = serde_json::json!([{"doubleSided":true}]);
         let document = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
         let material = document.materials().next().unwrap();
-        let both = install_gltf(&mut textures, &document, Some(&material), &[], &[])?;
+        let both = install_gltf(&mut textures, &document, Some(&material), &ImportedImages::default())?;
         assert_ne!(both.record.tag[2] & FLAG_DOUBLE_SIDED, 0);
         assert_eq!(features, both.finish().features);
         Ok(())
@@ -313,13 +314,13 @@
 
     #[test]
     fn gltf_missing_material_uses_single_sided_defaults() -> Result<()> {
-        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let render_images = Default::default();
         let mut textures = TextureInstaller::new(&renderer, &render_images);
         let original: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/gltf-conventions/s06/witness.gltf"))?;
         let document = gltf::Gltf::from_slice(&serde_json::to_vec(&original)?)?.document;
-        let missing = install_gltf(&mut textures, &document, None, &[], &[])?;
+        let missing = install_gltf(&mut textures, &document, None, &ImportedImages::default())?;
         let default_key = missing.key();
         assert!(!missing.double_sided);
         assert!(!missing.preserve_solid_backfaces);
@@ -332,7 +333,7 @@
             input["meshes"][0]["primitives"][0]["material"] = serde_json::json!(0);
             let document = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
             let material = document.materials().next().unwrap();
-            let pending = install_gltf(&mut textures, &document, Some(&material), &[], &[])?;
+            let pending = install_gltf(&mut textures, &document, Some(&material), &ImportedImages::default())?;
             assert_eq!(pending.double_sided, double_sided);
             assert!(!pending.preserve_solid_backfaces);
             assert_eq!(pending.record.tag[2] & FLAG_DOUBLE_SIDED != 0, double_sided);
@@ -361,7 +362,7 @@
                     input["meshes"][0]["primitives"][0]["material"] = serde_json::json!(0);
                     let document = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
                     let material = document.materials().next().unwrap();
-                    let pending = install_gltf(&mut textures, &document, Some(&material), &[], &[])?;
+                    let pending = install_gltf(&mut textures, &document, Some(&material), &ImportedImages::default())?;
                     let both = thickness > 0. && !unlit;
                     assert_eq!(pending.double_sided, both);
                     assert!(!pending.preserve_solid_backfaces);
@@ -374,7 +375,7 @@
 
     #[test]
     fn gltf_surface_tint_and_volume_absorption_have_independent_inputs() -> Result<()> {
-        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let render_images = Default::default();
         let mut textures = TextureInstaller::new(&renderer, &render_images);
         for witness in [
@@ -394,7 +395,7 @@
                     }
                     let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&input)?)?.document;
                     let material = doc.materials().next().unwrap();
-                    let installed = install_gltf(&mut textures, &doc, Some(&material), &[], &[])?;
+                    let installed = install_gltf(&mut textures, &doc, Some(&material), &ImportedImages::default())?;
                     assert_eq!(installed.record.get("base_color"), &base[..3]);
                     assert_eq!(installed.record.get("transmission_color"), &absorption.unwrap_or([1.; 3]));
                     assert_eq!(installed.record.get("transmission_depth"), &[if absorption.is_some() {2.} else {0.}]);
@@ -403,6 +404,56 @@
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn usd_constant_texture_coordinates_do_not_require_a_uv_set() {
+        use crate::import::usd::Coordinates;
+
+        let constant = Tap::plain(0).usd_coordinates(Coordinates::SchemaFallback);
+        assert_eq!(constant.transform.to_cols_array(), [0., 0., 0., 0., 0., 1.]);
+
+        let mut material = PendingMaterial::program(0, false);
+        material.taps.push(constant.words());
+        assert_eq!(material.uv_sets(), 0);
+
+        // Actual glTF retains strict set validation, even for a collapsed map.
+        let collapsed_gltf = Tap::from_srt(0, 1, [0.; 2], 0., [0.; 2]);
+        material.taps.push(collapsed_gltf.words());
+        assert_eq!(material.uv_sets(), 0b10);
+    }
+
+    #[test]
+    fn usd_texture_transform_is_packed_in_sampler_coordinates() {
+        use crate::import::usd::Coordinates;
+        use glam::{Affine2, Vec2};
+
+        for (usd, expected) in [
+            (Affine2::IDENTITY, [[0.25, 0.75], [0.75, 0.25]]),
+            (
+                Affine2::from_scale_angle_translation(
+                    Vec2::new(0.5, 1.),
+                    std::f32::consts::FRAC_PI_2,
+                    Vec2::new(1., 0.25),
+                ),
+                [[0.75, 0.625], [0.25, 0.375]],
+            ),
+        ] {
+            let tap = Tap::plain(0).usd_coordinates(Coordinates::St {
+                fallback: [0.; 2],
+                transform: usd.to_cols_array(),
+            });
+            let words = tap.words();
+            let columns: [u32; 6] = words[2..8].try_into().unwrap();
+            let matrix = Affine2::from_cols_array(&columns.map(f32::from_bits));
+            for (input, output) in [[0.25, 0.75], [0.75, 0.25]].into_iter().zip(expected) {
+                assert!(matrix.transform_point2(input.into()).abs_diff_eq(output.into(), 1e-6));
+            }
+            assert_eq!(words[1] & constants::FLAG_UV_BASIS != 0, usd != Affine2::IDENTITY);
+            let mut material = PendingMaterial::program(0, false);
+            material.taps.push(words);
+            assert_eq!(material.uv_sets(), 1);
+        }
     }
 
     #[test]
@@ -508,6 +559,59 @@
     }
 
     #[test]
+    fn coated_glass_return_tracks_path_specular_aa_broadening() {
+        let material = |transmission: bool, thin: bool, film: f32, thickness: f32, roughness: f32, metalness: f32, program: bool, animated: bool, mapped: Option<&str>| {
+            let mut pending = PendingMaterial::program(u32::from(program), false);
+            let mut builder = RecordBuilder::openpbr();
+            builder.set("geometry_thin_walled", &[f32::from(thin)]);
+            builder.set("thin_film_weight", &[film]);
+            builder.set("thin_film_thickness", &[thickness]);
+            builder.set("specular_roughness", &[roughness]);
+            builder.set("base_metalness", &[metalness]);
+            pending.record.values = builder.record.values;
+            pending.transmissive = transmission;
+            if animated { pending.unique = Some("animated".into()); }
+            if let Some(field) = mapped { pending.record.inputs[param(field).0] |= 1; }
+            pending.finish().coated_glass_return
+        };
+        // Smooth solid coated glass relies on path specular antialiasing to broaden roughness.
+        let smooth = material(true, false, 1., 0.42, 0., 0., false, false, None);
+        assert_eq!(smooth, CoatedGlassReturn::Broadened);
+        assert!(smooth.active(true));
+        assert!(!smooth.active(false));
+
+        // Direct roughness sources need the coated atlas regardless of path specular AA.
+        for direct in [
+            material(true, false, 1., 0.42, 0.001, 0., false, false, None),
+            material(true, false, 1., 0.42, 0., 0., false, false, Some("specular_roughness")),
+            material(true, false, 1., 0.42, 0., 0., false, false, Some("geometry_normal")),
+            material(true, false, 1., 0.42, 0., 0., false, true, None),
+            material(true, false, 0., 0., 0., 1., true, false, None),
+        ] {
+            assert_eq!(direct, CoatedGlassReturn::Direct);
+            assert!(direct.active(true));
+            assert!(direct.active(false));
+        }
+
+        // Bound thickness or metalness on smooth solid coated glass still reaches the broadened path.
+        assert_eq!(material(true, false, 1., 0., 0., 0., false, false, Some("thin_film_thickness")), CoatedGlassReturn::Broadened);
+        assert_eq!(material(true, false, 1., 0.42, 0., 1., false, false, Some("base_metalness")), CoatedGlassReturn::Broadened);
+
+        // Constant exclusions stay None even when path specular AA is enabled.
+        for none in [
+            material(false, false, 1., 0.42, 0.2, 0., false, false, None),
+            material(true, true, 1., 0.42, 0., 0., false, false, None),
+            material(true, false, 0., 0.42, 0., 0., false, false, None),
+            material(true, false, 1., 0., 0., 0., false, false, None),
+            material(true, false, 1., 0.42, 0., 1., false, false, None),
+        ] {
+            assert_eq!(none, CoatedGlassReturn::None);
+            assert!(!none.active(true));
+            assert!(!none.active(false));
+        }
+    }
+
+    #[test]
     fn null_connections_omit_only_proven_refracting_solids() {
         let material=|transmission:bool,thin:bool,ior:f32,weight:f32,dispersion:f32,program:bool,animated:bool,mapped:Option<&str>| {
             let mut pending=PendingMaterial::program(u32::from(program),false);
@@ -589,6 +693,35 @@
     }
 
     #[test]
+    fn clay_openpbr_packs_the_coverage_attributes_in_its_layout() -> Result<()> {
+        let mut scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "nodes":[{"type":"mesh","geometry":"mesh","materials":["paint"]},{"type":"camera"}],
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]},
+                "column":{"type":"f32","data":[0.5,0.5,0.5]}},
+            "geometry":{"mesh":{"attributes":{"POSITION":"p","opacity":"column",
+                "cutoff":"column","roughness":"column","transmission":"column"}}},
+            "materials":{"paint":{"inputs":{
+                "geometry_opacity":{"attribute":"opacity"},
+                "alpha_cutoff":{"attribute":"cutoff"},
+                "specular_roughness":{"attribute":"roughness"},
+                "transmission_weight":{"attribute":"transmission"}
+            }}}
+        }))?;
+        scene.render.settings.object_grey = true;
+        let names = crate::attributes::names(&scene)?;
+        assert_eq!(names, ["cutoff", "opacity"]);
+        let values = pack_openpbr_values(&scene, Some("paint"), &Default::default(), Some(&names), |_| {
+            panic!("attribute bindings do not need textures");
+        })?;
+        let material = openpbr_pending_unreported(&scene, Some("paint"), &Default::default(), values);
+        assert_eq!(material.taps.len(), 2);
+        assert_eq!(material.taps[0][1] & !constants::FLAG_UV_BASIS, attribute_tap_flags(0)?);
+        assert_eq!(material.taps[1][1] & !constants::FLAG_UV_BASIS, attribute_tap_flags(1)?);
+        Ok(())
+    }
+
+    #[test]
     fn clay_preserves_default_transmittance_without_loading_the_transmission_texture() -> Result<()> {
         let mut s = scene(serde_json::json!({
             "glass":{"inputs":{"geometry_opacity":0.5,"transmission_weight":{"image":"d"}}}
@@ -604,33 +737,20 @@
     }
 
     #[test]
-    fn previs_scalar_alpha_changes_only_its_material_slot() -> Result<()> {
+    fn scalar_alpha_changes_only_its_material_slot() -> Result<()> {
         let mut s=scene(serde_json::json!({
             "opaque":{"inputs":{}},
             "alpha":{"inputs":{"geometry_opacity":0.35}},
             "cutoff":{"inputs":{"geometry_opacity":0.35,"alpha_cutoff":0.5}},
-            "continuous":{"opacity":"transmittance","inputs":{"geometry_opacity":0.35}},
-            "glass":{"inputs":{"geometry_opacity":0.35,"transmission_weight":1.}}
+            "continuous":{"opacity":"transmittance","inputs":{"geometry_opacity":0.35}}
         }));
         s.animation.clear();
         let tracks=Default::default();
         for (name, slot) in [("opaque",0.),("alpha",2.),("cutoff",3.),("continuous",1.)] {
             let v=openpbr_values(&s,Some(name),&tracks,|_|Ok(0))?;
-            assert!(!v.previs_requires_path(&tracks),"{name}");
             let material=openpbr_pending(&s,Some(name),&tracks,v);
             assert_eq!(material.record.extra[1],slot,"{name}");
             assert_eq!(material.alpha_mask, name=="alpha" || name=="cutoff");
-        }
-        assert!(openpbr_values(&s,Some("glass"),&tracks,|_|Ok(0))?.previs_requires_path(&tracks));
-        for input in ["geometry_opacity","alpha_cutoff"] {
-            s.materials.get_mut("alpha").unwrap().inputs.clear();
-            s.materials.get_mut("alpha").unwrap().inputs.insert(input.into(),
-                serde_json::from_value(serde_json::json!({"image":"d"}))?);
-            assert!(openpbr_values(&s,Some("alpha"),&tracks,|_|Ok(1))?.previs_requires_path(&tracks));
-        }
-        for input in ["geometry_opacity","alpha_cutoff"] {
-            let tracks=std::collections::BTreeSet::from([input.to_owned()]);
-            assert!(openpbr_values(&s,Some("opaque"),&tracks,|_|Ok(0))?.previs_requires_path(&tracks));
         }
         Ok(())
     }
@@ -786,6 +906,20 @@
         for (m, before) in materials.iter().zip(original) {
             assert_eq!(m.features & before, before, "no capability lost");
         }
+    }
+
+    #[test]
+    fn distinct_control_programs_keep_their_own_feature_keys() {
+        let layout = crate::geometry::VertexLayout::for_vertices(&[Vertex::zeroed()], false);
+        let mut materials: Vec<_> = (0..=constants::SCENE_SHADING_VARIANTS)
+            .map(|i| {
+                let mut material = PendingMaterial::program(i as u32, true).finish();
+                material.features |= 1 << (i + 2);
+                material
+            }).collect();
+        let original: Vec<_> = materials.iter().map(|m| m.features).collect();
+        bound_features(&mut materials, (0..original.len()).map(|i| (layout, i)));
+        assert_eq!(materials.iter().map(|m| m.features).collect::<Vec<_>>(), original);
     }
 
     #[test]
@@ -1108,6 +1242,28 @@
         s = vork_scene::v2::from_test_value(authored).unwrap();
         values(&s, "paint").unwrap();
     }
+
+    #[test]
+    fn srgb_image_accepts_only_alpha_for_data() {
+        for color_space in [None, Some(vork_scene::v2::ColorSpace::Srgb)] {
+            for channel in ["r", "g", "b", "a"] {
+                let mut s = scene(serde_json::json!({"paint":{"inputs":{
+                    "base_color":{"image":"a"},
+                    "geometry_opacity":{"image":"a","channel":channel}
+                }}}));
+                s.animation.clear();
+                s.images.get_mut("a").unwrap().color_space = color_space;
+                let result = values(&s, "paint");
+                if channel == "a" {
+                    assert!(result.is_ok(), "rejected alpha from {color_space:?}");
+                } else {
+                    let error = result.err().expect("sRGB color channels must fail");
+                    assert!(error.to_string().contains("color_space \"Non-Color\""), "{error:#}");
+                }
+            }
+        }
+    }
+
     /// Only dithered coverage selects the masked depth entry that reads SV_PrimitiveID.
     #[test]
     fn only_dithered_materials_select_hashed_coverage_entries() {
@@ -1148,34 +1304,6 @@
         assert!(material.shadow_coverage);
         assert!(material.shadow_animated);
 
-    }
-
-    #[test]
-    fn material_emission_receivers_follow_effective_weights() {
-        for (inputs,tracks,expected) in [
-            (serde_json::json!({}),vec![],true),
-            (serde_json::json!({"base_weight":0,"specular_weight":0}),vec![],false),
-            (serde_json::json!({"transmission_weight":1}),vec![],true),
-            (serde_json::json!({"transmission_weight":1,"geometry_thin_walled":true,"specular_ior":1}),vec![],false),
-            (serde_json::json!({"transmission_weight":1,"geometry_thin_walled":true,"specular_weight":0}),vec![],false),
-            (serde_json::json!({"transmission_weight":1,"geometry_thin_walled":true,"specular_ior":1}),vec!["specular_weight"],false),
-            (serde_json::json!({"transmission_weight":1,"geometry_thin_walled":true,"specular_ior":1}),vec!["specular_ior"],true),
-            (serde_json::json!({"transmission_weight":1,"geometry_thin_walled":true,"specular_ior":1}),vec!["geometry_thin_walled"],true),
-            (serde_json::json!({"base_metalness":1}),vec![],true),
-            (serde_json::json!({"base_weight":0,"specular_weight":0,"fuzz_weight":1}),vec![],true),
-            (serde_json::json!({"base_weight":0,"specular_weight":0}),vec!["fuzz_weight"],true),
-            (serde_json::json!({"base_weight":0,"specular_weight":0}),vec!["base_weight"],true),
-            (serde_json::json!({"subsurface_weight":1}),vec![],true),
-        ] {
-            let s=scene(serde_json::json!({"paint":{"inputs":inputs}}));
-            let tracks=tracks.into_iter().map(str::to_owned).collect();
-            let pending=openpbr_pending(&s,Some("paint"),&tracks,values(&s,"paint").unwrap());
-            assert_eq!(pending.emission_receiver_mask()!=0,expected,"{}: {tracks:?}",s.materials["paint"].inputs.len());
-        }
-        let mut program=PendingMaterial::program(1,false);
-        assert_ne!(program.emission_receiver_mask(),0,"unknown program scattering remains possible");
-        program.response_program &= !FEATURE_SCATTERING;
-        assert_eq!(program.emission_receiver_mask(),0,"proved unlit output needs no receiver");
     }
 
     /// Zero emission factors (an authored black colour or zero luminance, a texture
@@ -1265,9 +1393,9 @@
             opacity_animated: false,
             shading: 0,
             response_animated: 0,
-            receiver_animated: 0,
             response_program: 0,
             zero_surface_metal: false,
+            zero_program_absorption_depth: false,
             unique: unique.map(str::to_owned),
         };
         assert_ne!(pending(None).key(), pending(Some("paint")).key());
@@ -1304,4 +1432,45 @@
                 .collect::<Vec<_>>(),
             ["base_color"]
         );
+    }
+
+    #[test]
+    fn gltf_alternate_material_binds_its_core_image_after_filtering() -> Result<()> {
+        let renderer = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        let root = tempfile::tempdir()?;
+        let cache = disk_cache::Store::for_test(root.path().join("cache"));
+        let mut asset = serde_json::json!({
+            "asset":{"version":"2.0"},"extensionsUsed":["EXT_texture_webp","EXT_texture_avif"],
+            "images":[{"uri":"green.webp"},{"uri":"red.png"},{"uri":"blue.avif"}],
+            "textures":[{"source":1,"extensions":{"EXT_texture_webp":{"source":0},"EXT_texture_avif":{"source":2}}}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
+        });
+        let path = root.path().join("asset.gltf");
+        std::fs::write(root.path().join("blue.avif"), include_bytes!("../tests/fixtures/alternate-images/blue.avif"))?;
+        for (file, pixel) in [("red.png",[220,30,30]), ("blue.png",[30,30,220])] {
+            image::RgbImage::from_pixel(1, 1, image::Rgb::<u8>(pixel)).save(root.path().join(file))?;
+        }
+        // Core index 1 used to panic with one loaded image, and bind blue with two.
+        for count in [1, 2] {
+            std::fs::write(&path, serde_json::to_vec(&asset)?)?;
+            let mut decoders = ImageDecoders::default();
+            let (doc, _, images) = load_cached(&path, &cache, &mut decoders, 1024)?;
+            decoders.finish()?;
+            assert_eq!(images.entries.len(), count);
+            let slots = Default::default();
+            let mut installer = TextureInstaller::new(&renderer, &slots);
+            let material = doc.materials().next().unwrap();
+            install_gltf(&mut installer, &doc, Some(&material), &images)?;
+            let (red, key) = &images.entries[0];
+            assert_eq!(red.data()?.pixels, [220,30,30]);
+            let resident = installer.resident.borrow();
+            assert_eq!(resident.len(), 1);
+            assert!(resident.contains_key(&(*key, true, false)));
+            if count == 2 { break; }
+            std::fs::write(root.path().join("green.webp"), include_bytes!("../tests/fixtures/alternate-images/green.webp"))?;
+            asset["images"].as_array_mut().unwrap().push(serde_json::json!({"uri":"blue.png"}));
+            asset["textures"].as_array_mut().unwrap().push(serde_json::json!({"source":3}));
+        }
+        Ok(())
     }

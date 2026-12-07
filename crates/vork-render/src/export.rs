@@ -1,9 +1,12 @@
 //! Offline glTF snapshots and native clips use the renderer's loader;
 //! stages requiring a GPU publication are refused before any asset is published.
 use crate::*;
+mod character;
 use vork_limits::{MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES, MAX_GLB_BYTES};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use vork_scene::v2::{self, Input};
 
 /// One evaluated snapshot or inclusive frame-range clip. Loss permission names a diagnostic code.
@@ -19,12 +22,18 @@ pub struct Export {
     /// Executable provenance supplied by the CLI; crate version for internal callers.
     pub vork_version: String,
 }
+struct ExportTime {
+    first: vork_time::Request,
+    seconds: f32,
+    frames: Option<(u32, u32)>,
+}
+
 #[derive(Default)]
 struct Writer {
     input_hash: blake3::Hasher,
     vertex_count: u64,
     triangle_count: u64,
-    bin: Vec<u8>,
+    bin: Binary,
     views: Vec<Value>,
     accessors: Vec<Value>,
     meshes: Vec<Value>,
@@ -36,8 +45,75 @@ struct Writer {
     lights: Vec<Value>,
     extensions: BTreeSet<String>,
     issues: Vec<Value>,
+    node_issues: BTreeSet<(&'static str, usize)>,
     dispositions: Vec<Value>,
 }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MeshBinding<'a> {
+    geometry: &'a str,
+    materials: Vec<usize>,
+    joint_count: Option<usize>,
+}
+
+/// References into this export's binary buffer, before a node binds its materials.
+struct EncodedGeometry {
+    attributes: Value,
+    ranges: Vec<EncodedRange>,
+    vertex_count: u64,
+    triangle_count: u64,
+}
+
+struct EncodedRange {
+    material_slot: usize,
+    index_accessor: usize,
+}
+
+/// glTF needs the BIN length before its header can be written. Spool the
+/// payload while building accessors, then copy it into the published asset.
+#[derive(Default)]
+struct Binary {
+    file: Option<BufWriter<File>>,
+    len: usize,
+}
+
+impl Binary {
+    fn append(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+    ) -> Result<usize> {
+        if self.file.is_none() {
+            self.file = Some(BufWriter::with_capacity(64 * 1024, tempfile::tempfile()?));
+        }
+        let file = self.file.as_mut().unwrap();
+        let offset = self.len.next_multiple_of(4);
+        file.write_all(&[0; 3][..offset - self.len])?;
+        write(file)?;
+        self.len = offset + len;
+        Ok(offset)
+    }
+
+    /// Used once encoding is complete. Readers may visit ranges out of order.
+    fn copy_range(&mut self, offset: usize, len: usize, out: &mut impl Write) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let file = self.file.as_mut().context("missing export buffer")?;
+        file.flush()?;
+        let file = file.get_mut();
+        file.seek(SeekFrom::Start(offset as u64))?;
+        let copied = io::copy(&mut file.take(len as u64), out)?;
+        ensure!(copied == len as u64, "export buffer is truncated");
+        Ok(())
+    }
+
+    fn hash_range(&mut self, offset: usize, len: usize) -> Result<blake3::Hash> {
+        let mut hasher = blake3::Hasher::new();
+        self.copy_range(offset, len, &mut hasher)?;
+        Ok(hasher.finalize())
+    }
+}
+
 // Every mesh attribute is encoded as tightly packed f32 values.
 fn mesh_attributes(
     source: &v2::Geometry,
@@ -48,7 +124,6 @@ fn mesh_attributes(
         ("POSITION", 3, "VEC3"),
         ("NORMAL", 3, "VEC3"),
         ("TANGENT", 4, "VEC4"),
-        ("COLOR_0", 4, "VEC4"),
         ("TEXCOORD_0", 2, "VEC2"),
         ("TEXCOORD_1", 2, "VEC2"),
     ]
@@ -64,11 +139,20 @@ fn mesh_attributes(
 }
 
 impl Writer {
+    fn hash_scene_buffers(&mut self, buffers: &buffers::SceneBuffers) {
+        for (name, data) in &buffers.data {
+            self.input_hash.update(name.as_bytes());
+            for word in data.words.iter() {
+                self.input_hash.update(&word.to_le_bytes());
+            }
+        }
+    }
+
     fn curve_mesh_end(&self, source: &v2::Geometry, vertices: u64, indices: u64) -> u64 {
         let components: usize = mesh_attributes(source, crate::curves::EXPORT_UV_SETS, false)
             .map(|(_, width, _)| width)
             .sum();
-        self.bin.len().next_multiple_of(4) as u64
+        self.bin.len.next_multiple_of(4) as u64
             + vertices * (components * size_of::<f32>()) as u64
             + indices * size_of::<u32>() as u64
     }
@@ -84,67 +168,87 @@ impl Writer {
     ) {
         self.issues.push(json!({"code":code,"source":source,"stage":"export","severity":if refused {"error"} else {"warning"},"requested":requested,"dropped":delivered,"remediation":fix}));
     }
-    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
-        while self.bin.len() % 4 != 0 {
-            self.bin.push(0);
-        }
+    fn write_view(
+        &mut self,
+        len: usize,
+        target: Option<u32>,
+        write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+    ) -> Result<usize> {
+        let offset = self.bin.append(len, write)?;
         let id = self.views.len();
-        let mut view = json!({"buffer":0,"byteOffset":self.bin.len(),"byteLength":bytes.len()});
+        let mut view = json!({"buffer":0,"byteOffset":offset,"byteLength":len});
         if let Some(target) = target {
             view["target"] = target.into();
         }
         self.views.push(view);
-        self.bin.extend_from_slice(bytes);
-        id
+        Ok(id)
+    }
+    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> Result<usize> {
+        self.write_view(bytes.len(), target, |file| Ok(file.write_all(bytes)?))
     }
     fn floats(&mut self, data: &[Vec<f32>], kind: &str, bounds: bool) -> Result<usize> {
-        ensure!(
-            !data.is_empty() && data.iter().flatten().all(|x| x.is_finite()),
-            "export attribute is empty or nonfinite"
-        );
-        let bytes: Vec<_> = data
-            .iter()
-            .flatten()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        let view = self.view(&bytes, Some(34962));
+        let width = data.first().map_or(0, Vec::len);
+        self.float_rows(data.iter().map(Vec::as_slice), width, kind, bounds)
+    }
+    fn float_rows<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = &'a [f32]>,
+        width: usize,
+        kind: &str,
+        bounds: bool,
+    ) -> Result<usize> {
+        ensure!(rows.len() != 0 && width != 0, "export attribute is empty");
+        let scalars = rows.len().checked_mul(width).context("export attribute element count overflow")?;
+        let len = scalars.checked_mul(size_of::<f32>()).context("export attribute byte length overflow")?;
+        // A frame's morph weights are one row of consecutive SCALAR elements.
+        let (count, components) = if kind == "SCALAR" { (scalars, 1) } else { (rows.len(), width) };
+        let mut min = vec![f32::INFINITY; components];
+        let mut max = vec![f32::NEG_INFINITY; components];
+        let view = self.write_view(len, Some(34962), |file| {
+            for row in rows {
+                ensure!(row.len() == width, "invalid export attribute width");
+                for (i, &value) in row.iter().enumerate() {
+                    ensure!(value.is_finite(), "export attribute is nonfinite");
+                    if bounds {
+                        let component = if components == 1 { 0 } else { i };
+                        min[component] = min[component].min(value);
+                        max[component] = max[component].max(value);
+                    }
+                    file.write_all(&value.to_le_bytes())?;
+                }
+            }
+            Ok(())
+        })?;
         let id = self.accessors.len();
-        let mut a = json!({"bufferView":view,"componentType":5126,"count":data.len(),"type":kind});
+        let mut a = json!({"bufferView":view,"componentType":5126,"count":count,"type":kind});
         if bounds {
-            let width = data[0].len();
-            a["min"] = json!(
-                (0..width)
-                    .map(|i| data.iter().map(|v| v[i]).fold(f32::INFINITY, f32::min))
-                    .collect::<Vec<_>>()
-            );
-            a["max"] = json!(
-                (0..width)
-                    .map(|i| data.iter().map(|v| v[i]).fold(f32::NEG_INFINITY, f32::max))
-                    .collect::<Vec<_>>()
-            );
+            a["min"] = json!(min);
+            a["max"] = json!(max);
         }
         self.accessors.push(a);
         Ok(id)
     }
-    fn indices(&mut self, data: &[u32]) -> usize {
-        let bytes: Vec<_> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let view = self.view(&bytes, Some(34963));
+    fn indices(&mut self, data: &[u32]) -> Result<usize> {
+        let view = self.write_view(size_of_val(data), Some(34963), |file| {
+            for index in data {
+                file.write_all(&index.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
         let id = self.accessors.len();
         self.accessors.push(
             json!({"bufferView":view,"componentType":5125,"count":data.len(),"type":"SCALAR"}),
         );
-        id
+        Ok(id)
     }
-    fn mesh(
+    fn encode_geometry(
         &mut self,
         source: &v2::Geometry,
         geometry: &geometry::Geometry,
-        slots: &[usize],
+        slot_count: usize,
         skinned: bool,
-    ) -> Result<usize> {
+    ) -> Result<EncodedGeometry> {
         let vertices = &geometry.vertices;
-        self.vertex_count += vertices.len() as u64;
-        self.triangle_count += (geometry.indices.len() / 3) as u64;
         ensure!(
             !vertices.is_empty() && !geometry.indices.is_empty(),
             "cannot export an empty mesh"
@@ -157,35 +261,21 @@ impl Writer {
             "export index outside vertex range"
         );
         let mut attributes = json!({});
-        let custom_color = vertices.iter().any(|v| v.COLOR_0 != [1.; 4]);
         for (name, width, kind) in mesh_attributes(source, geometry.uv_sets, skinned) {
-            if name == "COLOR_0" && custom_color {
-                continue;
-            }
-            let data: Vec<_> = vertices
-                .iter()
-                .map(|v| match name {
-                    "POSITION" => v.POSITION.to_vec(),
-                    "NORMAL" => v.NORMAL.to_vec(),
-                    "TANGENT" => v.TANGENT.to_vec(),
-                    "COLOR_0" => v.COLOR_0.to_vec(),
-                    "TEXCOORD_0" => v.TEXCOORD_0.to_vec(),
-                    _ => v.TEXCOORD_1.to_vec(),
-                })
-                .collect();
-            ensure!(
-                data.iter().all(|v| v.len() == width),
-                "invalid attribute width"
-            );
-            attributes[name] = self.floats(&data, kind, name == "POSITION")?.into();
+            let rows = vertices.iter().map(|v| match name {
+                "POSITION" => v.POSITION.as_slice(),
+                "NORMAL" => v.NORMAL.as_slice(),
+                "TANGENT" => v.TANGENT.as_slice(),
+                "TEXCOORD_0" => v.TEXCOORD_0.as_slice(),
+                _ => v.TEXCOORD_1.as_slice(),
+            });
+            attributes[name] = self.float_rows(rows, width, kind, name == "POSITION")?.into();
         }
-        if custom_color {
+        if vertices.iter().any(|v| v.COLOR_0 != [1.; 4]) {
             attributes["_VORK_COLOR_0"] = self
-                .floats(
-                    &vertices
-                        .iter()
-                        .map(|v| v.COLOR_0.to_vec())
-                        .collect::<Vec<_>>(),
+                .float_rows(
+                    vertices.iter().map(|v| v.COLOR_0.as_slice()),
+                    4,
                     "VEC4",
                     false,
                 )?
@@ -215,16 +305,39 @@ impl Writer {
                 "mesh tangents must be unit XYZ orthogonal to NORMAL with handedness +1 or -1"
             );
         }
-        let mut primitives = Vec::new();
-        for (range, slot) in buffers::groups(source, geometry.indices.len(), slots.len())? {
-            if range.is_empty() {
-                continue;
+        let mut ranges = Vec::new();
+        for (range, material_slot) in buffers::groups(source, geometry.indices.len(), slot_count)? {
+            if !range.is_empty() {
+                ranges.push(EncodedRange {
+                    material_slot,
+                    index_accessor: self.indices(&geometry.indices[range])?,
+                });
             }
-            let indices = self.indices(&geometry.indices[range]);
-            primitives.push(
-                json!({"attributes":attributes,"indices":indices,"material":slots[slot],"mode":4}),
-            );
         }
+        Ok(EncodedGeometry {
+            attributes,
+            ranges,
+            vertex_count: vertices.len() as u64,
+            triangle_count: (geometry.indices.len() / 3) as u64,
+        })
+    }
+
+    fn bind_mesh(&mut self, geometry: &EncodedGeometry, slots: &[usize]) -> Result<usize> {
+        let mut primitives = Vec::with_capacity(geometry.ranges.len());
+        for range in &geometry.ranges {
+            let material = slots
+                .get(range.material_slot)
+                .context("geometry material range references a missing material slot")?;
+            primitives.push(json!({
+                "attributes": geometry.attributes,
+                "indices": range.index_accessor,
+                "material": material,
+                "mode": 4,
+            }));
+        }
+        // The report counts vertices and triangles per glTF mesh definition.
+        self.vertex_count += geometry.vertex_count;
+        self.triangle_count += geometry.triangle_count;
         let id = self.meshes.len();
         self.meshes.push(json!({"primitives":primitives}));
         Ok(id)
@@ -270,7 +383,7 @@ impl Writer {
         let mut encoded = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(image_data.to_rgb8())
             .write_to(&mut encoded, image::ImageFormat::Png)?;
-        let view = self.view(encoded.get_ref(), None);
+        let view = self.view(encoded.get_ref(), None)?;
         let image_id = self.images.len();
         self.images
             .push(json!({"name":name,"bufferView":view,"mimeType":"image/png"}));
@@ -348,7 +461,7 @@ impl Writer {
         }
         let mut encoded = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(packed).write_to(&mut encoded, image::ImageFormat::Png)?;
-        let view = self.view(encoded.get_ref(), None);
+        let view = self.view(encoded.get_ref(), None)?;
         let image = self.images.len();
         self.images
             .push(json!({"bufferView":view,"mimeType":"image/png"}));
@@ -569,7 +682,11 @@ impl Export {
             return Err(anyhow::anyhow!("export --out requires .glb or .gltf")
                 .context(failure::FailureKind::Usage));
         }
-        let result = self.run_inner();
+        // Until admission has checked every destination against the files the scene
+        // reads, a failure is returned to the caller and nothing is written: the report
+        // path may be the scene itself (`shot.export.json` for `--out shot.glb`).
+        let (w, scene) = self.admit().map_err(failure::scene)?;
+        let result = self.write(w, scene);
         if let Err(error) = &result {
             if error.downcast_ref::<Refused>().is_none() {
                 let report = json!({"version":1,"status":"failed","source":self.scene,"selection":{"root":self.root},"issues":[{"code":"export_input","source":self.scene,"stage":"export","severity":"error","requested":"evaluated asset","dropped":"refused; no new asset published","remediation":format!("{error:#}"),"acknowledged":false}]});
@@ -583,21 +700,37 @@ impl Export {
         // Export reads and converts the document on the CPU: no device is opened.
         result.map_err(failure::scene)
     }
-    fn run_inner(&self) -> Result<Value> {
-        let extension = self.out.extension().and_then(|e| e.to_str()).unwrap_or("");
-        ensure!(
-            matches!(extension, "glb" | "gltf"),
-            "export --out requires .glb or .gltf"
-        );
+
+    /// Read the scene and check that neither the asset nor its report replaces a file
+    /// it reads. The document itself is protected before it is parsed, so a scene
+    /// that fails to parse or expand cannot be overwritten either. Returns the scene
+    /// with a writer holding the document's identity.
+    fn admit(&self) -> Result<(Writer, Scene)> {
+        use crate::output_run::Inputs;
+        let destinations = [self.out.clone(), self.out.with_extension("export.json")];
+        Inputs::of([(self.scene.clone(), vork_scene::v2::ResourceRead::File)])?.refuse(&destinations)?;
         let bytes = std::fs::read(&self.scene)?;
         let mut document = v2::diagnostics::read_document(&bytes)?;
-        vork_std::expand_scene(&mut document, self.scene.parent().unwrap_or(Path::new(".")))?;
+        let mut w = Writer::default();
+        serde_json::value_to_writer(&mut w.input_hash, &document)?;
+        let base = self.scene.parent().unwrap_or(Path::new("."));
+        let expansion_files = expand_geometry(&mut document, base, GeometryExpansion::Complete, None)?.files;
         let mut scene = Scene::from_json_for_export(
             &serde_json::to_vec(&document)?,
             &bytes,
             Some(&self.scene),
         )?;
+        scene.expansion_files = expansion_files;
+        let dependencies = crate::import::scene_dependencies(&scene, base)?;
+        Inputs::of_scene(&scene, &self.scene, dependencies.iter().map(PathBuf::as_path), &Default::default())?
+            .refuse(&destinations)?;
+        Ok((w, scene))
+    }
+
+    /// Export the admitted `scene` with `w`, its admission's writer.
+    fn write(&self, mut w: Writer, mut scene: Scene) -> Result<Value> {
         let base = self.scene.parent().unwrap_or(Path::new("."));
+        let extension = self.out.extension().and_then(|e| e.to_str()).unwrap_or("");
         let animated = self.frame_start.is_some() || self.frame_end.is_some();
         ensure!(
             !animated || self.at.is_none(),
@@ -628,26 +761,18 @@ impl Export {
             !animated || end - start < MAX_EXPORT_ANIMATION_SAMPLES,
             "animation exceeds {MAX_EXPORT_ANIMATION_SAMPLES} samples; export a shorter range"
         );
-        let initial_clock = if animated {
-            format!(
-                "{}/{}",
-                u64::from(start) * scene.render.fps.denominator() as u64,
-                scene.render.fps.numerator()
-            )
-            .parse()?
-        } else {
-            self.at
-                .clone()
-                .unwrap_or_else(|| vork_time::Clock::from(0.0))
-        };
-        let request: vork_time::Request = if animated {
+        let first = if animated {
             vork_time::Request::Frame(start, scene.render.fps)
         } else {
-            (&initial_clock).into()
+            (&self.at.clone().unwrap_or_else(|| vork_time::Clock::from(0.0))).into()
         };
-        let time = request.numeric()?;
-        let mut w = Writer::default();
-        w.input_hash.update(&bytes);
+        let timing = ExportTime {
+            seconds: first.numeric()?,
+            first,
+            frames: animated.then_some((start, end)),
+        };
+        let request = &timing.first;
+        let time = timing.seconds;
         if self.root.is_none() && scene.propagation.is_some() {
             w.issue(
                 "propagation",
@@ -667,13 +792,6 @@ impl Export {
                 "export without the compositor or acknowledge compositor",
                 false,
             );
-        }
-        let buffers = buffers::SceneBuffers::decode(&scene, base)?;
-        for (name, data) in &buffers.data {
-            w.input_hash.update(name.as_bytes());
-            for word in data.words.iter() {
-                w.input_hash.update(&word.to_le_bytes());
-            }
         }
         let mut nodes = Vec::<EvalNode>::new();
         fn flatten(input: &[Node], parent: Option<usize>, out: &mut Vec<EvalNode>) {
@@ -702,6 +820,23 @@ impl Export {
                     .with_context(|| format!("export root {name:?}: use an existing node name"))
             })
             .transpose()?;
+        let mut selected = selected_subtree(&nodes, root);
+        let payload: BTreeSet<_> = selected.iter().copied().collect();
+        if let Some(root) = root
+            && let Some((frame, _, _)) = buffers::subtree_placement(&nodes, root)
+        {
+            // Keep the placement frame and the path from it to the selection.
+            // The other children of these ancestors lie outside the selection.
+            selected.extend(std::iter::successors(nodes[root].parent, |&i| {
+                (i != frame).then(|| nodes[i].parent).flatten()
+            }));
+            selected.sort_unstable();
+        }
+        let placement_frames = selected.iter().copied().filter(|&i| {
+            matches!(nodes[i].node.kind, NodeKind::Node { instances: Some(_) })
+        }).collect::<Vec<_>>();
+        ensure!(placement_frames.is_empty() || !animated,
+            "export instanced subtrees at a still time; glTF animation export for placements is not built yet");
         if self.root.is_none()
             && !nodes.iter().any(|n| {
                 matches!(
@@ -722,6 +857,24 @@ impl Export {
                 false,
             );
         }
+        if let Some(index) = root
+            && matches!(nodes[index].node.kind, NodeKind::Asset { .. })
+            && (!nodes[index].node.rig.is_empty()
+                || scene
+                    .animation
+                    .iter()
+                    .filter_map(|l| l.clip.as_ref())
+                    .chain(
+                        nodes
+                            .iter()
+                            .flat_map(|n| n.node.animation.iter().filter_map(|l| l.clip.as_ref())),
+                    )
+                    .any(|clip| clip.target == nodes[index].node.name))
+        {
+            return character::bake(self, w, scene, base, index, &timing);
+        }
+        let buffers = buffers::SceneBuffers::decode(&scene, base)?;
+        w.hash_scene_buffers(&buffers);
         let opened = crate::footage::Opened::default();
         let mut plan = animation::Plan::compile_in(&scene, base, Some(&buffers.data), &opened)?;
         let material_keys = plan.material_inputs();
@@ -755,12 +908,15 @@ impl Export {
             )?;
         }
         plan.mark_nodes(&mut nodes, 0)?;
+        if !placement_frames.is_empty() {
+            buffers::validate_subtree_placement_tracks(&nodes, &plan)?;
+        }
         let targets = targets::Plan::compile(&mut nodes)?;
         let mut bind_nodes = Vec::new();
         flatten(&scene.nodes, None, &mut bind_nodes);
         plan.mark_nodes(&mut bind_nodes, 0)?;
         let mut samples = plan.samples();
-        plan.sample_request_into(time, &request, &mut samples)?;
+        plan.sample_request_into(time, request, &mut samples)?;
         for (binding, value) in plan.material_values(&samples, 0.) {
             let (material, input) = &material_keys[binding.parameter];
             let value = match value {
@@ -778,40 +934,22 @@ impl Export {
                 .insert(input.clone(), value);
         }
         let mut sampled = values::sample_storage(&nodes);
-        plan.apply_nodes(&samples, &mut sampled);
+        let mut worlds: Vec<_> = nodes.iter().map(|n| n.world).collect();
+        values::apply_pose_samples(
+            &nodes,
+            &[],
+            &plan,
+            &targets,
+            time,
+            &samples,
+            &mut sampled,
+            &mut worlds,
+        )?;
         for (n, value) in nodes.iter_mut().zip(sampled) {
             if let Some(value) = value {
                 *n = value;
             }
         }
-        let mut worlds: Vec<_> = nodes.iter().map(|n| n.world).collect();
-        let order = if targets.order.is_empty() {
-            (0..nodes.len()).collect()
-        } else {
-            targets.order.clone()
-        };
-        for i in order {
-            let world = values::node_world(
-                &nodes[i].node,
-                nodes[i].parent.map_or(Mat4::IDENTITY, |p| worlds[p]),
-            )?;
-            worlds[i] = targets.aim(i, world, &worlds, &nodes[i].node, |_| false)?;
-        }
-        let mut selected: Vec<_> = (0..nodes.len())
-            .filter(|&i| {
-                root.is_none_or(|root| {
-                    let mut p = Some(i);
-                    while let Some(id) = p {
-                        if id == root {
-                            return true;
-                        }
-                        p = nodes[id].parent;
-                    }
-                    false
-                })
-            })
-            .collect();
-        let payload: BTreeSet<_> = selected.iter().copied().collect();
         if animated {
             // A skin may reference joints outside the selected subtree. Include
             // their ancestors, keeping one hierarchy and their evaluated placement.
@@ -862,15 +1000,12 @@ impl Export {
         let mut roots = Vec::new();
         let mut material_ids = BTreeMap::new();
         let mut mesh_ids = BTreeMap::new();
+        let mut unskinned_geometry = BTreeMap::new();
         let mut skins = Vec::new();
         let media = scene.media_readers();
         for &i in &selected {
             let n = &nodes[i].node;
-            let address = if n.name.is_empty() {
-                format!("nodes[{i}]")
-            } else {
-                n.name.clone()
-            };
+            let address = node_address(&nodes[i], i);
             let mut has_sound = n.audio.is_some();
             let mut movie_material = false;
             if payload.contains(&i) {
@@ -880,10 +1015,7 @@ impl Export {
                     movie_material = true;
                     has_sound = has_sound || opened.optional_audio(&path)?.is_some();
                 }
-            }
-            if payload.contains(&i) && has_sound {
-                w.issue("audio", &address, "node sound", "omitted; glTF sound export is not built yet",
-                    "export a picture-only subtree or acknowledge audio", false);
+                qualify_node(&mut w, &nodes, i, has_sound);
             }
             let parent = nodes[i].parent.and_then(|p| map.get(&p).copied());
             let local = if parent.is_some() {
@@ -901,37 +1033,17 @@ impl Export {
                 "node {address}: singular transform or shear; bake the transform into geometry before exporting"
             );
             let mut node = json!({"name":address,"translation":translation.to_array(),"rotation":rotation.to_array(),"scale":scale.to_array(),"extras":{"vork_source":address}});
-            if buffers::node_visibility_mask(&nodes, i) != constants::RAY_VISIBILITY_ALL
-                || buffers::node_matte_flags(&nodes, i) != 0
-            {
-                w.issue(
-                    "visibility",
-                    &address,
-                    "renderer visibility/matte controls",
-                    "refused; glTF has no equivalent visibility masks",
-                    "remove visibility masks and matte flags, or select a visible subtree",
-                    true,
-                );
-            }
-            if !n.light_link_tags.is_empty() {
-                w.issue(
-                    "light_links",
-                    &address,
-                    "light receiver links",
-                    "omitted",
-                    "remove links or acknowledge light_links",
-                    false,
-                );
-            }
             // External skin dependencies contribute transforms, not unrelated
             // camera/light/mesh payloads (which may themselves need other joints).
             let kind = if payload.contains(&i) {
                 &n.kind
             } else {
-                &NodeKind::Node {}
+                &NodeKind::Node { instances: None }
             };
             match kind {
-                NodeKind::Node {} => {}
+                NodeKind::Node { .. } => {}
+                // glTF represents an empty surface by a transform-only node.
+                NodeKind::Mesh { geometry, .. } if scene.empty_triangle_mesh(&scene.geometry[geometry]) => {}
                 // A 2D canvas's text has no glTF counterpart.
                 NodeKind::Text { .. } => {
                     w.issue("canvas_text", &address, "2D text", "omitted; glTF has no 2D text", "export a 3D scene", false);
@@ -1022,27 +1134,39 @@ impl Export {
                                 "node {address}: skin needs joints and cannot use instances; expand skinned instances into separate meshes"
                             );
                         }
-                        let key = format!(
-                            "{geometry}:{slots:?}:{:?}",
-                            skin.as_ref().map(|s| s.joints.len())
-                        );
-                        let mesh = if let Some(&mesh) = mesh_ids.get(&key) {
+                        let binding = MeshBinding {
+                            geometry,
+                            materials: slots,
+                            joint_count: skin.as_ref().map(|s| s.joints.len()),
+                        };
+                        let mesh = if let Some(&mesh) = mesh_ids.get(&binding) {
                             mesh
                         } else {
-                            let g = if curves {
-                                crate::curves::export_mesh(&scene, geometry, &buffers, |vertices, indices| {
-                                    // Header and chunk headers add 28 bytes before the JSON payload.
-                                    ensure!(
-                                        w.curve_mesh_end(source, vertices, indices) + 28 <= MAX_GLB_BYTES as u64,
-                                        "curve mesh exceeds the glTF binary size limit; select a smaller subtree"
-                                    );
-                                    Ok(())
-                                })?
-                            } else {
-                                buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)?
+                            let slots = &binding.materials;
+                            let decode = |w: &Writer| {
+                                if curves {
+                                    crate::curves::export_mesh(
+                                        &scene,
+                                        geometry,
+                                        &buffers,
+                                        |vertices, indices| {
+                                            // Header and chunk headers add 28 bytes before the JSON payload.
+                                            ensure!(
+                                                w.curve_mesh_end(source, vertices, indices) + 28
+                                                    <= MAX_GLB_BYTES as u64,
+                                                "curve mesh exceeds the glTF binary size limit; select a smaller subtree"
+                                            );
+                                            Ok(())
+                                        },
+                                    )
+                                } else {
+                                    buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)
+                                }
                             };
-                            let mesh = w.mesh(source, &g, &slots, skin.is_some())?;
-                            if let Some(skin) = skin {
+                            let mesh = if let Some(skin) = skin {
+                                let g = decode(&w)?;
+                                let encoded = w.encode_geometry(source, &g, slots.len(), true)?;
+                                let mesh = w.bind_mesh(&encoded, slots)?;
                                 ensure!(
                                     instances.is_none(),
                                     "node {address}: skinned instances are not qualified; expand into individual meshes"
@@ -1067,7 +1191,7 @@ impl Export {
                                     joints.count() == count && weights.len() == count,
                                     "skin attributes must match POSITION count"
                                 );
-                                let joint_rows: Vec<_> = joints.words.chunks_exact(4).collect();
+                                let joint_rows = joints.words.as_chunks::<4>().0;
                                 ensure!(
                                     joint_rows.len() == count
                                         && joint_rows
@@ -1084,22 +1208,25 @@ impl Export {
                                             && (row.iter().sum::<f32>() - 1.).abs() < 1e-5),
                                     "skin weights must be finite, nonnegative and sum to one; normalize the authored WEIGHTS_0 values"
                                 );
-                                let ids: Vec<_> = if g.vertex_ids.is_empty() {
-                                    (0..g.vertices.len()).collect()
-                                } else {
-                                    g.vertex_ids.iter().map(|&x| x as usize).collect()
-                                };
-                                let bytes: Vec<_> = ids
-                                    .iter()
-                                    .flat_map(|&i| {
-                                        joint_rows[i].iter().flat_map(|&x| (x as u16).to_le_bytes())
+                                let vertex_count = g.vertices.len();
+                                let ids = || {
+                                    (0..vertex_count).map(|i| {
+                                        g.vertex_ids.get(i).map_or(i, |&id| id as usize)
                                     })
-                                    .collect();
-                                let view = w.view(&bytes, Some(34962));
+                                };
+                                let view = w.write_view(vertex_count * 4 * size_of::<u16>(), Some(34962), |file| {
+                                    for i in ids() {
+                                        for x in joint_rows[i] {
+                                            file.write_all(&(x as u16).to_le_bytes())?;
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
                                 let ja = w.accessors.len();
-                                w.accessors.push(json!({"bufferView":view,"componentType":5123,"count":ids.len(),"type":"VEC4"}));
-                                let wa = w.floats(
-                                    &ids.iter().map(|&i| weights[i].to_vec()).collect::<Vec<_>>(),
+                                w.accessors.push(json!({"bufferView":view,"componentType":5123,"count":vertex_count,"type":"VEC4"}));
+                                let wa = w.float_rows(
+                                    ids().map(|i| weights[i].as_slice()),
+                                    4,
                                     "VEC4",
                                     false,
                                 )?;
@@ -1109,8 +1236,23 @@ impl Export {
                                     primitive["attributes"]["JOINTS_0"] = ja.into();
                                     primitive["attributes"]["WEIGHTS_0"] = wa.into();
                                 }
-                            }
-                            mesh_ids.insert(key, mesh);
+                                mesh
+                            } else {
+                                let encoded = match unskinned_geometry.entry(geometry.as_str()) {
+                                    Entry::Occupied(entry) => entry.into_mut(),
+                                    Entry::Vacant(entry) => {
+                                        let g = decode(&w)?;
+                                        entry.insert(w.encode_geometry(
+                                            source,
+                                            &g,
+                                            slots.len(),
+                                            false,
+                                        )?)
+                                    }
+                                };
+                                w.bind_mesh(encoded, slots)?
+                            };
+                            mesh_ids.insert(binding, mesh);
                             mesh
                         };
                         if let Some(instances) = instances {
@@ -1120,16 +1262,13 @@ impl Export {
                                     && !instances
                                         .attributes
                                         .values()
-                                        .any(|name| crate::compute::writes_buffer(&scene, name)),
+                                        .any(|name| scene.writes_buffer(name)),
                                 "node {address}: live, compute-written or time-offset instances are not qualified; supply static TRS columns without count or time_offset"
                             );
                             for transform in buffers::instance_transforms(instances, &buffers)? {
                                 // Native instance visibility hides any zero scale axis.
                                 // Such a matrix cannot be decomposed into a unit quaternion.
-                                if [transform.x_axis, transform.y_axis, transform.z_axis]
-                                    .iter()
-                                    .any(|axis| axis.truncate() == Vec3::ZERO)
-                                {
+                                if !visible_placement(&transform) {
                                     continue;
                                 }
                                 let (s, r, t) = transform.to_scale_rotation_translation();
@@ -1305,7 +1444,7 @@ impl Export {
                                 "light_extent",
                                 &address,
                                 "finite emitter extent",
-                                "punctual emitter; shadow softness changes",
+                                "punctual emitter; shadow softness and directly visible emitter geometry are lost",
                                 "set angle/radius to zero or acknowledge light_extent",
                                 false,
                             );
@@ -1374,6 +1513,14 @@ impl Export {
                 json!({"source":address,"kind":"object","disposition":"evaluated","source_node":i}),
             );
         }
+        for i in placement_frames {
+            let NodeKind::Node { instances: Some(instances) } = &nodes[i].node.kind else {
+                unreachable!("placement frame")
+            };
+            let placements = buffers::instance_transforms(instances, &buffers)
+                .with_context(|| format!("node {}, subtree instances", node_address(&nodes[i], i)))?;
+            instantiate_subtree(&mut output, map[&i], placements)?;
+        }
         let mut skin_output = Vec::new();
         let names = nodes
             .iter()
@@ -1404,7 +1551,8 @@ impl Export {
                     let trs = matches!(track.path.as_slice(), [root, _, field] if root == "nodes" && ["translation", "rotation", "scale"].contains(&field.as_str()));
                     let weight = matches!(track.path.as_slice(), [root, _, field] if root == "animation" && field == "weight");
                     ensure!(
-                        trs || weight,
+                        trs || weight
+                            || matches!(track.path.as_slice(),[root,_,rig,_,field] if root=="nodes" && rig=="rig" && field=="weight"),
                         "animation {:?}: core glTF cannot animate this property; remove the track or export a snapshot",
                         track.path
                     );
@@ -1478,9 +1626,7 @@ impl Export {
                 }
             }
             if !equivalent {
-                w.issue("animation_resampling", "animation", "continuous composed animation",
-                    "LINEAR TRS keys at source frames; between-frame curves may differ",
-                    "acknowledge animation_resampling after checking playback, or export a snapshot", false);
+                resampling_issue(&mut w);
             }
             let origin = vork_time::Request::Frame(start, scene.render.fps)
                 .exact()?
@@ -1545,7 +1691,17 @@ impl Export {
             for (clip_time, request) in requests {
                 plan.sample_request_into(request.numeric()?, &request, &mut samples)?;
                 let mut values = values::sample_storage(&bind_nodes);
-                plan.apply_nodes(&samples, &mut values);
+                let mut world: Vec<_> = bind_nodes.iter().map(|n| n.world).collect();
+                values::apply_pose_samples(
+                    &bind_nodes,
+                    &[],
+                    &plan,
+                    &targets,
+                    request.numeric()?,
+                    &samples,
+                    &mut values,
+                    &mut world,
+                )?;
                 let current: Vec<_> = values
                     .into_iter()
                     .zip(&bind_nodes)
@@ -1560,25 +1716,15 @@ impl Export {
                         })
                     })
                     .collect();
-                let mut world = vec![Mat4::IDENTITY; current.len()];
-                let order: Vec<_> = if targets.order.is_empty() {
-                    (0..current.len()).collect()
-                } else {
-                    targets.order.clone()
-                };
-                for i in order {
-                    let m = values::node_world(
-                        &current[i].node,
-                        current[i].parent.map_or(Mat4::IDENTITY, |p| world[p]),
-                    )?;
-                    world[i] = targets.aim(i, m, &world, &current[i].node, |_| false)?;
-                }
                 let t = clip_time;
                 ensure!(
                     times.last().is_none_or(|last: &Vec<f32>| t > last[0]),
                     "clip times collide in glTF float seconds; shorten the range"
                 );
                 times.push(vec![t]);
+                for &i in &payload {
+                    qualify_node(&mut w, &current, i, false);
+                }
                 for (&i, rows) in &mut tracks {
                     let local = current[i]
                         .parent
@@ -1656,6 +1802,103 @@ impl Export {
         if !animated && !scene.animation.is_empty() {
             w.dispositions.push(json!({"source":"animation","disposition":"evaluated","meaning":"frozen static snapshot; no animation clip delivered"}));
         }
+        let mut document = json!({"asset":{"version":"2.0","generator":"vork export"},"scene":0,"scenes":[{"nodes":roots}],"nodes":output});
+        for (key, items) in [
+            ("animations", animations),
+            ("skins", skin_output),
+            ("meshes", std::mem::take(&mut w.meshes)),
+            ("materials", std::mem::take(&mut w.materials)),
+            ("images", std::mem::take(&mut w.images)),
+            ("textures", std::mem::take(&mut w.textures)),
+            ("samplers", std::mem::take(&mut w.samplers)),
+            ("cameras", std::mem::take(&mut w.cameras)),
+            ("bufferViews", std::mem::take(&mut w.views)),
+            ("accessors", std::mem::take(&mut w.accessors)),
+        ] {
+            if !items.is_empty() {
+                document[key] = Value::Array(items);
+            }
+        }
+        if !w.extensions.is_empty() {
+            document["extensionsUsed"] = json!(w.extensions);
+            document["extensionsRequired"] = json!(w.extensions);
+        }
+        if !w.lights.is_empty() {
+            document["extensions"] = json!({"KHR_lights_punctual":{"lights":w.lights}});
+        }
+        let report = self.report(&mut w, &scene, &timing, &document, true)?;
+        publish_export(
+            &self.out,
+            &self.out.with_extension("export.json"),
+            extension,
+            document,
+            w.bin,
+            report,
+            true,
+        )
+    }
+}
+
+impl Export {
+    fn report(
+        &self,
+        w: &mut Writer,
+        scene: &Scene,
+        timing: &ExportTime,
+        document: &Value,
+        native_geometry_counts: bool,
+    ) -> Result<Value> {
+        let failed = self.qualify(w, scene);
+        let array = |key: &str| document[key].as_array().map_or(&[][..], Vec::as_slice);
+        let mut counts = json!({
+            "nodes": array("nodes").len(),
+            "meshes": array("meshes").len(),
+            "materials": array("materials").len(),
+            "images": array("images").len(),
+            "skins": array("skins").len(),
+            "joints": array("skins").iter().filter_map(|s| s["joints"].as_array()).map(Vec::len).sum::<usize>(),
+            "animations": array("animations").len(),
+            "cameras": array("cameras").len(),
+            "lights": document["extensions"]["KHR_lights_punctual"]["lights"].as_array().map_or(0, Vec::len),
+            "buffer_bytes": w.bin.len,
+        });
+        if native_geometry_counts {
+            counts["vertices"] = w.vertex_count.into();
+            counts["triangles"] = w.triangle_count.into();
+        }
+        let report = json!({
+            "version": 1,
+            "status": if failed { "failed" } else { "complete" },
+            "vork_version": if self.vork_version.is_empty() { env!("CARGO_PKG_VERSION") } else { self.vork_version.as_str() },
+            "source": self.scene,
+            "source_hash": w.input_hash.finalize().to_hex().to_string(),
+            "selection": {"root": self.root},
+            "time": timing.seconds,
+            "source_clock": self.at,
+            "fps": scene.render.fps,
+            "target": {
+                "specification": "glTF 2.0",
+                "extensions_used": array("extensionsUsed"),
+                "extensions_required": array("extensionsRequired"),
+            },
+            "animation_range": timing.frames.map(|(start, end)| json!({
+                "frame_start": start, "frame_end": end, "clip_time_origin": 0
+            })),
+            "counts": counts,
+            "issues": w.issues,
+            "dispositions": w.dispositions,
+            "dependency_scope": "selected subtree; full scene transform dependencies evaluated",
+            "bake": null,
+        });
+        if failed {
+            return Err(self.refuse(w, &report)?);
+        }
+        Ok(report)
+    }
+
+    /// Acknowledgement, source locations and the refusal decision, shared by
+    /// both writers. `true` when the export must be refused.
+    fn qualify(&self, w: &mut Writer, scene: &Scene) -> bool {
         for issue in &mut w.issues {
             if let Some(source) = issue["source"].as_str() {
                 let mut locations = Vec::new();
@@ -1680,52 +1923,168 @@ impl Export {
             issue["acknowledged"] =
                 json!(self.allow_losses.iter().any(|code| issue["code"] == *code));
         }
-        let failed = w
-            .issues
+        w.issues
             .iter()
-            .any(|i| i["severity"] == "error" || i["acknowledged"] != true);
-        let report = json!({"version":1,"status":if failed{"failed"}else{"complete"},"vork_version":if self.vork_version.is_empty(){env!("CARGO_PKG_VERSION")}else{self.vork_version.as_str()},"source":self.scene,"source_hash":w.input_hash.finalize().to_hex().to_string(),"selection":{"root":self.root},"time":time,"source_clock":self.at,"fps":scene.render.fps,"target":{"specification":"glTF 2.0","extensions_used":w.extensions,"extensions_required":w.extensions},"animation_range":if animated {json!({"frame_start":start,"frame_end":end,"clip_time_origin":0})} else {Value::Null},"counts":{"skins":skin_output.len(),"animations":animations.len(),"cameras":w.cameras.len(),"lights":w.lights.len(),"joints":skin_output.iter().map(|s| s["joints"].as_array().unwrap().len()).sum::<usize>(),"nodes":output.len(),"meshes":w.meshes.len(),"materials":w.materials.len(),"images":w.images.len(),"vertices":w.vertex_count,"triangles":w.triangle_count,"buffer_bytes":w.bin.len()},"issues":w.issues,"dispositions":w.dispositions,"dependency_scope":"selected subtree; full scene transform dependencies evaluated","bake":null});
-        let report_path = self.out.with_extension("export.json");
-        if failed {
-            publish(&report_path, &serde_json::to_vec_pretty(&report)?)?;
-            return Err(anyhow::anyhow!(
-                "export refused: {}; fix the named sources in {}",
-                w.issues
-                    .iter()
-                    .filter(|i| i["severity"] == "error" || i["acknowledged"] != true)
-                    .map(|i| format!("{} at {}: {}", i["code"], i["source"], i["remediation"]))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                report_path.display()
-            )
-            .context(Refused));
-        }
-        let mut document = json!({"asset":{"version":"2.0","generator":"vork export"},"scene":0,"scenes":[{"nodes":roots}],"nodes":output});
-        for (key, items) in [
-            ("animations", animations),
-            ("skins", skin_output),
-            ("meshes", w.meshes),
-            ("materials", w.materials),
-            ("images", w.images),
-            ("textures", w.textures),
-            ("samplers", w.samplers),
-            ("cameras", w.cameras),
-            ("bufferViews", w.views),
-            ("accessors", w.accessors),
-        ] {
-            if !items.is_empty() {
-                document[key] = json!(items);
-            }
-        }
-        if !w.extensions.is_empty() {
-            document["extensionsUsed"] = json!(w.extensions);
-            document["extensionsRequired"] = json!(w.extensions);
-        }
-        if !w.lights.is_empty() {
-            document["extensions"] = json!({"KHR_lights_punctual":{"lights":w.lights}});
-        }
-        publish_export(&self.out, &report_path, extension, document, w.bin, report)
+            .any(|i| i["severity"] == "error" || i["acknowledged"] != true)
     }
+
+    /// Publish a failed report, never an asset, and name every blocking issue.
+    fn refuse(&self, w: &Writer, report: &Value) -> Result<anyhow::Error> {
+        let report_path = self.out.with_extension("export.json");
+        publish(&report_path, &serde_json::to_vec_pretty(report)?)?;
+        Ok(anyhow::anyhow!(
+            "export refused: {}; fix the named sources in {}",
+            w.issues
+                .iter()
+                .filter(|i| i["severity"] == "error" || i["acknowledged"] != true)
+                .map(|i| format!("{} at {}: {}", i["code"], i["source"], i["remediation"]))
+                .collect::<Vec<_>>()
+                .join("; "),
+            report_path.display()
+        )
+        .context(Refused))
+    }
+}
+
+/// Evaluated nodes are parent-first. Retain the payload beneath the selected
+/// root, before adding any transform-only dependencies.
+fn selected_subtree(nodes: &[EvalNode], root: Option<usize>) -> Vec<usize> {
+    let Some(root) = root else {
+        return (0..nodes.len()).collect();
+    };
+    let mut inside = vec![false; nodes.len()];
+    let mut selected = Vec::new();
+    for (i, node) in nodes.iter().enumerate().skip(root) {
+        inside[i] = i == root || node.parent.is_some_and(|parent| inside[parent]);
+        if inside[i] {
+            selected.push(i);
+        }
+    }
+    selected
+}
+
+/// Repeat the exported node hierarchy under the placement frame. glTF nodes
+/// have one parent, while meshes and their buffer views can be shared.
+fn instantiate_subtree(
+    output: &mut Vec<Value>,
+    frame: usize,
+    mut placements: Vec<Mat4>,
+) -> Result<()> {
+    let children = output[frame].as_object_mut().unwrap().remove("children");
+    let Some(Value::Array(children)) = children else { return Ok(()) };
+    let mut subtree = Vec::new();
+    let mut pending = children.clone();
+    while let Some(node) = pending.pop() {
+        let node = node.as_u64().unwrap() as usize;
+        subtree.push(node);
+        if let Some(children) = output[node]["children"].as_array() {
+            pending.extend(children.iter().cloned());
+        }
+    }
+
+    placements.retain(visible_placement);
+    let copies = placements.len().saturating_sub(1).checked_mul(subtree.len())
+        .and_then(|copies| copies.checked_add(placements.len()))
+        .context("too many placed glTF nodes; select a smaller subtree")?;
+    let total = output.len().checked_add(copies).context("glTF node count overflow")?;
+    ensure!(
+        total <= MAX_EXPORT_NODE_SAMPLES as usize,
+        "export exceeds {MAX_EXPORT_NODE_SAMPLES} placed glTF nodes; select a smaller subtree"
+    );
+    output.try_reserve_exact(copies)?;
+    let offsets: BTreeMap<_, _> = subtree.iter().enumerate()
+        .map(|(offset, &node)| (node, offset)).collect();
+    let mut instance_nodes = Vec::new();
+    instance_nodes.try_reserve_exact(placements.len())?;
+    for placement in placements {
+        let children = if instance_nodes.is_empty() {
+            children.clone()
+        } else {
+            let start = output.len();
+            let copy_children = |children: &[Value]| -> Vec<Value> {
+                children.iter().map(|child| (start + offsets[&(child.as_u64().unwrap() as usize)]).into()).collect()
+            };
+            for &source in &subtree {
+                let mut node = output[source].clone();
+                if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                    *children = copy_children(children);
+                }
+                output.push(node);
+            }
+            copy_children(&children)
+        };
+        let (scale, rotation, translation) = placement.to_scale_rotation_translation();
+        instance_nodes.push(output.len());
+        output.push(json!({
+            "translation":translation.to_array(), "rotation":rotation.to_array(),
+            "scale":scale.to_array(), "children":children,
+        }));
+    }
+    if !instance_nodes.is_empty() {
+        output[frame]["children"] = json!(instance_nodes);
+    }
+    Ok(())
+}
+
+fn visible_placement(matrix: &Mat4) -> bool {
+    [matrix.x_axis, matrix.y_axis, matrix.z_axis].iter().all(|axis| axis.truncate() != Vec3::ZERO)
+}
+
+fn node_address(node: &EvalNode, index: usize) -> String {
+    if node.node.name.is_empty() {
+        format!("nodes[{index}]")
+    } else {
+        node.node.name.clone()
+    }
+}
+
+/// Losses one selected node carries regardless of which writer encodes it.
+/// Visibility and matte flags are inherited from every ancestor.
+fn qualify_node<N>(w: &mut Writer, nodes: &N, i: usize, has_sound: bool)
+where
+    N: std::ops::Index<usize, Output = EvalNode> + ?Sized,
+{
+    let address = || node_address(&nodes[i], i);
+    if has_sound && w.node_issues.insert(("audio", i)) {
+        w.issue("audio", &address(), "node sound", "omitted; glTF sound export is not built yet",
+            "export a picture-only subtree or acknowledge audio", false);
+    }
+    // glTF lights have no directly visible emitter. The light conversion
+    // accounts for the loss of the emitter's finite extent separately.
+    let relevant_rays = if matches!(nodes[i].node.kind, NodeKind::Light { .. }) {
+        constants::RAY_VISIBILITY_ALL & !constants::RAY_CAMERA
+    } else {
+        constants::RAY_VISIBILITY_ALL
+    };
+    if (buffers::node_visibility_mask(nodes, i) & relevant_rays != relevant_rays
+        || buffers::node_matte_flags(nodes, i) != 0)
+        && w.node_issues.insert(("visibility", i))
+    {
+        w.issue(
+            "visibility",
+            &address(),
+            "renderer visibility/matte controls",
+            "refused; glTF has no equivalent visibility masks",
+            "remove visibility masks and matte flags, or select a visible subtree",
+            true,
+        );
+    }
+    if !nodes[i].node.light_link_tags.is_empty() && w.node_issues.insert(("light_links", i)) {
+        w.issue(
+            "light_links",
+            &address(),
+            "light receiver links",
+            "omitted",
+            "remove links or acknowledge light_links",
+            false,
+        );
+    }
+}
+
+fn resampling_issue(w: &mut Writer) {
+    w.issue("animation_resampling", "animation", "continuous composed animation",
+        "LINEAR TRS keys at source frames; between-frame curves may differ",
+        "acknowledge animation_resampling after checking playback, or export a snapshot", false);
 }
 
 fn publish_export(
@@ -1733,59 +2092,53 @@ fn publish_export(
     report_path: &Path,
     extension: &str,
     mut document: Value,
-    mut bin: Vec<u8>,
+    mut bin: Binary,
     mut report: Value,
+    separate_images: bool,
 ) -> Result<Value> {
-    let image_bytes = if extension == "gltf" {
+    let embedded = extension == "glb";
+    let image_bytes = if !embedded && separate_images {
         externalize_images(&mut document, &mut bin, out)?
     } else {
         0
     };
-    let asset = if extension == "glb" {
-        if !bin.is_empty() {
-            document["buffers"] = json!([{"byteLength":bin.len()}]);
+    if bin.len != 0 {
+        document["buffers"] = json!([{"byteLength":bin.len}]);
+        if !embedded {
+            let digest = bin.hash_range(0, bin.len)?;
+            let name = format!("{}.bin", digest.to_hex());
+            output_run::publish_immutable_with(&out.with_file_name(&name), bin.len as u64, digest, |file| {
+                bin.copy_range(0, bin.len, file)
+            })?;
+            document["buffers"][0]["uri"] = name.into();
         }
-        glb(&document, &bin)?
+    }
+    let text = if embedded {
+        serde_json::to_vec(&document)?
     } else {
-        // Content-addressed sidecars keep an old asset valid until the new JSON is published.
-        if !bin.is_empty() {
-            let name = format!("{}.bin", blake3::hash(&bin).to_hex());
-            publish(&out.with_file_name(&name), &bin)?;
-            document["buffers"] = json!([{"byteLength":bin.len(),"uri":name}]);
-        }
         serde_json::to_vec_pretty(&document)?
     };
-    // Structural validation before publication; external qualification also runs Khronos Validator.
-    let checked = if extension == "glb" {
-        asset.clone()
+    // The importer checks references and accessor/view bounds against the
+    // declared buffer length. The streamed copy checks the actual byte count.
+    import::from_slice(&text).context("export generated invalid glTF")?;
+    let asset_bytes = if embedded {
+        glb_size(text.len(), bin.len)? as usize
     } else {
-        glb(
-            &{
-                let mut d = document.clone();
-                if !bin.is_empty() {
-                    d["buffers"][0].as_object_mut().unwrap().remove("uri");
-                }
-                d
-            },
-            &bin,
-        )?
+        text.len()
     };
-    import::from_slice(&checked).context("export generated invalid glTF")?;
-    report["asset_bytes"] = asset.len().into();
-    report["bytes"] = (asset.len()
-        + if extension == "gltf" {
-            bin.len() + image_bytes
-        } else {
-            0
-        })
-    .into();
-    report["counts"]["buffer_bytes"] = bin.len().into();
+    report["asset_bytes"] = asset_bytes.into();
+    report["bytes"] = (asset_bytes + if embedded { 0 } else { bin.len + image_bytes }).into();
+    report["counts"]["buffer_bytes"] = bin.len.into();
     publish(report_path, &serde_json::to_vec_pretty(&report)?)?;
-    publish(out, &asset)?;
+    if embedded {
+        publish_with(out, |file| write_glb(file, &text, &mut bin, asset_bytes as u32))?;
+    } else {
+        publish(out, &text)?;
+    }
     Ok(report)
 }
 /// glTF uses ordinary relative PNGs; GLB retains the same images in bufferViews.
-fn externalize_images(document: &mut Value, bin: &mut Vec<u8>, out: &Path) -> Result<usize> {
+fn externalize_images(document: &mut Value, bin: &mut Binary, out: &Path) -> Result<usize> {
     let mut removed = BTreeSet::new();
     let mut resources = 0;
     let views = document["bufferViews"]
@@ -1799,9 +2152,11 @@ fn externalize_images(document: &mut Value, bin: &mut Vec<u8>, out: &Path) -> Re
                 .context("export image has no view")? as usize;
             let offset = views[view]["byteOffset"].as_u64().unwrap_or(0) as usize;
             let length = views[view]["byteLength"].as_u64().unwrap() as usize;
-            let bytes = &bin[offset..offset + length];
-            let name = format!("{}.png", blake3::hash(bytes).to_hex());
-            publish(&out.with_file_name(&name), bytes)?;
+            let digest = bin.hash_range(offset, length)?;
+            let name = format!("{}.png", digest.to_hex());
+            output_run::publish_immutable_with(&out.with_file_name(&name), length as u64, digest, |file| {
+                bin.copy_range(offset, length, file)
+            })?;
             resources += length;
             image.as_object_mut().unwrap().remove("bufferView");
             image["uri"] = name.into();
@@ -1811,20 +2166,16 @@ fn externalize_images(document: &mut Value, bin: &mut Vec<u8>, out: &Path) -> Re
     if removed.is_empty() {
         return Ok(0);
     }
-    let mut packed = Vec::new();
+    let mut packed = Binary::default();
     let mut retained = Vec::new();
     let mut remap = BTreeMap::new();
     for (index, mut view) in views.into_iter().enumerate() {
         if removed.contains(&index) {
             continue;
         }
-        while packed.len() % 4 != 0 {
-            packed.push(0);
-        }
         let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
         let length = view["byteLength"].as_u64().unwrap() as usize;
-        view["byteOffset"] = packed.len().into();
-        packed.extend_from_slice(&bin[offset..offset + length]);
+        view["byteOffset"] = packed.append(length, |file| bin.copy_range(offset, length, file))?.into();
         remap.insert(index, retained.len());
         retained.push(view);
     }
@@ -1844,33 +2195,36 @@ fn externalize_images(document: &mut Value, bin: &mut Vec<u8>, out: &Path) -> Re
     Ok(resources)
 }
 
-fn glb(document: &Value, bin: &[u8]) -> Result<Vec<u8>> {
-    let mut text = serde_json::to_vec(document)?;
-    while text.len() % 4 != 0 {
-        text.push(b' ');
-    }
-    let bin_size = (bin.len() + 3) & !3;
-    let size = 12 + 8 + text.len() + if bin.is_empty() { 0 } else { 8 + bin_size };
-    let size = u32::try_from(size).with_context(|| {
+fn glb_size(json_len: usize, bin_len: usize) -> Result<u32> {
+    let size = 20 + json_len.next_multiple_of(4)
+        + if bin_len == 0 { 0 } else { 8 + bin_len.next_multiple_of(4) };
+    u32::try_from(size).with_context(|| {
         format!("GLB exceeds the {} GiB format limit; select a smaller subtree", MAX_GLB_BYTES.div_ceil(1 << 30))
-    })?;
-    let mut out = Vec::new();
-    for word in [0x46546c67, 2, size, text.len() as u32, 0x4e4f534a] {
-        out.extend(word.to_le_bytes());
-    }
-    out.extend(text);
-    if !bin.is_empty() {
-        out.extend((bin_size as u32).to_le_bytes());
-        out.extend(0x004e4942u32.to_le_bytes());
-        out.extend(bin);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-    }
-    Ok(out)
+    })
 }
+
+fn write_glb(file: &mut File, text: &[u8], bin: &mut Binary, size: u32) -> Result<()> {
+    let text_len = text.len().next_multiple_of(4);
+    for word in [0x46546c67, 2, size, text_len as u32, 0x4e4f534a] {
+        file.write_all(&word.to_le_bytes())?;
+    }
+    file.write_all(text)?;
+    file.write_all(&[b' '; 3][..text_len - text.len()])?;
+    if bin.len != 0 {
+        let bin_len = bin.len.next_multiple_of(4);
+        file.write_all(&(bin_len as u32).to_le_bytes())?;
+        file.write_all(&0x004e4942u32.to_le_bytes())?;
+        bin.copy_range(0, bin.len, file)?;
+        file.write_all(&[0; 3][..bin_len - bin.len])?;
+    }
+    Ok(())
+}
+
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
+    publish_with(path, |file| Ok(file.write_all(bytes)?))
+}
+
+fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1887,14 +2241,14 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&temp)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
-        std::fs::rename(&temp, path)
+        Ok(std::fs::rename(&temp, path)?)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    result.map_err(anyhow::Error::from)
+    result
 }
 
 #[cfg(test)]
@@ -1929,8 +2283,173 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn native_chain_reaches_a_goal_parented_to_its_character() -> Result<()> {
+        let c = Case::new();
+        let scene = json!({"version":2,"nodes":[{"name":"actor","translation":[1,0,0],
+            "children":[{"name":"hip","children":[{"name":"knee","translation":[1,0,0],
+                "children":[{"name":"foot","translation":[1,0,0]}]}]},
+                {"name":"mark","translation":[1,1,0]}],
+            "rig":[{"ik":["hip","knee","foot"],"target":"mark"}]}]});
+        let export = c.export(scene, Some("actor"), "plant.glb");
+        export.run()?;
+        let asset = import::open(&export.out)?;
+        fn world(node: gltf::Node<'_>, parent: Mat4, name: &str) -> Option<Mat4> {
+            let current = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+            if node.name() == Some(name) { return Some(current); }
+            node.children().find_map(|child| world(child, current, name))
+        }
+        let root = asset.document.scenes().next().unwrap().nodes().next().unwrap();
+        let tip = world(root, Mat4::IDENTITY, "foot").context("missing exported foot")?;
+        assert!(tip.w_axis.truncate().distance(Vec3::new(2.,1.,0.)) < 1e-4);
+        Ok(())
+    }
+
     fn triangle() -> Value {
         json!({"version":2,"nodes":[{"name":"parent","translation":[2,0,0],"children":[{"name":"mesh","type":"mesh","geometry":"g","translation":[0,3,0]}]}],"geometry":{"g":{"attributes":{"POSITION":"p"}}},"buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}})
+    }
+
+    #[test]
+    fn export_preserves_instanced_subtree_placements_and_shared_meshes() -> Result<()> {
+        let case = Case::new();
+        let mut scene = triangle();
+        let mesh = scene["nodes"][0]["children"][0].take();
+        scene["nodes"][0]["children"] = json!([{"name":"wrapper","children":[mesh]}]);
+        scene["nodes"][0]["instances"] = json!({"attributes":{"TRANSLATION":"placements","SCALE":"scales"}});
+        scene["buffers"]["placements"] = json!({"type":"vec3","data":[[10,0,0],[20,0,0],[30,0,0]]});
+        scene["buffers"]["scales"] = json!({"type":"vec3","data":[[1,1,1],[1,1,1],[0,1,1]]});
+        scene["nodes"].as_array_mut().unwrap().push(
+            json!({"name":"independent","type":"mesh","geometry":"g"}),
+        );
+        fn collect(node: gltf::Node<'_>, parent: Mat4, placements: &mut Vec<[f32; 3]>) {
+            let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+            if let Some(mesh) = node.mesh() {
+                assert_eq!(mesh.index(), 0);
+                placements.push(world.w_axis.truncate().to_array());
+            }
+            for child in node.children() {
+                collect(child, world, placements);
+            }
+        }
+        for (index, root) in [Some("mesh"), Some("parent"), None].into_iter().enumerate() {
+            let export = case.export(scene.clone(), root, &format!("placed-{index}.glb"));
+            export.run()?;
+            let asset = import::open(&export.out)?;
+            assert_eq!(asset.meshes().len(), 1);
+            let mut placements = Vec::new();
+            for node in asset.default_scene().unwrap().nodes() {
+                collect(node, Mat4::IDENTITY, &mut placements);
+            }
+            let mut expected = vec![[12., 3., 0.], [22., 3., 0.]];
+            if root.is_none() {
+                expected.push([0.; 3]);
+            }
+            assert_eq!(placements, expected);
+        }
+        case.export(scene, Some("independent"), "independent.glb").run()?;
+        Ok(())
+    }
+
+    #[test]
+    fn export_checks_glb_node_budget_before_expanding_placements() {
+        let child_count = 512;
+        let mut nodes = vec![json!({"children": (1..=child_count).collect::<Vec<_>>()})];
+        nodes.resize(child_count + 1, json!({}));
+        let count = MAX_EXPORT_NODE_SAMPLES as usize / child_count + 1;
+        let error = instantiate_subtree(&mut nodes, 0, vec![Mat4::IDENTITY; count])
+            .expect_err("excess node count must be refused before cloning nodes");
+        assert!(error.to_string().contains("select a smaller subtree"));
+        assert_eq!(nodes.len(), child_count + 1);
+    }
+
+    #[test]
+    fn export_source_hash_ignores_unicode_escape_spelling() -> Result<()> {
+        let case = Case::new();
+        let mut scene = triangle();
+        scene["nodes"][0]["children"][0]["name"] = json!("café 😀");
+        let export = case.export(scene.clone(), Some("café 😀"), "mesh.gltf");
+        let escaped = std::fs::read(&export.scene)?;
+        assert!(escaped.is_ascii());
+        let escaped_hash = export.run()?["source_hash"].clone();
+        // The canonical authored JSON comes first, followed by the named
+        // decoded POSITION buffer in little-endian words.
+        let mut expected = blake3::Hasher::new();
+        expected.update(&serde_json::to_vec(&scene)?);
+        expected.update(b"p");
+        for value in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+            expected.update(&value.to_le_bytes());
+        }
+        assert_eq!(escaped_hash, expected.finalize().to_hex().as_str());
+
+        let utf8 = scene.to_string();
+        assert!(utf8.contains("café 😀"));
+        std::fs::write(&export.scene, utf8)?;
+        assert_eq!(export.run()?["source_hash"], escaped_hash);
+
+        scene["nodes"][0]["translation"] = json!([3, 0, 0]);
+        std::fs::write(&export.scene, serde_json::value_to_vec(&scene)?)?;
+        assert_ne!(export.run()?["source_hash"], escaped_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_indexed_mesh_omits_implicit_white_colors() -> Result<()> {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["geometry"]["g"]["indices"] = json!("i");
+        scene["buffers"]["i"] = json!({"type":"u32","data":[0,1,2,1,3,2]});
+        scene["buffers"]["p"]["data"] = json!([[0,0,0],[1,0,0],[0,1,0],[1,1,1]]);
+        let e = c.export(scene, Some("mesh"), "flat.glb");
+        let report = e.run()?;
+        let doc = import::open(&e.out)?;
+        let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+        assert_eq!(primitive.attributes().count(), 2);
+        let reader = primitive.reader(|_| doc.blob.as_deref());
+        let normals: Vec<_> = reader.read_normals().unwrap().collect();
+        assert_eq!(normals.len(), 6);
+        assert_eq!(normals[0], [0., 0., 1.]);
+        assert_ne!(normals[0], normals[3]);
+        assert_eq!(report["counts"]["buffer_bytes"], 6 * (12 + 12 + 4));
+        assert_eq!(report["asset_bytes"].as_u64(), Some(std::fs::metadata(&e.out)?.len()));
+        Ok(())
+    }
+
+    #[test]
+    fn smooth_indexed_mesh_omits_explicit_white_and_keeps_nonwhite_colors() -> Result<()> {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["geometry"]["g"]["indices"] = json!("i");
+        scene["geometry"]["g"]["attributes"]["NORMAL"] = json!("n");
+        scene["geometry"]["g"]["attributes"]["COLOR_0"] = json!("c");
+        scene["buffers"]["i"] = json!({"type":"u32","data":[0,1,2,1,3,2]});
+        scene["buffers"]["p"]["data"] = json!([[0,0,0],[1,0,0],[0,1,0],[1,1,0]]);
+        scene["buffers"]["n"] = json!({"type":"vec3","data":vec![[0,0,1];4]});
+        scene["buffers"]["c"] = json!({"type":"vec4","data":vec![[1,1,1,1];4]});
+        let white = c.export(scene.clone(), Some("mesh"), "white.gltf");
+        let white_report = white.run()?;
+        let doc = import::open(&white.out)?;
+        let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+        assert_eq!(primitive.attributes().count(), 2);
+        assert_eq!(primitive.get(&gltf::Semantic::Positions).unwrap().count(), 4);
+        assert_eq!(white_report["counts"]["buffer_bytes"], 4 * (12 + 12) + 6 * 4);
+        let bin = import::buffers(&doc.document, white.out.parent(), doc.blob.clone())?;
+        let reader = primitive.reader(|b| Some(&bin[b.index()]));
+        assert_eq!(reader.read_indices().unwrap().into_u32().collect::<Vec<_>>(), [0,1,2,1,3,2]);
+
+        scene["buffers"]["c"]["data"][3] = json!([1,1,1,0.5]);
+        let tinted = c.export(scene, Some("mesh"), "tinted.glb");
+        let tinted_report = tinted.run()?;
+        let doc = import::open(&tinted.out)?;
+        let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+        assert!(primitive.get(&gltf::Semantic::Colors(0)).is_none());
+        let (_, color) = primitive.attributes()
+            .find(|(semantic, _)| *semantic == gltf::Semantic::Extras("VORK_COLOR_0".into()))
+            .context("missing nonwhite native color")?;
+        let bin = doc.blob.as_deref().unwrap();
+        let values = gltf::accessor::Iter::<[f32; 4]>::new(color, |_| Some(bin)).unwrap();
+        assert_eq!(values.collect::<Vec<_>>(), [[1.; 4], [1.; 4], [1.; 4], [1.,1.,1.,0.5]]);
+        assert_eq!(tinted_report["counts"]["buffer_bytes"], 4 * (12 + 12 + 16) + 6 * 4);
+        Ok(())
     }
     #[test]
     fn curve_export_preserves_straight_and_smooth_spans() {
@@ -2091,26 +2610,38 @@ mod tests {
     fn curve_size_preflight_counts_encoded_attributes_and_prior_bytes() {
         let scene: Scene = v2::from_test_value(triangle()).unwrap();
         let source = &scene.geometry["g"];
-        let mut writer = Writer::default();
-        writer.view(&[0; 5], None);
-        let geometry = geometry::Geometry::new(
-            vec![
-                Vertex {
-                    NORMAL: [0., 0., 1.],
-                    COLOR_0: [1.; 4],
-                    ..Vertex::zeroed()
-                };
-                3
-            ],
-            vec![0, 1, 2],
-            crate::curves::EXPORT_UV_SETS,
-        );
-        let expected = writer.curve_mesh_end(source, 3, 3);
-        writer.mesh(source, &geometry, &[0], false).unwrap();
-        assert_eq!(expected, writer.bin.len() as u64);
-        let vertices = MAX_GLB_BYTES as u64 / 48;
-        assert!(vertices * 40 + 12 < MAX_GLB_BYTES as u64);
-        assert!(writer.curve_mesh_end(source, vertices, 3) > MAX_GLB_BYTES as u64);
+        // White contributes no color stream. The curve mesh writes position,
+        // normal and two UV sets, plus a separate stream of u32 indices.
+        let vertex_bytes = (3 + 3 + 2 + 2) * size_of::<f32>() as u64;
+        let limit = MAX_GLB_BYTES as u64;
+        for (prefix, indices) in [(5_usize, vec![0, 1, 2]), (139, vec![0, 1, 2, 2, 1, 0])] {
+            let mut writer = Writer::default();
+            writer.view(&vec![0; prefix], None).unwrap();
+            let index_count = indices.len() as u64;
+            let index_bytes = index_count * size_of::<u32>() as u64;
+            let geometry = geometry::Geometry::new(
+                vec![
+                    Vertex {
+                        NORMAL: [0., 0., 1.],
+                        COLOR_0: [1.; 4],
+                        ..Vertex::zeroed()
+                    };
+                    3
+                ],
+                indices,
+                crate::curves::EXPORT_UV_SETS,
+            );
+            let predicted = writer.curve_mesh_end(source, 3, index_count);
+            writer.encode_geometry(source, &geometry, 1, false).unwrap();
+            assert_eq!(predicted, writer.bin.len as u64);
+            assert_eq!(predicted, prefix.next_multiple_of(4) as u64 + 3 * vertex_bytes + index_bytes);
+
+            // The next mesh has to fit after the existing payload and with its indices.
+            let remaining = limit - writer.bin.len as u64 - index_bytes;
+            let fits = remaining / vertex_bytes;
+            assert!(writer.curve_mesh_end(source, fits, index_count) <= limit);
+            assert!(writer.curve_mesh_end(source, fits + 1, index_count) > limit);
+        }
     }
 
     #[test]
@@ -2165,6 +2696,73 @@ mod tests {
         assert!((values[0][0] - 0.5005).abs() < 1e-6);
         assert!((values[12][0] - 1.001).abs() < 1e-6);
     }
+    #[test]
+    fn native_skin_clip_qualifies_payload_and_keeps_hidden_dependency_tracks() {
+        for hidden_ancestor in [false, true] {
+            let c = Case::new();
+            let mut scene = moving_skin();
+            let joint = &mut scene["nodes"][1];
+            if hidden_ancestor {
+                let joint = joint.take();
+                scene["nodes"][1] = json!({"name":"rig","visible":false,"children":[joint]});
+            } else {
+                joint["animation"] = json!([{"tracks":[
+                    {"path":["visible"],"keys":[[0,true],[1,false]]}
+                ]}]);
+            }
+            let mut e = c.export(scene, Some("mesh"), "skin.glb");
+            e.frame_end = Some(36);
+            e.allow_losses.push("animation_resampling".into());
+            let report = e.run().unwrap();
+            assert_eq!(report["counts"]["meshes"], 1);
+            let file = import::open(&e.out).unwrap();
+            let joint = file.skins().next().unwrap().joints().next().unwrap();
+            assert_eq!(joint.name(), Some("joint"));
+            let channel = file
+                .animations()
+                .next()
+                .unwrap()
+                .channels()
+                .find(|channel| {
+                    channel.target().node().index() == joint.index()
+                        && channel.target().property() == gltf::animation::Property::Translation
+                })
+                .unwrap();
+            let data = import::buffers(&file.document, e.out.parent(), file.blob.clone()).unwrap();
+            let reader = channel.reader(|b| Some(&data[b.index()]));
+            let gltf::animation::util::ReadOutputs::Translations(values) =
+                reader.read_outputs().unwrap()
+            else {
+                panic!("joint translation channel has the wrong output");
+            };
+            let values: Vec<_> = values.collect();
+            assert_eq!(values.len(), 37);
+            assert_eq!(values[0], [0., 0., 0.]);
+            assert!((values[36][0] - 1.5015).abs() < 1e-6);
+
+            e.root = Some("joint".into());
+            if !hidden_ancestor {
+                e.out = c.0.join("visible-joint.glb");
+                e.frame_end = Some(12);
+                e.run().unwrap();
+                e.frame_end = Some(36);
+            }
+            e.out = c.0.join("hidden-joint.glb");
+            let error = e.run().unwrap_err();
+            let report: Value =
+                serde_json::from_slice(&std::fs::read(e.out.with_extension("export.json")).unwrap())
+                    .unwrap();
+            assert!(
+                report["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue["code"] == "visibility" && issue["source"] == "joint"),
+                "{error:#}"
+            );
+        }
+    }
+
     #[test]
     fn external_skin_ancestors_contribute_only_transforms() {
         let c = Case::new();
@@ -2274,6 +2872,197 @@ mod tests {
             assert!(!e.out.exists());
         }
     }
+    /// `--out` naming the asset the scene imports, by its own name or another spelling
+    /// of it, refuses before anything is written; the asset and the folder are unchanged.
+    #[test]
+    fn export_refuses_to_replace_the_scene_s_own_asset() -> Result<()> {
+        let c = Case::new();
+        let box_scene = json!({"version":2,"nodes":[{"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]}}]});
+        std::fs::create_dir_all(c.0.join("models"))?;
+        c.export(box_scene.clone(), Some("box"), "models/Fox.glb").run()?;
+        let fox = std::fs::read(c.0.join("models/Fox.glb"))?;
+        let scene = json!({"version":2,"nodes":[
+            {"type":"asset","name":"fox","file":"models/Fox.glb"},
+            {"type":"mesh","name":"box","geometry":{"std":"box","size":[2,2,2]}}]});
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(c.0.join("models/Fox.glb"), c.0.join("link.glb"))?;
+        let mut outs = vec!["models/Fox.glb", "models/../models/Fox.glb"];
+        if cfg!(unix) { outs.push("link.glb"); }
+        let listing = || -> Vec<_> {
+            let mut names: Vec<_> = [&c.0, &c.0.join("models")].into_iter()
+                .flat_map(|dir| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())).collect();
+            names.sort();
+            names.into_iter().filter(|p| p.is_file()).map(|p| (std::fs::read(&p).unwrap(), p)).collect()
+        };
+        for out in outs {
+            let before = listing();
+            let error = format!("{:#}", c.export(scene.clone(), Some("box"), out).run().unwrap_err());
+            assert!(error.contains("output conflict") && error.contains("that the scene reads"), "{out}: {error}");
+            assert_eq!(std::fs::read(c.0.join("models/Fox.glb"))?, fox, "{out}");
+            // The scene file is rewritten by the harness each time; nothing else changes.
+            let unchanged = |files: Vec<(Vec<u8>, PathBuf)>| -> Vec<_> { files.into_iter().filter(|(_, p)| !p.ends_with("scene.json")).collect() };
+            assert_eq!(unchanged(listing()), unchanged(before), "{out}");
+        }
+        Ok(())
+    }
+    /// Audit 391-1: a scene whose name is its export's report path
+    /// (`shot.export.json` for `--out shot.glb`) is never overwritten by the failure
+    /// report of an export that fails before admission: malformed JSON, a failed
+    /// geometry expansion, a document that is not a scene, under other name shapes.
+    /// The failure is returned and nothing is written.
+    #[test]
+    fn failed_export_never_writes_its_report_over_the_scene() -> Result<()> {
+        let c = Case::new();
+        let unexpandable = serde_json::to_vec(&json!({"version":2,"geometry":{"g":{"geo":"cube"}},
+            "nodes":[{"type":"mesh","name":"m","geometry":"g"}]}))?;
+        let cases: [(&str, &str, &[u8]); 3] = [
+            ("shot.export.json", "shot.glb", b"{\"version\":2,\"nodes\":["),
+            ("take.export.json", "take.gltf", &unexpandable),
+            ("sub/v1.final.export.json", "sub/v1.final.glb", b"{}"),
+        ];
+        for (scene, out, bytes) in cases {
+            let scene = c.0.join(scene);
+            std::fs::create_dir_all(scene.parent().unwrap())?;
+            std::fs::write(&scene, bytes)?;
+            let export = Export { scene: scene.clone(), out: c.0.join(out), ..Default::default() };
+            assert_eq!(export.out.with_extension("export.json"), scene);
+            assert!(export.run().is_err(), "{out}");
+            assert_eq!(std::fs::read(&scene)?, bytes, "{out}: the scene is unchanged");
+            assert!(!export.out.exists(), "{out}");
+        }
+        // Before admission no report is written anywhere, even where it would not be
+        // the scene: the destination has not been checked against the scene's inputs.
+        let scene = c.0.join("broken.json");
+        std::fs::write(&scene, b"not json")?;
+        let export = Export { scene, out: c.0.join("broken.glb"), ..Default::default() };
+        assert!(export.run().is_err());
+        assert!(!export.out.with_extension("export.json").exists() && !export.out.exists());
+        // A valid scene at the report path is refused as an output conflict.
+        let scene = c.0.join("valid.export.json");
+        let text = serde_json::to_vec(&triangle())?;
+        std::fs::write(&scene, &text)?;
+        let error = Export { scene: scene.clone(), out: c.0.join("valid.glb"), ..Default::default() }.run().unwrap_err();
+        assert!(format!("{error:#}").contains("that the scene reads"), "{error:#}");
+        assert_eq!(std::fs::read(&scene)?, text);
+        Ok(())
+    }
+
+    /// Audit 391-2: a model whose literal name has a frame field (`model%d.glb`,
+    /// `fox%04d.glb`) is a model, not a sequence: an export to that path is refused and
+    /// the model is unchanged.
+    #[test]
+    fn export_refuses_to_replace_a_model_named_like_a_sequence() -> Result<()> {
+        for name in ["model%d.glb", "fox%04d.glb"] {
+            let c = Case::new();
+            let box_scene = json!({"version":2,"nodes":[{"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]}}]});
+            c.export(box_scene, Some("box"), name).run()?;
+            let model = std::fs::read(c.0.join(name))?;
+            let scene = json!({"version":2,"nodes":[
+                {"type":"asset","name":"m","file":name},
+                {"type":"mesh","name":"box","geometry":{"std":"box","size":[2,2,2]}}]});
+            let error = format!("{:#}", c.export(scene, Some("box"), name).run().unwrap_err());
+            assert!(error.contains("output conflict") && error.contains("that the scene reads"), "{name}: {error}");
+            assert_eq!(std::fs::read(c.0.join(name))?, model, "{name}");
+        }
+        Ok(())
+    }
+
+    /// A file the scene reads only through an animation key is an input like any
+    /// other: admission takes the scene's inputs from the one resource traversal
+    /// (`Scene::resource_paths`), which follows keyed tracks. Here the report path
+    /// (`shot.export.json`) is the actual file behind a keyed font run, a keyed font
+    /// track, and a frame of an image sequence that only a keyed run fill samples. The export would fail
+    /// after admission (frame end before frame start) and publish its report; it is
+    /// refused as an output conflict instead, and the file is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn failed_export_never_writes_its_report_over_a_keyed_input() -> Result<()> {
+        let keyed = |track: Value| json!({"version":2,"composition":{"space":"2d"},"nodes":[
+            {"type":"text","name":"label","content":"A","font":"base.ttf"}],
+            "animation":[{"tracks":[track]}]});
+        let run = |run: Value| keyed(json!({"path":["nodes","label","content"],"keys":[[0,"A"],[1,[run]]]}));
+        let cases = [
+            ("caption.ttf", run(json!({"content":"B","font":"caption.ttf"}))),
+            ("title.ttf", keyed(json!({"path":["nodes","label","font"],"keys":[[0,"base.ttf"],[1,["title.ttf","base.ttf"]]]}))),
+            ("tex/seq0001.png", run(json!({"content":"B","fill":{"material":{"program":"std/openpbr",
+                "inputs":{"base_color":{"image":{"file":"tex/seq%04d.png"}}}}}}))),
+        ];
+        let mut failures = Vec::new();
+        for (link, scene) in cases {
+            let c = Case::new();
+            let actual = c.0.join("shot.export.json");
+            let bytes = b"the font or frame the scene reads";
+            std::fs::write(&actual, bytes)?;
+            std::fs::create_dir_all(c.0.join(link).parent().unwrap())?;
+            std::os::unix::fs::symlink(&actual, c.0.join(link))?;
+            let mut export = c.export(scene, None, "shot.glb");
+            export.frame_start = Some(2);
+            export.frame_end = Some(1);
+            let error = format!("{:#}", export.run().unwrap_err());
+            if std::fs::read(&actual)? != bytes { failures.push(format!("{link}: overwritten by the report ({error})")); }
+            else if !(error.contains("output conflict") && error.contains("that the scene reads")) { failures.push(format!("{link}: {error}")); }
+            assert!(!export.out.exists(), "{link}");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    /// A file an imported asset reads beside itself is a scene input: a failure report
+    /// is never published over a glTF's external buffer or image, under its own name,
+    /// from an asset node without an extension, or through a link from the asset's
+    /// directory.
+    #[test]
+    fn failed_export_never_writes_its_report_over_an_asset_dependency() -> Result<()> {
+        let bytes = b"the buffer or image the model reads";
+        #[allow(unused_mut)]
+        let mut cases = vec![
+            ("model.gltf", json!({"buffers":[{"uri":"shot.export.json","byteLength":bytes.len()}]}), None),
+            ("model.gltf", json!({"images":[{"uri":"shot.export.json"}]}), None),
+            ("model", json!({"buffers":[{"uri":"shot.export.json","byteLength":bytes.len()}]}), None),
+        ];
+        #[cfg(unix)]
+        cases.push(("models/fox.gltf", json!({"buffers":[{"uri":"fox.bin","byteLength":bytes.len()}]}), Some("models/fox.bin")));
+        let mut failures = Vec::new();
+        for (model, gltf, link) in cases {
+            let c = Case::new();
+            let actual = c.0.join("shot.export.json");
+            std::fs::write(&actual, bytes)?;
+            let mut gltf = gltf;
+            gltf["asset"] = json!({"version":"2.0"});
+            std::fs::create_dir_all(c.0.join(model).parent().unwrap())?;
+            std::fs::write(c.0.join(model), serde_json::to_vec(&gltf)?)?;
+            #[cfg(unix)]
+            if let Some(link) = link { std::os::unix::fs::symlink(&actual, c.0.join(link))?; }
+            #[cfg(not(unix))]
+            let _: Option<&str> = link;
+            let scene = json!({"version":2,"nodes":[{"type":"asset","name":"fox","file":model}]});
+            let mut export = c.export(scene, None, "shot.glb");
+            export.frame_start = Some(2);
+            export.frame_end = Some(1);
+            let error = format!("{:#}", export.run().unwrap_err());
+            let case = format!("{model} {gltf}");
+            if std::fs::read(&actual)? != bytes { failures.push(format!("{case}: overwritten by the report ({error})")); }
+            else if !(error.contains("output conflict") && error.contains("that the scene reads")) { failures.push(format!("{case}: {error}")); }
+            assert!(!export.out.exists(), "{case}");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    /// Only asset and clip slots are read as models: a raw geometry buffer named
+    /// `positions.glb` exports as the buffer it is.
+    #[test]
+    fn a_buffer_named_like_a_model_is_not_read_as_one() -> Result<()> {
+        let c = Case::new();
+        let words: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(c.0.join("positions.glb"), words)?;
+        let mut scene = triangle();
+        scene["buffers"]["p"] = json!({"type":"vec3","file":"positions.glb","count":3});
+        let report = c.export(scene, Some("mesh"), "a.glb").run()?;
+        assert_eq!(report["counts"]["meshes"], 1);
+        Ok(())
+    }
+
     #[test]
     fn animation_refusal_preserves_previous_asset() {
         let c = Case::new();
@@ -2352,6 +3141,159 @@ mod tests {
         assert_eq!(node.transform().decomposed().2, [-1., 2., 1.]);
     }
     #[test]
+    fn twelve_finishes_store_one_geometry_payload() {
+        let c = Case::new();
+        let mut scene = json!({
+            "version": 2,
+            "buffers": {"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}},
+            "geometry": {"panel":{"attributes":{"POSITION":"p"}}},
+            "materials": {}, "nodes": []
+        });
+        for i in 0..12 {
+            let name = format!("finish-{i}");
+            scene["materials"][&name] = json!({"inputs":{"base_color":[i as f32 / 11.,0,1]}});
+            scene["nodes"].as_array_mut().unwrap().push(json!({
+                "type":"mesh","name":name,"geometry":"panel","materials":[name],"translation":[i,0,0]
+            }));
+        }
+        let export = c.export(scene.clone(), None, "twelve.glb");
+        let report = export.run().unwrap();
+        scene["nodes"].as_array_mut().unwrap().truncate(1);
+        let one = c.export(scene, None, "one.glb").run().unwrap();
+        assert_eq!(report["counts"]["buffer_bytes"], one["counts"]["buffer_bytes"]);
+        let doc = import::open(&export.out).unwrap();
+        assert_eq!(doc.meshes().len(), 12);
+        for node in doc.nodes().filter(|n| n.mesh().is_some()) {
+            let prim = node.mesh().unwrap().primitives().next().unwrap();
+            assert_eq!(prim.material().name(), node.name());
+        }
+    }
+
+    #[test]
+    fn material_variants_share_geometry_and_keep_each_range_binding() {
+        let c = Case::new();
+        let mut scene = json!({
+            "version": 2,
+            "buffers": {"p":{"type":"vec3","data":[
+                [0,0,0],[1,0,0],[0,1,0], [1,0,0],[1,1,0],[0,1,0]
+            ]}},
+            "geometry": {"panel":{"attributes":{"POSITION":"p"},"material_ranges":[
+                {"start":0,"count":3,"material_index":1},
+                {"start":3,"count":3,"material_index":0}
+            ]}},
+            "materials": {"red":{"inputs":{"base_color":[1,0,0]}},
+                          "blue":{"inputs":{"base_color":[0,0,1]}}},
+            "nodes":[{"type":"mesh","name":"plain","geometry":"panel","materials":["red","red"]}]
+        });
+        let control = c.export(scene.clone(), None, "control.glb").run().unwrap();
+        let nodes = scene["nodes"].as_array_mut().unwrap();
+        nodes.push(
+            json!({"type":"mesh","name":"striped","geometry":"panel","materials":["red","blue"]}),
+        );
+        nodes.push(json!({"type":"mesh","name":"repeat","geometry":"panel","materials":["red","blue"],"translation":[2,0,0]}));
+        nodes.push(json!({"type":"mesh","name":"swapped","geometry":"panel","materials":["blue","red","red"]}));
+        for out in ["panels.glb", "panels.gltf"] {
+            let export = c.export(scene.clone(), None, out);
+            let report = export.run().unwrap();
+            let doc = import::open(&export.out).unwrap();
+            assert_eq!(doc.meshes().len(), 3);
+            let mesh = |name| {
+                doc.nodes()
+                    .find(|n| n.name() == Some(name))
+                    .unwrap()
+                    .mesh()
+                    .unwrap()
+            };
+            assert_eq!(mesh("repeat").index(), mesh("striped").index());
+            let plain = mesh("plain");
+            for (name, expected) in [
+                ("plain", ["red", "red"]),
+                ("striped", ["blue", "red"]),
+                ("swapped", ["red", "blue"]),
+            ] {
+                let mesh = mesh(name);
+                assert_eq!(mesh.primitives().len(), 2);
+                for ((p, original), material) in
+                    mesh.primitives().zip(plain.primitives()).zip(expected)
+                {
+                    assert_eq!(p.material().name(), Some(material));
+                    assert_eq!(
+                        p.indices().unwrap().index(),
+                        original.indices().unwrap().index()
+                    );
+                    assert!(
+                        p.attributes()
+                            .map(|(sem, a)| (sem, a.index()))
+                            .eq(original.attributes().map(|(sem, a)| (sem, a.index())))
+                    );
+                }
+            }
+            assert_eq!(
+                report["counts"]["buffer_bytes"],
+                control["counts"]["buffer_bytes"]
+            );
+            assert_eq!(report["counts"]["vertices"], 18);
+            assert_eq!(report["counts"]["triangles"], 6);
+        }
+
+        // An independent authored geometry still owns its accessors.
+        scene["geometry"]["other"] = scene["geometry"]["panel"].clone();
+        scene["nodes"][1]["geometry"] = json!("other");
+        let export = c.export(scene, None, "independent.glb");
+        export.run().unwrap();
+        let doc = import::open(&export.out).unwrap();
+        let position = |name| {
+            doc.nodes()
+                .find(|n| n.name() == Some(name))
+                .unwrap()
+                .mesh()
+                .unwrap()
+                .primitives()
+                .next()
+                .unwrap()
+                .get(&gltf::Semantic::Positions)
+                .unwrap()
+                .index()
+        };
+        assert_ne!(position("plain"), position("striped"));
+    }
+
+    #[test]
+    fn skin_attributes_follow_the_skin_on_each_material_variant() {
+        let c = Case::new();
+        let mut scene = moving_skin();
+        scene["materials"] = json!({"other": {}});
+        scene["geometry"]["rigid"] = json!({"attributes":{"POSITION":"p"}});
+        let mut variant = scene["nodes"][0]["children"][0].clone();
+        variant["name"] = json!("variant");
+        variant["materials"] = json!(["other"]);
+        scene["nodes"].as_array_mut().unwrap().extend([
+            json!({"type":"mesh","name":"rigid","geometry":"rigid"}),
+            variant,
+        ]);
+        let mut export = c.export(scene, None, "mixed.glb");
+        export.frame_end = Some(2);
+        export.run().unwrap();
+        let doc = import::open(&export.out).unwrap();
+        assert_eq!(doc.nodes().filter(|n| n.skin().is_some()).count(), 2);
+        for node in doc.nodes().filter(|n| n.mesh().is_some()) {
+            let primitive = node.mesh().unwrap().primitives().next().unwrap();
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Joints(0)).is_some(),
+                node.skin().is_some()
+            );
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Weights(0)).is_some(),
+                node.skin().is_some()
+            );
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Normals).is_some(),
+                node.skin().is_none()
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_shader_never_overwrites_an_existing_asset() {
         let c = Case::new();
         let mut scene = triangle();
@@ -2373,6 +3315,22 @@ mod tests {
                 .any(|i| i["code"] == "material_program")
         );
     }
+    #[test]
+    fn exporting_another_asset_keeps_an_edited_external_buffer() -> Result<()> {
+        let case = Case::new();
+        let first = case.export(triangle(), None, "first.gltf");
+        first.run()?;
+        let document: Value = serde_json::from_slice(&std::fs::read(&first.out)?)?;
+        let buffer = case.0.join(document["buffers"][0]["uri"].as_str().unwrap());
+        std::fs::write(&buffer, b"artist's edited geometry")?;
+
+        let second = case.export(triangle(), None, "second.gltf");
+        assert!(second.run().is_err());
+        assert_eq!(std::fs::read(buffer)?, b"artist's edited geometry");
+        assert!(!second.out.try_exists()?);
+        Ok(())
+    }
+
     #[test]
     fn gltf_sidecar_and_io_failure_categories() {
         let c = Case::new();
@@ -2445,7 +3403,7 @@ mod tests {
             json!({"color":{"file":"color.png","wrap_s":"clamp_to_edge","mag_filter":"nearest"}});
         scene["materials"] = json!({"m":{"inputs":{"base_color":{"image":"color"}}}});
         scene["nodes"][0]["children"][0]["materials"] = json!(["m"]);
-        let e = c.export(scene, Some("mesh"), "a.glb");
+        let e = c.export(scene.clone(), Some("mesh"), "a.glb");
         let report = e.run().unwrap();
         assert_eq!(report["counts"]["images"], 1);
         let doc = import::open(&e.out).unwrap();
@@ -2467,6 +3425,15 @@ mod tests {
             info.texture().sampler().wrap_s(),
             gltf::texture::WrappingMode::ClampToEdge
         );
+        let e = c.export(scene, Some("mesh"), "b.gltf");
+        let sidecars = e.run().unwrap();
+        let (external, buffers, images) = gltf::import(&e.out).unwrap();
+        assert_eq!(external.meshes().len(), 1);
+        assert_eq!(images[0].pixels, [128, 64, 32].repeat(4));
+        let primitive = external.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
+        assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(), [[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]]);
+        assert!(sidecars["bytes"].as_u64().unwrap() > sidecars["asset_bytes"].as_u64().unwrap());
     }
     #[test]
     fn punctual_light_units_and_spot_cones_invert_the_importer() {
@@ -2495,6 +3462,51 @@ mod tests {
             }
             _ => panic!("spot lost"),
         }
+    }
+
+    #[test]
+    fn default_sun_exports_through_the_punctual_extension() -> Result<()> {
+        let c = Case::new();
+        let scene = json!({"version":2,"nodes":[
+            {"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]}},
+            {"type":"light","name":"sun","shape":"sun","rotation":[-0.3,-0.2,0,0.9327379],"energy":3},
+            {"type":"camera","translation":[3,2,4],"target":[0,0,0]}
+        ]});
+        let mut e = c.export(scene, None, "sun.glb");
+        let error = e.run().unwrap_err();
+        assert!(format!("{error:#}").contains("light_extent"));
+        assert!(!format!("{error:#}").contains("visibility"));
+        e.allow_losses.push("light_extent".into());
+        e.run()?;
+        let doc = import::open(&e.out)?;
+        let sun = doc.nodes().find(|node| node.name() == Some("sun")).unwrap();
+        let light = sun.light().unwrap();
+        assert!(matches!(light.kind(), gltf::khr_lights_punctual::Kind::Directional));
+        assert_eq!(light.intensity(), 3. * constants::LUMENS_PER_WATT);
+        assert_eq!(doc.cameras().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finite_spot_exports_with_camera_mask_but_refuses_disabled_light() -> Result<()> {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["nodes"].as_array_mut().unwrap()
+            .push(json!({"type":"light","name":"spot","shape":"spot","radius":0.15}));
+        let mut e = c.export(scene.clone(), None, "spot.gltf");
+        e.allow_losses.push("light_extent".into());
+        e.run()?;
+        let doc = import::open(&e.out)?;
+        let spot = doc.nodes().find(|node| node.name() == Some("spot")).unwrap();
+        assert!(matches!(spot.light().unwrap().kind(), gltf::khr_lights_punctual::Kind::Spot { .. }));
+
+        scene["nodes"][1]["visible"] = json!(false);
+        let mut hidden = c.export(scene, None, "hidden.gltf");
+        hidden.allow_losses.push("light_extent".into());
+        let error = hidden.run().unwrap_err();
+        assert!(format!("{error:#}").contains("visibility"));
+        assert!(!hidden.out.exists());
+        Ok(())
     }
     #[test]
     fn export_validation_is_camera_independent_without_weakening_render_validation() {

@@ -42,6 +42,12 @@ camera wavelength mapping cannot be proven one. Ordinary RGB paths report
 wavelength zero. Surface and emitter contexts use scene wavelength;
 sensors use detector wavelength.
 
+Single wavelengths can be outside the linear Rec.709 gamut. Path transport
+retains their signed matching coefficients through exposure integration and
+denoising. Scene-linear beauty exports clip negative channels of the resolved
+spectral image to zero, preserving the other channels and alpha. Render
+images within the scene and authored compositor output can carry signed values.
+
 Phase optical length is not group delay in a dispersive medium. RGB upsampling
 uses positive smooth RGB basis functions and a white-normalized 6504 K Planck
 emission illuminant. White reconstructs to white; saturated RGB primaries do not

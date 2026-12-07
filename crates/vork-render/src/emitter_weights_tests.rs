@@ -58,6 +58,43 @@ fn current_areas_follow_deformation_transforms_and_frame_slots()->Result<()> {
 }
 
 #[test]
+fn final_tessellated_points_install_one_area_leaf_per_placement() -> Result<()> {
+    let renderer = pollster::block_on(Renderer::create(
+        DeviceNeeds::ALL,
+        DeviceMode::Noop(NoopWork::Check { shaders: false }),
+    ))?;
+    let profile = vork_scene::Profile::load("std/final")?;
+    for (count, leaves) in [(1, 1), (10, 16)] {
+        let positions: Vec<_> = (0..count).map(|i| [0., f64::from(i), 0.]).collect();
+        let input = serde_json::json!({
+            "version": 2,
+            "render": {"resolution": [64, 48]},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 3], "material": {
+                    "program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 0.001}}},
+                {"type": "mesh", "geometry": {
+                    "topology": "points",
+                    "attributes": {"POSITION": {"type": "vec3", "data": positions}},
+                    "widths": {"type": "f32", "data": vec![0.5; count as usize]}},
+                 "materials": [{"inputs": {"emission_luminance": 3}}]}
+            ]
+        });
+        let base = Path::new(".");
+        let mut scene = crate::test_scene(input, base)?;
+        scene.apply_settings(profile.resolve(&Default::default())?)?;
+        let installed = renderer.install(scene, base)?;
+        let rays = installed.rays.as_ref().expect("Final installs hit geometry");
+        assert!(installed.draws.iter().any(|draw| draw.point_placement.is_some() && draw.count / 3 > 65_536),
+            "fixture must install a tessellated authored point");
+        let plan = rays.emitter_weights.as_ref().expect("Final installs mesh emitters");
+        assert_eq!(plan.leaves, leaves);
+        assert_eq!(plan.bytes, u64::from(leaves) * 48);
+        assert!(plan.subtrees.is_empty(), "point triangles need no retained guide");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore="requires pinned Slang and Vulkan (lavapipe works)"]
 fn proposal_histogram_matches_defensive_mixture_and_reports_zero_mass()->Result<()> {
     let r=Renderer::new()?;
@@ -69,8 +106,8 @@ import emitter_mesh_proposal;
 import hit_geometry;
 import vork_constants;
 import vork_sampling;
-[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
-[[vk::binding(1,0)]] StructuredBuffer<float> distribution;
+[[vk::binding(3,0)]] RWStructuredBuffer<float4> result;
+[[vk::binding(0,0)]] StructuredBuffer<float> distribution;
 [[vk::binding(2,0)]] StructuredBuffer<uint> support;
 struct Geometry : IHitGeometry {
     StructuredBuffer<uint> support;
@@ -83,10 +120,23 @@ struct Geometry : IHitGeometry {
     // Exhaust the centered 16-bit choice lattice in each mixture component.
     // Barycentric coordinates stay independently hashed.
     let u=float3((float(i)+.5)/65536.,(float(y>>9u)+.5)/8388608.,(float(z>>9u)+.5)/8388608.);
-    let large=Geometry(support).word(1u)>65536u;
+    let geometry=Geometry(support);
+    if(mesh_shared<Geometry>(geometry,0u)) {
+        // Hold both area coordinates fixed while the independent primitive
+        // bits move through the full triangle range in each Final component.
+        let bits=i==63u ? 0xffffffffu : i*0x9e3779b9u;
+        for(uint component=0u;component<2u;component++) {
+            float2 square;
+            let z=component==0u ? .005 : .505;
+            let sample=mesh_select<Geometry>(geometry,0u,float3(.5,.25,z),bits,distribution,true,float3(0.),square);
+            result[2u*i+component]=float4(float(sample.primitive),sample.probability,square);
+        }
+        return;
+    }
+    let large=geometry.word(1u)>65536u;
     let choice=large ? (float(i)+.5)/float(Geometry(support).word(1u)) : (i==0u ? 1. : (i==1u ? 0. : u.x));
     for(uint component=0u;component<2u;component++) {
-        let sample=emitter_mesh_sample<Geometry>(Geometry(support),0u,float3(choice,u.y,(u.z+float(component))*.5),distribution);
+        let sample=emitter_mesh_sample<Geometry>(Geometry(support),0u,float3(choice,u.y,(u.z+float(component))*.5),x,distribution);
         let triangle=sample.primitive+(sample.instance==0u ? 0u : 1u);
         let pdf=emitter_mesh_probability<Geometry>(Geometry(support),0u,sample.instance,sample.primitive,distribution);
         result[2u*i+component]=float4(float(triangle),abs(sample.probability-pdf)<1e-6 ? pdf : -1.,sample.barycentrics);
@@ -94,17 +144,25 @@ struct Geometry : IHitGeometry {
 }
 "#;
     let stages=wgpu::ShaderStages::COMPUTE;
-    let entries=[pipelines::buffer_entry(0,stages,wgpu::BufferBindingType::Storage {read_only:false}),
+    let entries=[pipelines::buffer_entry(0,stages,wgpu::BufferBindingType::Storage {read_only:true}),
         pipelines::buffer_entry(1,stages,wgpu::BufferBindingType::Storage {read_only:true}),
-        pipelines::buffer_entry(2,stages,wgpu::BufferBindingType::Storage {read_only:true})];
-    let pipeline=medium::test_pipeline(&r,source,&medium::Native::default(),&entries,(64,1,1))?;
+        pipelines::buffer_entry(2,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(3,stages,wgpu::BufferBindingType::Storage {read_only:false})];
+    // Guided sampling can read an object transform for a shared mesh guide.
+    // The fixture uses point leaves, so it only needs the binding to exist.
+    let objects=init(&r.device,"proposal test object", &[0;std::mem::size_of::<GpuObject>()],wgpu::BufferUsages::STORAGE);
+    let (pipeline,diagnostics)=medium::test_loop_pipeline(&r,source,&medium::Native::default(),&entries,(64,1,1))?;
     let output=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:131072*16,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
+    let bind_proposal=|distribution:&wgpu::Buffer,support:&wgpu::Buffer| r.device.create_bind_group(
+        &wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
+            entry(0,distribution.as_entire_binding()),entry(1,objects.as_entire_binding()),
+            entry(2,support.as_entire_binding()),entry(3,output.as_entire_binding()),
+            entry(4,diagnostics.as_entire_binding())]});
     for areas in [[0.5f32,2.,0.],[0.,2.,0.5],[0.,0.,0.],[1e38,1e38,1e38],[1e-20,2e-20,0.],[67108864.,1.,0.],[1.,67108864.,0.],[1e38,1e-20,1.]] {
         let total=areas.iter().map(|x|f64::from(*x)).sum::<f64>();
         let weights=[0.,(total/4.) as f32,0.5*areas[0]+0.5*areas[1],0.5*areas[2],areas[0],areas[1],areas[2],0.];
         let distribution=init(&r.device,"test area tree",bytemuck::cast_slice(&weights),wgpu::BufferUsages::STORAGE);
-        let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
-            entry(0,output.as_entire_binding()),entry(1,distribution.as_entire_binding()),entry(2,support.as_entire_binding())]});
+        let bind=bind_proposal(&distribution,&support);
         let mut encoder=r.device.create_command_encoder(&Default::default());
         {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(1024,1,1);}
         r.queue.submit([encoder.finish()]);let samples=read(&r,&output)?;
@@ -129,8 +187,7 @@ struct Geometry : IHitGeometry {
     let count=1u32<<23;
     let large_support=init(&r.device,"large proposal support",bytemuck::cast_slice(&[1u32,count,1,0,0,0,count]),wgpu::BufferUsages::STORAGE);
     let large_weights=init(&r.device,"large balanced tree",bytemuck::cast_slice(&vec![1f32;2*count as usize]),wgpu::BufferUsages::STORAGE);
-    let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
-        entry(0,output.as_entire_binding()),entry(1,large_weights.as_entire_binding()),entry(2,large_support.as_entire_binding())]});
+    let bind=bind_proposal(&large_weights,&large_support);
     let mut encoder=r.device.create_command_encoder(&Default::default());
     {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(1,1,1);}
     r.queue.submit([encoder.finish()]);let samples=read(&r,&output)?;
@@ -138,6 +195,32 @@ struct Geometry : IHitGeometry {
         assert_eq!(sample[0] as usize,i/2,"mixture lost a representable leaf");
         assert_eq!(sample[1],1./count as f32,"balanced mixture PDF");
     }
+    let count = 2_000_003u32;
+    let point_support = init(&r.device, "tessellated point proposal", bytemuck::cast_slice(
+        &[1u32, count, 0x80000001, 0, 0, 0, count, 1, 1, u32::MAX - 1]), wgpu::BufferUsages::STORAGE);
+    let point_weights = init(&r.device, "one point area leaf", bytemuck::cast_slice(
+        &[1f32; 12]), wgpu::BufferUsages::STORAGE);
+    let bind = bind_proposal(&point_weights, &point_support);
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    r.queue.submit([encoder.finish()]);
+    let samples = read(&r, &output)?;
+    for (i, pair) in samples.chunks_exact(8).take(64).enumerate() {
+        let bits = if i == 63 { u32::MAX } else { (i as u32).wrapping_mul(0x9e3779b9) };
+        let primitive = (u64::from(bits) * u64::from(count)) >> 32;
+        for sample in pair.chunks_exact(4) {
+            assert_eq!(sample[0] as u64, primitive, "wrong triangle for bits {bits:#x}");
+            assert_eq!(sample[1], 1. / count as f32);
+            assert_eq!(sample[2], 0.25, "primitive selection changed the radial coordinate");
+            assert!((sample[3] - 0.5).abs() < 1e-6);
+        }
+    }
+    assert_eq!(read(&r,&diagnostics)?[0].to_bits(),0,"mesh proposal exceeded its guarded search");
     r.errors.check()?;Ok(())
 }
 

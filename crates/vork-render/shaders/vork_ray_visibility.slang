@@ -1,4 +1,5 @@
 import vork_constants;
+import loop_bound;
 // Opaque topology needs no candidate callbacks. Metal's intersector lets the
 // hardware own traversal instead of suspending it in an inline query.
 public float opaque_shadow_distance(RaytracingAccelerationStructure scene,float3 origin,float3 direction,float distance,uint mask) {
@@ -8,7 +9,9 @@ public float opaque_shadow_distance(RaytracingAccelerationStructure scene,float3
     RayDesc ray;ray.Origin=origin;ray.TMin=0.;ray.Direction=direction;ray.TMax=distance;
     RayQuery<RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene,RAY_FLAG_NONE,mask,ray);
-    while (query.Proceed()) {}
+    for(uint candidates=0u;query.Proceed();candidates++) {
+        if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_OPAQUE_SHADOW)) return -1.;
+    }
     return query.CommittedStatus()!=COMMITTED_NOTHING ? query.CommittedRayT() : -1.;
 #endif
 }

@@ -1,10 +1,12 @@
 //! Shared numeric curve sampling for authored v2 tracks and imported glTF clips.
 use anyhow::{Context, Result, ensure};
 use glam::Quat;
+use std::collections::{HashMap, HashSet};
 use vork_scene::v2;
 mod bounds;
 mod exact;
 mod weights;
+mod rig_controls;
 mod clocks;
 mod sound;
 use clocks::ClockSpec;
@@ -262,9 +264,16 @@ pub(crate) enum Combine {
     /// Quaternions post-multiply: base × slerp(identity, sample, weight).
     Rotation,
 }
-/// Replace layers mix toward the sample (Blender NLA Replace);
-/// additive layers follow Blender NLA Combine for the value's kind.
+/// The one local blend native, imported and retargeted writes share. Replace
+/// moves toward the sample (Blender NLA Replace; scale interpolates through
+/// zero); combine follows Blender NLA Combine for the value's kind: it adds a
+/// translation, post-multiplies the shortest-arc weighted rotation delta, and
+/// applies the weighted scale ratio, a negative multiplier's sign whole. Zero
+/// weight keeps the input exactly.
 pub(crate) fn blend(base: &mut [f32], sample: &[f32], weight: f32, additive: bool, kind: Combine) {
+    if weight == 0. {
+        return;
+    }
     if kind == Combine::Rotation {
         let current = Quat::from_slice(base);
         let sampled = Quat::from_slice(sample).normalize();
@@ -324,6 +333,28 @@ mod tests {
         })();
         std::fs::remove_dir_all(base)?;
         result
+    }
+
+    #[test]
+    fn local_blend_keeps_signed_scale_rules_and_zero_weight_keeps_the_input() {
+        let blended = |base: [f32; 3], sample: [f32; 3], weight: f32, additive: bool| {
+            let mut value = base;
+            blend(&mut value, &sample, weight, additive, Combine::Multiply);
+            value
+        };
+        // Replace interpolates signed scale through zero.
+        assert_eq!(blended([1., 2., 1.], [-1., 2., 1.], 0.5, false), [0., 2., 1.]);
+        // Combine applies a negative multiplier's sign whole at nonzero weight.
+        let half = blended([1., 2., 1.], [-4., 1., 1.], 0.5, true);
+        assert!((half[0] + 2.).abs() < 1e-6, "{half:?}");
+        // Zero weight preserves the input, a negative multiplier included.
+        for additive in [false, true] {
+            assert_eq!(blended([1., 2., 3.], [-4., -1., 0.], 0., additive), [1., 2., 3.]);
+            let mut q = Quat::from_rotation_x(0.3).to_array();
+            let before = q;
+            blend(&mut q, &Quat::from_rotation_y(2.).to_array(), 0., additive, Combine::Rotation);
+            assert_eq!(q, before);
+        }
     }
 
     #[test]
@@ -420,6 +451,11 @@ struct TrackRead<'a> {
 }
 impl CompiledLayer {
     /// A looping layer's numeric local time, wrapped into its tracks' key span.
+    /// A scene-clock layer's numeric local time at scene time `scene`: its
+    /// affine clock, then its loop. Playback reads scene layers here.
+    pub(super) fn scene_local(&self, scene: f32) -> f32 {
+        self.looped(self.source.offset + scene * self.source.speed)
+    }
     fn looped(&self, local: f32) -> f32 {
         match self.span {
             Some((a, b)) if self.source.looping && b > a => a + (local - a).rem_euclid(b - a),
@@ -437,6 +473,8 @@ pub(crate) struct CompiledLayer {
     owner: Option<Vec<usize>>,
     /// The owner's installed node index, bound by `mark_nodes`; sampled at its local time.
     pub owner_node: Option<usize>,
+    /// Position in the owning node's authored animation list.
+    owner_layer_ordinal: usize,
     /// Indices of the exact remap and the numeric reading used by ordinary channels.
     exact_domain: usize,
     numeric_domain: usize,
@@ -453,6 +491,23 @@ pub(crate) struct MaterialBinding {
     /// Instance time offset of this record copy: it is written at time + offset.
     pub offset: f32,
 }
+
+type MaterialBindingKey = (usize, usize, Option<vork_slang::Type>);
+
+#[cfg(test)]
+thread_local! {
+    static MATERIAL_BINDING_KEY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MATERIAL_OFFSET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl MaterialBinding {
+    fn key(&self) -> MaterialBindingKey {
+        #[cfg(test)]
+        MATERIAL_BINDING_KEY_READS.with(|reads| reads.set(reads.get() + 1));
+        (self.slot, self.parameter, self.storage)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Samples {
     values: Vec<Sample>,
@@ -531,15 +586,21 @@ pub(crate) struct NodeTracks {
     gated: Vec<usize>,
 }
 
+type MaterialTrackIndex = std::collections::BTreeMap<(String, String), Vec<(usize, usize)>>;
+
 #[derive(Clone, Default)]
 pub(crate) struct Plan {
     pub layers: Vec<CompiledLayer>,
     reset_bindings: Vec<NodeBinding>,
     asset_bindings: Vec<AssetBindings>,
     material_bindings: Vec<MaterialBinding>,
+    material_binding_indices: HashMap<MaterialBindingKey, usize>,
+    material_tracks: std::sync::OnceLock<MaterialTrackIndex>,
     material_offsets: Vec<f32>,
+    material_offset_bits: HashSet<u32>,
     cameras: std::collections::BTreeMap<String, usize>,
     camera_tracks: bool,
+    camera_cuts_suppressed: bool,
     camera_weight_animation: bool,
     discrete_tracks: bool,
     /// Node clocks (A7), one per installed node, bound by `mark_nodes`.
@@ -565,12 +626,20 @@ impl Plan {
     pub fn compile(scene: &v2::Scene, base: &std::path::Path) -> Result<Self> {
         Self::compile_in(scene, base, None, &Default::default())
     }
+    /// A picture may read an audio source's length to infer a shared node clock.
+    pub(crate) fn export_clock_lengths(scene: &v2::Scene, base: &std::path::Path, opened: &crate::footage::Opened)
+        -> Result<Vec<(Vec<usize>, String)>>
+    {
+        let (_, _, lengths) = clocks::scene_tables(scene, base, opened)?;
+        Ok(lengths.into_iter().map(|(path, length)| (path, length.to_string())).collect())
+    }
+
     /// Compile within a document open: inferred spans come from the sources that open read
     /// (`opened`), the same ones installation uses.
     pub(crate) fn compile_in(
         scene: &v2::Scene,
         base: &std::path::Path,
-        workspace: Option<&std::collections::BTreeMap<String, crate::buffers::AttributeData>>,
+        workspace: Option<&vork_std::modelling::Named<crate::buffers::AttributeData>>,
         opened: &crate::footage::Opened,
     ) -> Result<Self> {
         use std::collections::HashMap;
@@ -587,7 +656,9 @@ impl Plan {
         }
         for owned in scene.node_owned_layers()? {
             let source = v2::Layer::from_node(owned.layer);
-            layers.push(Self::compile_layer(scene, base, workspace, &names, &source, owned.layer.tracks.as_deref().unwrap_or(&[]), owned.targets, Some(owned.path))?);
+            let mut layer = Self::compile_layer(scene, base, workspace, &names, &source, owned.layer.tracks.as_deref().unwrap_or(&[]), owned.targets, Some(owned.path))?;
+            layer.owner_layer_ordinal = owned.ordinal;
+            layers.push(layer);
         }
         let (image_samplers, images_with_time, source_lengths) = clocks::scene_tables(scene, base, opened)?;
         Self::finish_compile(layers, image_samplers, images_with_time, source_lengths)
@@ -596,7 +667,7 @@ impl Plan {
     fn compile_layer(
         scene: &v2::Scene,
         base: &std::path::Path,
-        workspace: Option<&std::collections::BTreeMap<String, crate::buffers::AttributeData>>,
+        workspace: Option<&vork_std::modelling::Named<crate::buffers::AttributeData>>,
         names: &std::collections::HashMap<&str, usize>,
         source: &v2::Layer,
         source_tracks: &[v2::Track],
@@ -779,6 +850,7 @@ impl Plan {
                 time_span: time_slice.then(||std::sync::Arc::new(exact::TimeSpan::new(clock_endpoints))),
                 owner,
                 owner_node: None,
+                owner_layer_ordinal: 0,
                 exact_domain: 0,
                 numeric_domain: 0,
             })
@@ -807,12 +879,16 @@ impl Plan {
         let mut plan = Self {
             layers,
             camera_tracks,
+            camera_cuts_suppressed: false,
             discrete_tracks,
             camera_weight_animation,
             reset_bindings: vec![],
             asset_bindings: vec![],
             material_bindings: vec![],
+            material_binding_indices: HashMap::new(),
+            material_tracks: Default::default(),
             material_offsets: vec![],
+            material_offset_bits: HashSet::new(),
             cameras: Default::default(),
             clocks: vec![],
             domains: Default::default(),
@@ -980,6 +1056,9 @@ impl Plan {
                 }
                 _ => anyhow::bail!("track {}: unsupported imported-node property", path()),
             };
+            if component.is_none() && super::fk::gltf_local(&imported).exact.is_some() {
+                anyhow::bail!("{}", super::fk::exact_edit(node, &format!("track {}", path())));
+            }
             ensure!(
                 matches!(&track.channel,Channel::Numeric(curve) if curve.width==width),
                 "track {}: imported-node track shape mismatch",
@@ -1026,6 +1105,45 @@ impl Plan {
         self.bind_layer_domains();
         Ok(())
     }
+
+    pub(super) fn validate_reverse_clips(&self) -> Result<()> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            let Some(clip) = layer.source.clip.as_ref().filter(|_| {
+                layer.source.speed < 0. && !layer.source.looping
+            }) else { continue };
+            let Some((owner_start, owner_end)) = self.clip_owner_bounds(layer.owner_node) else {
+                continue;
+            };
+            let latest = layer.exact_local(&owner_start)?;
+            let earliest = owner_end.as_ref().map(|end| layer.exact_local(end)).transpose()?;
+            let mut multi_key = false;
+            let mut moves = false;
+            for track in &layer.tracks {
+                let Channel::Numeric(curve) = &track.channel else { continue };
+                if curve.times.len() < 2 { continue; }
+                multi_key = true;
+                moves |= if let Some(keys) = &track.discrete_keys {
+                    let first = earliest.as_ref().map_or(0, |time| keys.upper(time).saturating_sub(1));
+                    let last = keys.upper(&latest).saturating_sub(1);
+                    // The sampled row changes only at a crossed key with a different value.
+                    let mut rows = curve.values.chunks_exact(curve.width).skip(first);
+                    let initial = rows.next().expect("STEP key has a sample");
+                    rows.take(last.saturating_sub(first)).any(|row| row != initial)
+                } else {
+                    let end = vork_time::exact::ieee(curve.duration())?;
+                    latest.value() > &vork_time::exact::ieee(curve.times[0])?
+                        && earliest.as_ref().is_none_or(|time| time.value() < latest.value().min(&end))
+                };
+                if moves { break; }
+            }
+            ensure!(
+                !multi_key || moves,
+                "animation layer {index}, clip on {:?}: negative speed with offset {} holds a single pose over the owner clock's reachable times. Set offset so reverse playback crosses animated keys, or enable loop",
+                clip.target, layer.source.offset
+            );
+        }
+        Ok(())
+    }
     /// Content identity includes decoded buffer-backed keys, not their file names.
     pub fn input_identity(&self) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
@@ -1064,9 +1182,17 @@ impl Plan {
             .iter()
             .flat_map(|l| l.tracks.iter().filter_map(|t| t.target.as_ref()))
     }
+    /// A delivery camera takes precedence over cuts. Keep the compiled tracks
+    /// and the exact shutter clock so other tracks sample their authored times.
+    pub(crate) fn suppress_camera_cuts(&mut self) {
+        self.camera_cuts_suppressed = true;
+    }
+    pub(crate) fn plays_camera_cuts(&self) -> bool {
+        self.camera_tracks && !self.camera_cuts_suppressed
+    }
     /// All names a camera cut can select, after decoding inline or buffered keys.
     pub fn camera_names(&self) -> impl Iterator<Item = &str> {
-        self.layers.iter().flat_map(|layer| &layer.tracks).filter_map(|track| {
+        self.layers.iter().filter(|_| self.plays_camera_cuts()).flat_map(|layer| &layer.tracks).filter_map(|track| {
             if matches!(track.target, Some(v2::TrackTarget::Render(v2::RenderProperty::Camera))) {
                 if let Channel::Discrete { values, .. } = &track.channel { return Some(values); }
             }
@@ -1079,53 +1205,63 @@ impl Plan {
     pub fn has_material_bindings(&self) -> bool {
         !self.material_bindings.is_empty()
     }
+    fn material_track_index<'a>(
+        index: &'a std::sync::OnceLock<MaterialTrackIndex>,
+        layers: &[CompiledLayer],
+    ) -> &'a MaterialTrackIndex {
+        index.get_or_init(|| {
+            let mut tracks = MaterialTrackIndex::new();
+            for (layer_index, layer) in layers.iter().enumerate() {
+                for (track_index, track) in layer.tracks.iter().enumerate() {
+                    if let Some(v2::TrackTarget::Material { material, input }) = &track.target {
+                        tracks.entry((material.clone(), input.clone()))
+                            .or_default().push((layer_index, track_index));
+                    }
+                }
+            }
+            tracks
+        })
+    }
+
+    pub(crate) fn changed_material_inputs(&self, before: &Samples, after: &Samples) -> std::collections::BTreeSet<(String, String)> {
+        Self::material_track_index(&self.material_tracks, &self.layers).iter()
+            .filter(|(_, tracks)| tracks.iter().any(|&(layer, track)|
+                self.layers[layer].tracks[track].material_targets.iter().flatten().any(|&binding|
+                    before.material_values[binding] != after.material_values[binding])))
+            .map(|(field, _)| field.clone()).collect()
+    }
+
     /// The (material, input) pairs material tracks write.
     pub fn material_inputs(&self) -> Vec<(String, String)> {
-        let mut out: Vec<_> = self
-            .targets()
-            .filter_map(|t| match t {
-                v2::TrackTarget::Material { material, input } => {
-                    Some((material.clone(), input.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+        Self::material_track_index(&self.material_tracks, &self.layers).keys().cloned().collect()
     }
     pub fn bind_material(
         &mut self,
-        (material, input): &(String, String),
+        field: &(String, String),
         bindings: Vec<MaterialBinding>,
     ) -> Result<()> {
+        let (material, input) = field;
         let mut targets = Vec::new();
         for binding in bindings {
-            let target = if let Some(index) = self
-                .material_bindings
-                .iter()
-                .position(|b| b.slot == binding.slot && b.parameter == binding.parameter && b.storage == binding.storage)
-            {
-                index
-            } else {
-                let index = self.material_bindings.len();
-                if binding.offset != 0. && !self.material_offsets.contains(&binding.offset) {
-                    self.material_offsets.push(binding.offset);
+            let target = *self.material_binding_indices.entry(binding.key()).or_insert_with(|| {
+                let offset = binding.offset;
+                if offset != 0. {
+                    #[cfg(test)]
+                    MATERIAL_OFFSET_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+                    // Nonzero offsets use the same bit keys as phased record copies.
+                    if offset.is_nan() || self.material_offset_bits.insert(offset.to_bits()) {
+                        self.material_offsets.push(offset);
+                    }
                 }
+                let index = self.material_bindings.len();
                 self.material_bindings.push(binding);
                 index
-            };
+            });
             targets.push(target);
         }
-        for track in self
-            .layers
-            .iter_mut()
-            .flat_map(|l| &mut l.tracks)
-            .filter(|t| {
-                matches!(&t.target, Some(v2::TrackTarget::Material { material: m, input: i })
-                    if m == material && i == input)
-            })
-        {
+        let index = Self::material_track_index(&self.material_tracks, &self.layers);
+        for &(layer, track) in index.get(field).into_iter().flatten() {
+            let track = &mut self.layers[layer].tracks[track];
             for &target in &targets {
                 let default = &self.material_bindings[target].default;
                 ensure!(
@@ -1144,6 +1280,19 @@ impl Plan {
         }
         Ok(())
     }
+    pub fn material_binding_count(&self) -> usize {
+        self.material_bindings.len()
+    }
+
+    /// Record writes for one contiguous set of bindings in a shared plan.
+    pub fn material_values_in<'a>(
+        &'a self,
+        samples: &'a Samples,
+        bindings: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (&'a MaterialBinding, &'a Sample)> {
+        self.material_bindings[bindings.clone()].iter().zip(&samples.material_values[bindings])
+    }
+
     /// Record writes of the bindings at instance time `offset` (0: unshifted records).
     pub fn material_values<'a>(
         &'a self,
@@ -1302,7 +1451,18 @@ impl Plan {
         let mut sample = |layer_index: usize, first: usize, indices: Option<&[usize]>| -> Result<()> {
             let layer = &self.layers[layer_index];
             let owner = layer.owner_node.and_then(|n| clocks[self.domains.by_node[n]].as_ref());
-            let local = times.numeric(layer, time, owner)?;
+            let mut local = times.numeric(layer, time, owner)?;
+            // Wrap the affine clock before rounding. Near a seam, rounding
+            // scene time first can put several distinct substeps on the next lap.
+            if let Some(vork_time::Request::Exact(instant)) = request {
+                if let Some((start, end)) = layer.numeric_loop_span()? {
+                    if let Some(parent) = owner.or_else(|| layer.owner_node.is_none().then_some(instant)) {
+                        let affine = parent.scale(&vork_time::exact::ieee(layer.source.speed)?)
+                            .add(&Germ::point(vork_time::exact::ieee(layer.source.offset)?));
+                        local = Some(affine.euclidean_loop(&start, &end)?.numeric()?);
+                    }
+                }
+            }
             let end = first + layer.tracks.len();
             let read = |_: &Samples, flat: usize, track: &PropertyTrack, (): ()| {
                 let absent = self.subjects.get(flat).copied().flatten()
@@ -1516,6 +1676,31 @@ impl Plan {
             }
         }
     }
+    pub(super) fn apply_asset_layers(&self, asset: usize, samples: &Samples,
+        mut apply: impl FnMut(usize, &[(AssetTarget, &Sample)], f32, bool)) {
+        let Some(bindings) = self.asset_bindings.get(asset) else { return };
+        let mut inputs = Vec::new();
+        let mut remaining = bindings.transforms.as_slice();
+        while let Some(&(first, _, additive)) = remaining.first() {
+            let layer = self.layer_starts.partition_point(|&start| start <= first) - 1;
+            let end = self.layer_starts.get(layer+1).copied().unwrap_or(usize::MAX);
+            let count = remaining.partition_point(|entry| entry.0 < end);
+            inputs.clear();
+            let mut weight = 0.;
+            for &(i,target,_) in &remaining[..count] {
+                let w = samples.weights[i];
+                if w == 0. {continue;}
+                if !inputs.is_empty() && w != weight {
+                    apply(layer,&inputs,weight,additive);
+                    inputs.clear();
+                }
+                weight=w;
+                inputs.push((target,&samples.values[i]));
+            }
+            if !inputs.is_empty() {apply(layer,&inputs,weight,additive);}
+            remaining = &remaining[count..];
+        }
+    }
     pub fn apply_asset(
         &self,
         asset: usize,
@@ -1680,6 +1865,28 @@ impl Plan {
 #[cfg(test)]
 mod held_tests {
     use super::*;
+
+    #[test]
+    fn export_buffer_replacement_keeps_animation_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        let path = base.join("gain.bin");
+        std::fs::write(&path, 0.25f32.to_le_bytes())?;
+        let ordinary = v2::Scene::from_json(br#"{
+            "version": 2, "nodes": [{"type": "camera", "name": "camera"}],
+            "buffers": {"gain": {"type": "f32", "file": "gain.bin"}}
+        }"#)?;
+        let mut admitted = std::sync::Arc::new(ordinary.clone());
+        crate::capture_export_inputs(&mut admitted, base, &Default::default(), &Default::default())?;
+
+        let replacement = base.join("next.bin");
+        std::fs::write(&replacement, 1.0f32.to_le_bytes())?;
+        std::fs::rename(replacement, path)?;
+        assert_eq!(numeric_buffer(&ordinary, "gain", base, None)?, (vec![1.0], 1));
+        assert_eq!(numeric_buffer(&admitted, "gain", base, None)?, (vec![0.25], 1));
+        Ok(())
+    }
+
     /// Equal to the bit, for numeric samples.
     fn same_bits(a: &Sample, b: &Sample) -> bool {
         match (a, b) {
@@ -1738,23 +1945,17 @@ mod held_tests {
     }
 }
 
-pub(super) fn numeric_buffer(
+pub(crate) fn numeric_buffer(
     scene: &v2::Scene,
     name: &str,
     base: &std::path::Path,
-    workspace: Option<&std::collections::BTreeMap<String, crate::buffers::AttributeData>>,
+    workspace: Option<&vork_std::modelling::Named<crate::buffers::AttributeData>>,
 ) -> Result<(Vec<f32>, usize)> {
     let decoded;
     let data = if let Some(data) = workspace.and_then(|data| data.get(name)) {
         data
     } else {
-        decoded = crate::buffers::AttributeData::decode(
-            scene
-                .buffers
-                .get(name)
-                .with_context(|| format!("unknown animation buffer {name}"))?,
-            base,
-        )?;
+        decoded = crate::buffers::AttributeData::decode_for_scene(scene, name, base)?;
         &decoded
     };
     let values = data
@@ -1804,6 +2005,32 @@ impl Plan {
             else { return Ok(false) };
         reset.base = Sample::numeric(base.to_vec());
         Ok(true)
+    }
+
+    /// An upper bound on per-ray visibility across animation samples.
+    pub fn possible_visibility_masks(&self, nodes: &[super::super::EvalNode]) -> Vec<u32> {
+        let mut local: Vec<_> = nodes.iter().map(|node| node.node.visibility.clone()).collect();
+        for layer in &self.layers {
+            if matches!(layer.source.blend, v2::Blend::Add) {
+                continue;
+            }
+            for track in &layer.tracks {
+                let [binding] = track.node_targets.as_slice() else { continue };
+                let v2::NodeProperty::Visibility(ray) = binding.property else { continue };
+                if matches!(&track.channel, Channel::Discrete { values, .. }
+                    if values.contains(&Sample::Bool(true)))
+                {
+                    *visibility_bool(&mut local[binding.node], ray) = true;
+                }
+            }
+        }
+        let mut inherited = Vec::with_capacity(nodes.len());
+        // Install orders parents before their children.
+        for (node, visibility) in nodes.iter().zip(local) {
+            let mask = crate::lights::object_visibility_mask(&visibility);
+            inherited.push(node.parent.map_or(mask, |parent| mask & inherited[parent]));
+        }
+        inherited
     }
 
     pub fn animated_radii(&self) -> std::collections::HashSet<usize> {
@@ -1959,6 +2186,8 @@ impl Plan {
             })
             .collect();
         let _=default_camera;
+        self.validate_reverse_clips()?;
+        self.warn_inactive_rig_controls(nodes);
         Ok(())
     }
     /// The 2D canvas's binding (§8): its nodes' clocks, the parent- or scene-owned tracks that key a node's
@@ -2046,7 +2275,9 @@ fn apply_node(
     }
 }
 fn node_bool(node: &mut v2::Node, ray: v2::Ray) -> &mut bool {
-    let v = &mut node.visibility;
+    visibility_bool(&mut node.visibility, ray)
+}
+fn visibility_bool(v: &mut v2::Visibility, ray: v2::Ray) -> &mut bool {
     match ray {
         v2::Ray::All => &mut v.visible,
         v2::Ray::Camera => &mut v.camera,
@@ -2070,6 +2301,10 @@ fn node_numeric(
         }};
     }
     match (&mut node.kind, property) {
+        (_, P::RigWeight(name)) => match node.rig.iter_mut().find(|r| r.name.as_ref() == Some(name)) {
+            Some(record) => scalar!(&mut record.weight),
+            None => false,
+        },
         (_, P::AudioGain) => match &mut node.audio {
             Some(audio) => scalar!(&mut audio.gain),
             None => false,
@@ -2232,6 +2467,36 @@ mod camera_cut_tests {
             let v2::NodeKind::Light { radius, .. } = node.kind else { unreachable!() };
             assert!((radius-0.2).abs()<1e-6);
         }
+    }
+    #[test]
+    fn photon_visibility_uses_boolean_keys_and_inherited_masks() -> Result<()> {
+        use serde_json::json;
+        let scene: v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version":2,
+            "nodes":[
+                {"type":"light","shape":"sun","name":"dark","visible_transmission":false},
+                {"type":"light","shape":"sun","name":"switch","visible_transmission":false},
+                {"type":"light","shape":"sun","name":"child"},
+                {"type":"light","shape":"sun","name":"base"}
+            ],
+            "animation":[{"tracks":[
+                {"path":["nodes","dark","visible_transmission"],"keys":[[0,false],[1,false]]},
+                {"path":["nodes","switch","visible_transmission"],"keys":[[0,false],[1,true]]},
+                {"path":["nodes","base","visible_transmission"],"keys":[[0,false],[1,false]]}
+            ]}]
+        }))?;
+        let mut nodes: Vec<_> = scene.nodes.iter().enumerate().map(|(id, node)| crate::EvalNode {
+            camera: None, node: node.clone(), parent: (id == 2).then_some(0),
+            world: glam::Mat4::IDENTITY, dynamic: false, embedded: None,
+        }).collect();
+        let mut plan = Plan::compile(&scene, std::path::Path::new("."))?;
+        plan.mark_nodes(&mut nodes, 0)?;
+        let transmission = crate::constants::RAY_TRANSMISSION;
+        let masks = plan.possible_visibility_masks(&nodes);
+        let can_transmit = |id: usize| masks[id] & transmission != 0;
+        assert_eq!([can_transmit(0), can_transmit(1), can_transmit(2), can_transmit(3)],
+            [false, true, false, true]);
+        Ok(())
     }
     fn plan(animation: serde_json::Value) -> Result<Plan> {
         let input: v2::Scene = vork_scene::v2::from_test_value(serde_json::json!({
@@ -2568,6 +2833,11 @@ mod envelope_tests {
 pub(crate) fn fold_material_inputs(scene: &mut v2::Scene, base: &std::path::Path, opened: &crate::footage::Opened) -> Result<()> {
     if !scene.animation.iter().any(|l| l.tracks.iter().flatten().any(|t| t.path.first().is_some_and(|p| p == "materials"))) { return Ok(()); }
     let mut plan = Plan::compile_in(scene, base, None, opened)?;
+    fold_material_inputs_in(scene, &mut plan)
+}
+
+/// Keep the compiled layer clocks and disable the tracks baked into input records.
+pub(crate) fn fold_material_inputs_in(scene: &mut v2::Scene, plan: &mut Plan) -> Result<()> {
     let constant = |channel: &Channel| match channel {
         Channel::Style(track) => track.values.iter().all(|v|v==&track.values[0]),
         Channel::Numeric(curve) => {
@@ -2635,6 +2905,24 @@ pub(crate) fn fold_material_inputs(scene: &mut v2::Scene, base: &std::path::Path
         }
         folded.insert((name.clone(), input.clone()));
     }
+    // The temporary writes served only to fold these values. Keep the layers
+    // and their endpoints for reads of the remaining tracks.
+    if let Some(index) = plan.material_tracks.get_mut() {
+        for (field, tracks) in index.iter() {
+            for &(layer, track) in tracks {
+                let track = &mut plan.layers[layer].tracks[track];
+                track.material_targets = None;
+                if folded.contains(field) {
+                    track.target = None;
+                }
+            }
+        }
+        index.retain(|field, _| !folded.contains(field));
+    }
+    plan.material_bindings.clear();
+    plan.material_binding_indices.clear();
+    plan.material_offsets.clear();
+    plan.material_offset_bits.clear();
     for (layer, compiled) in scene.animation.iter_mut().zip(&plan.layers) {
         layer.source_span = compiled.span;
         layer.source_clock_span = compiled.time_span.as_ref().map(|span|span.endpoints.clone()).unwrap_or_default();
@@ -2649,6 +2937,74 @@ pub(crate) fn fold_material_inputs(scene: &mut v2::Scene, base: &std::path::Path
 }
 
 #[cfg(test)]
+mod material_binding_tests {
+    use super::*;
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn phased_material_bindings_index_each_nonzero_offset_once_per_binding() -> Result<()> {
+        const OFFSETS: usize = 256;
+        let offsets: Vec<_> = (1..=OFFSETS).rev().map(|step| step as f32 / 256.).collect();
+        let mut plan = Plan::default();
+        MATERIAL_OFFSET_LOOKUPS.with(|lookups| lookups.set(0));
+
+        for (parameter, input) in ["base_weight", "specular_weight"].into_iter().enumerate() {
+            let bindings = [0., -0.].into_iter().chain(offsets.iter().copied())
+                .enumerate()
+                .map(|(slot, offset)| MaterialBinding {
+                    slot,
+                    parameter,
+                    storage: None,
+                    enum_tokens: None,
+                    default: Sample::numeric(vec![0.]),
+                    offset,
+                })
+                .collect();
+            plan.bind_material(&("phased".to_owned(), input.to_owned()), bindings)?;
+        }
+
+        assert_eq!(plan.material_binding_count(), 2 * (OFFSETS + 2));
+        assert_eq!(plan.material_offsets(), offsets);
+        assert_eq!(MATERIAL_OFFSET_LOOKUPS.with(|lookups| lookups.get()), 2 * OFFSETS);
+        Ok(())
+    }
+
+    #[test]
+    fn material_read_batch_does_one_binding_lookup_per_target() -> Result<()> {
+        const MATERIALS: usize = 256;
+        let mut materials = Map::new();
+        let mut tracks = Vec::new();
+        let mut questions = Vec::new();
+        for index in 0..MATERIALS {
+            let name = format!("material_{index}");
+            materials.insert(name.clone(), json!({}));
+            let start = index as f64 / MATERIALS as f64;
+            tracks.push(json!({
+                "path": ["materials", name, "inputs", "base_weight"],
+                "keys": [[0, start], [1, 1]]
+            }));
+            questions.push(json!({"material": name, "read": "inputs", "at": 0.5}));
+        }
+        let scene = v2::from_test_value(json!({
+            "version": 2, "nodes": [], "materials": materials, "animation": [{"tracks": tracks}]
+        }))?;
+        MATERIAL_BINDING_KEY_READS.with(|reads| reads.set(0));
+        let answers = crate::ask::scene(scene, std::path::Path::new("."), &Value::Array(questions))?;
+        assert_eq!(answers.as_array().unwrap().len(), MATERIALS);
+        for index in 0..MATERIALS {
+            let actual = answers[index]["base_weight"].as_f64().unwrap();
+            let expected = (1. + index as f64 / MATERIALS as f64) * 0.5;
+            assert!(
+                (actual - expected).abs() <= 1e-7,
+                "material_{index}: expected {expected}, got {actual}"
+            );
+        }
+        assert_eq!(MATERIAL_BINDING_KEY_READS.with(|reads| reads.get()), MATERIALS);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod asset_index_tests {
     use super::*;
     use serde_json::json;
@@ -2656,7 +3012,7 @@ mod asset_index_tests {
     #[test]
     fn asset_index_work_is_independent_of_unrelated_population() -> Result<()> {
         let mut plan = Plan::default();
-        plan.layers.push(CompiledLayer { owner: None, owner_node: None, exact_domain: 0, numeric_domain: 0, source: serde_json::from_value(json!({"tracks":[]}))?, tracks: vec![], span: None, time_span: None });
+        plan.layers.push(CompiledLayer { owner: None, owner_node: None, owner_layer_ordinal: 0, exact_domain: 0, numeric_domain: 0, source: serde_json::from_value(json!({"tracks":[]}))?, tracks: vec![], span: None, time_span: None });
         let curve = std::sync::Arc::new(Curve { times: vec![0.,1.].into(), values: vec![0.,0.,0.,1.,2.,3.].into(), width: 3,
             interpolation: Interpolation::Linear, rotation: false, euler: false });
         for asset in 0..1024 {

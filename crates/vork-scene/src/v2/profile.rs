@@ -49,54 +49,6 @@ pub struct StudioRig {
     pub contact_strength: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ClayLighting {
-    #[default]
-    Scene,
-    Studio(StudioRig),
-}
-
-/// Neutral diffuse surface look for raster transport.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Clay {
-    pub albedo: f32,
-    pub lighting: ClayLighting,
-}
-
-/// Optional raster technique overrides selected by the profile.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct RasterPicks {
-    pub filtering: Option<RasterFiltering>,
-    #[schemars(range(min = MIN_RENDER_SAMPLES, max = MAX_RENDER_SAMPLES))]
-    pub fallback_samples: Option<u32>,
-    pub diffuse_gi: Option<FastGiMethod>,
-    pub reflections: Option<Reflections>,
-    pub refraction: Option<Refraction>,
-    pub shadows: Option<ShadowMethod>,
-    /// Sample the shot camera at the nominal time through a pinhole.
-    pub pinhole_instant: bool,
-    pub base_color_emission: bool,
-    pub max_direct_lights: Option<u32>,
-    pub emissive_ray_lighting: Option<bool>,
-    pub scalar_coverage_only: Option<bool>,
-}
-
-/// Named execution policy for a profile file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(inline)]
-pub enum ProfileStrategy {
-    #[serde(rename = "std/previs")]
-    Previs,
-    #[serde(rename = "std/final")]
-    Final,
-    #[serde(rename = "std/path")]
-    Path,
-}
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PathPicks {
@@ -154,6 +106,8 @@ pub struct SampleClamp {
 pub struct Caustics {
     pub reflective: bool,
     pub refractive: bool,
+    #[serde(default)]
+    pub photon: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -178,15 +132,6 @@ pub struct PathFilmFilter {
 #[serde(rename_all = "snake_case")]
 pub enum PathFilmMethod { BlackmanHarris }
 
-pub(crate) fn bundled_path() -> &'static (PathPicks, u32) {
-    static DEFAULT: std::sync::OnceLock<(PathPicks, u32)> = std::sync::OnceLock::new();
-    DEFAULT.get_or_init(|| {
-        let file: ProfileFile = serde_json::from_str(crate::libraries::profile("std/path").unwrap()).expect("bundled path profile");
-        let intent = RenderSettings::deserialize(serde_json::Value::Object(file.settings)).expect("bundled path settings");
-        (file.path.expect("bundled path recipe"), intent.samples.expect("bundled path samples").get())
-    })
-}
-
 /// Filter used when a fast denoiser is admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -197,267 +142,10 @@ pub enum RasterFiltering {
     WholeImageOidn,
 }
 
-/// Profile file contents.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileFile {
-    /// The profile's own revision, recorded in output metadata.
-    #[schemars(extend("x-source" = "vork render profile", "x-help-path" = "profile.version", "x-help" = "u32"))]
-    pub version: u32,
-    #[serde(default)]
-    #[schemars(extend("x-source" = "vork render profile", "x-help-path" = "profile.description", "x-help" = "string"))]
-    pub description: String,
-    /// Execution strategy. Choose std/previs, std/final or std/path.
-    #[schemars(extend("x-source" = "vork", "x-help-path" = "profile.base", "x-help" = "std/previs|std/final|std/path"))]
-    pub base: ProfileStrategy,
-    pub raster: Option<RasterPicks>,
-    pub path: Option<PathPicks>,
-    pub clay: Option<Clay>,
-    /// Sampling seed, sample budget and denoising intent.
-    #[serde(default)]
-    #[schemars(with = "RenderSettings")]
-    #[schemars(extend("x-source" = "vork render profile", "x-help-path" = "profile.settings", "x-help" = "Settings; seed, samples and denoise only"))]
-    pub settings: serde_json::Map<String, serde_json::Value>,
-}
-
-/// A loaded profile: its name (library `lib/name` or the file path given) and data.
-#[derive(Clone, Debug)]
-pub struct Profile {
-    pub name: String,
-    pub raster: Option<RasterPicks>,
-    pub path: Option<PathPicks>,
-    pub clay: Option<Clay>,
-    pub version: u32,
-    pub description: String,
-    pub settings: serde_json::Map<String, serde_json::Value>,
-    pub base: ProfileStrategy,
-    authored_samples: bool,
-}
-
-fn bundled_recipe(name: &str, embedded: &str) -> Result<serde_json::Value> {
-    let module = name.strip_prefix("std/").expect("registered std profile");
-    let path = std::env::current_exe()?.with_file_name("libraries").join("std/profiles").join(format!("{module}.json"));
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => embedded.as_bytes().to_vec(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    let label = || format!("bundled profile {name} ({})", path.display());
-    let recipe: serde_json::Value = serde_json::from_slice(diagnostics::without_bom(&bytes))
-        .with_context(label)?;
-    ensure!(recipe["base"].as_str() == Some(name), "{}: base must be {name}", label());
-    if name == "std/final" {
-        ensure!(recipe["settings"]["samples"].is_u64(), "{}: settings.samples must supply a sample budget", label());
-        ensure!(recipe["raster"].is_object(), "{}: raster recipe is required", label());
-    }
-    Ok(recipe)
-}
-
-fn overlay(base: &mut serde_json::Value, patch: serde_json::Value) {
-    match (base, patch) {
-        (serde_json::Value::Object(base), serde_json::Value::Object(patch)) => {
-            for (key, value) in patch { overlay(base.entry(key).or_insert(serde_json::Value::Null), value); }
-        }
-        (base, value) => *base = value,
-    }
-}
-
-impl Profile {
-    /// A bundled library profile (`std/final`) or a local file path.
-    pub fn load(spec: &str) -> Result<Self> {
-        let canonical = crate::libraries::profile_name(spec);
-        if canonical != spec {
-            static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| eprintln!("std/draft now means std/final"));
-        }
-        if let Some(text) = crate::libraries::profile(canonical) {
-            let recipe = bundled_recipe(canonical, text)?;
-            return Self::resolved(canonical, &serde_json::to_vec(&recipe)?, false);
-        }
-        let path = Path::new(spec);
-        if path.extension().is_some_and(|e| e == "json") || path.exists() {
-            let bytes = std::fs::read(path).map_err(|error| anyhow::anyhow!("profile {spec}: {error}"))?;
-            return Self::parse(spec, &bytes);
-        }
-        anyhow::bail!("{} (vork help profiles)", diagnostics::unknown("profile", spec, crate::libraries::profile_names()))
-    }
-    pub fn parse(name: &str, bytes: &[u8]) -> Result<Self> {
-        let mut patch: serde_json::Value = serde_json::from_slice(diagnostics::without_bom(bytes))
-            .with_context(|| format!("profile {name}"))?;
-        let authored_samples = patch["settings"].get("samples").is_some();
-        let Some(base) = patch["base"].as_str().filter(|s| *s != "std/draft")
-            .and_then(|s| crate::libraries::profile(s).map(|text| (s, text))) else {
-            return Self::resolved(name, bytes, authored_samples);
-        };
-        let mut recipe = bundled_recipe(base.0, base.1)?;
-        // Final can opt into clay. Start a newly requested block with std's clay recipe.
-        if base.0 == "std/final" && patch["clay"].is_object() && recipe["clay"].is_null() {
-            let previs = bundled_recipe("std/previs", crate::libraries::profile("std/previs").unwrap())?;
-            recipe["clay"] = previs["clay"].clone();
-        }
-        // A null Final raster block, like an omitted block, uses Final's raster recipe.
-        if base.0 == "std/final" && patch["raster"].is_null() {
-            patch.as_object_mut().unwrap().remove("raster");
-        }
-        overlay(&mut recipe, patch);
-        Self::resolved(name, &serde_json::to_vec(&recipe)?, authored_samples)
-    }
-    fn resolved(name: &str, bytes: &[u8], authored_samples: bool) -> Result<Self> {
-        let file: ProfileFile = serde_json::from_slice(diagnostics::without_bom(bytes))
-            .map_err(|error| anyhow::anyhow!("profile {name}: {}", diagnostics::profile_error(diagnostics::without_bom(bytes), error)))?;
-        // Settings errors name the profile, before any scene is involved.
-        RenderSettings::deserialize(serde_json::Value::Object(file.settings.clone()))
-            .map_err(|error| anyhow::anyhow!("profile {name}: settings: {error}; choose std/previs, std/final or std/path (vork help profiles)"))?;
-        ensure!(file.raster.is_none() || file.base != ProfileStrategy::Path, "profile {name}: raster picks require raster transport");
-        ensure!(file.clay.is_none() || file.base != ProfileStrategy::Path, "profile {name}: clay requires raster transport");
-        if let Some(samples) = file.raster.as_ref().and_then(|p| p.fallback_samples) {
-            ensure!((MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples), "profile {name}: fallback_samples must be in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}");
-        }
-        if let Some(picks) = file.path {
-            let p = picks.quality;
-            ensure!(file.base == ProfileStrategy::Path, "profile {name}: path picks require path transport");
-            let b = p.bounces;
-            ensure!([b.total,b.diffuse,b.glossy,b.transmission,b.volume,b.transparent].into_iter().all(|v| v <= 255), "profile {name}: path bounce limits must be in 0..=255");
-            ensure!([p.sample_clamp.direct,p.sample_clamp.indirect,p.light_sampling_threshold,p.adaptive.noise_threshold].into_iter().all(|v| v.is_finite() && v >= 0.), "profile {name}: path thresholds and clamps must be finite and nonnegative");
-            ensure!(p.film_filter.width.is_finite() && p.film_filter.width > 0., "profile {name}: film radius must be positive and finite");
-        }
-        Ok(Self { path: file.path, clay: file.clay, raster: file.raster, name: name.into(), version: file.version, description: file.description, settings: file.settings, base: file.base, authored_samples })
-    }
-    #[doc(hidden)]
-    pub fn delivery_defaults(&self) -> DeliveryDefaults {
-        if self.base == ProfileStrategy::Previs {
-            static PREVIS: std::sync::LazyLock<DeliveryDefaults> = std::sync::LazyLock::new(|| {
-                serde_json::from_str(include_str!("../../../../libraries/std/delivery/previs.json"))
-                    .expect("embedded previs delivery defaults")
-            });
-            *PREVIS
-        } else {
-            DeliveryDefaults::default()
-        }
-    }
-    pub fn keeps_sample_budget_on_fallback(&self, overrides: &CallOverrides) -> bool {
-        self.authored_samples || overrides.settings.contains_key("samples")
-    }
-    /// A call-level denoise request overrides the profile fallback.
-    pub fn default_denoise_fallback(&self, settings: &Settings, overrides: &CallOverrides) -> Option<u32> {
-        settings.fallback_samples.filter(|_| {
-            !overrides.settings.contains_key("denoise") && settings.integrator.denoiser().is_some()
-        })
-    }
-    /// Built-in defaults < this profile < explicit render-call values (top-level keys replace).
-    pub fn resolve(&self, explicit: &serde_json::Map<String, serde_json::Value>) -> Result<Settings> {
-        let mut merged = self.settings.clone();
-        merged.extend(explicit.clone());
-        let explicit_denoise = merged.get("denoise").and_then(serde_json::Value::as_bool);
-        let intent = RenderSettings::deserialize(serde_json::Value::Object(merged))
-            .map_err(|error| anyhow::anyhow!("profile {}: {error}; choose std/previs, std/final or std/path for quality", self.name))?;
-        let mut settings = Settings::strategy_settings(self.base, intent);
-        if let (Some(picks), Integrator::Path(path)) = (self.path, &mut settings.integrator) {
-            path.quality = picks.quality;
-            path.subsurface_method = picks.subsurface.transport();
-        }
-        if let Some(picks) = &self.raster {
-            settings.apply_raster_picks(picks);
-            settings.pinhole_instant = picks.pinhole_instant;
-            settings.base_color_emission = picks.base_color_emission;
-            settings.max_direct_lights = picks.max_direct_lights;
-            if let Some(enabled) = picks.emissive_ray_lighting { settings.emissive_ray_lighting = enabled; }
-            if let Some(enabled) = picks.scalar_coverage_only { settings.scalar_coverage_only = enabled; }
-            if settings.base_color_emission {
-                settings.integrator.raster_mut().unwrap().refraction = Refraction::Environment;
-            }
-        }
-        if let Some(clay) = self.clay {
-            ensure!((0.0..=1.0).contains(&clay.albedo), "clay.albedo must be between zero and one");
-            settings.clay_albedo = clay.albedo;
-            settings.object_grey = true;
-            settings.base_color_emission = true;
-            settings.integrator.raster_mut().unwrap().refraction = Refraction::Environment;
-        }
-        if let Some(ClayLighting::Studio(rig)) = self.clay.map(|clay| clay.lighting) {
-            ensure!([rig.key_direction, rig.fill_direction].iter().all(|d| d.iter().map(|v| v*v).sum::<f32>() > 0.), "studio light directions must be nonzero");
-            ensure!(rig.background.iter().all(|v| (0.0..=1.0).contains(v)) && rig.contact_radius >= 0. && (0.0..1.0).contains(&rig.contact_strength), "invalid studio background, contact radius or strength");
-            ensure!(rig.ambient > 0. && rig.key_weight >= 0. && rig.fill_weight >= 0. && settings.clay_albedo > 0. && settings.clay_albedo * (rig.ambient + rig.key_weight + rig.fill_weight) <= 1., "studio clay radiance must be positive and within display range");
-            settings.studio_clay = Some(rig);
-            settings.max_direct_lights = Some(0);
-        }
-        settings.explicit_denoise = explicit_denoise;
-        Ok(settings)
-    }
-}
-
-/// Resolve the base strategy at the library boundary. Downstream
-/// consumers receive the individual transport choices and budgets.
-impl Settings {
-    fn apply_raster_picks(&mut self, picks: &RasterPicks) {
-        let raster = self.integrator.raster_mut().expect("validated raster transport");
-        if let Some(method) = picks.diffuse_gi {
-            raster.fast_gi = Some(FastGi { method });
-            self.direct_only = false;
-        }
-        if let Some(method) = picks.reflections { raster.reflections = method; }
-        if let Some(method) = picks.refraction { raster.refraction = method; }
-        if let Some(method) = picks.shadows { raster.shadow_method = method; }
-        if let Some(filter) = picks.filtering {
-            self.filtering = filter;
-            self.center_lighting = false;
-        }
-        self.fallback_samples = picks.fallback_samples.or(self.fallback_samples)
-            .or_else(|| picks.filtering.map(|_| self.samples));
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn for_strategy(strategy: ProfileStrategy, mut intent: RenderSettings) -> Self {
-        if strategy != ProfileStrategy::Final {
-            return Self::strategy_settings(strategy, intent);
-        }
-        static FINAL: std::sync::LazyLock<(RenderSettings, RasterPicks)> = std::sync::LazyLock::new(|| {
-            let file: ProfileFile = serde_json::from_str(crate::libraries::profile("std/final").unwrap())
-                .expect("embedded final profile");
-            let defaults = RenderSettings::deserialize(serde_json::Value::Object(file.settings))
-                .expect("embedded final settings");
-            (defaults, file.raster.expect("embedded final raster recipe"))
-        });
-        intent.samples = intent.samples.or(FINAL.0.samples);
-        let mut settings = Self::strategy_settings(strategy, intent);
-        settings.apply_raster_picks(&FINAL.1);
-        settings
-    }
-
-    fn strategy_settings(strategy: ProfileStrategy, intent: RenderSettings) -> Self {
-        let raster = |fast_gi, reflections| Integrator::Raster(RasterIntegrator {
-            fast_gi, reflections, refraction: Refraction::Auto, shadow_method: ShadowMethod::Auto,
-            probes: None, subsurface_method: None, denoiser: intent.denoise.then(Denoiser::default),
-        });
-        let mut settings = match strategy {
-            ProfileStrategy::Final => Self {
-                approximate_path_looks: true,
-                approximate_field_boundaries: true,
-                reconstruct: !intent.denoise,
-                ..Self::with_integrator(raster(None, Reflections::Environment))
-            },
-            ProfileStrategy::Path => Self {
-                samples: bundled_path().1,
-                ..Self::with_integrator(Integrator::Path(PathIntegrator {
-                    denoiser: intent.denoise.then(Denoiser::default), ..Default::default()
-                }))
-            },
-            ProfileStrategy::Previs => Self {
-                samples: constants::PREVIS_SAMPLES,
-                approximate_field_boundaries: true,
-                center_lighting: true,
-                emissive_ray_lighting: true,
-                scalar_coverage_only: true,
-                approximate_path_looks: true,
-                direct_only: true,
-                ..Self::with_integrator(raster(None, Reflections::Environment))
-            },
-        };
-        settings.explicit_denoise = Some(intent.denoise);
-        settings.seed = intent.seed;
-        if let Some(samples) = intent.samples { settings.samples = samples.get(); }
-        settings
-    }
-}
+mod recipe;
+pub use recipe::*;
+#[cfg(test)]
+use recipe::overlay;
 
 /// The complete render-call field whitelist. Scene documents and tracks are
 /// decoded without these values and are never rewritten by an override walker.
@@ -493,45 +181,73 @@ impl DeliveryDefaults {
     }
 }
 
+/// One render-call field, read straight into its type. A value of any other
+/// shape is refused as it is read, before anything is built from it: a JSON
+/// value parsed from a `--set` string can hold many times the string's bytes.
+enum Field { Seed, Samples, Denoise, Resolution([u32; 2]), Camera(String), Fps(crate::Time) }
+
+const RESOLUTION: &str = "--set resolution: expected [width,height] or WxH";
+
+impl Field {
+    fn read<'de, D: serde::Deserializer<'de, Error = serde_json::Error>>(key: &str, value: D) -> Result<Self> {
+        Ok(match key {
+            "seed" => { u32::deserialize(value).context("--set seed: expected u32")?; Self::Seed }
+            "samples" => {
+                let expected = || format!("--set samples: expected integer in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}");
+                let samples = u32::deserialize(value).with_context(expected)?;
+                ensure!((MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples), "{}", expected());
+                Self::Samples
+            }
+            "denoise" => { bool::deserialize(value).context("--set denoise: expected bool")?; Self::Denoise }
+            "resolution" => Self::resolution(<[u32; 2]>::deserialize(value).context(RESOLUTION)?)?,
+            "camera" => Self::Camera(String::deserialize(value).context("--set camera: expected a camera name")?),
+            "fps" => {
+                let fps = crate::Time::deserialize(value).context("--set fps: expected positive number or rational string")?;
+                ensure!(fps > crate::Time::ZERO && fps.as_f32().is_finite(), "--set fps: must be positive and finite");
+                Self::Fps(fps)
+            }
+            _ => anyhow::bail!("--set {key}: allowed fields: {}; scene fields belong in the scene; quality uses --profile std/previs, std/final or std/path", CallOverrides::KEYS.join(", ")),
+        })
+    }
+
+    fn resolution(size: [u32; 2]) -> Result<Self> {
+        ensure!(size.iter().all(|v| *v > 0), "--set resolution: dimensions must be positive");
+        Ok(Self::Resolution(size))
+    }
+}
+
 impl CallOverrides {
     pub const KEYS: &'static [&'static str] = &["resolution", "fps", "seed", "samples", "denoise", "camera"];
     pub fn parse(text:&str)->Result<(String,serde_json::Value)> {
         let (key,text)=text.split_once('=').context("expected KEY=VALUE")?;
-        let value=if key == "camera" && !text.starts_with('"') {
-            serde_json::Value::String(text.to_owned())
-        } else if key=="resolution" && !text.starts_with('[') {
-            let values=text.split(['x',',']).map(|v|v.trim().parse::<u32>()).collect::<std::result::Result<Vec<_>,_>>()?;
-            serde_json::json!(values)
-        } else {serde_json::from_str(text).with_context(||format!("--set {key}: expected a JSON value"))?};
-        Self::resolve([(key.to_owned(),value.clone())])?;
-        Ok((key.to_owned(),value))
+        Ok((key.to_owned(), Self::parse_value(key, text)?))
+    }
+    /// The value of `--set KEY=VALUE` for `key`: JSON, a bare camera name, or
+    /// a resolution as WxH or W,H. Its shape is checked while it is read, so a
+    /// value is built only once it is known to be one scalar, string or pair.
+    pub fn parse_value(key:&str, text:&str)->Result<serde_json::Value> {
+        if key == "camera" && !text.starts_with('"') {
+            return Ok(serde_json::Value::String(text.to_owned()));
+        }
+        if key == "resolution" && !text.starts_with('[') {
+            let mut sizes = text.split(['x', ',']).map(|v| v.trim().parse::<u32>());
+            let (Some(Ok(width)), Some(Ok(height)), None) = (sizes.next(), sizes.next(), sizes.next()) else { anyhow::bail!(RESOLUTION) };
+            Field::resolution([width, height])?;
+            return Ok(serde_json::json!([width, height]));
+        }
+        let mut reader = serde_json::Deserializer::from_str(text);
+        Field::read(key, &mut reader)?;
+        reader.end().with_context(|| format!("--set {key}: expected one JSON value"))?;
+        Ok(serde_json::from_str(text)?)
     }
     pub fn resolve(values:impl IntoIterator<Item=(String,serde_json::Value)>)->Result<Self> {
         let mut result=Self::default();
         for (key,value) in values {
-            match key.as_str() {
-                "seed"=> {let _:u32=serde_json::from_value(value.clone()).context("--set seed: expected u32")?;result.settings.insert(key,value);}
-                "samples"=> {
-                    let expected = || format!("--set samples: expected integer in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}");
-                    let samples: u32 = serde_json::from_value(value.clone()).with_context(expected)?;
-                    ensure!((MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples), "{}", expected());
-                    result.settings.insert(key,value);
-                }
-                "denoise"=> {let _:bool=serde_json::from_value(value.clone()).context("--set denoise: expected bool")?;result.settings.insert(key,value);}
-                "resolution"=> {
-                    let size:[u32;2]=serde_json::from_value(value).context("--set resolution: expected [width,height] or WxH")?;
-                    ensure!(size.iter().all(|v|*v>0),"--set resolution: dimensions must be positive");
-                    result.resolution=Some(size);
-                }
-                "camera" => {
-                    let name: String = serde_json::from_value(value).context("--set camera: expected a camera name")?;
-                    result.camera = Some(name);
-                }
-                "fps"=> {
-                    let fps:crate::Time=serde_json::from_value(value).context("--set fps: expected positive number or rational string")?;
-                    ensure!(fps>crate::Time::ZERO && fps.as_f32().is_finite(),"--set fps: must be positive and finite");result.fps=Some(fps);
-                }
-                _=>anyhow::bail!("--set {key}: allowed fields: {}; scene fields belong in the scene; quality uses --profile std/previs, std/final or std/path", Self::KEYS.join(", ")),
+            match Field::read(&key, &value)? {
+                Field::Seed | Field::Samples | Field::Denoise => { result.settings.insert(key, value); }
+                Field::Resolution(size) => result.resolution = Some(size),
+                Field::Camera(name) => result.camera = Some(name),
+                Field::Fps(fps) => result.fps = Some(fps),
             }
         }
         Ok(result)
@@ -558,11 +274,11 @@ pub fn test_settings(base: &Settings, overrides: &serde_json::Map<String, serde_
     } else { serde_json::to_value(base)? };
     value.as_object_mut().unwrap().extend(overrides.clone());
     let mut settings: Settings = serde_json::from_value(value)?;
-    settings.fallback_samples = base.fallback_samples;
+    settings.fallback = base.fallback;
     // A provider override on the same integrator retains its profile's internal policy.
     if !overrides.contains_key("integrator") {
-        settings.bounded_secondary_compilation = base.bounded_secondary_compilation;
         settings.approximate_field_boundaries = base.approximate_field_boundaries;
+        settings.staged_refraction = base.staged_refraction;
         settings.studio_clay = base.studio_clay;
         settings.clay_albedo = base.clay_albedo;
     }
@@ -581,8 +297,8 @@ pub fn write_authored(path: &Path, scene: &serde_json::Value) -> Result<Option<P
     let sibling = path.with_file_name(format!("{}.profile.json", path.file_stem().unwrap_or_default().to_string_lossy()));
     let forced = sibling.with_extension("test-settings.json");
     std::fs::write(forced, serde_json::to_vec(&settings)?)?;
-    let strategy = if settings["integrator"] == "path" { ProfileStrategy::Path } else { ProfileStrategy::Final };
-    let text = serde_json::to_vec(&serde_json::json!({"version": 1, "base":strategy, "settings": {"denoise":false}}))?;
+    let strategy = if settings["integrator"] == "path" { "std/path" } else { "std/final" };
+    let text = serde_json::to_vec(&serde_json::json!({"version": 1, "base":strategy, "reconstruct":"none"}))?;
     std::fs::write(&sibling, &text)?;
     Profile::parse(&sibling.to_string_lossy(), &text).map(Some)
 }
@@ -608,7 +324,7 @@ impl Scene {
         Ok(value)
     }
     /// Apply resolved settings and check the scene's requirements against them.
-    pub fn apply_settings(&mut self, settings: Settings, _profile: &str) -> Result<()> {
+    pub fn apply_settings(&mut self, settings: Settings) -> Result<()> {
         self.render.settings = settings;
         self.validate()
     }
@@ -617,6 +333,19 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_profile_fields_name_the_conflict_before_inheritance() {
+        for (document, key) in [
+            (br#"{"version":1,"base":"std/path","base":"std/final"}"#.as_slice(), "base"),
+            (br#"{"version":1,"base":"std/final","sampling":{"samples":8,"samples":16}}"#, "samples"),
+            (br#"{"version":1,"base":"std/path","secondary":{"diffuse":{"bounces":1,"bounces":2}}}"#, "bounces"),
+        ] {
+            let error = Profile::parse("custom.json", document).unwrap_err();
+            assert!(error.to_string().contains("profile custom.json"), "{error}");
+            assert!(error.to_string().contains(&format!("duplicate field `{key}`")), "{error}");
+        }
+    }
 
     #[test]
     fn public_sample_limits_match_schema_help_and_admission() {
@@ -637,13 +366,13 @@ mod tests {
             (MAX_RENDER_SAMPLES + 1, false),
         ] {
             let value = serde_json::json!(budget);
-            let profile = serde_json::json!({"version": 1, "base": "std/path", "settings": {"samples": value}});
+            let profile = serde_json::json!({"version": 1, "base": "std/path", "sampling": {"samples": value}});
             assert_eq!(Profile::parse("boundary", &serde_json::to_vec(&profile).unwrap()).is_ok(), accepted);
             assert_eq!(CallOverrides::parse(&format!("samples={budget}")).is_ok(), accepted);
             let mut scene = Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
             let mut settings = scene.render.settings.clone();
             settings.samples = budget;
-            assert_eq!(scene.apply_settings(settings, "boundary").is_ok(), accepted);
+            assert_eq!(scene.apply_settings(settings).is_ok(), accepted);
         }
     }
 
@@ -672,13 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn clay_profile_describes_uniform_reflectance_in_the_schema() {
-        let schema = serde_json::to_value(schemars::schema_for!(Clay)).unwrap();
-        let description = schema["description"].as_str().unwrap();
-        assert!(description.contains("Neutral diffuse surface look"));
-    }
-
-    #[test]
     fn numeric_levels_are_refused_with_their_replacements() {
         for (level, replacement) in [(0, "std/final"), (1, "std/final"), (2, "std/path"), (3, "std/previs")] {
             for mut document in [serde_json::json!({"version": 1}), serde_json::json!({"version":1, "base":"std/path"})] {
@@ -688,9 +410,13 @@ mod tests {
                     r#"profile custom.json: replace profile.level = {level} with "base": "{replacement}""#
                 );
                 if level == 0 {
-                    expected.push_str(". If settings.samples is absent, set it to 4 to keep the old budget");
+                    expected.push_str(". If sampling.samples is absent, set it to 4 to keep the old budget");
                 }
                 assert_eq!(error.to_string(), expected);
+                document.as_object_mut().unwrap().remove("level");
+                document["base"] = replacement.into();
+                if level == 0 { document["sampling"] = serde_json::json!({"samples":4}); }
+                Profile::parse("custom.json", &serde_json::to_vec(&document).unwrap()).unwrap();
             }
         }
         for document in [
@@ -710,54 +436,47 @@ mod tests {
             br#"{"version":1,"base":"std/path","strategy":"std/path"}"#.as_slice(),
         ] {
             let error = Profile::parse("custom.json", document).unwrap_err();
-            assert!(error.to_string().contains(r#"profile: unknown field "strategy""#), "{error}");
+            assert!(error.to_string().contains("unknown field strategy"), "{error}");
         }
     }
 
     #[test]
     fn profile_files_refuse_retired_keys_and_aliases() {
-        use serde_json::json;
-        for (old, replacement, new) in [
-            (json!({"base":"std/draft"}), "std/final", json!({"base":"std/final"})),
-            (json!({"base":"std/previs","fps":24}), "render.fps", json!({"base":"std/previs"})),
-            (json!({"base":"std/previs","resolution":[1280,720]}), "render.resolution", json!({"base":"std/previs"})),
-            (json!({"base":"std/path","path":{"film_filter":{"radius_px":1}}}), "film_filter.width", json!({"base":"std/path","path":{"film_filter":{"width":1}}})),
-            (json!({"base":"std/path","path":{"subsurface":null}}), "local", json!({"base":"std/path","path":{"subsurface":"local"}})),
-            (json!({"base":"std/previs","clay":{"lighting":{"studio":{"floor":0.2}}}}), "studio.ambient", json!({"base":"std/previs","clay":{"lighting":{"studio":{"ambient":0.2}}}})),
+        for (field, value, replacement) in [
+            ("path", serde_json::json!({"bounces":{"total":2}}), "secondary.bounces"),
+            ("settings", serde_json::json!({"denoise":false}), "reconstruct"),
+            ("raster", serde_json::json!({"filtering":"whole_image_oidn"}), "reconstruct=auto"),
+            ("clay", serde_json::json!({"lighting":{"studio":{}}}), "fragment=std/studio"),
+            ("resolution", serde_json::json!([16,16]), "render.resolution"),
         ] {
-            let error = Profile::parse("custom.json", &serde_json::to_vec(&old).unwrap()).unwrap_err().to_string();
-            assert!(error.contains(replacement) && error.ends_with("see vork help upgrade"), "{error}");
-            Profile::parse("custom.json", &serde_json::to_vec(&new).unwrap()).unwrap();
+            let mut file = serde_json::json!({"version":1,"base":"std/final"});
+            file[field]=value;
+            let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(replacement), "{error}");
         }
-        let schema = super::super::schema().to_value();
-        let names = schema["$defs"]["Profile"]["properties"]["base"]["enum"].as_array().unwrap();
-        assert!(!names.contains(&"std/draft".into()));
     }
 
     #[test]
     fn named_bases_preserve_legacy_techniques_and_capture_policy() {
         // Levels 1, 2 and 3 selected final, path and previs. Draft (0) now uses final's policy.
         for (name, is_path, is_previs, budget, fallback) in [
-            ("std/final", false, false, 8, Some(32)),
+            ("std/final", false, false, 8, None),
             ("std/path", true, false, 64, None),
             ("std/previs", false, true, 1, None),
         ] {
             let bytes = serde_json::to_vec(&serde_json::json!({
-                "version": 7, "description": "custom", "base": name, "settings": {"seed": 11, "denoise": false}
+                "version": 7, "description": "custom", "base": name, "sampling": {"seed": 11, "samples": budget}, "reconstruct": if !is_path && !is_previs {"film"} else {"none"}
             })).unwrap();
             let profile = Profile::parse("custom.json", &bytes).unwrap();
             let base = profile.resolve(&Default::default()).unwrap();
-            assert_eq!(profile.version, 7);
-            assert_eq!(profile.description, "custom");
+            assert_eq!(profile.blocks.version, 7);
+            assert_eq!(profile.blocks.description, "custom");
             assert_eq!(base.samples, budget);
-            assert_eq!(base.fallback_samples, fallback);
+            assert_eq!(base.fallback, fallback);
             assert_eq!(base.integrator.is_path(), is_path);
             assert_eq!(base.approximate_field_boundaries, !is_path);
             assert_eq!(base.reconstruct, !is_path && !is_previs);
-            assert!(!base.bounded_secondary_compilation);
             assert_eq!(base.center_lighting, is_previs);
-            assert!(!base.emissive_ray_lighting);
-            assert!(!base.scalar_coverage_only);
             assert_eq!(base.approximate_path_looks, !is_path);
             assert_eq!(base.direct_only, is_previs);
             if let Some(raster) = base.integrator.raster() {
@@ -776,14 +495,13 @@ mod tests {
             let settings = profile.resolve(&call.settings).unwrap();
             assert_eq!((settings.samples, settings.seed, settings.explicit_denoise), (17, 29, Some(true)));
             assert!(settings.integrator.denoiser().is_some());
-            assert_eq!(profile.default_denoise_fallback(&base, &CallOverrides::default()), None);
+            assert_eq!(settings.fallback, None);
             let mut scene = Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
-            scene.apply_settings(settings.clone(), &profile.name).unwrap();
+            scene.apply_settings(settings.clone()).unwrap();
             let capture: Image = serde_json::from_value(serde_json::json!({"render":{"resolution":[16,16]}})).unwrap();
             assert_eq!(capture.resolved_render(&scene.render).unwrap().settings, settings);
             let mut fallback_settings = settings;
-            fallback_settings.without_fast_denoiser(64, true);
-            assert!(!fallback_settings.bounded_secondary_compilation);
+            fallback_settings.without_fast_denoiser();
             assert_eq!(fallback_settings.approximate_field_boundaries, !is_path);
             assert_eq!(fallback_settings.approximate_path_looks, !is_path);
         }
@@ -798,7 +516,6 @@ mod tests {
             let raster = settings.integrator.raster().unwrap();
             assert!(raster.fast_gi.is_none());
             assert_eq!(raster.reflections, Reflections::Environment);
-            assert_eq!(settings.bounded_secondary_compilation, base.bounded_secondary_compilation);
             assert_eq!(settings.approximate_field_boundaries, base.approximate_field_boundaries);
             assert_eq!(settings.samples, base.samples);
         }
@@ -808,7 +525,7 @@ mod tests {
     fn overlays_inherit_the_entire_bundled_recipe() {
         for base in ["std/path", "std/final", "std/previs"] {
             let original = Profile::load(base).unwrap().resolve(&Default::default()).unwrap();
-            let overlay = serde_json::json!({"base":base});
+            let overlay = serde_json::json!({"version":1,"base":base});
             let inherited = Profile::parse("local", &serde_json::to_vec(&overlay).unwrap()).unwrap();
             assert_eq!(original, inherited.resolve(&Default::default()).unwrap());
         }
@@ -825,17 +542,17 @@ mod tests {
                 assert_eq!(settings.explicit_denoise,Some(intent));
             }
         }
-        let profile=Profile::parse("custom.json",br#"{"version":1,"base":"std/final","settings":{"denoise":false}}"#).unwrap();
+        let profile=Profile::parse("custom.json",br#"{"version":1,"base":"std/final","reconstruct":"none"}"#).unwrap();
         assert_eq!(profile.resolve(&Default::default()).unwrap().explicit_denoise,Some(false));
     }
 
     #[test]
     fn previs_is_a_separate_look_with_inherited_capture_policy() {
         let profile = Profile::load("std/previs").unwrap();
-        assert_eq!(profile.raster.as_ref().unwrap().max_direct_lights, None);
+        assert_eq!(profile.blocks.shading, Shading::Clay);
         let settings = profile.resolve(&Default::default()).unwrap();
         let raster=settings.integrator.raster().unwrap();
-        assert!(settings.center_lighting && !settings.emissive_ray_lighting && !settings.scalar_coverage_only);
+        assert!(settings.center_lighting);
         assert!(settings.approximate_path_looks && settings.direct_only);
         assert!(raster.fast_gi.is_none() && raster.probes.is_none() && raster.denoiser.is_none());
         assert_eq!(raster.reflections, Reflections::Environment);
@@ -844,8 +561,10 @@ mod tests {
         assert!(settings.object_grey && settings.pinhole_instant);
         assert!(settings.studio_clay.is_some());
         assert_eq!(settings.max_direct_lights, Some(0));
+        let denoise_off = CallOverrides::resolve([("denoise".into(), serde_json::json!(false))]).unwrap();
+        assert_eq!(profile.resolve(&denoise_off.settings).unwrap(), settings);
         let mut scene=Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
-        scene.apply_settings(settings.clone(), "renamed-previs").unwrap();
+        scene.apply_settings(settings.clone()).unwrap();
         let capture:Image=serde_json::from_value(serde_json::json!({"render":{"resolution":[16,16]}})).unwrap();
         assert_eq!(capture.resolved_render(&scene.render).unwrap().settings, settings);
         let overrides=CallOverrides::resolve([("denoise".into(),serde_json::json!(true))]).unwrap();
@@ -868,7 +587,7 @@ mod tests {
         assert!(!clean.reconstruct);
         assert_eq!(clean.samples,default.samples);
         let mut scene=Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
-        scene.apply_settings(default.clone(), "renamed-final").unwrap();
+        scene.apply_settings(default.clone()).unwrap();
         let capture:Image=serde_json::from_value(serde_json::json!({"render":{"resolution":[16,16]}})).unwrap();
         assert_eq!(capture.resolved_render(&scene.render).unwrap().settings, default);
     }
@@ -878,12 +597,14 @@ mod tests {
         for name in ["std/draft", "std/final"] {
             let profile = Profile::load(name).unwrap();
             let mut settings = profile.resolve(&Default::default()).unwrap();
-            settings.without_fast_denoiser(settings.fallback_samples.unwrap(), false);
+            assert_eq!(settings.fallback, Some(DenoiseFallback { samples: 32, keep_samples: false }));
+            settings.without_fast_denoiser();
             assert!(settings.integrator.denoiser().is_none() && settings.reconstruct);
             assert_eq!(settings.samples, 32);
             let call = CallOverrides::resolve([("samples".into(), serde_json::json!(5))]).unwrap();
             let mut settings = profile.resolve(&call.settings).unwrap();
-            settings.without_fast_denoiser(settings.fallback_samples.unwrap(), true);
+            assert_eq!(settings.fallback, Some(DenoiseFallback { samples: 32, keep_samples: true }));
+            settings.without_fast_denoiser();
             assert!(settings.integrator.denoiser().is_none());
             assert_eq!(settings.samples, 5);
         }
@@ -895,6 +616,7 @@ mod tests {
         let settings = profile.resolve(&Default::default()).unwrap();
         let path = settings.integrator.path().unwrap();
         let q = path.quality;
+        assert!(!q.caustics.photon);
         let b = q.bounces;
         assert_eq!([b.total,b.diffuse,b.glossy,b.transmission,b.volume,b.transparent], [12,4,4,12,12,8]);
         assert_eq!([q.sample_clamp.direct.to_bits(),q.sample_clamp.indirect.to_bits()], [0,0x41200000]);
@@ -904,51 +626,134 @@ mod tests {
         assert!(!q.animated_seed);
         assert_eq!(q.film_filter.width.to_bits(), 0x3fc00000);
         assert_eq!(path.subsurface_method, Some(SubsurfaceMethod::RandomWalk));
-        let local = Profile::parse("local", br#"{"version":2,"base":"std/path","settings":{"denoise":true}}"#).unwrap();
+        let local = Profile::parse("local", br#"{"version":2,"base":"std/path","reconstruct":"auto"}"#).unwrap();
         assert_eq!(settings, local.resolve(&Default::default()).unwrap());
     }
 
     #[test]
-    fn invalid_path_budgets_are_refused_before_install() {
-        let original: serde_json::Value = serde_json::from_str(crate::libraries::profile("std/path").unwrap()).unwrap();
-        let mut missing = original.clone();
-        missing["path"].as_object_mut().unwrap().remove("subsurface");
-        assert!(Profile::parse("missing", &serde_json::to_vec(&missing).unwrap()).is_ok());
-        missing["path"]["subsurface"] = serde_json::Value::Null;
-        assert!(Profile::parse("null", &serde_json::to_vec(&missing).unwrap()).is_err());
-        missing["path"]["subsurface"] = "local".into();
-        let local = Profile::parse("local", &serde_json::to_vec(&missing).unwrap()).unwrap();
-        assert_eq!(local.resolve(&Default::default()).unwrap().integrator.subsurface_method(), None);
-        for (pointer, bad) in [("/base",serde_json::json!("std/final")),
-            ("/path/bounces/total",256.into()), ("/path/bounces/glossy",(-1).into()),
-            ("/path/film_filter/width",0.into()), ("/path/sample_clamp/direct",(-1).into()),
-            ("/path/adaptive/noise_threshold",(-1).into()), ("/path/light_sampling_threshold",(-1).into()),
-            ("/path/film_filter/method","unknown".into()), ("/path/subsurface","unknown".into())] {
-            let mut document = original.clone();
-            *document.pointer_mut(pointer).unwrap() = bad;
-            assert!(Profile::parse("bad", &serde_json::to_vec(&document).unwrap()).is_err(), "{pointer}");
+    fn path_profile_with_explicit_oidn_requires_denoising() {
+        let file = br#"{"version":1,"base":"std/path","reconstruct":"oidn"}"#;
+        let profile = Profile::parse("explicit-oidn", file).unwrap();
+        let call = CallOverrides::default();
+        let settings = profile.resolve(&call.settings).unwrap();
+        assert!(settings.integrator.denoiser().is_some());
+        assert!(settings.fallback.is_none());
+    }
+
+    #[test]
+    fn raster_rejects_unsupported_secondary_launch_values() {
+        for lobe in ["diffuse", "glossy", "transmission"] {
+            for (field, value) in [
+                ("resolution_scale", serde_json::json!(0.5)),
+                ("rays_per_pixel", serde_json::json!(2)),
+            ] {
+                let file = serde_json::json!({
+                    "version": 5, "base": "std/final", "secondary": { (lobe): { (field): value } }
+                });
+                let key = format!("secondary.{lobe}.{field}");
+                let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap())
+                    .expect_err(&format!("{key} was accepted"))
+                    .to_string();
+                assert!(error.contains(&key) && error.contains("use auto"), "{error}");
+            }
+        }
+
+        for patch in [
+            serde_json::json!({"diffuse":{"resolution_scale":0.0}}),
+            serde_json::json!({"diffuse":{"resolution_scale":1.1}}),
+            serde_json::json!({"diffuse":{"rays_per_pixel":-1}}),
+        ] {
+            let file = serde_json::json!({"version":5,"base":"std/final","secondary":patch});
+            assert!(Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).is_err());
+        }
+
+        let file = br#"{"version":5,"base":"std/final","secondary":{"diffuse":{"resolution_scale":"auto","rays_per_pixel":0},"glossy":{"rays_per_pixel":0},"transmission":{"rays_per_pixel":0}}}"#;
+        let profile = Profile::parse("custom", file).unwrap();
+        let settings = profile.resolve(&Default::default()).unwrap();
+        let raster = settings.integrator.raster().unwrap();
+        assert!(raster.fast_gi.is_none());
+        assert_eq!(raster.reflections, Reflections::Environment);
+        assert_eq!(raster.refraction, Refraction::Environment);
+    }
+
+    #[test]
+    fn legacy_raster_providers_refuse_unimplemented_bounce_limits() {
+        for (secondary, field) in [
+            (serde_json::json!({"bounces": 2}), "bounces"),
+            (serde_json::json!({"diffuse": {"bounces": 2}}), "diffuse.bounces"),
+            (serde_json::json!({"glossy": {"bounces": 2}}), "glossy.bounces"),
+            (serde_json::json!({"transmission": {"bounces": 11}}), "transmission.bounces"),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "base": "std/final", "secondary": secondary
+            })).unwrap();
+            let error = Profile::parse("custom", &bytes).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("secondary.{field}:")), "{error}");
         }
     }
 
     #[test]
-    fn local_previs_base_can_select_both_raster_filters() {
-        let source = crate::libraries::profile("std/final").unwrap();
-        for (filter, method) in [("spatial_gather", RasterFiltering::SpatialGather), ("whole_image_oidn", RasterFiltering::WholeImageOidn)] {
-            let mut file: serde_json::Value = serde_json::from_str(source).unwrap();
-            file["base"] = "std/previs".into();
-            file["raster"]["filtering"] = filter.into();
-            let profile = Profile::parse("local.json", &serde_json::to_vec(&file).unwrap()).unwrap();
-            let mut settings = profile.resolve(&Default::default()).unwrap();
-            assert!(!settings.center_lighting && !settings.direct_only);
-            let mut expected = Profile::load("std/final").unwrap().resolve(&Default::default()).unwrap();
-            expected.integrator.raster_mut().unwrap().refraction = Refraction::Environment;
-            assert_eq!(settings.integrator, expected.integrator);
-            assert_eq!(settings.filtering, method);
-            let fallback = profile.default_denoise_fallback(&settings, &Default::default()).unwrap();
-            settings.without_fast_denoiser(fallback, false);
-            assert!(settings.integrator.denoiser().is_none() && settings.reconstruct);
-            assert_eq!(settings.samples, 32);
+    fn automatic_sample_budgets_come_from_the_recipe() {
+        let profile = Profile::parse("custom", br#"{
+            "version": 1, "base": "std/final",
+            "sampling": {"auto_samples": 3, "fallback_samples": 11}
+        }"#).unwrap();
+        let mut settings = profile.resolve(&Default::default()).unwrap();
+        assert_eq!(settings.samples, 3);
+        settings.without_fast_denoiser();
+        assert_eq!(settings.samples, 11);
+        let call = CallOverrides::resolve([CallOverrides::parse("samples=5").unwrap()]).unwrap();
+        let mut settings = profile.resolve(&call.settings).unwrap();
+        settings.without_fast_denoiser();
+        assert_eq!(settings.samples, 5);
+
+        for sampling in [
+            serde_json::json!({"samples":"auto"}),
+            serde_json::json!({"samples":"auto","auto_samples":0,"fallback_samples":32}),
+            serde_json::json!({"samples":"auto","auto_samples":8,"fallback_samples":4097}),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "primary": "ray", "sampling": sampling
+            })).unwrap();
+            let error = Profile::parse("custom", &bytes).unwrap_err().to_string();
+            assert!(error.contains("sampling."), "{error}");
         }
+    }
+
+    #[test]
+    fn nested_fields_refuse_invalid_values_before_install() {
+        for patch in [
+            serde_json::json!({"secondary":{"bounces":256}}),
+            serde_json::json!({"secondary":{"indirect_clamp":-1}}),
+            serde_json::json!({"secondary":{"diffuse":{"resolution_scale":0.5}}}),
+            serde_json::json!({"secondary":{"glossy":{"rays_per_pixel":1}}}),
+            serde_json::json!({"sampling":{"noise_target":0}}),
+            serde_json::json!({"sampling":{"budget_ms":null}}),
+            serde_json::json!({"sampling":{"ray_budget":0}}),
+        ] {
+            let mut file = serde_json::json!({"version":1,"base":"std/path"});
+            overlay(&mut file,patch);
+            assert!(Profile::parse("custom",&serde_json::to_vec(&file).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn relative_bases_merge_lobes_and_report_cycles() {
+        let root = r#"{"version":1,"base":"std/path","secondary":{"diffuse":{"bounces":2}}}"#;
+        let child = r#"{"version":2,"base":"root.json","secondary":{"glossy":{"bounces":1}}}"#;
+        let load = |base: &str| Profile::load_with("dir/child.json", |path| {
+            let bytes = match path.to_str() {
+                Some("dir/root.json") => base,
+                Some("dir/child.json") => child,
+                _ => return std::fs::read(path).map(std::sync::Arc::from),
+            };
+            Ok(std::sync::Arc::from(bytes.as_bytes()))
+        });
+        let profile = load(root).unwrap();
+        let secondary = &profile.blocks.secondary;
+        assert_eq!((secondary.bounces, secondary.diffuse.bounces, secondary.glossy.bounces),(12,Some(2),Some(1)));
+        let error = load(r#"{"version":1,"base":"child.json"}"#).unwrap_err().to_string();
+        assert!(error.contains("cycle") && error.contains("root.json") && error.contains("child.json"));
     }
 
     #[test]
@@ -960,25 +765,60 @@ mod tests {
             assert_eq!(default.integrator.denoiser().is_some(), name != "std/previs");
             let undenoised = profile.resolve(serde_json::json!({"denoise":false}).as_object().unwrap()).unwrap();
             assert_eq!(undenoised.samples, budget);
+            assert_eq!(undenoised.reconstruct, matches!(name, "std/draft" | "std/final"));
+            assert!(undenoised.integrator.denoiser().is_none());
+            if name == "std/path" {
+                assert!(default.fallback.is_none());
+                assert_eq!(default.explicit_denoise, Some(true));
+            }
             for samples in [1, 7, 4096] {
                 let call = CallOverrides::resolve([("samples".into(), serde_json::json!(samples))]).unwrap();
                 let mut expected = default.clone();
                 expected.samples = samples;
+                // A call's budget survives a denoiser fallback.
+                if let Some(fallback) = &mut expected.fallback { fallback.keep_samples = true; }
                 assert_eq!(profile.resolve(&call.settings).unwrap(), expected);
             }
         }
         for denoise in [false, true] {
-            let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"base":"std/path","settings":{"denoise":denoise}})).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"base":"std/path","reconstruct":if denoise {"auto"} else {"none"}})).unwrap();
             let custom = Profile::parse("custom", &bytes).unwrap();
             assert_eq!(custom.resolve(&Default::default()).unwrap().samples, 64);
         }
-        let profile = Profile::parse("custom", br#"{"version":1,"base":"std/final","settings":{"samples":13}}"#).unwrap();
+        let profile = Profile::parse("custom", br#"{"version":1,"base":"std/final","sampling":{"samples":13}}"#).unwrap();
         assert_eq!(profile.resolve(&Default::default()).unwrap().samples, 13);
         let call = CallOverrides::resolve([("samples".into(), serde_json::json!(5))]).unwrap();
         assert_eq!(profile.resolve(&call.settings).unwrap().samples, 5);
         for value in [serde_json::json!(0), serde_json::json!(4097), serde_json::json!(null), serde_json::json!(1.5)] {
-            let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"base":"std/final","settings":{"samples":value}})).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"base":"std/final","sampling":{"samples":value}})).unwrap();
             assert!(Profile::parse("bad", &bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_denoise_false_returns_raw_ray_samples_with_authored_film() {
+        let profile = Profile::parse("film", br#"{"version":1,"base":"std/path","reconstruct":"film"}"#).unwrap();
+        assert!(profile.resolve(&Default::default()).unwrap().reconstruct);
+        let call = CallOverrides::resolve([("denoise".into(), serde_json::json!(false))]).unwrap();
+        let resolved = profile.resolve(&call.settings).unwrap();
+        assert!(!resolved.reconstruct);
+        assert!(resolved.integrator.denoiser().is_none());
+    }
+
+    #[test]
+    fn auto_sample_budget_follows_resolved_reconstruction() {
+        for (base, reconstruct, budget) in [("std/path", "none", 16), ("std/final", "film", 2)] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "base": base, "reconstruct": reconstruct,
+                "sampling": {"samples": "auto", "auto_samples": 2, "fallback_samples": 16}
+            })).unwrap();
+            let profile = Profile::parse("custom", &bytes).unwrap();
+            let default = profile.resolve(&Default::default()).unwrap();
+            assert_eq!(default.samples, budget);
+            let restated = CallOverrides::resolve([("denoise".into(), serde_json::json!(false))]).unwrap();
+            assert_eq!(profile.resolve(&restated.settings).unwrap(), default);
+            let explicit = serde_json::json!({"denoise": false, "samples": 7});
+            assert_eq!(profile.resolve(explicit.as_object().unwrap()).unwrap().samples, 7);
         }
     }
 
@@ -991,10 +831,11 @@ mod tests {
     fn profile_names_are_provenance_and_default_resolution_is_explicit() {
         assert_eq!(DEFAULT_PROFILE, "std/final");
         let empty = CallOverrides::resolve([]).unwrap().settings;
-        for name in crate::libraries::profile_names() {
-            let original = Profile::load(name).unwrap();
-            let bytes = crate::libraries::profile(name).unwrap();
-            let renamed = Profile::parse("arbitrary-renamed-profile.json", bytes.as_bytes()).unwrap();
+        for name in crate::libraries::profile_names().unwrap() {
+            let original = Profile::load(&name).unwrap();
+            let bytes = std::fs::read(crate::libraries::StdJson::Profile.path(
+                &crate::libraries::std_json_root().unwrap(), &name).unwrap()).unwrap();
+            let renamed = Profile::parse("arbitrary-renamed-profile.json", &bytes).unwrap();
             assert_ne!(original.name, renamed.name);
             assert_eq!(original.resolve(&empty).unwrap(), renamed.resolve(&empty).unwrap());
             for key in ["seed"] {
@@ -1011,7 +852,6 @@ mod tests {
         assert_eq!(Settings::default().integrator.raster().unwrap().refraction, Refraction::Environment);
         assert_eq!(resolved.integrator.raster().unwrap().refraction, Refraction::Auto);
         let bare=Settings::default();
-        assert!(!bare.bounded_secondary_compilation);
         assert!(!bare.approximate_field_boundaries);
         assert!(bare.integrator.raster().unwrap().fast_gi.is_none());
         assert_eq!(bare.integrator.reflections(),Some(Reflections::Environment));
@@ -1040,9 +880,9 @@ mod tests {
         assert_eq!(settings.seed,42);
         assert!(settings.integrator.raster().unwrap().denoiser.is_some());
         let mut scene = Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
-        scene.apply_settings(settings,&draft.name).unwrap();
+        scene.apply_settings(settings).unwrap();
         let path = Profile::load("std/path").unwrap();
-        scene.apply_settings(path.resolve(&intent.settings).unwrap(), &path.name).unwrap();
+        scene.apply_settings(path.resolve(&intent.settings).unwrap()).unwrap();
         assert_eq!(scene.render.settings.seed,42);
     }
     #[test]

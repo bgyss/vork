@@ -131,7 +131,7 @@ impl Resources {
         );
         // Path frames draw transparent draws' controls through their own instance
         // map; decoupled visibility passes draw them with the opaque ones.
-        let culled = |i: usize| !s.plan.draws[i].transparent || s.plan.decoupled;
+        let culled = |i: usize| !s.draws[i].pulled_points && (!s.plan.draws[i].transparent || s.plan.decoupled);
         let enabled = s.graph.runs(crate::graph::Pass::Depth) && d
             .features()
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)

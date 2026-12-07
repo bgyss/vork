@@ -4,7 +4,7 @@ import {existsSync} from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, readFile, rm, rename, mkdir, writeFile, symlink, realpath, chmod, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, rename, mkdir, writeFile, symlink, realpath, chmod, stat, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sdk from '../dist/index.js';
@@ -19,9 +19,11 @@ function renderArguments(scene, options) {
     `require('node:fs').writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));`, {mode:0o755});
   process.env.VORK_BIN = binary;
   try {
-    // The child only captures arguments; reading absent exposure metadata then fails.
+    // The child only captures arguments; reading its absent invocation report then fails.
     try { sdk.render(scene, options); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    return JSON.parse(readFileSync(capture, 'utf8'));
+    const args = JSON.parse(readFileSync(capture, 'utf8'));
+    assert.equal(args.at(-2), '--report-file');
+    return args.slice(0, -2);
   } finally {
     if (previous === undefined) delete process.env.VORK_BIN; else process.env.VORK_BIN = previous;
     rmSync(dir, {recursive:true,force:true});
@@ -49,6 +51,24 @@ test('SDK resolves resource paths without mutating its input', async () => {
     assert.equal(saved.images.sky.file, '../studio.hdr');
     assert.deepEqual(saved.animation, scene.animation);
     assert.equal(scene.nodes[0].children[0].file, 'model.glb');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('SDK writes node extras as authored', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-extras-'));
+  // Names other fields treat as files or buffers mean nothing inside extras.
+  const extras = { vp_id: 'obj_01', file: 'model.glb', rows: Array.from({ length: 1024 }, () => [0.5, 1]),
+    nested: { source_origin: 'a.slang', extras: null } };
+  const scene = { version: 2, nodes: [{ type: 'camera', name: 'cam', extras },
+    { children: [{ type: 'node', name: 'leaf', extras: { tool: { id: 7 } } }] }] };
+  const original = structuredClone(scene);
+  try {
+    const path = await sdk.writeScene(scene, join(directory, 'scenes/shot.json'), directory);
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    assert.deepEqual(saved.nodes[0].extras, extras);
+    assert.deepEqual(saved.nodes[1].children[0].extras, { tool: { id: 7 } });
+    assert.deepEqual((await readdir(dirname(path))).filter(name => name.endsWith('.bin')), []);
+    assert.deepEqual(scene, original);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -86,17 +106,18 @@ test('SDK externalizes typed large buffers as one little-endian sidecar', async(
   const saved=JSON.parse(await readFile(path,'utf8'));
   const binary=await readFile(resolve(directory, saved.buffers.signed.file));
   assert.deepEqual(saved.buffers.small,scene.buffers.small);
-  assert.equal(saved.buffers.signed.offset,0);assert.equal(saved.buffers.signed.count,1024);
-  assert.equal(saved.buffers.unsigned.offset,4096);assert.equal(saved.buffers.matrices.offset,8192);
-  assert.equal(saved.buffers.positions.offset,12288);assert.equal(binary.length,16392);
-  assert.equal(binary.readInt32LE(0),-1);assert.equal(binary.readUInt32LE(4096),0xffffffff);
-  assert.equal(binary.readFloatLE(8192+12*4),2);assert.equal(binary.readFloatLE(12288),Math.fround(0.1));
+  assert.equal(saved.buffers.signed.count,1024);
+  assert.equal(binary.length,16392);
+  assert.equal(binary.readInt32LE(saved.buffers.signed.offset),-1);
+  assert.equal(binary.readUInt32LE(saved.buffers.unsigned.offset),0xffffffff);
+  assert.equal(binary.readFloatLE(saved.buffers.matrices.offset+12*4),2);
+  assert.equal(binary.readFloatLE(saved.buffers.positions.offset),Math.fround(0.1));
   assert.deepEqual(scene,original);
   const republished = join(directory,'shot.json');
   await sdk.writeScene(saved,republished,directory);
   assert.equal((await readFile(resolve(directory, saved.buffers.signed.file))).length,binary.length,'referenced sidecar survives a rewrite');
   await sdk.writeScene({version:2,nodes:[]},republished);
-  await assert.rejects(readFile(resolve(directory, saved.buffers.signed.file)), {code:'ENOENT'});
+  assert.equal((await readFile(resolve(directory, saved.buffers.signed.file))).length,binary.length,'a save never deletes an older sidecar');
  }finally{await rm(directory,{recursive:true,force:true});}
 });
 
@@ -110,6 +131,28 @@ test('SDK rejects invalid packed scalars instead of truncating or wrapping', asy
  }finally{await rm(directory,{recursive:true,force:true});}
 });
 
+
+test('SDK uses the buffer exit code independently of stderr', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-error-code-'));
+  const executable = join(directory, 'vork');
+  const previous = process.env.VORK_BIN;
+  process.env.VORK_BIN = executable;
+  try {
+    for (const [code, message, constructor] of [
+      [6, 'a different diagnostic', RangeError],
+      [3, 'buffer scene.lookalike', Error],
+    ]) {
+      writeExecutable(executable, '#!/usr/bin/env node\n' +
+        `console.error(${JSON.stringify(message)});
+         process.exitCode = ${code};`, {mode: 0o755});
+      await assert.rejects(sdk.writeScene({version: 2, nodes: []}, join(directory, 'shot.json')),
+        error => error.constructor === constructor && error.message === message);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.VORK_BIN; else process.env.VORK_BIN = previous;
+    await rm(directory, {recursive: true, force: true});
+  }
+});
 
 test('SDK scene and sidecar remain portable after moving the scene tree', async () => {
  const directory=await mkdtemp(join(tmpdir(),'vork-sdk-portable-'));
@@ -280,6 +323,39 @@ test('atomic saves publish complete buffers and preserve private JSON mode', asy
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 
+test('content-addressed sidecars are reused and checked', async () => {
+  const {scene, names, changed_sample} = JSON.parse(await readFile(
+    new URL('../../test-fixtures/sidecar.json', import.meta.url), 'utf8'));
+  const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-content-'));
+  const path = join(directory, 'shot.json');
+  const [old, next] = names.map(name => join(directory, name));
+  const readScene = async () => JSON.parse(await readFile(path, 'utf8'));
+  try {
+    await sdk.writeScene(scene, path);
+    assert.equal((await readScene()).buffers.samples.file, names[0]);
+    await utimes(old, 1_000_000_000, 1_000_000_000);
+    const written = await stat(old);
+    await sdk.writeScene(scene, path);
+    assert.equal((await stat(old)).mtimeMs, written.mtimeMs);
+    assert.deepEqual((await readdir(directory)).filter(file => file.endsWith('.bin')), names.slice(0, 1));
+
+    const original = await readFile(old);
+    const corrupt = Buffer.from(original);
+    corrupt[0] = 1;
+    await writeFile(old, corrupt);
+    await assert.rejects(sdk.writeScene(scene, path), /invalid existing buffer sidecar/);
+    await writeFile(old, original);
+
+    scene.buffers.samples.data[0] = changed_sample;
+    await sdk.writeScene(scene, path);
+    assert.equal((await readFile(next)).readFloatLE(), changed_sample);
+    assert.equal((await readScene()).buffers.samples.file, names[1]);
+    assert.deepEqual((await readdir(directory)).filter(file => file.endsWith('.bin')), names);
+  } finally {
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
 test('SDK rebases a published nested sidecar when writing to another directory',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'vork-inline-rebase-'));
   try {
@@ -378,12 +454,12 @@ test('resource slots match inline lowering, including shared definitions', async
     inputs:{data:{buffer},texture:{image},density:{grid:buffer}}};
   const scene = {version:2,nodes:[
     {type:'mesh',geometry:{indices:buffer,widths:buffer,curve_vertex_counts:buffer,
-      attributes:{POSITION:buffer},morphs:[{POSITION:buffer,NORMAL:buffer}]},materials:[material],
+      attributes:{POSITION:buffer},morphs:{smile:{POSITION:buffer,NORMAL:buffer}}},materials:[material],
       instances:{count:buffer,attributes:{x:buffer}},skin:{inverse_bind_matrices:buffer}},
     {type:'light',image,medium:material,material},
     {type:'asset',file:'asset.glb',materials:{slot:material}},
   ],images:{nested:{render:{},composition:{compositor:[material]}}},
-  composition:{space:'3d',compositor:[material]},render:{compositor_per_step:[material]},
+  composition:{space:'3d',compositor:[material]},
   animation:[{tracks:[{keys:{times:buffer,values:buffer}}]}]};
   try {
     const path = await sdk.writeScene(scene,join(directory,'out/scene.json'),directory);
@@ -445,7 +521,7 @@ test('frame selection uses flags, never --set keys', () => {
     assert.throws(() => renderArguments('shot.json', {out:'a.png', set:{[key]:1}}), /unknown option/);
 });
 
- test('regeneration retires only obsolete owned sidecars and respects umask', async () => {
+ test('regeneration keeps every earlier sidecar and respects umask', async () => {
   const directory=await mkdtemp(join(tmpdir(),'vork-sdk-cleanup-'));
   const path=join(directory,'shot.json');
   const scene=n=>({version:2,nodes:[],buffers:{x:{type:'f32',data:Array(1024).fill(n)}}});
@@ -457,7 +533,7 @@ test('frame selection uses flags, never --set keys', () => {
     await sdk.writeScene(scene(n),path);
     const saved=JSON.parse(await readFile(path,'utf8'));
     const files=(await readdir(directory)).filter(f=>f.endsWith('.bin'));
-    assert.equal(files.length,2);
+    assert.equal(files.length,n+2,'a save never deletes an older sidecar');
     assert.equal((await stat(join(directory,saved.buffers.x.file))).mode&0o777,0o666&~process.umask());
    }
    const saved=JSON.parse(await readFile(path,'utf8'));

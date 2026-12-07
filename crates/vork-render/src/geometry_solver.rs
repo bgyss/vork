@@ -31,13 +31,13 @@ fn sampled_position_programs(scene: &v2::Scene, positions: BTreeSet<String>) -> 
 fn solver_slice(
     scene: &v2::Scene,
     mut names: BTreeSet<String>,
-    follows: impl Fn(&v2::Program, &str) -> bool,
+    follows: impl Fn(&str, &str) -> bool,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut programs = BTreeSet::new();
     loop {
         let before = programs.len();
-        for (name, material, program) in scene.compute_materials() {
-            if material.buffer_inputs().any(|(_, buffer)| names.contains(buffer) && follows(program, buffer)) {
+        for (name, material, _) in scene.compute_materials() {
+            if material.buffer_inputs().any(|(_, buffer)| names.contains(buffer) && follows(&material.program, buffer)) {
                 programs.insert(name.clone());
                 names.extend(material.buffer_inputs().map(|(_, name)| name.clone()));
             }
@@ -132,7 +132,7 @@ fn global_solver_consumers(scene: &v2::Scene, sources: &[Option<&v2::Node>]) -> 
         };
         match &node.kind {
             v2::NodeKind::Mesh { materials, .. } => materials.iter().for_each(&mut surface),
-            v2::NodeKind::Asset { materials, .. } => materials.values().for_each(&mut surface),
+            v2::NodeKind::Asset { materials, nodes, .. } => v2::AssetNodeOverrides::material_names(materials, nodes).for_each(&mut surface),
             _ => {}
         }
         if let v2::NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {

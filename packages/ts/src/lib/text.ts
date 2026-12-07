@@ -16,7 +16,7 @@ export interface TextOptions {
 }
 /** Font file → ordinary geometry, in XY with +Z front. Uses the installed vork std loader
  * (override its executable with VORK_BIN). No text object enters the scene.
- * @help font:TrueType/OpenType file; extrude:half-depth; bevel_depth:metres
+ * @help font:TrueType/OpenType file such as bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; extrude:half-depth; bevel_depth:metres
  */
 export function text(name: string = "text", options: TextOptions): GeometryFragment {
   checkName(name, 'text name');

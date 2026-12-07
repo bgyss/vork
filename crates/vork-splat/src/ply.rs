@@ -129,7 +129,13 @@ pub(crate) fn read(mut r: impl BufRead, available: u64) -> Result<Cloud> {
     let mut cloud = Cloud::allocate(header.metadata, available)?;
     let rest_per_channel = cloud.metadata.coefficient_count() - 1;
     let mut text = String::new();
-    for row in 0..cloud.metadata.count as usize {
+    let total = cloud.metadata.count as usize;
+    for row in 0..total {
+        push(&mut cloud.positions, total, [0.; 3])?;
+        push(&mut cloud.scales, total, [0.; 3])?;
+        push(&mut cloud.rotations, total, [0.; 4])?;
+        push(&mut cloud.opacities, total, 0.)?;
+        for column in &mut cloud.harmonics { push(column, total, [0.; 3])?; }
         let mut ascii = if matches!(header.format, Format::Ascii) {
             line(&mut r, &mut text)?;
             Some(text.split_whitespace())

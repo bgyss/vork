@@ -2,9 +2,15 @@
 use super::*;
 use crate::forward_variant::FeatureMask;
 
+type GeometrySlot = std::sync::Arc<OnceLock<wgpu::RenderPipeline>>;
+
+type ComputeSlot = std::sync::Arc<OnceLock<wgpu::ComputePipeline>>;
+
 /// One owner for device pipeline slots and the shared installed-scene set.
 #[derive(Default)]
 pub(crate) struct Registry {
+    compute_by_content: Mutex<std::collections::HashMap<blake3::Hash, ComputeSlot>>,
+    geometry_by_content: Mutex<std::collections::HashMap<blake3::Hash, GeometrySlot>>,
     pub(crate) scene: [OnceLock<std::sync::Arc<CachedPipelines>>; 2],
     pub(crate) environment: OnceLock<wgpu::ComputePipeline>,
     pub(crate) environment_reduce: OnceLock<wgpu::ComputePipeline>,
@@ -14,7 +20,11 @@ pub(crate) struct Registry {
     pub(crate) path_variance: OnceLock<wgpu::ComputePipeline>,
     pub(crate) fragment_clear: OnceLock<wgpu::RenderPipeline>,
     pub(crate) camera_indirect_args: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) decoupled_merge: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) cluster_pipeline: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) denoise_io: OnceLock<std::sync::Arc<crate::denoise::gpu::Stage>>,
     pub(crate) mips: OnceLock<([wgpu::RenderPipeline; 3], wgpu::Sampler)>,
+    pub(crate) high_precision_mips: [OnceLock<wgpu::RenderPipeline>; 5],
     pub(crate) movie_transfer: std::sync::Arc<OnceLock<wgpu::Buffer>>,
     pub(crate) movie_paint: std::sync::Arc<OnceLock<[wgpu::ComputePipeline; 2]>>,
     pub(crate) movie_upload: OnceLock<(wgpu::ComputePipeline, wgpu::Buffer)>,
@@ -102,14 +112,14 @@ impl<T: Send + 'static> CacheLoad<T> {
             let start = Instant::now();
             let value = open();
             if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-                eprintln!("native pipeline cache {family}: open {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+                let _ = writeln!(std::io::stderr(), "native pipeline cache {family}: open {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
             }
             value
         });
         Self { ready: OnceLock::new(), worker: Mutex::new(Some(worker)), family }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(crate) fn opened(&self) -> Option<&T> {
         self.ready.get()
     }
@@ -120,7 +130,7 @@ impl<T: Send + 'static> CacheLoad<T> {
             let worker = self.worker.lock().unwrap().take().expect("native cache loader");
             let value = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-                eprintln!("native pipeline cache {}: join {:.3} ms", self.family, start.elapsed().as_secs_f64() * 1000.);
+                let _ = writeln!(std::io::stderr(), "native pipeline cache {}: join {:.3} ms", self.family, start.elapsed().as_secs_f64() * 1000.);
             }
             value
         })
@@ -151,11 +161,8 @@ pub(crate) struct CompilerState {
     pub(crate) hit_selections: Mutex<Vec<(ProgramKernel, ProgramKernel)>>,
     device: wgpu::Device,
     cache: CacheLoad<CacheState>,
-    /// Wall time per driver pipeline creation call; concurrent times overlap. On Metal a call
-    /// includes its wait for the process's compile admission (wgpu-hal metal/compile_admission.rs).
-    pub(crate) timings: Mutex<std::collections::BTreeMap<String, f64>>,
+    scheduler: std::sync::Arc<PipelineScheduler>,
     pending: std::sync::Arc<(Mutex<Pending>, std::sync::Condvar)>,
-    schedule: (Mutex<Schedule>, std::sync::Condvar),
     /// Driver creations so far; unchanged since the last save means nothing to persist.
     created: std::sync::atomic::AtomicUsize,
 }
@@ -164,6 +171,8 @@ struct CacheState {
     #[cfg(target_os = "macos")]
     archive_recipes: Option<Mutex<Vec<ArchiveRecipe>>>,
     cache: Option<wgpu::PipelineCache>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    segmented: bool,
     known: Mutex<Known>,
     persistence: std::sync::Arc<Persistence>,
     report: CacheReport,
@@ -171,12 +180,102 @@ struct CacheState {
     _store: Option<disk_cache::Store>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct CacheReport {
     pub(crate) path: PathBuf,
-    pub(crate) status: &'static str,
-    pub(crate) input_bytes: usize,
-    pub(crate) rejection: Option<String>,
+    pub(crate) admission: Admission,
 }
+
+/// The driver pipeline cache input admitted when this renderer opened its cache.
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Unsupported(UnsupportedReason),
+    Empty,
+    Accepted { bytes: usize, source: CacheSource },
+    Rejected { bytes: usize, reason: String },
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnsupportedReason {
+    NoopDevice,
+    SoftwareAdapter,
+    MetalWithoutArchives,
+    VulkanWithoutCacheControl,
+    Driver,
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum CacheSource {
+    Donor { populated: bool },
+    Local { covers_seed: bool },
+}
+
+impl Admission {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "unsupported",
+            Self::Empty => "empty",
+            Self::Accepted { .. } => "accepted",
+            Self::Rejected { .. } => "rejected",
+        }
+    }
+
+    pub fn input_bytes(&self) -> usize {
+        match self {
+            Self::Accepted { bytes, .. } | Self::Rejected { bytes, .. } => *bytes,
+            Self::Unsupported(_) | Self::Empty => 0,
+        }
+    }
+
+    pub fn rejection(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum Mode {
+    Native,
+    SystemCacheMarker,
+    Unsaved(UnsupportedReason),
+}
+
+impl Mode {
+    pub(crate) fn for_device(
+        mode: crate::DeviceMode, device_type: wgpu::DeviceType, backend: wgpu::Backend, device: &wgpu::Device,
+    ) -> Self {
+        if mode.noop() {
+            return Self::Unsaved(UnsupportedReason::NoopDevice);
+        }
+        // A pipeline cache can trigger a Gallivm crash on lavapipe. Re-enable
+        // it once sorted_glass_keeps_ray_boundary_identity passes with a warm cache.
+        if device_type == wgpu::DeviceType::Cpu {
+            return Self::Unsaved(UnsupportedReason::SoftwareAdapter);
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if backend == wgpu::Backend::Vulkan && !vulkan_cache_control(device) {
+            return Self::Unsaved(UnsupportedReason::VulkanWithoutCacheControl);
+        }
+        if device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return Self::Native;
+        }
+        if backend == wgpu::Backend::Metal {
+            return Self::SystemCacheMarker;
+        }
+        Self::Unsaved(UnsupportedReason::Driver)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn vulkan_cache_control(device: &wgpu::Device) -> bool {
+    unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
+        .is_some_and(|hal| hal.supports_pipeline_cache_segments())
+}
+
 /// Native blobs and ledgers must be published by the compiler generation
 /// that produced them. Ledger-only backends use ordinary cache entries.
 #[derive(Clone)]
@@ -215,14 +314,9 @@ impl PipelineTarget {
 /// A driver cache admitted by the backend, with its matching persistence target.
 pub(crate) struct NativeCache {
     pub(crate) cache: wgpu::PipelineCache,
-    pub(crate) path: PathBuf,
-    pub(crate) status: &'static str,
-    pub(crate) input_bytes: usize,
-    pub(crate) rejection: Option<String>,
+    pub(crate) report: CacheReport,
     target: PipelineTarget,
     loaded: Option<blake3::Hash>,
-    pub(crate) donor: bool,
-    pub(crate) covers_packaged_seed: bool,
 }
 
 impl NativeCache {
@@ -231,8 +325,9 @@ impl NativeCache {
         device: &wgpu::Device,
         adapter: &wgpu::AdapterInfo,
         family: disk_cache::PipelineFamily,
-        probe: bool,
+        accepts: Option<&dyn Fn(&disk_cache::PipelineInput) -> bool>,
     ) -> Option<Self> {
+        let probe = accepts.is_some();
         let (path, writer, mut input) = store.open_pipeline(device, adapter, family)?;
         let target = PipelineTarget::Native(writer);
         let mut retry_input = true;
@@ -250,16 +345,26 @@ impl NativeCache {
                 })
             };
             let Some(error) = pollster::block_on(scope.pop()) else {
-                let donor = input.as_ref().is_some_and(disk_cache::PipelineInput::is_populated_donor);
-                if !probe && let Some(accepted) = &input {
-                    store.accepted_pipeline(accepted);
-                }
+                let admission = match &input {
+                    Some(input) => {
+                        let eligible = accepts.is_some_and(|check| check(input));
+                        let source = match input {
+                            disk_cache::PipelineInput::Donor(_) => CacheSource::Donor {
+                                populated: eligible && input.is_populated_donor(),
+                            },
+                            disk_cache::PipelineInput::Local { .. } => CacheSource::Local {
+                                covers_seed: eligible && input.covers_packaged_seed(),
+                            },
+                        };
+                        if !probe { store.accepted_pipeline(input); }
+                        Admission::Accepted { bytes: input_bytes, source }
+                    }
+                    None => Admission::Empty,
+                };
                 return Some(Self {
-                    cache, path, target, input_bytes, rejection: None,
-                    status: if input.is_some() { "accepted" } else { "empty" },
+                    cache, target,
+                    report: CacheReport { path, admission },
                     loaded: if probe { None } else { input.as_deref().map(blake3::hash) },
-                    donor,
-                    covers_packaged_seed: input.as_ref().is_some_and(disk_cache::PipelineInput::covers_packaged_seed),
                 });
             };
             health.observe_source(&error);
@@ -290,23 +395,46 @@ impl NativeCache {
                 })
             };
             return Some(Self {
-                cache, path, target, input_bytes, rejection: Some(error.to_string()),
-                status: "rejected", loaded: None, donor: false, covers_packaged_seed: false,
+                cache, target, loaded: None,
+                report: CacheReport {
+                    path,
+                    admission: Admission::Rejected { bytes: input_bytes, reason: error.to_string() },
+                },
             });
         }
     }
 
-    fn state(self, store: disk_cache::Store) -> CacheState {
-        let known = Known::load(self.target.clone(), self.status == "accepted");
-        let mut state = CacheState::new(Some(&self.cache), known, Blob {
-            target: self.target.clone(),
-            marker: None,
+    fn state(self, _device: &wgpu::Device, store: disk_cache::Store) -> CacheState {
+        let known = Known::load(self.target.clone(), matches!(self.report.admission, Admission::Accepted { .. }));
+        let mut state = CacheState::new(Some(&self.cache), known, Blob::Native {
+            target: self.target,
             loaded: self.loaded,
-            save: true,
-        });
-        state.report = CacheReport {
-            path: self.path, status: self.status, input_bytes: self.input_bytes, rejection: self.rejection,
-        };
+        }, self.report);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Some(hal) = unsafe { _device.as_hal::<wgpu::hal::api::Vulkan>() } {
+            let cache = state.cache.as_ref().unwrap();
+            let known = state.known.get_mut().unwrap();
+            let mut bytes = 0;
+            state.segmented = cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
+                hal.enable_pipeline_cache_segments(cache);
+                if let PipelineTarget::Native(writer) = &known.target && let Some(writer) = writer.upgrade() {
+                    writer.read_segments(|data, recipes| {
+                        // The writer bounds these validated entries to this driver and device.
+                        if unsafe { hal.import_pipeline_cache_segment(cache, data) } {
+                            bytes += data.len();
+                            known.keys.extend(recipes);
+                        }
+                    });
+                }
+            }).is_some();
+            match &mut state.report.admission {
+                Admission::Accepted { bytes: previous, .. } => *previous += bytes,
+                admission @ Admission::Empty if bytes > 0 => {
+                    *admission = Admission::Accepted { bytes, source: CacheSource::Local { covers_seed: false } };
+                }
+                _ => {}
+            }
+        }
         state._store = Some(store);
         state
     }
@@ -314,24 +442,19 @@ impl NativeCache {
 
 /// Where a compiler's finished driver work is saved in the disk store.
 #[derive(Clone)]
-pub(crate) struct Blob {
-    /// The driver's pipeline-cache entry.
-    pub(crate) target: PipelineTarget,
-    /// Without a persistent pipeline cache: the entry recording that this process's driver work reached
-    /// the system shader cache.
-    pub(crate) marker: Option<std::path::PathBuf>,
-    /// Content of the entry the pipeline cache was loaded from: unchanged bytes are not rewritten.
-    pub(crate) loaded: Option<blake3::Hash>,
-    /// False for CPU-only release preparation, which cannot warm a driver's cache or its ledger.
-    pub(crate) save: bool,
-}
-impl Blob {
-    /// A compiler without a driver cache saves only its ledger.
+pub(crate) enum Blob {
+    Native {
+        target: PipelineTarget,
+        /// Unchanged native blobs do not need to be rewritten.
+        loaded: Option<blake3::Hash>,
+    },
+    /// Records that driver work reached Metal's system shader cache.
+    SystemCacheMarker(PathBuf),
+    Unsaved,
     #[cfg(test)]
-    pub(crate) fn ledger_only() -> Self {
-        Self { target: PathBuf::new().into(), marker: None, loaded: None, save: true }
-    }
+    LedgerOnly,
 }
+
 /// What of a compiler's driver work is on disk; one state for all its clones.
 struct Persistence {
     blob: Blob,
@@ -341,11 +464,12 @@ struct Persistence {
     /// A background save waits for the cache persistence worker. Set until that save holds `saved`,
     /// so a save asked for is never neither queued nor running.
     queued: std::sync::atomic::AtomicBool,
-    save_at_finish: std::sync::atomic::AtomicBool,
 }
 struct Saved {
     created: usize,
     hash: Option<blake3::Hash>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    segment: Option<wgpu::hal::vulkan::PipelineCacheSegment>,
     #[cfg(target_os = "macos")]
     archive: Option<SavedArchive>,
     #[cfg(target_os = "macos")]
@@ -394,11 +518,56 @@ struct Pending {
     workers: usize,
     failure: Option<String>,
 }
+/// Metal's general and path archives share creation and checkpoint policy on one device.
+#[derive(Default)]
+struct PipelineScheduler {
+    admission: (Mutex<Schedule>, std::sync::Condvar),
+    save_at_finish: std::sync::atomic::AtomicUsize,
+    background_checkpoint: Mutex<()>,
+    // Wall time in each pipeline creation call, including the HAL's compiler admission.
+    timings: Mutex<std::collections::BTreeMap<String, f64>>,
+}
+
+impl PipelineScheduler {
+    fn batch_at_finish(&self) {
+        self.save_at_finish.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // Every archive family on this scheduler uses the same gate. Wait for
+        // a checkpoint that entered before the flag changed to finish.
+        drop(self.background_checkpoint.lock().unwrap());
+    }
+
+    fn background_checkpoint(&self, save: impl FnOnce()) {
+        let _checkpoint = self.background_checkpoint.lock().unwrap();
+        if !self.batches_at_finish() {
+            save();
+        }
+    }
+
+    fn batches_at_finish(&self) -> bool {
+        self.save_at_finish.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) struct SetupBatch<'a>(&'a PipelineScheduler);
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Drop for SetupBatch<'_> {
+    fn drop(&mut self) {
+        self.0.save_at_finish.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Driver pipeline creation around critical-path work (the hardware encoder attach).
 #[derive(Default)]
 struct Schedule {
     critical: bool,
     foreground_creations: usize,
+}
+impl Schedule {
+    fn blocks(&self, background: bool) -> bool {
+        self.critical && (background || self.foreground_creations >= crate::constants::CRITICAL_PIPELINE_THREADS)
+    }
 }
 /// One admitted driver pipeline creation; frees its place when dropped.
 struct Permit<'a> { schedule: &'a (Mutex<Schedule>, std::sync::Condvar), background: bool }
@@ -413,27 +582,35 @@ impl Drop for Permit<'_> {
 impl<'a> Permit<'a> {
     fn new(schedule: &'a (Mutex<Schedule>, std::sync::Condvar), background: bool) -> Self {
         let (state, signal) = schedule;
-        let mut state = signal.wait_while(state.lock().unwrap(), |s| {
-            s.critical && (background || s.foreground_creations >= crate::constants::CRITICAL_PIPELINE_THREADS)
-        }).unwrap();
+        let mut state = signal.wait_while(state.lock().unwrap(), |s| s.blocks(background)).unwrap();
         if !background { state.foreground_creations += 1; }
         Self { schedule, background }
     }
 }
 impl CacheState {
+    fn unsaved(store: &disk_cache::Store, admission: Admission) -> Self {
+        Self::new(None, Known::load(PathBuf::new(), false), Blob::Unsaved, CacheReport {
+            path: store.path("shader-warm", 1, blake3::hash(b"")),
+            admission,
+        })
+    }
+
     fn new(
         cache: Option<&wgpu::PipelineCache>,
         known: Known,
         blob: Blob,
+        report: CacheReport,
     ) -> Self {
-        let report = CacheReport {
-            path: blob.marker.clone().unwrap_or_default(),
-            status: "unsupported", input_bytes: 0, rejection: None,
+        let hash = match &blob {
+            Blob::Native { loaded, .. } => *loaded,
+            _ => None,
         };
         let persistence = std::sync::Arc::new(Persistence {
             saved: Mutex::new(Some(Saved {
                 created: 0,
-                hash: blob.loaded,
+                hash,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                segment: None,
                 #[cfg(target_os = "macos")]
                 archive: None,
                 #[cfg(target_os = "macos")]
@@ -441,12 +618,13 @@ impl CacheState {
             })),
             blob,
             queued: Default::default(),
-            save_at_finish: Default::default(),
         });
         Self {
             #[cfg(target_os = "macos")]
             archive_recipes: cache.and_then(|cache|
                 cache.with_hal_cache::<wgpu::hal::api::Metal, _>(|_| Mutex::default())),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            segmented: false,
             cache: cache.cloned(), known: Mutex::new(known), persistence, report, _store: None,
         }
     }
@@ -455,61 +633,81 @@ impl CacheState {
 impl Compiler {
     #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, known: Known, blob: Blob) -> Self {
-        Self::with_cache(device, CacheLoad::ready(CacheState::new(cache, known, blob)))
+        let admission = if cache.is_some() {
+            Admission::Empty
+        } else {
+            Admission::Unsupported(UnsupportedReason::NoopDevice)
+        };
+        let report = CacheReport { path: PathBuf::new(), admission };
+        Self::with_cache(device, CacheLoad::ready(CacheState::new(cache, known, blob, report)), Default::default())
     }
 
     pub(crate) fn general(
         device: &wgpu::Device,
         store: &disk_cache::Store,
         adapter: &wgpu::AdapterInfo,
-        native: bool,
-        prepare_release: bool,
+        mode: Mode,
     ) -> Self {
-        let metal = adapter.backend == wgpu::Backend::Metal;
-        let fallback = move |store: &disk_cache::Store| {
-            let marker = store.path("shader-warm", 1, blake3::hash(b""));
-            let ledger = store.path("pipeline-keys", 1, blake3::hash(b""));
-            let warm = !native && metal && disk_cache::read(&marker).is_some();
-            let mut state = CacheState::new(None, Known::load(ledger, warm), Blob {
-                target: marker.clone().into(),
-                marker: (!native).then(|| marker.clone()),
-                loaded: None,
-                save: !prepare_release && !native,
-            });
-            state.report.path = marker;
-            state.report.status = if native { "empty" } else { "unsupported" };
-            state
+        let cache = match mode {
+            Mode::Native => {
+                let (device, mut store, adapter) = (device.clone(), store.clone(), adapter.clone());
+                CacheLoad::start("general", move || {
+                    match NativeCache::open(&mut store, &device, &adapter, disk_cache::PipelineFamily::General, None) {
+                        Some(native) => native.state(&device, store),
+                        // Preserve the empty-input report if no native cache could open.
+                        None => CacheState::unsaved(&store, Admission::Empty),
+                    }
+                })
+            }
+            Mode::SystemCacheMarker => {
+                let marker = store.path("shader-warm", 1, blake3::hash(b""));
+                let ledger = store.path("pipeline-keys", 1, blake3::hash(b""));
+                let known = Known::load(ledger, disk_cache::read(&marker).is_some());
+                let report = CacheReport {
+                    path: marker.clone(),
+                    admission: Admission::Unsupported(UnsupportedReason::MetalWithoutArchives),
+                };
+                CacheLoad::ready(CacheState::new(None, known, Blob::SystemCacheMarker(marker), report))
+            }
+            Mode::Unsaved(reason) => CacheLoad::ready(CacheState::unsaved(store, Admission::Unsupported(reason))),
         };
-        let cache = if native {
-            let (device, mut store, adapter) = (device.clone(), store.clone(), adapter.clone());
-            CacheLoad::start("general", move || {
-                match NativeCache::open(&mut store, &device, &adapter, disk_cache::PipelineFamily::General, false) {
-                    Some(native) => native.state(store),
-                    None => fallback(&store),
-                }
-            })
-        } else {
-            CacheLoad::ready(fallback(store))
-        };
-        Self::with_cache(device, cache)
+        Self::with_cache(device, cache, Default::default())
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn queued_path(device: wgpu::Device, mut store: disk_cache::Store, adapter: wgpu::AdapterInfo) -> Option<Self> {
-        let native = NativeCache::open(&mut store, &device, &adapter, disk_cache::PipelineFamily::QueuedPath, false)?;
-        Some(Self::with_cache(&device, CacheLoad::ready(native.state(store))))
+    pub(crate) fn queued_path(device: wgpu::Device, store: disk_cache::Store, adapter: wgpu::AdapterInfo) -> Option<Self> {
+        Self::open_path_cache(&device, store, &adapter, Default::default())
     }
 
-    fn with_cache(device: &wgpu::Device, cache: CacheLoad<CacheState>) -> Self {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_path_archive(&self, store: disk_cache::Store, adapter: &wgpu::AdapterInfo) -> Option<Self> {
+        Self::open_path_cache(&self.device, store, adapter, self.scheduler.clone())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    fn open_path_cache(
+        device: &wgpu::Device,
+        mut store: disk_cache::Store,
+        adapter: &wgpu::AdapterInfo,
+        scheduler: std::sync::Arc<PipelineScheduler>,
+    ) -> Option<Self> {
+        let native = NativeCache::open(&mut store, device, adapter, disk_cache::PipelineFamily::QueuedPath, None)?;
+        Some(Self::with_cache(device, CacheLoad::ready(native.state(device, store)), scheduler))
+    }
+
+    fn with_cache(
+        device: &wgpu::Device,
+        cache: CacheLoad<CacheState>,
+        scheduler: std::sync::Arc<PipelineScheduler>,
+    ) -> Self {
         Self(std::sync::Arc::new(CompilerState {
             loss: crate::gpu_memory::session_loss(device),
             #[cfg(test)]
             hit_selections: Default::default(),
             device: device.clone(),
             cache,
-            timings: Default::default(),
+            scheduler,
             pending: Default::default(),
-            schedule: Default::default(),
             created: Default::default(),
         }))
     }
@@ -528,6 +726,9 @@ impl Compiler {
         recipe: Option<blake3::Hash>,
         create: impl FnOnce(Option<&wgpu::PipelineCache>) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let pipeline = wgpu::hal::vulkan::with_pipeline_cache_recipe(recipe.map(|key| *key.as_bytes()), || create(self.cache()))?;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let pipeline = create(self.cache())?;
         // A save snapshots the counter and ledger together. Publish the recipe
         // only after the driver has completed the creation.
@@ -547,13 +748,13 @@ impl Compiler {
     /// Mark critical-path driver work (encoder attach) in flight or finished. While it
     /// runs, install creations are throttled and background variants wait.
     pub(crate) fn set_critical(&self, critical: bool) {
-        self.schedule.0.lock().unwrap().critical = critical;
-        self.schedule.1.notify_all();
+        self.scheduler.admission.0.lock().unwrap().critical = critical;
+        self.scheduler.admission.1.notify_all();
     }
     /// Admit one creation: at most CRITICAL_PIPELINE_THREADS at once during critical
     /// work; background variants only once it has finished.
     fn permit(&self, background: bool) -> Permit<'_> {
-        Permit::new(&self.schedule, background)
+        Permit::new(&self.scheduler.admission, background)
     }
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
@@ -563,17 +764,14 @@ impl Compiler {
     /// thread. Setup, a dropped library renderer and `settle_pipelines` need the cache on disk
     /// before they return; renders never do, and call `save_soon`.
     ///
-    /// Saving takes no creation permit and waits for none: the driver's cache object is safe to read
-    /// while pipelines are created through it (Vulkan synchronizes it internally; the Metal binary
-    /// archive is locked around additions and serialization, and an addition that meets a
-    /// serialization is deferred instead of waiting). A pipeline that finishes during the save is
-    /// in the next one.
+    /// Vulkan serializes completed batches in isolation. Metal defers additions that
+    /// meet serialization. Work finishing during a save can be included in the next one.
     pub(crate) fn save(&self) -> Result<()> {
         let persistence = &*self.cache.get().persistence;
-        if self.loss.is_lost() || !persistence.blob.save {
+        if self.loss.is_lost() || matches!(persistence.blob, Blob::Unsaved) {
             return Ok(());
         }
-        // Serialize snapshot and publication together so an older save cannot
+        // Serialize encoding and publication together so an older save cannot
         // overwrite a newer ledger or acknowledge its dirty state.
         let mut saved = persistence.saved.lock().unwrap();
         match saved.as_mut() {
@@ -592,30 +790,76 @@ impl Compiler {
         if let Some(recipes) = &self.cache.get().archive_recipes {
             return self.save_archive(saved, recipes);
         }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if self.cache.get().segmented {
+            return self.save_segments(saved).map(|_| ());
+        }
         let persistence = &*self.cache.get().persistence;
-        // Snapshot the keys before the blob: a variant finishing during serialization must not
-        // be recorded as warm unless its binary is in the saved blob.
         let (known, created) = {
             let known = self.cache.get().known.lock().unwrap();
             (known.snapshot(), self.created())
         };
         if created != saved.created {
-            if let Some(marker) = &persistence.blob.marker {
+            if let Blob::SystemCacheMarker(marker) = &persistence.blob {
                 if !self.publish("shader-warm", 4, || disk_cache::write_entry(marker, b"warm"))? {
                     return Ok(());
                 }
             }
-            if let Some(cache) = self.cache() {
-                let step = crate::timing::begin_cache_save(&self.device, "serialize", "pipeline");
-                if self.loss.is_lost() { return Ok(()); }
-                let data = cache.get_data();
-                step.finish(data.as_ref().map_or(0, Vec::len), data.is_some());
-                let Some(data) = data else { return Ok(()); };
-                if !self.save_blob(saved, &data)? { return Ok(()); }
-            }
             saved.created = created;
         }
         self.publish_known(known)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn save_segments(&self, saved: &mut Saved) -> Result<bool> {
+        use wgpu::hal::api::Vulkan;
+
+        let cache = self.cache().unwrap();
+        let Some(hal) = (unsafe { self.device.as_hal::<Vulkan>() }) else { return Ok(true); };
+        let Blob::Native { target: PipelineTarget::Native(writer), .. } = &self.cache.get().persistence.blob
+        else { unreachable!("segmented cache without a writer"); };
+        let Some(writer) = writer.upgrade() else { return Ok(true); };
+        let created = self.created();
+        let publish = |saved: &mut Saved| -> Result<bool> {
+            if let Some(segment) = &saved.segment {
+                let written = self.publish("pipeline-segment", segment.data.len(), ||
+                    writer.publish_segment(&segment.data, &segment.recipes))?;
+                saved.segment = None;
+                if !written {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| eprintln!(
+                        "WARNING: Pipeline cache store budget refused a Vulkan cache segment. New entries remain available in this process."
+                    ));
+                }
+                return Ok(written);
+            }
+            Ok(true)
+        };
+        // Retain one serialized batch for an I/O retry. Even if the retry
+        // fails, merge newly completed work and release its driver handles.
+        let retry = publish(saved);
+        let capture = matches!(retry, Ok(true));
+        let segment = cache.with_hal_cache::<Vulkan, _>(|cache| {
+            if !hal.pipeline_cache_segment_pending(cache) {
+                return Ok(None);
+            }
+            let step = capture.then(|| crate::timing::begin_cache_save(&self.device, "serialize", "pipeline-segment"));
+            // The HAL device and cache both belong to this compiler.
+            let segment = unsafe { hal.take_pipeline_cache_segment(cache, capture) };
+            if let Some(step) = step {
+                step.finish(segment.as_ref().ok().and_then(Option::as_ref).map_or(0, |s| s.data.len()), segment.is_ok());
+            }
+            segment
+        }).transpose()?;
+        if !retry? {
+            return Ok(false);
+        }
+        saved.segment = segment.flatten();
+        let written = publish(saved)?;
+        if written {
+            saved.created = created;
+        }
+        Ok(written)
     }
 
     #[cfg(target_os = "macos")]
@@ -663,7 +907,9 @@ impl Compiler {
     fn save_blob(&self, saved: &mut Saved, data: &[u8]) -> Result<bool> {
         let hash = blake3::hash(data);
         if saved.hash != Some(hash) {
-            let target = &self.cache.get().persistence.blob.target;
+            let Blob::Native { target, .. } = &self.cache.get().persistence.blob else {
+                unreachable!("driver cache without a native save target");
+            };
             if !self.publish("pipeline", data.len(), || target.publish_blob(data))? {
                 return Ok(false);
             }
@@ -689,12 +935,18 @@ impl Compiler {
         step.finish(bytes, matches!(written, Ok(true)));
         Ok(written?)
     }
-    /// A dedicated setup compiler publishes its complete Metal descriptor batch
-    /// once. Subsequent additions to an already serialized writable archive
-    /// can make the driver refuse to serialize the remaining render pipelines.
+    /// Before a setup batch creates pipelines, disable background saves for
+    /// every archive on its scheduler. The final explicit save seals each archive.
     pub(crate) fn save_batch_at_finish(&self) {
-        let _saved = self.cache.get().persistence.saved.lock().unwrap();
-        self.cache.get().persistence.save_at_finish.store(true, std::sync::atomic::Ordering::Release);
+        self.scheduler.batch_at_finish();
+    }
+
+    /// Defer render checkpoints while setup builds a prepared archive.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn begin_setup_batch(&self) -> Option<SetupBatch<'_>> {
+        if !self.cache.get().segmented { return None; }
+        self.scheduler.batch_at_finish();
+        Some(SetupBatch(&self.scheduler))
     }
 
     /// Save in the background, on the cache persistence worker: the caller never waits for the
@@ -705,14 +957,32 @@ impl Compiler {
     /// temporary file. A failed save is retried by the next request, as its dirty state is kept.
     pub(crate) fn save_soon(&self) {
         let persistence = &*self.cache.get().persistence;
-        if self.loss.is_lost() || !persistence.blob.save
-            || persistence.save_at_finish.load(std::sync::atomic::Ordering::Acquire) {
+        if self.loss.is_lost() || matches!(persistence.blob, Blob::Unsaved)
+            || self.scheduler.batches_at_finish() {
             return;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let segmented = false;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let segmented = self.cache.get().segmented;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if segmented {
+            type Vulkan = wgpu::hal::api::Vulkan;
+            let pending = unsafe { self.device.as_hal::<Vulkan>() }.is_some_and(|hal| {
+                self.cache().unwrap().with_hal_cache::<Vulkan, _>(|cache| hal.pipeline_cache_segment_pending(cache))
+                    .unwrap_or(false)
+            });
+            // A serialized batch is retained across a failed write, after its
+            // driver handles have been drained. Retry it at the next milestone.
+            if !pending && !persistence.saved.try_lock().ok()
+                .is_some_and(|saved| saved.as_ref().is_some_and(|saved| saved.segment.is_some())) {
+                return;
+            }
         }
         // A save in flight holds `saved`: work finished since it began needs the save queued behind it.
         if let Ok(saved) = persistence.saved.try_lock() {
             let Some(saved) = saved.as_ref() else { return; };
-            if saved.created == self.created() && !self.cache.get().known.lock().unwrap().added {
+            if !segmented && saved.created == self.created() && !self.cache.get().known.lock().unwrap().added {
                 return;
             }
         }
@@ -728,12 +998,12 @@ impl Compiler {
             // (`save_pending`), and one made from here on queues the save after this one.
             let mut saved = persistence.saved.lock().unwrap();
             persistence.queued.store(false, std::sync::atomic::Ordering::Release);
-            if persistence.save_at_finish.load(std::sync::atomic::Ordering::Acquire) { return; }
             // Cache availability never controls rendering; the save's receipts say what was written.
-            if let Some(saved) = saved.as_mut() {
-                if let Some(compiler) = compiler.upgrade() {
-                    let _ = Compiler(compiler).save_holding(saved);
-                }
+            if let (Some(saved), Some(compiler)) = (saved.as_mut(), compiler.upgrade()) {
+                let compiler = Compiler(compiler);
+                compiler.scheduler.background_checkpoint(|| {
+                    let _ = compiler.save_holding(saved);
+                });
             }
         });
     }
@@ -758,6 +1028,33 @@ impl Compiler {
         (saved.created, saved.hash)
     }
 
+    /// Explicit setup checkpoints still export the single-archive interchange
+    /// consumed by seed packaging, including when the supervisor stops warmup.
+    pub(crate) fn checkpoint_setup_cache(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if self.cache.get().segmented {
+            let mut saved = self.cache.get().persistence.saved.lock().unwrap();
+            let saved = saved.as_mut().expect("live compiler");
+            type Vulkan = wgpu::hal::api::Vulkan;
+            let hal = unsafe { self.device.as_hal::<Vulkan>() }.expect("segmented Vulkan device");
+            let cache = self.cache().expect("segmented Vulkan cache");
+            let drained = cache.with_hal_cache::<Vulkan, _>(|cache| {
+                // Both owners belong to this compiler. Setup exports the live
+                // archive below, so there is no separate batch to serialize.
+                unsafe { hal.take_pipeline_cache_segment(cache, false) }
+            }).expect("segmented Vulkan cache")?;
+            debug_assert!(drained.is_none());
+            let known = self.cache.get().known.lock().unwrap();
+            let data = cache.get_data().context("driver refused to export the setup cache")?;
+            anyhow::ensure!(self.save_blob(saved, &data)?, "setup could not persist the driver cache");
+            anyhow::ensure!(known.save()?, "setup could not persist the pipeline recipe ledger");
+            saved.segment = None;
+            saved.created = self.created();
+            return Ok(());
+        }
+        self.save()
+    }
+
     pub(crate) fn verify_saved(&self, path: &std::path::Path) -> Result<()> {
         let saved = self.cache.get().persistence.saved.lock().unwrap();
         let saved = saved.as_ref().expect("live compiler");
@@ -769,13 +1066,6 @@ impl Compiler {
         let only_exclusions = saved.archive.as_ref().is_some_and(|archive| archive.all_excluded);
         #[cfg(not(target_os = "macos"))]
         let only_exclusions = false;
-        #[cfg(target_os = "macos")]
-        let opaque_cache = self.cache.get().archive_recipes.is_none();
-        #[cfg(not(target_os = "macos"))]
-        let opaque_cache = true;
-        if opaque_cache && saved.created != self.created() && self.cache().is_some_and(|cache| cache.get_data().is_none()) {
-            anyhow::bail!("driver refused to serialize the pipeline cache ({} of {} creations persisted)", saved.created, self.created());
-        }
         anyhow::ensure!(saved.created == self.created()
             && (only_exclusions
                 || disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == saved.hash)),
@@ -784,9 +1074,9 @@ impl Compiler {
         if let Some(archive) = &saved.archive {
             let coverage = archive.coverage;
             if coverage.archived != 0 || coverage.excluded != 0 {
-                eprintln!("Metal pipeline cache archived {} new pipelines and excluded {}.", coverage.archived, coverage.excluded);
+                let _ = writeln!(std::io::stderr(), "Metal pipeline cache archived {} new pipelines and excluded {}.", coverage.archived, coverage.excluded);
                 if coverage.excluded != 0 {
-                    eprintln!("Rendering will compile excluded pipelines on demand.");
+                    let _ = writeln!(std::io::stderr(), "Rendering will compile excluded pipelines on demand.");
                 }
             }
         }
@@ -795,12 +1085,14 @@ impl Compiler {
     /// Replace the recipe hints for a test and keep the current native generation.
     #[cfg(test)]
     pub(crate) fn with_known(&self, known: Known) -> Self {
-        let mut state = CacheState::new(self.cache(), known, Blob {
-            loaded: self.saved().1,
-            ..self.cache.get().persistence.blob.clone()
-        });
-        state._store = self.cache.get()._store.clone();
-        Self::with_cache(&self.device, CacheLoad::ready(state))
+        let current = self.cache.get();
+        let mut blob = current.persistence.blob.clone();
+        if let Blob::Native { loaded, .. } = &mut blob {
+            *loaded = self.saved().1;
+        }
+        let mut state = CacheState::new(self.cache(), known, blob, current.report.clone());
+        state._store = current._store.clone();
+        Self::with_cache(&self.device, CacheLoad::ready(state), self.scheduler.clone())
     }
     /// Block until every background variant has finished; a failed worker is an error.
     pub(crate) fn settle(&self) -> Result<()> {
@@ -849,12 +1141,17 @@ impl Compiler {
     fn time(&self, label: Option<&str>, start: std::time::Instant) {
         let ms=start.elapsed().as_secs_f64()*1000.;
         crate::timing::creation(&self.device,label.unwrap_or("pipeline"),"pipeline",0.,ms);
-        *self
+        *self.scheduler
             .timings
             .lock()
             .unwrap()
             .entry(label.unwrap_or("pipeline").into())
             .or_default() += ms;
+    }
+    pub(crate) fn pipeline_timings(&self) -> Vec<(String, f64)> {
+        self.scheduler.timings.lock().unwrap().iter()
+            .map(|(name, ms)| (name.clone(), *ms))
+            .collect()
     }
     /// A private specialization cache is published by its owner. Only a creation through
     /// this compiler's cache can have added data to its checkpoint.
@@ -906,6 +1203,9 @@ impl Compiler {
             return Ok(result);
         }
 
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let result = wgpu::hal::vulkan::with_pipeline_cache_recipe(recipe.map(|key| *key.as_bytes()), create)?;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let result = create()?;
         if let Some(recipe) = recipe {
             let mut known = self.cache.get().known.lock().unwrap();
@@ -945,6 +1245,7 @@ impl Compiler {
         threads: u32,
     ) -> Result<wgpu::ComputePipeline> {
         let label = "specialized path stage";
+        let _permit = self.permit(true);
         let start = std::time::Instant::now();
         let _driver = vork_slang::progress::driver_guard();
         let _progress = vork_slang::progress::Job::pipeline(label);
@@ -967,10 +1268,12 @@ impl Compiler {
     pub(crate) fn is_known(&self, key: &blake3::Hash) -> bool {
         self.cache.get().known.lock().unwrap().keys.contains(key.as_bytes())
     }
+    #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn is_known_input(&self,key:Option<blake3::Hash>)->bool {
         key.is_some_and(|key|self.is_known(&key))
     }
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn remember(&self, key: impl Into<Option<blake3::Hash>>) {
         let Some(key)=key.into() else {return;};
         self.cache.get().known.lock().unwrap().remember(key);
@@ -999,6 +1302,13 @@ impl Compiler {
 }
 /// Moda's 2D pipelines are created like vork's own: through the persistent pipeline cache (a Metal binary archive
 /// on macOS), admitted, timed and counted, so a save after new canvas pipelines writes them to disk.
+fn canvas_recipe(hint: &str) -> blake3::Hash {
+    // This usage hint only schedules construction of the current descriptor.
+    // It never suppresses construction or supplies a shader, layout or slot.
+    blake3::Hasher::new().update(b"canvas-usage-v1")
+        .update(hint.as_bytes()).finalize()
+}
+
 impl moda_text_draw::device::PipelineHost for Compiler {
     fn gpu_lost(&self) -> bool { self.loss.is_lost() }
     fn wait_for_gpu(&self, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>,
@@ -1011,14 +1321,14 @@ impl moda_text_draw::device::PipelineHost for Compiler {
     fn poll_failed(&self, error: &wgpu::PollError) {
         crate::gpu_memory::observe_poll(&self.device, error);
     }
-    fn has_capture_hint(&self, hint: &str) -> bool { self.is_known(&blake3::hash(hint.as_bytes())) }
+    fn has_capture_hint(&self, hint: &str) -> bool { self.is_known(&canvas_recipe(hint)) }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn optional(&self, family: &'static str, hint: Option<&str>, build: moda_text_draw::device::OptionalBuild<'_>) -> Result<()> {
         // The device host serializes canvas variants on its own worker. Scene preparation
         // and required driver compiles can proceed throughout a canvas compile.
         let start = std::time::Instant::now();
-        self.record_creation(hint.map(|hint| blake3::hash(hint.as_bytes())), ||
+        self.record_creation(hint.map(canvas_recipe), ||
             moda_text_draw::device::scoped_creation(&self.device, || build(self.cache())))?;
         self.time(Some(family), start);
         self.save_soon();
@@ -1089,6 +1399,116 @@ impl Known {
     }
 }
 #[cfg(test)]
+#[test]
+fn batch_mode_waits_for_an_in_flight_background_checkpoint() -> Result<()> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let scheduler = PipelineScheduler::default();
+    let (entered, saving) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    let (finished, switched) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+
+    std::thread::scope(|scope| -> Result<()> {
+        let scheduler = &scheduler;
+        scope.spawn(move || {
+            scheduler.background_checkpoint(|| {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(timeout).unwrap();
+            });
+        });
+        saving.recv_timeout(timeout)?;
+        scope.spawn(move || {
+            scheduler.batch_at_finish();
+            finished.send(()).unwrap();
+        });
+        let deadline = Instant::now() + timeout;
+        while !scheduler.batches_at_finish() {
+            anyhow::ensure!(Instant::now() < deadline, "batch transition did not start");
+            std::thread::yield_now();
+        }
+        let premature = switched.recv_timeout(Duration::from_millis(50));
+        release.send(())?;
+        assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
+        switched.recv_timeout(timeout)?;
+        scheduler.background_checkpoint(|| panic!("batch mode admitted a background checkpoint"));
+        Ok(())
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod metal_scheduler_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Metal GPU with binary archives"]
+    fn metal_schedulers_share_encoder_admission() -> Result<()> {
+        let renderer = Renderer::new()?;
+        renderer.compiler.set_critical(true);
+        let path = renderer.metal_path_archive().context("Metal path archive")?;
+        assert!(path.scheduler.admission.0.lock().unwrap().blocks(true));
+        let general = renderer.compiler.permit(false);
+        let path_permits: Vec<_> = (1..crate::constants::CRITICAL_PIPELINE_THREADS)
+            .map(|_| path.permit(false)).collect();
+        assert!(renderer.compiler.scheduler.admission.0.lock().unwrap().blocks(false));
+        assert!(path.scheduler.admission.0.lock().unwrap().blocks(false));
+        drop(path_permits);
+        drop(general);
+        renderer.compiler.set_critical(false);
+        assert!(!path.scheduler.admission.0.lock().unwrap().blocks(true));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Metal GPU with binary archives"]
+    fn metal_schedulers_batch_path_checkpoint_at_finish() -> Result<()> {
+        let renderer = Renderer::new()?;
+        renderer.compiler.save_batch_at_finish();
+        let path = renderer.metal_path_archive().context("Metal path archive")?;
+        create_pipeline(&renderer.device, path, "scheduler checkpoint test");
+        assert!(!path.save_pending());
+        assert_eq!(path.saved().0, 0);
+        path.save()?;
+        path.verify_saved(&path.cache_report().path)?;
+        assert_eq!(path.saved().0, 1);
+        assert!(path.saved().1.is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Metal GPU with binary archives"]
+    fn metal_schedulers_report_both_pipeline_families() -> Result<()> {
+        let renderer = Renderer::new()?;
+        renderer.compiler.save_batch_at_finish();
+        create_pipeline(&renderer.device, &renderer.compiler, "scheduler general test");
+        let before = renderer.pipeline_timings();
+        assert!(before.iter().any(|(label, ms)| label == "scheduler general test" && *ms > 0.));
+        assert!(renderer.metal_path.get().is_none());
+        let path = renderer.metal_path_archive().context("Metal path archive")?;
+        create_pipeline(&renderer.device, path, "scheduler path test");
+        let after = renderer.pipeline_timings();
+        assert!(before.iter().all(|entry| after.contains(entry)));
+        assert!(after.iter().any(|(label, ms)| label == "scheduler path test" && *ms > 0.));
+        Ok(())
+    }
+
+    fn create_pipeline(device: &wgpu::Device, compiler: &Compiler, label: &str) {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+                 @compute @workgroup_size(1) fn main() { out[0] = 73u; }".into(),
+            ),
+        });
+        compiler.compute_cached(&wgpu::ComputePipelineDescriptor {
+            label: Some(label), layout: None, module: &module, entry_point: Some("main"),
+            compilation_options: Default::default(), cache: None,
+        });
+    }
+}
+
+#[cfg(test)]
 mod known_persistence_tests {
     use super::*;
 
@@ -1108,8 +1528,8 @@ mod known_persistence_tests {
         let root = tempfile::tempdir()?;
         let ledger = root.path().join("keys.entry");
         let blob = root.path().join("pipeline.entry");
-        let compiler = Compiler::new(device, Some(&cache), Known::load(ledger.clone(), false), Blob {
-            target: blob.clone().into(), marker: None, loaded: None, save: true,
+        let compiler = Compiler::new(device, Some(&cache), Known::load(ledger.clone(), false), Blob::Native {
+            target: blob.clone().into(), loaded: None,
         });
         compiler.save_batch_at_finish();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1170,11 +1590,186 @@ mod known_persistence_tests {
     }
 
     #[test]
+    fn software_adapter_keeps_keys_without_writing_driver_cache_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        let renderer = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let mode = Mode::for_device(
+            crate::DeviceMode::Hardware, wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan, &renderer.device,
+        );
+        let compiler = Compiler::general(&renderer.device, &store, &renderer.adapter_info, mode);
+        let key = blake3::hash(b"software pipeline");
+        compiler.record_creation(Some(key), || Ok(()))?;
+        compiler.save_soon();
+        assert!(!compiler.save_pending());
+        compiler.save()?;
+
+        assert_eq!(compiler.cache_report().admission, Admission::Unsupported(UnsupportedReason::SoftwareAdapter));
+        assert!(compiler.is_known(&key));
+        assert!(root.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn vulkan_without_cache_control_skips_native_cache() -> Result<()> {
+        let renderer = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let mode = Mode::for_device(
+            crate::DeviceMode::Hardware, wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan, &renderer.device,
+        );
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        let compiler = Compiler::general(&renderer.device, &store, &renderer.adapter_info, mode);
+        assert_eq!(compiler.cache_report().admission, Admission::Unsupported(UnsupportedReason::VulkanWithoutCacheControl));
+        assert!(compiler.cache().is_none());
+        compiler.save()?;
+        assert!(root.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
+    fn setup_archives_reopen_without_duplicate_segments() -> Result<()> {
+        type Vulkan = wgpu::hal::api::Vulkan;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let open_device = || pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }));
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        let general = |device| Compiler::general(device, &store, &adapter.get_info(), Mode::Native);
+        let queued = |device: &wgpu::Device| {
+            Compiler::queued_path(device.clone(), store.clone(), adapter.get_info()).unwrap()
+        };
+        let compile = |device: &wgpu::Device, compiler: &Compiler, size| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(format!("@compute @workgroup_size({size}) fn main() {{}}").into()),
+            });
+            compiler.compute_cached(&wgpu::ComputePipelineDescriptor {
+                label: None, layout: None, module: &module, entry_point: Some("main"),
+                compilation_options: Default::default(), cache: None,
+            })
+        };
+        let pending = |device: &wgpu::Device, compiler: &Compiler| {
+            let hal = unsafe { device.as_hal::<Vulkan>() }.unwrap();
+            compiler.cache().unwrap().with_hal_cache::<Vulkan, _>(|cache|
+                hal.pipeline_cache_segment_pending(cache)).unwrap()
+        };
+        let assert_no_segments = || -> Result<()> {
+            for entry in root.path().read_dir()? {
+                assert!(!entry?.file_name().to_string_lossy().contains(".pipeline-v3.segment-"));
+            }
+            Ok(())
+        };
+        let (device, _queue) = open_device()?;
+        let setup_compilers = [general(&device), queued(&device)];
+        let mut prepared_bytes = Vec::new();
+        for (compiler, size) in setup_compilers.into_iter().zip([7, 9]) {
+            let _batch = compiler.begin_setup_batch().expect("Vulkan setup batch");
+            let _pipeline = compile(&device, &compiler, size);
+            assert!(pending(&device, &compiler));
+            compiler.checkpoint_setup_cache()?;
+            assert!(!pending(&device, &compiler));
+            let bytes = disk_cache::read_pipeline(&compiler.cache_report().path).unwrap().len();
+            prepared_bytes.push((bytes, size));
+        }
+        assert_no_segments()?;
+
+        let (reopened, _queue) = open_device()?;
+        for (compiler, (expected, size)) in [general(&reopened), queued(&reopened)].into_iter().zip(prepared_bytes) {
+            assert!(matches!(compiler.cache_report().admission, Admission::Accepted { bytes, .. } if bytes == expected));
+            let _pipeline = compile(&reopened, &compiler, size);
+            assert!(!pending(&reopened, &compiler), "prepared pipeline must hit after reopening");
+            assert!(!compiler.save_pending(), "warm pipeline hit must not queue publication");
+            compiler.save()?;
+        }
+        assert_no_segments()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
+    fn quota_refusal_releases_completed_vulkan_caches() -> Result<()> {
+        type Vulkan = wgpu::hal::api::Vulkan;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }))?;
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        let compiler = Compiler::general(&device, &store, &adapter.get_info(), Mode::Native);
+        compiler.save_batch_at_finish();
+        assert!(compiler.cache.get().segmented);
+        let compile_and_dispatch = |size| -> Result<()> {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(format!(
+                    "@compute @workgroup_size({size}) fn main() {{}}"
+                ).into()),
+            });
+            let pipeline = compiler.compute_cached(&wgpu::ComputePipelineDescriptor {
+                label: None, layout: None, module: &module, entry_point: Some("main"),
+                compilation_options: Default::default(), cache: None,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            Ok(())
+        };
+        let pending = || {
+            let hal = unsafe { device.as_hal::<Vulkan>() }.unwrap();
+            compiler.cache().unwrap().with_hal_cache::<Vulkan, _>(|cache|
+                hal.pipeline_cache_segment_pending(cache)).unwrap()
+        };
+
+        compile_and_dispatch(1)?;
+        compiler.checkpoint_setup_cache()?;
+        let path = &compiler.cache_report().path;
+        let prepared = std::fs::read(path)?;
+        disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = Some(Box::new(|_| 0)));
+        let result = (|| -> Result<()> {
+            for size in 2..=33 {
+                compile_and_dispatch(size)?;
+                assert!(pending(), "workgroup size {size} must miss");
+                let mut saved = compiler.cache.get().persistence.saved.lock().unwrap();
+                let saved = saved.as_mut().unwrap();
+                assert!(!compiler.save_segments(saved)?, "publication must hit the quota");
+                assert!(saved.segment.is_none());
+                assert!(!pending(), "save must release completed Vulkan cache handles");
+            }
+            Ok(())
+        })();
+        disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = None);
+        result?;
+        assert_eq!(std::fs::read(path)?, prepared);
+        Ok(())
+    }
+
+    #[test]
     fn committed_snapshot_preserves_later_keys() -> Result<()> {
         let (device, _) = wgpu::Device::noop(&Default::default());
         let root = std::env::temp_dir().join(format!("vork-key-snapshot-{}", std::process::id()));
         let path = root.join("keys.entry");
-        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::LedgerOnly);
         let first = blake3::hash(b"first pipeline");
         let later = blake3::hash(b"later pipeline");
         compiler.remember(first);
@@ -1202,7 +1797,7 @@ mod known_persistence_tests {
         let (device, _) = wgpu::Device::noop(&Default::default());
         let root = std::env::temp_dir().join(format!("vork-background-save-{}", std::process::id()));
         let path = root.join("keys.entry");
-        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::LedgerOnly);
         let key = blake3::hash(b"pipeline");
         compiler.remember(key);
         compiler.save_soon();
@@ -1220,7 +1815,7 @@ mod known_persistence_tests {
     #[test]
     fn variant_worker_releases_compiler_before_retiring() {
         let (device, _) = wgpu::Device::noop(&Default::default());
-        let compiler = Compiler::new(&device, None, Known::default(), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::default(), Blob::LedgerOnly);
         let live = std::sync::Arc::downgrade(&compiler.0);
         let (finish, gate) = std::sync::mpsc::channel();
         compiler.spawn_variant(VariantCompile::Background, move || Ok(gate.recv()?));
@@ -1242,7 +1837,7 @@ mod known_persistence_tests {
     #[test]
     fn queued_save_releases_the_compiler_before_the_persistence_worker_runs() -> Result<()> {
         let (device, _) = wgpu::Device::noop(&Default::default());
-        let compiler = Compiler::new(&device, None, Known::default(), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::default(), Blob::LedgerOnly);
         let live = std::sync::Arc::downgrade(&compiler.0);
         let (release, gate) = std::sync::mpsc::channel::<()>();
         crate::disk_cache::persist(move || { let _ = gate.recv(); });
@@ -1264,7 +1859,7 @@ mod known_persistence_tests {
         let (device, _) = wgpu::Device::noop(&Default::default());
         let root = std::env::temp_dir().join(format!("vork-finish-save-{}", std::process::id()));
         let path = root.join("keys.entry");
-        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::load(path.clone(), false), Blob::LedgerOnly);
         let key = blake3::hash(b"pipeline");
         compiler.remember(key);
         // The worker is busy, so the save stays queued: finishing runs it on this thread.
@@ -1295,7 +1890,7 @@ mod known_persistence_tests {
     #[test]
     fn abandoned_snapshot_keeps_keys_dirty() {
         let (device, _) = wgpu::Device::noop(&Default::default());
-        let compiler = Compiler::new(&device, None, Known::default(), Blob::ledger_only());
+        let compiler = Compiler::new(&device, None, Known::default(), Blob::LedgerOnly);
         let key = blake3::hash(b"pipeline");
         compiler.remember(key);
         drop(compiler.known_snapshot().unwrap());
@@ -1395,12 +1990,12 @@ impl<P> Drawn<P> {
                     let pipeline = match result {
                         Ok(pipeline) => {
                             if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-                                eprintln!("specialized path stage {mode} ready in {:.3}s", start.elapsed().as_secs_f64());
+                                let _ = writeln!(std::io::stderr(), "specialized path stage {mode} ready in {:.3}s", start.elapsed().as_secs_f64());
                             }
                             pipeline
                         }
                         Err(error) => {
-                            eprintln!("path stage {mode} kept its generic pipeline: {error:#}");
+                            let _ = writeln!(std::io::stderr(), "path stage {mode} kept its generic pipeline: {error:#}");
                             generic
                         }
                     };
@@ -1458,9 +2053,9 @@ impl crate::InstalledScene {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProgramKernel {
     /// Ray-traced diffuse indirect.
-    Gi { features: FeatureMask },
+    Gi { features: FeatureMask, emitter_profiles: bool },
     /// Ray-traced reflections that shade unseen hits.
-    Reflections { features: FeatureMask },
+    Reflections { features: FeatureMask, emitter_profiles: bool },
     /// The irradiance volume update (probes.rs).
     Probes { features:FeatureMask, directional:bool },
     /// Fixed camera stages and the scene's authored-program evaluation.
@@ -1473,9 +2068,19 @@ impl ProgramKernel {
             | FEATURE_RECTANGLE | FEATURE_ELLIPSE | FEATURE_SHADOW_RAYS;
         let allowed = lighting | FEATURE_SPECIALIZED | FEATURE_LIT
             | FeatureMask::from(SHADING_METAL);
+        // Source bounds are installed-scene proofs. Setup warms a shared
+        // fallback with all source proposals available.
+        let plain_compatible = |features: FeatureMask| {
+            features & FEATURE_SPECIALIZED != 0
+                && features & !(allowed | FEATURE_SECONDARY_SOURCE_BOUNDS) == 0
+        };
         match self {
-            Self::Gi { features } if features & FEATURE_SPECIALIZED != 0 && features & !allowed == 0 => Some(Self::Gi { features: allowed }),
-            Self::Reflections { features } if features & FEATURE_SPECIALIZED != 0 && features & !allowed == 0 => Some(Self::Reflections { features: allowed }),
+            Self::Gi { features, emitter_profiles } if plain_compatible(features) => {
+                Some(Self::Gi { features: allowed, emitter_profiles })
+            }
+            Self::Reflections { features, emitter_profiles } if plain_compatible(features) => {
+                Some(Self::Reflections { features: allowed, emitter_profiles })
+            }
             _ => None,
         }
     }
@@ -1486,8 +2091,10 @@ impl ProgramKernel {
     pub(crate) fn superset(self) -> Option<Self> {
         let all = (crate::forward_variant::SHADING_LAYERS | crate::forward_variant::SHADING_METAL) as FeatureMask;
         match self {
-            Self::Gi {..} => Some(Self::Gi { features: all }),
-            Self::Reflections {..} => Some(Self::Reflections { features: all }),
+            Self::Gi { emitter_profiles, .. } => Some(Self::Gi { features: all, emitter_profiles }),
+            // Apple's M2/M2 Pro Metal compiler hangs on the generic reflection kernel.
+            #[cfg(not(target_os = "macos"))]
+            Self::Reflections { emitter_profiles, .. } => Some(Self::Reflections { features: all, emitter_profiles }),
             Self::Probes {directional,..} => Some(Self::Probes { features: all, directional }),
             // Evaluation and composition share the scene's record layout and diffusion storage.
             Self::Decoupled { stage: ShadeStage::Indirect | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque | ShadeStage::Compose, .. } => {
@@ -1504,6 +2111,10 @@ impl ProgramKernel {
             _ => None,
         }
     }
+    pub(crate) fn choices(self) -> KernelChoices {
+        KernelChoices { exact: self, plain: self.plain_hit(), superset: self.superset() }
+    }
+
     pub(crate) fn camera_label(self)->Option<String> {
         let Self::Decoupled {stage,..}=self else {return None;};
         Some(match stage {
@@ -1528,6 +2139,46 @@ impl ShadeStage {
     /// each program evaluates its own bin.
     pub(crate) fn table(self)->bool {matches!(self,Self::Evaluate|Self::EvaluateOpaque)}
 }
+/// Kernels with an identical resource interface. Archive state chooses among
+/// the declared executables without adding another layout or entry.
+pub(crate) struct KernelChoices {
+    pub(crate) exact: ProgramKernel,
+    plain: Option<ProgramKernel>,
+    superset: Option<ProgramKernel>,
+}
+
+impl KernelChoices {
+    pub(crate) fn kernels(&self) -> impl Iterator<Item = ProgramKernel> {
+        let plain = self.plain.filter(|&kernel| kernel != self.exact);
+        let superset = self.superset.filter(|&kernel| kernel != self.exact && Some(kernel) != plain);
+        std::iter::once(self.exact).chain(plain).chain(superset)
+    }
+
+    pub(crate) fn select(
+        &self, mode: &VariantCompile,
+        known: impl Fn(ProgramKernel) -> bool,
+        stored: impl Fn(ProgramKernel) -> bool,
+    ) -> ProgramKernel {
+        let exact = self.exact;
+        match mode {
+            VariantCompile::Setup => return self.superset.unwrap_or(exact),
+            VariantCompile::SetupPlain => return self.plain.or(self.superset).unwrap_or(exact),
+            _ => {}
+        }
+        if !mode.prefer_remembered_hit() || (self.plain.is_none() && self.superset.is_none()) || known(exact) {
+            return exact;
+        }
+        if let Some(plain) = self.plain.filter(|&plain| known(plain)) { return plain; }
+        if mode.use_warm_hit_superset()
+            && let Some(superset) = self.superset
+            && (known(superset) || !stored(exact) && stored(superset))
+        {
+            return superset;
+        }
+        exact
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub(crate) enum CoverageStage {Depth,Visibility}
 /// One drawn geometry pipeline: its pass role and, for shading roles, the material
@@ -1553,7 +2204,26 @@ pub(crate) enum Role {
     TransparentControls(FeatureMask),
 }
 impl Role {
-    /// The single selection rule shared by install (what to compile) and bundles (what to bind).
+    /// Install and bundle recording share this fetch descriptor. A table
+    /// control only needs the named slots that its material can read.
+    pub(crate) fn geometry_key(
+        kind: crate::bundles::Kind,
+        flags: &crate::plan::DrawFlags,
+        material: &crate::materials::Material,
+        mut layout: crate::geometry::VertexLayout,
+        pulled_surface: bool,
+    ) -> GeometryKey {
+        let role = Self::of(kind, flags, material);
+        if !pulled_surface && matches!(role, Self::Controls(_) | Self::TransparentControls(_)) {
+            let slots = material.table_attribute_slots;
+            if usize::from(slots) <= crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS {
+                // Keep the stride of the original packed vertex buffer.
+                layout.custom = layout.custom.min(slots);
+            }
+        }
+        (layout, role)
+    }
+
     pub(crate) fn of(
         kind: crate::bundles::Kind,
         flags: &crate::plan::DrawFlags,
@@ -1629,34 +2299,55 @@ impl Role {
         }
     }
 }
+const COMPUTE_IMMEDIATE_SIZE: u32 = 0;
+
+fn compute_options() -> wgpu::PipelineCompilationOptions<'static> { Default::default() }
+
 /// A compute pipeline's identity: its shader inputs and the entries of its bind
 /// groups. Compute pipeline state is fixed: no overrides or immediate data.
 pub(crate) fn compute_pipeline_key<E:std::fmt::Debug>(input:blake3::Hash,groups:&[Option<Vec<E>>])->blake3::Hash {
     let mut hash=blake3::Hasher::new();
+    hash.update(b"compute-state-v1");
+    hash.update(&COMPUTE_IMMEDIATE_SIZE.to_le_bytes());
+    hash.update(format!("{:?}", compute_options()).as_bytes());
     hash.update(input.as_bytes());
     hash.update(format!("{groups:?}").as_bytes());
     hash.finalize()
 }
-pub(crate) fn camera_groups(material: Vec<wgpu::BindGroupLayoutEntry>, rays: bool, program_trace: bool, pages: u32, samples: u32) -> Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>> {
+pub(crate) type ComputeGroups = Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>;
+
+pub(crate) fn camera_groups(material: Vec<wgpu::BindGroupLayoutEntry>, rays: bool, program_trace: bool, composition_samples: Option<u32>) -> ComputeGroups {
     vec![Some(raster_global_entries()), Some(material), Some(camera_shadow_entries_for(rays, program_trace)),
-        Some(passes::decoupled::camera_geometry_entries_for(pages)), Some(passes::decoupled::camera_entries(samples))]
+        Some(passes::decoupled::camera_geometry_entries()), Some(passes::decoupled::camera_entries(composition_samples))]
 }
 
 /// The chosen executable and the resource interface of one driver pipeline.
 /// Setup has a shipped module; a scene can also select a generated module.
 pub(crate) struct ComputePipeline<'a> {
     module: crate::slang_forward::ComputeProgram<'a>,
-    groups: Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>,
+    groups: ComputeGroups,
 }
 
 impl<'a> ComputePipeline<'a> {
     pub(crate) fn shipped(r: &'a Renderer, shader: &'static crate::native::Compiled,
-        groups: Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>) -> Self {
+        groups: ComputeGroups) -> Self {
         Self { module: crate::slang_forward::ComputeProgram::shipped(r, shader), groups }
     }
 
     pub(crate) fn key(&self, lookup_only: bool) -> Result<blake3::Hash> {
-        Ok(compute_pipeline_key(self.module.input_key(lookup_only)?, &self.groups))
+        Ok(self.key_for_input(self.input_key(lookup_only)?))
+    }
+
+    pub(crate) fn input_key(&self, lookup_only: bool) -> Result<blake3::Hash> {
+        self.module.input_key(lookup_only)
+    }
+
+    pub(crate) fn key_for_input(&self, input: blake3::Hash) -> blake3::Hash {
+        compute_pipeline_key(input, &self.groups)
+    }
+
+    pub(crate) fn stored(&self, input: blake3::Hash) -> bool {
+        self.module.stored_input(input)
     }
 
     pub(crate) fn layout(&self, device: &wgpu::Device, label: &str,
@@ -1666,11 +2357,14 @@ impl<'a> ComputePipeline<'a> {
 
     pub(crate) fn build(&self, compiler: &Compiler, layout: &wgpu::PipelineLayout,
         label: &str, private_cache: Option<&wgpu::PipelineCache>) -> Result<wgpu::ComputePipeline> {
-        let (module, entry) = self.module.build()?;
-        let recipe = private_cache.is_none().then(|| self.key(true).ok()).flatten();
+        let (module, entry, input) = self.module.build()?;
+        let recipe = input.filter(|_| private_cache.is_none()).map(|input| self.key_for_input(input));
+        if std::env::var_os("VORK_TRACE_OPEN").is_some() && let Some(key) = recipe {
+            let _ = writeln!(std::io::stderr(), "compute pipeline {label}: key={key} remembered={}", compiler.is_known(&key));
+        }
         let pipeline = compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
             label: Some(label), layout: Some(layout), module: &module, entry_point: Some(entry),
-            compilation_options: Default::default(), cache: private_cache.or_else(|| compiler.cache()),
+            compilation_options: compute_options(), cache: private_cache.or_else(|| compiler.cache()),
         }, false, recipe);
         Ok(pipeline)
     }
@@ -1689,7 +2383,7 @@ fn build_compute_layout(
     }).collect();
     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label), bind_group_layouts: &layouts.iter().map(Option::as_ref).collect::<Vec<_>>(),
-        immediate_size: 0,
+        immediate_size: COMPUTE_IMMEDIATE_SIZE,
     })
 }
 
@@ -1699,6 +2393,61 @@ fn layout_identity(groups:&[Option<&[wgpu::BindGroupLayoutEntry]>])->blake3::Has
 
 /// Installed pipelines per (vertex layout, role), shared by every scene on this registry.
 pub(crate) type GeometryKey = (crate::geometry::VertexLayout, Role);
+pub(crate) type KernelInputs = std::collections::HashMap<ProgramKernel, blake3::Hash>;
+
+/// The requested kernel, its selected executable and the layout they share.
+pub(crate) struct KernelRecipe {
+    requested: ProgramKernel,
+    selected: ProgramKernel,
+    groups: ComputeGroups,
+    label: &'static str,
+}
+
+impl KernelRecipe {
+    pub(crate) fn declare(r: &Renderer, p: &CachedPipelines, requested: ProgramKernel,
+        captured: &KernelInputs, mode: &VariantCompile, label: &'static str) -> Self {
+        let groups = p.compute_groups(requested);
+        let selected = p.select_kernel(r, requested.choices(), &groups, captured, mode, |kernel, _| kernel);
+        Self { requested, selected, groups, label }
+    }
+
+    pub(crate) fn layout(&self, device: &wgpu::Device, p: &CachedPipelines) -> wgpu::PipelineLayout {
+        p.compute_layout_for(device, self.requested, &self.groups, self.label)
+    }
+
+    pub(crate) fn build_selected(&self, compiler: &Compiler, p: &CachedPipelines,
+        layout: &wgpu::PipelineLayout) -> Result<wgpu::ComputePipeline> {
+        try_init(&p.camera_slot(self.selected), || {
+            p.compute_pipeline_for(self.selected, self.groups.clone()).build(compiler, layout, self.label, None)
+        }).cloned()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputResolve {
+    Color,
+    Fused,
+}
+
+impl OutputResolve {
+    pub(crate) fn for_effects(effects: EffectPlan) -> Self {
+        if effects.fuse_controls() { Self::Fused } else { Self::Color }
+    }
+}
+
+
+/// Packed geometry state declared before a renderer or setup worker builds it.
+pub(crate) struct GeometryRecipe<'a> {
+    key: GeometryKey,
+    layout: &'a wgpu::PipelineLayout,
+    layout_identity: blake3::Hash,
+    label: &'static str,
+    stages: crate::slang_forward::GeometryStages<'a>,
+    samples: u32,
+    depth: wgpu::DepthStencilState,
+    targets: &'a [Option<wgpu::ColorTargetState>],
+}
+
 pub(crate) struct CachedPipelines {
     pub(crate) raster_samples: u32,
     pub(crate) denoise: bool,
@@ -1713,15 +2462,10 @@ pub(crate) struct CachedPipelines {
     /// Camera ray transport: shadows, refraction/thickness, or probes.
     pub(crate) ray_shadows: bool,
     /// Material programs provide procedural coverage to ray transport.
-    geometry: Mutex<
-        std::collections::HashMap<GeometryKey, std::sync::Arc<OnceLock<wgpu::RenderPipeline>>>,
-    >,
-    pub(crate) camera_evaluations: Mutex<std::collections::HashMap<ProgramKernel,std::sync::Arc<OnceLock<wgpu::ComputePipeline>>>>,
+    geometry: Mutex<std::collections::HashMap<GeometryKey, GeometrySlot>>,
+    pub(crate) camera_evaluations: Mutex<std::collections::HashMap<ProgramKernel, ComputeSlot>>,
     /// Module and override constants per drawn key (the variant backend seam).
     pub(crate) shader: Box<crate::slang_forward::SlangForward>,
-    /// Decoupled slot merge (passes/decoupled.rs), built on first use.
-    pub(crate) decoupled_merge: OnceLock<wgpu::ComputePipeline>,
-    cluster_module: OnceLock<wgpu::ShaderModule>,
     deform_module: OnceLock<wgpu::ShaderModule>,
     depth_layout: wgpu::PipelineLayout,
     /// Decoupled transparent fragments' group 2 (passes/decoupled.rs Fragments) and layout.
@@ -1735,18 +2479,17 @@ pub(crate) struct CachedPipelines {
     pub(crate) fibre_capture_layout: wgpu::BindGroupLayout,
     control_targets: Vec<Option<wgpu::ColorTargetState>>,
 
-    pub(crate) resolve_module: String,
     control_module: OnceLock<wgpu::ShaderModule>,
     resolve_layout: wgpu::PipelineLayout,
     pub(crate) deform_pipeline: OnceLock<wgpu::ComputePipeline>,
-    pub(crate) cluster_pipeline: OnceLock<wgpu::ComputePipeline>,
     pub(crate) camera_cull_pipeline: OnceLock<[wgpu::ComputePipeline; 3]>,
     pub(crate) global_layout: wgpu::BindGroupLayout,
     pub(crate) mat_layout: wgpu::BindGroupLayout,
-    pub(crate) camera_pages: u32,
     pub(crate) shadow_layout: wgpu::BindGroupLayout,
     pub(crate) resolve_pipeline: OnceLock<wgpu::ComputePipeline>,
     pub(crate) fused_resolve_pipeline: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) studio_trace_pipeline: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) studio_bounds_pipeline: OnceLock<wgpu::ComputePipeline>,
     pub(crate) post_source_pipeline: OnceLock<wgpu::ComputePipeline>,
     pub(crate) control_resolve_pipeline: OnceLock<wgpu::ComputePipeline>,
     pub(crate) gi_demand_pipeline: OnceLock<wgpu::ComputePipeline>,
@@ -1757,104 +2500,164 @@ impl CachedPipelines {
     /// Identity of the compilation requests, layouts and state this install builds.
     /// Source planning happens before registry lookup so lazy kernels cannot inherit
     /// a previous scene's unconsumed policy or omit a newly consumed policy.
-    pub(crate) fn identity(&self,resolve:&str,geometry:&std::collections::HashSet<GeometryKey>,kernels:&[ProgramKernel])->Result<blake3::Hash> {
-        enum Input {Geometry(GeometryKey),Compute(ProgramKernel)}
-        let inputs:Vec<_>=geometry.iter().copied().map(Input::Geometry)
+    pub(crate) fn prepare_identity(&self, registry: &Registry, geometry: &std::collections::HashSet<GeometryKey>,
+        kernels: &[ProgramKernel]) -> Result<(blake3::Hash, KernelInputs)> {
+        #[derive(Clone, Copy)]
+        enum Input { Geometry(GeometryKey), Compute(ProgramKernel) }
+        let inputs: Vec<_> = geometry.iter().copied().map(Input::Geometry)
             .chain(kernels.iter().copied().map(Input::Compute)).collect();
-        // Use the existing bounded compiler worker helper for independent
-        // captures; serial frontends would delay all installation workers.
-        let mut entries=crate::programs::parallel_map(&inputs,|input| {
-            let (program,key)=match *input {
-                Input::Geometry(key)=> {
-                    let program=match key.1 {Role::ProgramControls {program,..}|Role::ProgramCoverage {program,..}=>program,_=>0};
-                    (program,self.geometry_content_key(key,false)?)
-                },
-                Input::Compute(key)=> {
-                    let program=if let ProgramKernel::Decoupled {stage:ShadeStage::EvaluateProgram(id),..}=key {id} else {0};
-                    (program,self.compute_content_key(key,false)?)
-                },
+        // Capture independent inputs before taking registry locks.
+        let entries = crate::programs::parallel_map(&inputs, |input| {
+            let (program, key, native_input) = match *input {
+                Input::Geometry(key) => {
+                    let program = match key.1 {
+                        Role::ProgramControls { program, .. } | Role::ProgramCoverage { program, .. } => program,
+                        _ => 0,
+                    };
+                    (program, self.geometry_content_key(key, false)?, None)
+                }
+                Input::Compute(kernel) => {
+                    let program = if let ProgramKernel::Decoupled { stage: ShadeStage::EvaluateProgram(id), .. } = kernel { id } else { 0 };
+                    let recipe = self.compute_pipeline(kernel);
+                    let input = recipe.input_key(false)?;
+                    (program, recipe.key_for_input(input), Some((kernel, input)))
+                }
             };
-            Ok((program,key))
+            Ok((*input, program, key, native_input))
         })?;
-        entries.sort_by_key(|(program,key)|(*program,*key.as_bytes()));
+
+        // Reuse device pipelines across scene registries when layouts and inputs match.
+        {
+            let mut geometry = registry.geometry_by_content.lock().unwrap();
+            let mut compute = registry.compute_by_content.lock().unwrap();
+            let mut geometry_slots = self.geometry.lock().unwrap();
+            let mut compute_slots = self.camera_evaluations.lock().unwrap();
+            for &(input, _, content, _) in &entries {
+                match input {
+                    Input::Geometry(role) => {
+                        geometry_slots.insert(role, geometry.entry(content).or_default().clone());
+                    }
+                    Input::Compute(kernel) => {
+                        compute_slots.insert(kernel, compute.entry(content).or_default().clone());
+                    }
+                }
+            }
+        }
+
+        let kernel_inputs = entries.iter().filter_map(|&(_, _, _, native_input)| native_input).collect();
+        let mut entries: Vec<_> = entries.into_iter().map(|(_, program, key, _)| (program, key)).collect();
+        entries.sort_by_key(|(program, key)| (*program, *key.as_bytes()));
         entries.dedup();
         let mut hash=blake3::Hasher::new();
         for (program,entry) in entries {hash.update(&program.to_le_bytes());hash.update(entry.as_bytes());}
-        hash.update(resolve.as_bytes());
         // These layouts/state are constructed for the registry and consumed by
         // fixed passes and host bindings independently of material entries.
         for layout in [self.depth_identity,self.fragments_identity,self.fibre_identity,self.shadow_identity,self.resolve_identity] {hash.update(layout.as_bytes());}
         hash.update(format!("{:?}",self.control_targets).as_bytes());
-        Ok(hash.finalize())
+        Ok((hash.finalize(), kernel_inputs))
     }
 
     /// The pipeline for one drawn role, compiled once per registry. Different keys
     /// compile concurrently; the registry lock is held only to find the slot.
+    #[cfg(test)]
     pub(crate) fn geometry(&self, c: &Compiler, key: GeometryKey) -> Result<wgpu::RenderPipeline> {
-        try_init(&self.slot(key), || self.build_role(c, key)).cloned()
+        self.compile_geometry(c, &self.geometry_recipe(key))
     }
-    fn slot(&self, key: GeometryKey) -> std::sync::Arc<OnceLock<wgpu::RenderPipeline>> {
+
+    fn compile_geometry(&self, c: &Compiler, recipe: &GeometryRecipe<'_>) -> Result<wgpu::RenderPipeline> {
+        try_init(&self.slot(recipe.key), || {
+            let shading = recipe.key.1.shading();
+            let label = if shading & crate::materials::FEATURE_SPECIALIZED != 0 {
+                format!("{} key={shading:016x}", recipe.label)
+            } else {
+                recipe.label.to_owned()
+            };
+            let modules = self.shader.geometry_modules(recipe.stages)?;
+            Ok(with_packed_geometry_state(recipe, &self.shader.constants(recipe.key), |state| {
+                state.build(c, &modules, recipe.layout, &label)
+            }))
+        }).cloned()
+    }
+    fn slot(&self, key: GeometryKey) -> GeometrySlot {
         std::sync::Arc::clone(self.geometry.lock().unwrap().entry(key).or_default())
     }
     pub(crate) fn camera_slot(&self,key:ProgramKernel)->std::sync::Arc<OnceLock<wgpu::ComputePipeline>> {
         self.camera_evaluations.lock().unwrap().entry(key).or_default().clone()
     }
     fn geometry_content_key(&self,key:GeometryKey,lookup_only:bool)->Result<blake3::Hash> {
-        let mut hash=blake3::Hasher::new();
-        hash.update(self.shader.geometry_input_key(key,lookup_only)?.as_bytes());
-        hash.update(format!("{:?}",key.0).as_bytes());
-        Ok(self.with_geometry_state(key.1,|_,layout,_,vs,fs,samples,write,targets| {
-            hash.update(layout.as_bytes());
-            hash.update(format!("{vs} {fs} {samples} {write} {targets:?} {:?}",self.shader.constants(key)).as_bytes());
-            hash.finalize()
+        let recipe = self.geometry_recipe(key);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"geometry-state-v1");
+        hash.update(self.shader.geometry_input_key(recipe.stages, lookup_only)?.as_bytes());
+        hash.update(recipe.layout_identity.as_bytes());
+        Ok(with_packed_geometry_state(&recipe, &self.shader.constants(key), |state| {
+            hash.update(format!("{state:?}").as_bytes()).finalize()
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn kernel_content_key(&self,kernel:ProgramKernel)->Option<blake3::Hash> {self.compute_content_key(kernel,true).ok()}
+    #[cfg(test)]
     fn compute_content_key(&self,kernel:ProgramKernel,lookup_only:bool)->Result<blake3::Hash> {
         self.compute_pipeline(kernel).key(lookup_only)
     }
 
-    fn compute_pipeline(&self, kernel: ProgramKernel) -> ComputePipeline<'_> {
-        ComputePipeline { module: self.shader.compute_program(kernel), groups: self.compute_groups(kernel) }
+    pub(crate) fn compute_pipeline(&self, kernel: ProgramKernel) -> ComputePipeline<'_> {
+        self.compute_pipeline_for(kernel, self.compute_groups(kernel))
     }
 
-    pub(crate) fn compute_groups(&self, kernel: ProgramKernel) -> Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>> {
+    pub(crate) fn compute_pipeline_for(&self, kernel: ProgramKernel,
+        groups: ComputeGroups) -> ComputePipeline<'_> {
+        ComputePipeline { module: self.shader.compute_program(kernel), groups }
+    }
+
+    pub(crate) fn compute_groups(&self, kernel: ProgramKernel) -> ComputeGroups {
         let hits=||vec![crate::rt::hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE)];
         let probes=||crate::probes::read_entries(0,wgpu::ShaderStages::COMPUTE).to_vec();
         match kernel {
             ProgramKernel::Gi {..}=>vec![Some(crate::rt::gi_entries()),Some(self.material_entries.clone()),self.probes.then(probes),Some(crate::rt::gi_read_entries())],
             ProgramKernel::Reflections {..}=>vec![Some(crate::rt::reflections_hits_entries()),Some(self.material_entries.clone()),self.probes.then(probes),Some(crate::rt::reflection_read_entries())],
             ProgramKernel::Probes {..}=>vec![Some(crate::probes::update_entries()),Some(self.material_entries.clone()),Some(probes()),Some(hits())],
-            ProgramKernel::Decoupled {..}=>camera_groups(self.material_entries.clone(), self.ray_shadows, self.program_trace, self.camera_pages, self.raster_samples),
+            ProgramKernel::Decoupled {stage,..}=>camera_groups(
+                self.material_entries.clone(), self.ray_shadows, self.program_trace,
+                (stage == ShadeStage::Compose).then_some(self.raster_samples),
+            ),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn compute_layout(&self, device: &wgpu::Device, kernel: ProgramKernel, label: &str) -> wgpu::PipelineLayout {
-        let groups = self.compute_groups(kernel);
+        self.compute_layout_for(device, kernel, &self.compute_groups(kernel), label)
+    }
+
+    pub(crate) fn compute_layout_for(&self, device: &wgpu::Device, kernel: ProgramKernel,
+        groups: &[Option<Vec<wgpu::BindGroupLayoutEntry>>], label: &str) -> wgpu::PipelineLayout {
         if matches!(kernel, ProgramKernel::Decoupled { .. }) {
-            build_compute_layout(device, label, &groups, &[(0, &self.global_layout), (1, &self.mat_layout), (2, &self.shadow_layout)])
+            build_compute_layout(device, label, groups, &[(0, &self.global_layout), (1, &self.mat_layout), (2, &self.shadow_layout)])
         } else {
-            build_compute_layout(device, label, &groups, &[(1, &self.mat_layout)])
+            build_compute_layout(device, label, groups, &[(1, &self.mat_layout)])
         }
     }
 
-    /// Compile the requested geometry pipelines in parallel before install returns.
+    pub(crate) fn declare_geometry(&self, keys: impl IntoIterator<Item = GeometryKey>) -> Vec<GeometryRecipe<'_>> {
+        keys.into_iter().map(|key| self.geometry_recipe(key)).collect()
+    }
+
+    /// Compile the declared geometry pipelines in parallel before install returns.
     pub(crate) fn install_geometry(
         &self,
         r: &Renderer,
-        keys: std::collections::HashSet<GeometryKey>,
+        recipes: &[GeometryRecipe<'_>],
     ) -> Result<std::collections::HashMap<GeometryKey, wgpu::RenderPipeline>> {
-        let keys: Vec<_> = keys.into_iter().collect();
         let cursor=std::sync::atomic::AtomicUsize::new(0);
         Ok(std::thread::scope(|scope| {
-            (0..keys.len().min(std::thread::available_parallelism().map_or(1,usize::from)))
+            (0..recipes.len().min(std::thread::available_parallelism().map_or(1,usize::from)))
                 .map(|_|scope.spawn(|| {
                     let mut pipelines=Vec::new();
                     loop {
                         let index=cursor.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                        let Some(&key)=keys.get(index) else {break;};
-                        pipelines.push((key,self.geometry(&r.compiler,key)?));
+                        let Some(recipe) = recipes.get(index) else { break };
+                        pipelines.push((recipe.key, self.compile_geometry(&r.compiler, recipe)?));
                     }
                     Ok(pipelines)
                 })).collect::<Vec<_>>().into_iter()
@@ -1862,298 +2665,220 @@ impl CachedPipelines {
         })?.into_iter().flatten().collect())
     }
 
-    fn with_geometry_state<T>(&self,role:Role,consume:impl FnOnce(&wgpu::PipelineLayout,blake3::Hash,&str,&str,&str,u32,bool,&[Option<wgpu::ColorTargetState>])->T)->T {
-        let fibre_near_targets=[Some(wgpu::ColorTargetState {format:wgpu::TextureFormat::Rg32Uint,blend:None,write_mask:wgpu::ColorWrites::ALL})];
-        let fibre_targets=vec![Some(wgpu::ColorTargetState {format:wgpu::TextureFormat::Rgba16Float,
-            blend:Some(wgpu::BlendState {color:wgpu::BlendComponent {src_factor:wgpu::BlendFactor::One,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add},alpha:wgpu::BlendComponent {src_factor:wgpu::BlendFactor::One,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add}}),write_mask:wgpu::ColorWrites::ALL});1];
-        let fragment_targets = [Some(wgpu::ColorTargetState {
-            format: crate::passes::decoupled::KEY_FORMAT, blend: None, write_mask: wgpu::ColorWrites::empty(),
+    fn geometry_recipe(&self, key: GeometryKey) -> GeometryRecipe<'_> {
+        const NO_COLOR_TARGETS: &[Option<wgpu::ColorTargetState>] = &[];
+        const FIBRE_NEAR: &[Option<wgpu::ColorTargetState>] = &[Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rg32Uint, blend: None, write_mask: wgpu::ColorWrites::ALL,
         })];
-        let visibility_targets = [Some(wgpu::ColorTargetState {
-            format: crate::passes::decoupled::KEY_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL,
+        const ADDITIVE: wgpu::BlendComponent = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add,
+        };
+        const FIBRE_ADDITIVE: &[Option<wgpu::ColorTargetState>] = &[Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba16Float,
+            blend: Some(wgpu::BlendState { color: ADDITIVE, alpha: ADDITIVE }),
+            write_mask: wgpu::ColorWrites::ALL,
         })];
+        const TRANSPARENT_FRAGMENTS: &[Option<wgpu::ColorTargetState>] = &[Some(wgpu::ColorTargetState {
+            format: passes::decoupled::KEY_FORMAT, blend: None, write_mask: wgpu::ColorWrites::empty(),
+        })];
+        const VISIBILITY: &[Option<wgpu::ColorTargetState>] = &[Some(wgpu::ColorTargetState {
+            format: passes::decoupled::KEY_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let (_, role) = key;
         let depth = if self.software_raster {(&self.fragments_pipeline_layout,self.fragments_identity)} else {(&self.depth_layout,self.depth_identity)};
         let samples = self.raster_samples;
-        let (layout, label, vs, fs, samples, write, targets): (
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            &[Option<wgpu::ColorTargetState>],
-        ) = match role {
+        let (layout, label, samples, write, targets) = match role {
             Role::Fibre(stage) => (
-                if stage.additive() {(&self.fibre_layout,self.fibre_identity)} else {(&self.depth_layout,self.depth_identity)},
-                "fibre transport capture","shadow_vs",stage.entry(),1,
-                !stage.additive(),
-                if stage.additive() {&fibre_targets} else if stage==crate::fibre_transport::Stage::Near {&fibre_near_targets} else {&[]}
+                if stage.additive() { (&self.fibre_layout, self.fibre_identity) } else { (&self.depth_layout, self.depth_identity) },
+                "fibre transport capture", 1, !stage.additive(),
+                if stage.additive() { FIBRE_ADDITIVE } else if stage == crate::fibre_transport::Stage::Near { FIBRE_NEAR } else { NO_COLOR_TARGETS },
             ),
-            Role::OpaqueDepth => (
-                depth,
-                "packed opaque depth",
-                if self.software_raster {"software_depth_vs"} else {"opaque_single_depth_vs"},
-                if self.software_raster {"software_depth_fs"} else {""},
-                samples,
-                true,
-                &[],
+            Role::OpaqueDepth => (depth, "packed opaque depth", samples, true, NO_COLOR_TARGETS),
+            Role::OpaqueSingleDepth => (depth, "packed single-sided opaque depth", samples, true, NO_COLOR_TARGETS),
+            Role::MaskedDepth { .. } | Role::ProgramCoverage { stage: CoverageStage::Depth, .. } => (
+                depth, "packed depth", samples, true, NO_COLOR_TARGETS,
             ),
-            Role::OpaqueSingleDepth => (
-                depth,
-                "packed single-sided opaque depth",
-                if self.software_raster {"software_depth_vs"} else {"opaque_single_depth_vs"},
-                if self.software_raster {"software_single_depth_fs"} else {"opaque_single_depth_fs"},
-                samples,
-                true,
-                &[],
+            Role::Visibility | Role::VisibilitySingle | Role::VisibilityMasked | Role::ProgramCoverage { stage: CoverageStage::Visibility, .. } => (
+                (&self.fragments_pipeline_layout, self.fragments_identity), "decoupled visibility", 1, true, VISIBILITY,
             ),
-            Role::MaskedDepth {..} | Role::ProgramCoverage {stage:CoverageStage::Depth,..} => (
-                depth,
-                "packed depth",
-                "main_vs",
-                if role==(Role::MaskedDepth {hashed:true}) {"hashed_depth_fs"} else {"depth_fs"},
-                samples,
-                true,
-                &[],
-            ),
-            Role::Visibility | Role::VisibilitySingle | Role::VisibilityMasked | Role::ProgramCoverage {stage:CoverageStage::Visibility,..} => (
-                (&self.fragments_pipeline_layout,self.fragments_identity),
-                "decoupled visibility",
-                if matches!(role,Role::VisibilityMasked | Role::ProgramCoverage {stage:CoverageStage::Visibility,..}) { "masked_vs" } else { "vs" },
-                match role { Role::Visibility => "fs", Role::VisibilitySingle => "single_fs", _ => "masked_fs" },
-                1,
-                true,
-                &visibility_targets,
-            ),
-            // In the visibility pass after its opaque keys, writing no key.
             Role::TransparentFragments => (
-                (&self.fragments_pipeline_layout,self.fragments_identity),
-                "decoupled transparent fragments",
-                "masked_vs",
-                if self.field_controls || self.software_raster {"transparent_fragments_fs"} else {"transparent_triangles_fs"},
-                1,
-                false,
-                &fragment_targets,
+                (&self.fragments_pipeline_layout, self.fragments_identity), "decoupled transparent fragments", 1, false, TRANSPARENT_FRAGMENTS,
             ),
-            Role::Controls(_) | Role::ProgramControls {transparent:false,..} => (
-                if self.field_controls || self.software_raster {(&self.fragments_pipeline_layout,self.fragments_identity)} else {depth},
-                "packed opaque controls",
-                "main_vs",
-                "controls_fs",
-                samples,
-                self.field_controls,
-                &self.control_targets,
+            Role::Controls(_) | Role::ProgramControls { transparent: false, .. } => (
+                if self.field_controls || self.software_raster { (&self.fragments_pipeline_layout, self.fragments_identity) } else { depth },
+                "packed opaque controls", samples, self.field_controls, self.control_targets.as_slice(),
             ),
-            Role::TransparentControls(_) | Role::ProgramControls {transparent:true,..} => (
-                if self.field_controls || self.software_raster {(&self.fragments_pipeline_layout,self.fragments_identity)} else {depth},
-                "packed controls",
-                "main_vs",
-                "transparent_controls_fs",
-                samples,
-                true,
-                &self.control_targets,
+            Role::TransparentControls(_) | Role::ProgramControls { transparent: true, .. } => (
+                if self.field_controls || self.software_raster { (&self.fragments_pipeline_layout, self.fragments_identity) } else { depth },
+                "packed controls", samples, true, self.control_targets.as_slice(),
             ),
         };
-        consume(layout.0,layout.1,label,vs,fs,samples,write,targets)
-    }
-
-    fn build_role(&self,c:&Compiler,(packed,role):GeometryKey)->Result<wgpu::RenderPipeline> {
-        self.with_geometry_state(role,|layout,_,label,vs,fs,samples,write,targets| {
-        let shading = role.shading();
-        let variant_label = if shading & crate::materials::FEATURE_SPECIALIZED != 0 {
-            format!("{label} key={shading:016x}")
-        } else {
-            label.to_owned()
+        let stages = self.shader.geometry_stages(key);
+        let (_, fragment) = stages.entries();
+        let depth_compare = match fragment {
+            Some("fibre_far_fs") => wgpu::CompareFunction::Greater,
+            Some("fibre_accumulate_fs") => wgpu::CompareFunction::Always,
+            Some("controls_fs") if write => wgpu::CompareFunction::LessEqual,
+            _ if write => wgpu::CompareFunction::Less,
+            Some("transparent_fs" | "transparent_receiver_fs" | "transparent_fragments_fs" | "transparent_triangles_fs") => {
+                wgpu::CompareFunction::LessEqual
+            }
+            _ => wgpu::CompareFunction::Equal,
         };
-        Ok(packed_geometry_pipeline(
-            c,
-            &self.shader.modules((packed, role))?,
-            &self.shader.constants((packed, role)),
-            layout,
-            &variant_label,
-            vs,
-            fs,
-            samples,
-            write,
-            targets,
-            packed,
-        ))
-        })
+        GeometryRecipe {
+            key, layout: layout.0, layout_identity: layout.1, label,
+            stages, samples, targets,
+            depth: wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(depth_compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            },
+        }
     }
 
-    // Slang registration: ("clusters", "main", "compute"). Per-file discovery
-    // registers shaders/clusters.slang; no shared build registry edit is needed.
-    fn build_cluster_pipeline(&self, r: &Renderer) -> wgpu::ComputePipeline {
-        let entries = cluster_entries();
-        let bind_layout = r
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("cluster light culling"),
-                entries: &entries,
-            });
-        let layout = r
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("cluster light culling"),
-                bind_group_layouts: &[Some(&bind_layout)],
-                immediate_size: 0,
-            });
-        r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cluster light culling"),
-            layout: Some(&layout),
-            module: self
-                .cluster_module
-                .get_or_init(|| native::shader_module(&r.device, &native::CLUSTERS_CULL)),
-            entry_point: Some("cull"),
-            compilation_options: Default::default(),
-            cache: r.compiler.cache(),
-        })
-    }
-    fn build_deform_pipeline(&self, r: &Renderer) -> wgpu::ComputePipeline {
-        passes::deform::pipeline(r, &self.deform_module)
-    }
     pub(crate) fn ensure_assets(&self, r: &Renderer, plan: &crate::plan::ScenePlan) -> Result<()> {
         std::thread::scope(|scope| {
-            let compute_jobs: [(_, _, fn(&Self, &Renderer) -> wgpu::ComputePipeline); 2] = [
-                (
-                    &self.cluster_pipeline,
-                    plan.cluster,
-                    Self::build_cluster_pipeline,
-                ),
-                (
-                    &self.deform_pipeline,
-                    plan.deform,
-                    Self::build_deform_pipeline,
-                ),
-            ];
-            joined(compute_jobs.map(|(slot, needed, build)| compile(scope, slot, needed, move || Ok(build(self, r)))))
+            joined([
+                compile(scope, &r.pipelines.cluster_pipeline, plan.cluster, || build_cluster_pipeline(r)),
+                compile(scope, &self.deform_pipeline, plan.deform, ||
+                    Ok(passes::deform::pipeline(r, &self.deform_module))),
+            ])
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn build_kernel(&self, compiler: &Compiler, kernel: ProgramKernel, layout: &wgpu::PipelineLayout,
         label: &str, private_cache: Option<&wgpu::PipelineCache>) -> Result<wgpu::ComputePipeline> {
         self.compute_pipeline(kernel).build(compiler, layout, label, private_cache)
     }
 
-    /// Prefer a remembered device pipeline before consulting the stored shader
-    /// artifacts. A delivery can draw a setup superset when its exact hit kernel
-    /// is cold. Its install policy decides whether that choice can later change.
-    pub(crate) fn drawn_kernel(&self, kernel: ProgramKernel, mode: &VariantCompile, compiler: &Compiler) -> ProgramKernel {
-        if mode.prefer_remembered_hit() && !compiler.is_known_input(self.kernel_content_key(kernel))
-        {
-            if let Some(plain) = kernel.plain_hit().filter(|plain| compiler.is_known_input(self.kernel_content_key(*plain))) {
-                return plain;
-            }
-        }
-        let Some(superset) = kernel.superset() else { return kernel };
-        let stored = |kernel| self.shader.kernel_stored(kernel).unwrap_or(false);
-        match mode {
-            VariantCompile::Setup => superset,
-            VariantCompile::SetupPlain => kernel.plain_hit().unwrap_or(superset),
-            _ if mode.use_warm_hit_superset() && !compiler.is_known_input(self.kernel_content_key(kernel))
-                && compiler.is_known_input(self.kernel_content_key(superset)) => superset,
-            _ if mode.use_warm_hit_superset() && !stored(kernel) && stored(superset) => superset,
-            _ => kernel,
-        }
-    }
-    /// Hit keys use the existing deferred compiler and
-    /// retained compute slots.
-    pub(crate) fn install_hit(
-        self: &std::sync::Arc<Self>, r: &Renderer, requested: ProgramKernel,
-        mode: &VariantCompile, layout: wgpu::PipelineLayout, label: &'static str,
-    ) -> Result<Drawn<wgpu::ComputePipeline>> {
-        Ok(self.install_hit_selected(r, requested, mode, layout, label)?.0)
-    }
-    /// `install_hit`, with the kernel it chose to draw first. The choice reads the
-    /// known-pipeline ledger, which background workers write, so it is made once
-    /// here: what is installed and what a caller reports cannot disagree.
-    pub(crate) fn install_hit_selected(
-        self: &std::sync::Arc<Self>, r: &Renderer, requested: ProgramKernel,
-        mode: &VariantCompile, layout: wgpu::PipelineLayout, label: &'static str,
-    ) -> Result<(Drawn<wgpu::ComputePipeline>, ProgramKernel)> {
-        let selected = self.drawn_kernel(requested, mode, &r.compiler);
-        #[cfg(test)]
-        r.compiler.hit_selections.lock().unwrap().push((requested, selected));
-        let fallback = (selected != requested).then(|| self.build_kernel(&r.compiler, selected, &layout, label, None)).transpose()?;
-        let pipelines = self.clone();
-        let own = move |compiler: &Compiler| pipelines.build_kernel(compiler, requested, &layout, label, None);
-        let drawn = r.compiler.install_variant(mode, self.camera_slot(requested), fallback, own)?;
-        Ok((drawn, selected))
-    }
-    /// The output layout and dispatch must use the same planned resolve, including
-    /// encoder surfaces attached after frame-slot creation.
-    pub(crate) fn output_resolve(&self, effects: EffectPlan) -> &OnceLock<wgpu::ComputePipeline> {
-        if effects.fuse_controls() {
-            &self.fused_resolve_pipeline
-        } else {
-            &self.resolve_pipeline
-        }
+    /// Resolve only the alternatives in the declaration. Exact inputs captured by
+    /// registry planning stay usable even when the native-input receipt cannot be written.
+    pub(crate) fn select_kernel<T>(&self, r: &Renderer, choices: KernelChoices, groups: &ComputeGroups,
+        captured: &KernelInputs, mode: &VariantCompile,
+        select: impl FnOnce(ProgramKernel, &dyn Fn(ProgramKernel) -> bool) -> T,
+    ) -> T {
+        let inputs: Vec<_> = choices.kernels().map(|kernel| (kernel, std::cell::OnceCell::new())).collect();
+        let recipe_input = |kernel| {
+            let (_, slot) = inputs.iter().find(|(key, _)| *key == kernel).expect("declared executable");
+            let (recipe, input) = slot.get_or_init(|| {
+                let recipe = self.compute_pipeline_for(kernel, groups.clone());
+                // Check only existing records for uncaptured alternatives. A cache
+                // lookup must never start a frontend to decide if an option is warm.
+                let input = if r.check_only() { None } else {
+                    captured.get(&kernel).copied().or_else(|| recipe.input_key(true).ok())
+                };
+                (recipe, input)
+            });
+            (recipe, *input)
+        };
+        let known = |kernel| {
+            let (recipe, input) = recipe_input(kernel);
+            input.is_some_and(|input| r.compiler.is_known(&recipe.key_for_input(input)))
+        };
+        let stored = |kernel| {
+            let (recipe, input) = recipe_input(kernel);
+            input.is_some_and(|input| recipe.stored(input))
+        };
+        select(choices.select(mode, &known, stored), &known)
     }
 
-    pub(crate) fn ensure_output(&self, r: &Renderer, effects: EffectPlan) -> Result<()> {
-        let entry = if effects.fuse_controls() {
-            if self.raster_samples > 1 { "resolve_fused" } else { "resolve_fused_single" }
-        } else { "main" };
-        try_init(self.output_resolve(effects), || Ok(passes::resolve::pipeline(
-            r, &self.resolve_module, entry, Some(&self.resolve_layout),
-        )))?;
-        Ok(())
+    pub(crate) fn install_hit(
+        self: &std::sync::Arc<Self>, r: &Renderer, recipe: KernelRecipe, mode: &VariantCompile,
+    ) -> Result<Drawn<wgpu::ComputePipeline>> {
+        let layout = recipe.layout(&r.device, self);
+        let fallback = (recipe.selected != recipe.requested)
+            .then(|| recipe.build_selected(&r.compiler, self, &layout)).transpose()?;
+        let KernelRecipe { requested, selected: _selected, groups, label } = recipe;
+        #[cfg(test)]
+        r.compiler.hit_selections.lock().unwrap().push((requested, _selected));
+        let pipelines = self.clone();
+        let own = move |compiler: &Compiler| {
+            pipelines.compute_pipeline_for(requested, groups).build(compiler, &layout, label, None)
+        };
+        r.compiler.install_variant(mode, self.camera_slot(requested), fallback, own)
+    }
+    fn output_recipe(&self, resolve: OutputResolve) -> (
+        &OnceLock<wgpu::ComputePipeline>, &'static crate::native::Compiled,
+    ) {
+        let slot = match resolve {
+            OutputResolve::Color => &self.resolve_pipeline,
+            OutputResolve::Fused => &self.fused_resolve_pipeline,
+        };
+        (slot, passes::resolve::output_shader(self.raster_samples, resolve))
+    }
+
+    pub(crate) fn install_output(&self, r: &Renderer, resolve: OutputResolve) -> Result<wgpu::ComputePipeline> {
+        let (slot, shader) = self.output_recipe(resolve);
+        try_init(slot, || {
+            let module = crate::native::shader_module(&r.device, shader);
+            Ok(r.compiler.compute_entry(&self.resolve_layout, &module, shader.entry, shader.entry))
+        }).cloned()
     }
 
     pub(crate) fn ensure_effects(&self, r: &Renderer, features: EffectPlan) -> Result<()> {
         let ao_blur_layout = crate::passes::ao::slang_layout(&r.device);
         let gi_demand_layout = crate::passes::ao::demand_layout(&r.device);
-        enum Module {
-            Slang(&'static crate::native::Compiled),
-            Resolve,
-        }
+        let (output_slot, output_shader) = self.output_recipe(OutputResolve::for_effects(features));
+        let post_source = if self.raster_samples == 1 {
+            &crate::native::RESOLVE_POST_SOURCE_SINGLE
+        } else {
+            &crate::native::RESOLVE_POST_SOURCE
+        };
         let jobs = [
+            (
+                &self.studio_trace_pipeline,
+                features.studio_contact && features.outputs.is_none_or(|o|o.beauty),
+                if self.raster_samples == 1 {
+                    &crate::native::RESOLVE_STUDIO_TRACE_SINGLE
+                } else {
+                    &crate::native::RESOLVE_STUDIO_TRACE
+                },
+                &self.resolve_layout,
+                "studio key visibility",
+            ),
+            (
+                &self.studio_bounds_pipeline,
+                features.studio_contact && features.outputs.is_none_or(|o|o.beauty),
+                if self.raster_samples==1 {&crate::native::RESOLVE_STUDIO_BOUNDS_SINGLE} else {&crate::native::RESOLVE_STUDIO_BOUNDS},
+                &self.resolve_layout,
+                "studio shadow depth bounds",
+            ),
             (
                 &self.gi_demand_pipeline,
                 features.indirect,
-                Module::Slang(&crate::native::GI_DEMAND_BUILD),
-                Some(&gi_demand_layout),
-                "build",
+                &crate::native::GI_DEMAND_BUILD,
+                &gi_demand_layout,
                 "GI exact consumer demand",
             ),
             (
-                &self.fused_resolve_pipeline,
-                features.fuse_controls() && features.outputs.is_none_or(|o|o.beauty),
-                Module::Resolve,
-                Some(&self.resolve_layout),
-                "main",
-                "fused control and output resolve",
-            ),
-            (
-                &self.resolve_pipeline,
-                !features.fuse_controls() && features.outputs.is_none_or(|o|o.beauty),
-                Module::Resolve,
-                Some(&self.resolve_layout),
-                "main",
-                "resolve",
+                output_slot,
+                features.outputs.is_none_or(|outputs| outputs.beauty),
+                output_shader,
+                &self.resolve_layout,
+                output_shader.entry,
             ),
             (
                 &self.post_source_pipeline,
                 (features.compositor || features.denoise) && features.outputs.is_none_or(|o|o.beauty),
-                Module::Resolve,
-                Some(&self.resolve_layout),
-                "post_source",
-                "scene-linear post source",
+                post_source,
+                &self.resolve_layout,
+                post_source.entry,
             ),
             (
                 &self.ao_blur_horizontal_pipeline,
                 features.indirect,
-                Module::Slang(&crate::native::AO_BLUR_HORIZONTAL),
-                Some(&ao_blur_layout),
-                "horizontal",
+                &crate::native::AO_BLUR_HORIZONTAL,
+                &ao_blur_layout,
                 "AO per-sample horizontal reconstruction",
             ),
             (
                 &self.ao_blur_vertical_pipeline,
                 features.indirect,
-                Module::Slang(&crate::native::AO_BLUR_VERTICAL),
-                Some(&ao_blur_layout),
-                "vertical",
+                &crate::native::AO_BLUR_VERTICAL,
+                &ao_blur_layout,
                 "AO per-sample vertical reconstruction",
             ),
         ];
@@ -2195,33 +2920,10 @@ impl CachedPipelines {
                 }))
                 }),
             ];
-            let descriptors = jobs.map(|(slot, needed, module, layout, entry, label)| {
+            let descriptors = jobs.map(|(slot, needed, shader, layout, label)| {
                 compile(scope, slot, needed, move || {
-                    if matches!(&module, Module::Resolve) {
-                        let entry=if label == "fused control and output resolve" {
-                            if self.raster_samples > 1 {"resolve_fused"} else {"resolve_fused_single"}
-                        } else {entry};
-                        return Ok(passes::resolve::pipeline(r,&self.resolve_module,entry,layout));
-                    }
-                    let native_module;
-                    let module = match module {
-                        Module::Resolve => unreachable!(),
-                        Module::Slang(shader) => {
-                            native_module = crate::native::shader_module(&r.device, shader);
-                            &native_module
-                        }
-                    };
-                    Ok(r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some(label),
-                        layout,
-                        module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: if label == "fused control and output resolve" { &[("FUSED_CONTROLS", 1.)] } else { &[] },
-                            ..Default::default()
-                        },
-                        cache: r.compiler.cache(),
-                    }))
+                    let module = crate::native::shader_module(&r.device, shader);
+                    Ok(r.compiler.compute_entry(layout, &module, shader.entry, label))
                 })
             });
             joined(fixed.into_iter().chain(descriptors))
@@ -2229,7 +2931,6 @@ impl CachedPipelines {
     }
     pub(crate) fn with_sources(
         r: &Renderer,
-        resolve: &str,
         raster_samples: u32,
         ray_shadows: bool,
         slang: crate::slang_forward::SlangScene,
@@ -2260,14 +2961,13 @@ impl CachedPipelines {
         });
         let fragments_geometry_layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("transparent opacity geometry"),entries:&fragments_geometry_entries});
         let denoise=slang.denoise;
-        let camera_pages=crate::passes::decoupled::evaluation_pages(&d.limits(),slang.aov_count);
         // The controls pass writes ambient, IDs, normals, motion (and denoising albedo);
         // colour comes from shading.
         let control_targets: Vec<_> = control_formats(denoise).iter().map(|format|
             format.map(wgpu::ColorTargetState::from)).collect();
-        let resolve_module = resolve.to_owned();
+        // The shared layout uses the fused entry for the matching sample count.
         let resolve_entries = passes::resolve::layout_entries(
-            if raster_samples > 1 { "resolve_color" } else { "resolve_fused_single" },
+            passes::resolve::output_shader(raster_samples, OutputResolve::Fused).entry,
         );
         let output_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -2317,7 +3017,6 @@ impl CachedPipelines {
         Self {
             material_entries,
             probes: slang.probes,
-            decoupled_merge: OnceLock::new(),
             raster_samples,
             denoise,
             depth_identity,
@@ -2336,7 +3035,6 @@ impl CachedPipelines {
                 raster_samples > 1,
                 slang,
             )),
-            cluster_module: OnceLock::new(),
             deform_module: OnceLock::new(),
             depth_layout,
             fragments_layout,
@@ -2347,18 +3045,17 @@ impl CachedPipelines {
             geometry: Mutex::default(),
             camera_evaluations: Mutex::default(),
             control_targets,
-            resolve_module,
             control_module: OnceLock::new(),
             resolve_layout,
             deform_pipeline: OnceLock::new(),
-            cluster_pipeline: OnceLock::new(),
             camera_cull_pipeline: OnceLock::new(),
             global_layout,
             mat_layout,
-            camera_pages,
             shadow_layout,
             resolve_pipeline: OnceLock::new(),
             fused_resolve_pipeline: OnceLock::new(),
+            studio_bounds_pipeline: OnceLock::new(),
+            studio_trace_pipeline: OnceLock::new(),
             post_source_pipeline: OnceLock::new(),
             control_resolve_pipeline: OnceLock::new(),
             gi_demand_pipeline: OnceLock::new(),
@@ -2418,11 +3115,7 @@ pub(crate) fn global_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
                     wgpu::TextureSampleType::Float { filterable: true },
                     false,
                 ),
-                texture_entry(
-                    9,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    false,
-                ),
+                scattering_fit_entry(),
             ];
     entries.push(buffer_entry(10, wgpu::ShaderStages::FRAGMENT, wgpu::BufferBindingType::Storage {read_only:true}));
     for e in &mut entries {e.visibility |= wgpu::ShaderStages::COMPUTE;}
@@ -2518,6 +3211,15 @@ pub(crate) fn buffer_entry(
         count: None,
     }
 }
+pub(crate) fn scattering_fit_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 9, visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3, multisampled: false,
+        }, count: None,
+    }
+}
 pub(crate) fn environment_texture_entry(binding:u32)->wgpu::BindGroupLayoutEntry {
     let mut entry=texture_entry(binding,wgpu::TextureSampleType::Uint,false);
     if let wgpu::BindingType::Texture {view_dimension,..}=&mut entry.ty {*view_dimension=wgpu::TextureViewDimension::D2Array;}
@@ -2552,28 +3254,57 @@ pub(crate) fn sampler_entry(binding: u32, comparison: bool) -> wgpu::BindGroupLa
         count: None,
     }
 }
-fn packed_geometry_pipeline(
-    c: &Compiler,
-    [vertex, fragment]: &[wgpu::ShaderModule; 2],
-    constants: &[(&str, f64)],
-    layout: &wgpu::PipelineLayout,
-    label: &str,
-    vs: &str,
-    fs: &str,
-    samples: u32,
-    write: bool,
-    targets: &[Option<wgpu::ColorTargetState>],
-    packed: crate::geometry::VertexLayout,
-) -> wgpu::RenderPipeline {
-    // Every vertex stage but the fibre captures' is a camera stage (camera-instance remap).
-    let camera = vs != "shadow_vs";
+/// Handle-free geometry state. The driver submission and recipe lookup consume
+/// the same value, including vertex formats, depth comparisons and overrides.
+#[derive(Debug)]
+struct GeometryState<'a> {
+    vs: &'a str,
+    fs: &'a str,
+    buffers: &'a [wgpu::VertexBufferLayout<'a>],
+    vertex_options: wgpu::PipelineCompilationOptions<'a>,
+    fragment_options: wgpu::PipelineCompilationOptions<'a>,
+    targets: &'a [Option<wgpu::ColorTargetState>],
+    primitive: wgpu::PrimitiveState,
+    depth_stencil: wgpu::DepthStencilState,
+    multisample: wgpu::MultisampleState,
+    multiview_mask: Option<std::num::NonZeroU32>,
+}
+
+impl GeometryState<'_> {
+    fn build(self, c: &Compiler, [vertex, fragment]: &[wgpu::ShaderModule; 2],
+        layout: &wgpu::PipelineLayout, label: &str) -> wgpu::RenderPipeline {
+        c.render(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState { module: vertex, entry_point: Some(self.vs),
+                compilation_options: self.vertex_options, buffers: self.buffers },
+            primitive: self.primitive,
+            depth_stencil: Some(self.depth_stencil),
+            multisample: self.multisample,
+            fragment: (!self.fs.is_empty()).then_some(wgpu::FragmentState {
+                module: fragment, entry_point: Some(self.fs),
+                compilation_options: self.fragment_options, targets: self.targets,
+            }),
+            multiview_mask: self.multiview_mask,
+            cache: c.cache(),
+        })
+    }
+}
+
+fn with_packed_geometry_state<T>(
+    recipe: &GeometryRecipe<'_>, constants: &[(&str, f64)],
+    consume: impl FnOnce(GeometryState<'_>) -> T,
+) -> T {
+    let packed = recipe.key.0;
+    let (vs, fragment) = recipe.stages.entries();
+    // Every vertex stage reads its object through the camera-instance stream.
     let mut attributes = packed.attributes().to_vec();
 
     // wgpu compacts empty vertex layouts. Put the instance stream before the
     // optional constant stream, keeping every active binding contiguous.
-    if camera {attributes.insert(3,vec![wgpu::VertexAttribute {shader_location:vork_slang::registry::CAMERA_INSTANCE_LOCATION,offset:0,format:wgpu::VertexFormat::Uint32}]);}
+    attributes.insert(3,vec![wgpu::VertexAttribute {shader_location:vork_slang::registry::CAMERA_INSTANCE_LOCATION,offset:0,format:wgpu::VertexFormat::Uint32}]);
     // Decoupled visibility reads its pass's parameter block as a constant stream after it.
-    let visibility = matches!(fs, "fs" | "single_fs" | "masked_fs" | "transparent_fragments_fs" | "transparent_triangles_fs");
+    let visibility = matches!(fragment, Some("fs" | "single_fs" | "masked_fs" | "transparent_fragments_fs" | "transparent_triangles_fs"));
     if visibility {attributes.insert(4,vec![wgpu::VertexAttribute {shader_location:vork_slang::registry::VISIBILITY_PASS_LOCATION,offset:0,format:wgpu::VertexFormat::Uint32x4},wgpu::VertexAttribute {shader_location:vork_slang::registry::VISIBILITY_LENS_LOCATION,offset:16,format:wgpu::VertexFormat::Float32x2}]);}
     let buffers: Vec<_> = attributes
         .iter()
@@ -2589,64 +3320,29 @@ fn packed_geometry_pipeline(
                         packed.attribute_stride()
                     }
                 }
-                3 if camera => 4,
+                3 => 4,
                 _ => 0,
             }},
-            step_mode: if camera && slot==3 {wgpu::VertexStepMode::Instance} else {wgpu::VertexStepMode::Vertex},
+            step_mode: if slot==3 {wgpu::VertexStepMode::Instance} else {wgpu::VertexStepMode::Vertex},
             attributes,
         })
         .collect();
     let buffer_count = attributes.iter().rposition(|a| !a.is_empty()).unwrap() + 1;
-    c.render(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: vertex,
-            entry_point: Some(vs),
-            compilation_options: Default::default(),
-            buffers: &buffers[..buffer_count],
-        },
+    consume(GeometryState {
+        vs, fs: fragment.unwrap_or(""), buffers: &buffers[..buffer_count], targets: recipe.targets,
+        vertex_options: Default::default(),
+        fragment_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
         primitive: wgpu::PrimitiveState {
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(write),
-            depth_compare: Some(if fs=="fibre_far_fs" {
-                wgpu::CompareFunction::Greater
-            } else if fs=="fibre_accumulate_fs" {
-                wgpu::CompareFunction::Always
-            } else if write && fs=="controls_fs" {
-                wgpu::CompareFunction::LessEqual
-            } else if write {
-                wgpu::CompareFunction::Less
-            } else if matches!(fs,"transparent_fs"|"transparent_receiver_fs"|"transparent_fragments_fs"|"transparent_triangles_fs") {
-                wgpu::CompareFunction::LessEqual
-            } else {
-                wgpu::CompareFunction::Equal
-            }),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: recipe.depth.clone(),
         multisample: wgpu::MultisampleState {
-            count: samples,
+            count: recipe.samples,
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        fragment: (!fs.is_empty()).then_some(
-            wgpu::FragmentState {
-                module: fragment,
-                entry_point: Some(fs),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants,
-                    ..Default::default()
-                },
-                targets,
-            },
-        ),
         multiview_mask: None,
-        cache: c.cache(),
     })
 }
 
@@ -2790,7 +3486,7 @@ pub(crate) fn ray_globals<'a>(s: &'a InstalledScene, uniform: &'a wgpu::Buffer, 
     vec![entry(10,light_tree.as_entire_binding()),entry(0,uniform.as_entire_binding()),entry(1,objects.as_entire_binding()),entry(2,lights.as_entire_binding()),
         entry(3,wgpu::BindingResource::TextureView(&s.environment.specular)),entry(4,wgpu::BindingResource::Sampler(&s.environment.sampler)),
         entry(5,wgpu::BindingResource::TextureView(&s.environment.diffuse)),entry(6,wgpu::BindingResource::TextureView(&s.environment.brdf)),
-        entry(7,clusters.as_entire_binding()),entry(8,cluster_lights.as_entire_binding()),entry(9,wgpu::BindingResource::TextureView(&s.environment.ltc))]
+        entry(7,clusters.as_entire_binding()),entry(8,cluster_lights.as_entire_binding()),entry(9,wgpu::BindingResource::TextureView(&s.scattering_fits))]
 }
 
 #[cfg(test)]
@@ -2801,7 +3497,7 @@ mod variant_worker_tests {
     fn panicked_variant_worker_fails_settle_instead_of_hanging() -> Result<()> {
         let r = crate::test_renderer()?;
         // A standalone compiler: the renderer's own drop also settles its workers.
-        let compiler = Compiler::new(&r.device, None, Known::default(), Blob::ledger_only());
+        let compiler = Compiler::new(&r.device, None, Known::default(), Blob::LedgerOnly);
         compiler.spawn_variant(VariantCompile::Background, || panic!("injected variant failure"));
         compiler.spawn_variant(VariantCompile::Background, || Err(anyhow::anyhow!("injected compile failure")));
         let (settled_tx, settled) = std::sync::mpsc::channel();
@@ -2813,14 +3509,22 @@ mod variant_worker_tests {
     }
 }
 
+fn build_cluster_pipeline(r: &Renderer) -> Result<wgpu::ComputePipeline> {
+    let label = "cluster light culling";
+    let recipe = ComputePipeline::shipped(r, &native::CLUSTERS_CULL, vec![Some(cluster_entries())]);
+    let layout = recipe.layout(&r.device, label, &[]);
+    recipe.build(&r.compiler, &layout, label, None)
+}
+
 /// Populate shipped pipeline descriptors through the same constructors used at
 /// install and frame-slot creation. No scene-keyed material variants are needed.
 pub(crate) fn warm_common_stages(r: &Renderer) -> Result<()> {
-    if r.adapter_info.backend == wgpu::Backend::Vulkan {
-        let pipelines = r.cached_pipelines(1);
-        pipelines.cluster_pipeline.get_or_init(|| pipelines.build_cluster_pipeline(r));
-    }
+    passes::decoupled::merge_pipeline(r)?;
+    // The cluster grid and sample count are frame data. Every scene uses
+    // the same device recipe, including on Metal.
+    try_init(&r.pipelines.cluster_pipeline, || build_cluster_pipeline(r))?;
     materials::mip_resources(r);
+    materials::warm_high_precision_mips(r);
     crate::instance_poses::pipeline(r);
     if crate::gpu_bc7::supported(r, 4, 4, 64) {
         crate::gpu_bc7::Context::new(r)?;
@@ -2828,15 +3532,46 @@ pub(crate) fn warm_common_stages(r: &Renderer) -> Result<()> {
     environment::Environment::pipeline(r);
     environment::warm_evaluation(r);
     crate::display_stats::prepare(r);
-    crate::denoise::gpu::Stage::new(r);
-    if r.path_unavailable.is_none() {
+    if r.noop() || crate::denoise::open_fast(r).is_ok() {
+        crate::denoise::gpu::Stage::shared(r)?;
+    }
+    if r.setup_backend.path().is_some() {
         #[cfg(target_os = "macos")]
-        if !r.release_preparation { passes::path::metal::Indirect::new(r); }
+        if !r.noop() || r.recipe_capture.is_some() { passes::path::metal::Indirect::new(r); }
         crate::shadow_containment::refit_pipeline(r);
         passes::path::variance_pipeline(r);
-        crate::emitter_weights::Plan::new(r, 0, 1, Vec::new())?;
+        let tree = crate::emitters::AreaLayout::new(&r.device.limits(), 1, Vec::new())?;
+        crate::emitter_weights::Plan::new(r, 0, tree)?;
     }
     r.errors.check()
+}
+
+#[cfg(test)]
+#[test]
+fn common_setup_shares_cluster_culling_across_scene_registries() -> Result<()> {
+    let renderer = pollster::block_on(Renderer::create(
+        crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+    ))?;
+    warm_common_stages(&renderer)?;
+    let warmed = renderer.pipelines.cluster_pipeline.get().context("setup cluster culling")?;
+    let base = std::path::Path::new(".");
+    let scene = crate::test_scene(serde_json::json!({
+        "version": 2,
+        "nodes": [
+            {"type":"camera","name":"camera","translation":[0,0,3]},
+            {"type":"mesh","name":"sphere","geometry":crate::test_geometry::latitude_longitude(1.,16,8)},
+            {"type":"light","name":"key","shape":"rectangle","translation":[0,2,2],"energy":20}
+        ]
+    }), base)?;
+    let installed = renderer.install(scene, base)?;
+    assert!(installed.plan.cluster);
+    let created = renderer.compiler.created();
+    for samples in [1, crate::constants::RASTER_MSAA_SAMPLES] {
+        renderer.cached_pipelines(samples).ensure_assets(&renderer, &installed.plan)?;
+    }
+    assert_eq!(renderer.pipelines.cluster_pipeline.get(), Some(warmed));
+    assert_eq!(renderer.compiler.created(), created);
+    renderer.errors.check()
 }
 
 pub(crate) fn warm_builtin(r: &Renderer) -> Result<()> {
@@ -2859,7 +3594,7 @@ pub(crate) fn warm_builtin_batch(r: &Renderer, samples: u32, attributes: u32) ->
     }
     for denoise in [false, true] {
         let p = if denoise || attributes>0 {
-            std::sync::Arc::new(CachedPipelines::with_sources(r, RESOLVE,
+            std::sync::Arc::new(CachedPipelines::with_sources(r,
                 samples, false, crate::slang_forward::SlangScene { denoise, attributes, ..Default::default() }))
         } else { r.cached_pipelines(samples) };
         if attributes == 0 {
@@ -2868,11 +3603,11 @@ pub(crate) fn warm_builtin_batch(r: &Renderer, samples: u32, attributes: u32) ->
                 compositor:true, ..Default::default() };
             p.ensure_effects(r, effects)?;
             passes::camera_cull::pipelines(r, &p);
-            passes::decoupled::merge_pipeline(&p, r);
-            p.deform_pipeline.get_or_init(|| p.build_deform_pipeline(r));
-            p.cluster_pipeline.get_or_init(|| p.build_cluster_pipeline(r));
+            p.deform_pipeline.get_or_init(|| passes::deform::pipeline(r, &p.deform_module));
             if r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && !denoise && samples == 1 {
-                crate::probes::pipelines(r, &p, 0, &VariantCompile::Inline)?;
+                let recipes = crate::probes::declare_pipelines(r, &p, crate::probes::kernels(0),
+                    &Default::default(), &VariantCompile::Inline);
+                crate::probes::pipelines(r, &p, recipes)?;
             }
         }
         let all = crate::forward_variant::ForwardKey::generic(crate::forward_variant::Stage::Controls).features;
@@ -2906,16 +3641,17 @@ fn warm_geometry(r:&Renderer, p:&CachedPipelines, keys:Vec<GeometryKey>) -> Resu
     // can reuse them. Without a pipeline cache, Vulkan drivers such as lavapipe
     // repeat this entire matrix at startup; library programs are still compiled
     // by their frame-slot constructors. Metal retains pipelines in its system cache.
-    if !r.release_preparation && !r.pipeline_cache_supported() && r.adapter_info.backend != wgpu::Backend::Metal {
+    if !r.noop() && !r.pipeline_cache_supported() && r.adapter_info.backend != wgpu::Backend::Metal {
         return Ok(());
     }
+    let recipes = p.declare_geometry(keys);
     let next=std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        (0..crate::programs::preparation_workers().min(keys.len())).map(|_| {
-            let (keys,next)=(&keys,&next);
+        (0..crate::programs::preparation_workers().min(recipes.len())).map(|_| {
+            let (recipes,next)=(&recipes,&next);
             scope.spawn(move || {
-                while let Some(&key)=keys.get(next.fetch_add(1,std::sync::atomic::Ordering::Relaxed)) {
-                    p.geometry(&r.compiler,key)?;
+                while let Some(recipe) = recipes.get(next.fetch_add(1,std::sync::atomic::Ordering::Relaxed)) {
+                    p.compile_geometry(&r.compiler, recipe)?;
                 }
                 Ok(())
             })
@@ -2929,19 +3665,54 @@ mod registry_identity_tests {
     use super::*;
 
     #[test]
+    fn reflection_superset_availability() {
+        let exact = ProgramKernel::Reflections {
+            features: crate::forward_variant::FEATURE_SPECIALIZED, emitter_profiles: false,
+        };
+        assert_eq!(exact.choices().superset.is_some(), !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn secondary_setup_keys_are_shared_across_source_bounds() {
+        use crate::forward_variant::*;
+        for emitter_profiles in [false, true] {
+            for kernel in [
+                ProgramKernel::Gi { features: FEATURE_SPECIALIZED, emitter_profiles },
+                ProgramKernel::Reflections { features: FEATURE_SPECIALIZED, emitter_profiles },
+            ] {
+                for bounds in [
+                    FEATURE_SECONDARY_EXACT_LIGHTS,
+                    FEATURE_SECONDARY_EXACT_LIGHTS | FEATURE_SECONDARY_SINGLE_LIGHT,
+                    FEATURE_SECONDARY_NO_MESH_EMITTERS,
+                    FEATURE_SECONDARY_SOURCE_BOUNDS,
+                ] {
+                    let features = FEATURE_SPECIALIZED | bounds;
+                    let pruned = match kernel {
+                        ProgramKernel::Gi { .. } => ProgramKernel::Gi { features, emitter_profiles },
+                        _ => ProgramKernel::Reflections { features, emitter_profiles },
+                    };
+                    assert_ne!(pruned, kernel);
+                    assert_eq!(pruned.plain_hit(), kernel.plain_hit());
+                    assert_eq!(pruned.superset(), kernel.superset());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plain_hit_preserves_capabilities_and_rejects_complex_materials() {
         use crate::forward_variant::*;
         for features in [FEATURE_SPECIALIZED, FEATURE_SPECIALIZED | FeatureMask::from(SHADING_METAL)
             | FEATURE_LIGHT_TYPES | FEATURE_FINITE | FEATURE_RECTANGLE] {
-            let ProgramKernel::Gi { features: plain } = (ProgramKernel::Gi { features }).plain_hit().unwrap() else { unreachable!() };
+            let ProgramKernel::Gi { features: plain, emitter_profiles:false } = (ProgramKernel::Gi { features, emitter_profiles:false }).plain_hit().unwrap() else { unreachable!() };
             assert_eq!(features & !plain, 0, "a plain hit key may only add capabilities");
             assert_eq!(plain & ((1 << (TEXTURE_FEATURES + 2)) - 4), 0, "no texture lookups");
             assert_eq!(plain & FeatureMask::from(SHADING_LAYERS), 0, "no layered material evaluation");
-            assert_eq!((ProgramKernel::Reflections { features }).plain_hit(), Some(ProgramKernel::Reflections { features: plain }));
+            assert_eq!((ProgramKernel::Reflections { features, emitter_profiles:false }).plain_hit(), Some(ProgramKernel::Reflections { features: plain, emitter_profiles:false }));
         }
         for features in [0, FEATURE_SPECIALIZED | FEATURE_COAT, FEATURE_SPECIALIZED | FEATURE_TRANSMISSION,
             FEATURE_SPECIALIZED | FEATURE_LOBES, FEATURE_SPECIALIZED | (1 << 2)] {
-            assert!((ProgramKernel::Gi { features }).plain_hit().is_none());
+            assert!((ProgramKernel::Gi { features, emitter_profiles:false }).plain_hit().is_none());
         }
     }
     #[test]
@@ -3015,20 +3786,95 @@ mod registry_identity_tests {
         (crate::geometry::VertexLayout {points:false,deform:false,tangent:false,uv:[crate::constants::VERTEX_DEFAULT_UV;2],color:false,custom:attributes as u8,stored_custom:attributes as u8},Role::Controls(0))
     }
     #[test]
+    fn remembered_exact_hit_recipe_wins_over_a_stored_superset() {
+        use crate::forward_variant::FEATURE_SPECIALIZED;
+        for exact in [
+            ProgramKernel::Probes { features: FEATURE_SPECIALIZED, directional: false },
+            ProgramKernel::Gi { features: FEATURE_SPECIALIZED, emitter_profiles: false },
+        ] {
+            let choices = exact.choices();
+            let superset = exact.superset().unwrap();
+            for mode in [VariantCompile::Fallback, VariantCompile::Pinned] {
+                let stored = |kernel| kernel == superset;
+                assert_eq!(choices.select(&mode, |kernel| kernel == exact, stored), exact);
+                assert_eq!(choices.select(&mode, |_| false, stored), superset);
+            }
+        }
+    }
+
+    #[test]
+    fn hit_recipe_prefers_the_archived_exact_input_without_a_receipt() -> Result<()> {
+        let mut r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        let root = tempfile::tempdir()?;
+        let blocked = root.path().join("blocked");
+        std::fs::write(&blocked, b"no native input receipt can be created here")?;
+        r.disk_cache = crate::disk_cache::Store::for_test(blocked);
+        r.compiler = r.compiler.with_known(Known::load(root.path().join("keys"), false));
+        let exact = ProgramKernel::Probes {
+            features: crate::forward_variant::FEATURE_SPECIALIZED, directional: false,
+        };
+        let fallback = exact.superset().unwrap();
+        let (registry, captured) = r.program_pipelines(1, true, crate::slang_forward::SlangScene {
+            probes: true, probe_table_attributes: true, ..Default::default()
+        }, &Default::default(), &[exact, fallback])?;
+        let declare = || KernelRecipe::declare(
+            &r, &registry, exact, &captured, &VariantCompile::Fallback, "probe volume trace",
+        );
+        let remember = |kernel| {
+            let key = registry.compute_pipeline(kernel).key_for_input(captured[&kernel]);
+            r.compiler.cache.get().known.lock().unwrap().remember(key);
+        };
+        assert!(registry.compute_pipeline(exact).key(true).is_err());
+        remember(fallback);
+        assert_eq!(declare().selected, fallback);
+        remember(exact);
+        assert_eq!(declare().selected, exact);
+        r.errors.check()
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn adding_a_vertex_layout_keeps_the_existing_device_pipeline() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let first = (identity_geometry(0).0, Role::OpaqueDepth);
+        let mut second = first;
+        second.0.color = !first.0.color;
+        let lighting = ProgramKernel::Gi { features: 0, emitter_profiles: false };
+        let prepare = |keys| renderer.program_pipelines(1, false,
+            Default::default(), &keys, &[lighting]);
+        let (before, inputs) = prepare(std::collections::HashSet::from([first]))?;
+        let existing = before.geometry(&renderer.compiler, first)?;
+        let recipe = KernelRecipe::declare(&renderer, &before, lighting, &inputs,
+            &VariantCompile::Inline, "test indirect lighting");
+        let layout = recipe.layout(&renderer.device, &before);
+        let lighting_pipeline = recipe.build_selected(&renderer.compiler, &before, &layout)?;
+        let (after, _) = prepare(std::collections::HashSet::from([first, second]))?;
+        assert!(!std::sync::Arc::ptr_eq(&before, &after));
+        assert_eq!(after.slot(first).get(), Some(&existing));
+        assert_eq!(after.camera_slot(lighting).get(), Some(&lighting_pipeline));
+        assert!(after.slot(second).get().is_none());
+        after.geometry(&renderer.compiler, second)?;
+        renderer.errors.check()
+    }
+
+    #[test]
     fn check_only_does_not_capture_native_pipeline_inputs() -> Result<()> {
         use crate::slang_forward::SlangScene;
-        let mut r=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
-        r.check_only=true;
+        let mut r=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
         let root=std::env::temp_dir().join(format!("vork-check-identity-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         std::fs::create_dir(&root)?;
         r.disk_cache=crate::disk_cache::Store::for_test(root.clone());
         let attributes=crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS as u32+1;
         let key=identity_geometry(attributes);
         let keys=std::collections::HashSet::from([key]);
-        let kernels=[ProgramKernel::Gi {features:0}];
-        let registry=r.program_pipelines(RESOLVE,1,false,SlangScene {attributes,field_controls:true,..Default::default()},&keys,&kernels)?;
+        let kernels=[ProgramKernel::Gi {features:0,emitter_profiles:false}];
+        let (registry, kernel_inputs) = r.program_pipelines(1,false,SlangScene {attributes,field_controls:true,..Default::default()},&keys,&kernels)?;
+        assert!(kernel_inputs.is_empty());
         registry.geometry(&r.compiler,key)?;
-        passes::ao::ray_pipeline(&r,&registry,0,&VariantCompile::Setup)?;
+        let recipe = KernelRecipe::declare(&r, &registry, kernels[0], &kernel_inputs, &VariantCompile::Setup,
+            "ray-traced diffuse indirect");
+        registry.install_hit(&r, recipe, &VariantCompile::Setup)?;
         r.compiler.settle()?;
         assert!(r.program_pipelines.lock().unwrap().is_empty(),"checks do not retain executable registries");
         assert!(identity_store_entries(&root).is_empty(),"check captured native inputs or compiled an artifact");
@@ -3070,10 +3916,10 @@ mod stage_limit_tests {
     fn scene_sized_camera_layouts_fit_metal() {
         // Array capacities vary with allowed scene content. Each table takes
         // one Metal argument-buffer slot, including arrays of textures/samplers.
-        for (textures,samplers,pages) in [(1,1,1),(4096,128,1024)] {
-            for rays in [false,true] {for trace in [false,true] {for samples in [1,4,32] {
+        for (textures,samplers) in [(1,1),(4096,128)] {
+            for rays in [false,true] {for trace in [false,true] {for samples in [None, Some(1), Some(4), Some(32)] {
                 let owned=[raster_global_entries(),material_entries_for(textures,samplers),
-                    camera_shadow_entries_for(rays,trace),passes::decoupled::camera_geometry_entries_for(pages),
+                    camera_shadow_entries_for(rays,trace),passes::decoupled::camera_geometry_entries(),
                     passes::decoupled::camera_entries(samples)];
                 let groups=owned.iter().map(Vec::as_slice).collect::<Vec<_>>();
                 for stage in [wgpu::ShaderStages::VERTEX,wgpu::ShaderStages::FRAGMENT,wgpu::ShaderStages::COMPUTE] {

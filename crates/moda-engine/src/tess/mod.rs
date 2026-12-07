@@ -53,6 +53,18 @@ pub mod stroke_param;
 mod tessellator;
 pub mod trim_axis;
 
+#[cfg(test)]
+fn square_cmds() -> Vec<moda_engine_path_types::PathCmd> {
+    use moda_engine_path_types::PathCmd;
+
+    vec![
+        PathCmd::Move { x: 0.0, y: 0.0 },
+        PathCmd::Line { x: 100.0, y: 0.0 },
+        PathCmd::Line { x: 100.0, y: 100.0 },
+        PathCmd::Line { x: 0.0, y: 100.0 },
+    ]
+}
+
 pub use bounds::path_bounds;
 pub(crate) use bounds::drawn_node_path_bounds;
 pub(crate) use sampled_dash::DashPattern;

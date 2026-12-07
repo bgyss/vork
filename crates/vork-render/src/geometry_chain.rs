@@ -244,6 +244,20 @@ struct Compute {
     sources: Vec<String>,
     draw_sources: Option<Vec<Vec<String>>>,
 }
+
+pub(crate) const DEFORMED_COLUMNS: [&str; 3] = ["POSITION", "NORMAL", "TANGENT"];
+
+/// Columns supplied by a native deformation predecessor when compute follows it.
+pub(crate) fn carried_deformation_columns(scene: &v2::Scene, shape: &v2::geometry::Geometry) -> [bool; 3] {
+    let owns = |semantic: &str| shape.attributes.get(semantic).is_some_and(|name| scene.writes_buffer(name));
+    let position = owns("POSITION");
+    [
+        !position,
+        !owns("NORMAL") && (!position || shape.attributes.contains_key("NORMAL")),
+        !owns("TANGENT") && (!position || shape.attributes.contains_key("TANGENT")),
+    ]
+}
+
 impl Compute {
     fn install(r: &Renderer, s: &InstalledScene, input: &mut [Geometry]) -> Result<Box<dyn Stage>> {
         let frames = computed_geometry::resources(r, s)?;
@@ -257,11 +271,9 @@ impl Compute {
                     let shape=&s.scene.geometry[geometry];
                     ensure!(matches!(shape.topology,vork_scene::v2::Topology::Triangles),
                         "node {:?}: compute after native point deformation needs point/corner correspondence; compute point deformation in the producer, put deformation after compute, or use triangles",s.nodes[s.roots[draw.object as usize].node].node.name);
-                    let owns=|semantic:&str|shape.attributes.get(semantic).is_some_and(|name|crate::compute::writes_buffer(&s.scene,name));
-                    let position=owns("POSITION");
-                    let mask=[!position,!owns("NORMAL") && (!position || shape.attributes.contains_key("NORMAL")),
-                        !owns("TANGENT") && (!position || shape.attributes.contains_key("TANGENT"))];
-                    if mask[0] {output.gpu_bounds=None;}
+                    let mask = carried_deformation_columns(&s.scene, shape);
+                    // Bounds belong to the stage that supplied POSITION.
+                    if mask[0] {output.gpu_bounds=predecessor.gpu_bounds.clone();}
                     if mask.iter().any(|&carry|carry) {
                         carried.push((index,crate::geometry_stage_source::Carried::new(r,predecessor,&source.geometry,mask)?));
                     }

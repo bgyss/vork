@@ -9,19 +9,35 @@ import re
 from math import lcm
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+FRAMES = "--frames"
+AUDIO = "--audio"
+OUT = "--out"
+
+
+def join_command(script, frames, output, parts, *, audio=None):
+    """Build the CLI invocation for automation that drives the joiner."""
+    command = [sys.executable, str(script), FRAMES, str(frames), OUT, str(output)]
+    if audio is not None:
+        command.extend((AUDIO, str(audio)))
+    command.extend(map(str, parts))
+    return command
 
 
 def sidecar(path):
     return json.loads(path.with_name(path.name + ".meta.json").read_text())
 
 
-def export_identity(path, metadata):
-    identity = metadata.get("export_identity")
-    if not isinstance(identity, str) or not re.fullmatch(r"v2:[0-9a-f]{64}", identity):
-        raise ValueError(f"{path}: no supported export identity; render with current vork "
-                         "in a one-shot call. MP4 and WAV ranges include it automatically. "
-                         "Pass --export-identity for a full WAV or MP4.")
+def export_identity(path, metadata, component):
+    identity = metadata.get(f"{component}_identity")
+    if (not isinstance(identity, str)
+            or not re.fullmatch(rf"v3:{component}:[0-9a-f]{{64}}", identity)
+            or metadata.get("export_identity") != identity):
+        raise ValueError(f"{path}: no supported {component} export identity; render with current vork. "
+                         "MP4 ranges and one-shot WAV ranges include it automatically. "
+                         "Pass --export-identity for a full one-shot WAV or MP4.")
     return identity
 
 
@@ -62,18 +78,14 @@ def stitch(parts, output, frames, audio):
         raise ValueError("output must differ from each input")
     manifests = [(part, sidecar(part)) for part in parts]
     first, first_metadata = manifests[0]
-    identity = export_identity(first, first_metadata)
-
-    def require_match(path, metadata):
-        if export_identity(path, metadata) != identity:
-            raise ValueError(f"{path}: export identity differs from {first}; render all parts "
-                             "from the same scene, assets, render settings and vork build")
-
+    identity = export_identity(first, first_metadata, "picture")
     for path, metadata in manifests[1:]:
-        require_match(path, metadata)
+        if export_identity(path, metadata, "picture") != identity:
+            raise ValueError(f"{path}: picture export identity differs from {first}; render all parts "
+                             "from the same picture inputs, render settings and vork build")
     if audio:
         audio_metadata = sidecar(audio)
-        require_match(audio, audio_metadata)
+        export_identity(audio, audio_metadata, "audio")
     with tempfile.TemporaryDirectory(prefix=".chunk-export-", dir=output.parent) as work:
         work = Path(work)
         staged = [(stage_verified(part, work / f"{i}.mp4", metadata), metadata)
@@ -161,20 +173,24 @@ def stitch_verified(manifests, audio, audio_metadata, output, frames, work):
     movie.replace(output)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parts", nargs="+", type=Path, metavar="CHUNK.mp4",
                         help="video-only chunks in timeline order, with their .meta.json sidecars")
-    parser.add_argument("--frames", required=True, type=int, help="total frame count")
-    parser.add_argument("--audio", type=Path, metavar="MIX.wav",
+    parser.add_argument(FRAMES, required=True, type=int, help="total frame count")
+    parser.add_argument(AUDIO, type=Path, metavar="MIX.wav",
                         help="full-timeline vork WAV, with its .meta.json sidecar")
-    parser.add_argument("--out", required=True, type=Path, metavar="MOVIE.mp4")
-    args = parser.parse_args()
+    parser.add_argument(OUT, required=True, type=Path, metavar="MOVIE.mp4")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     try:
         stitch([p.resolve() for p in args.parts], args.out.resolve(), args.frames,
                args.audio.resolve() if args.audio else None)
     except (ValueError, KeyError, IndexError, OSError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"{parser.prog}: {error}\n")
+        sys.exit(f"{Path(sys.argv[0]).name}: {error}")
 
 
 if __name__ == "__main__":

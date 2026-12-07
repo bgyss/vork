@@ -178,7 +178,7 @@
                 (Some(S::LinearRec709), [[0.21404114 * 0.5, 0.21404114 * 0.5, 0.21404114 * 0.5, 0.5], [2.5371552, -0.019349845, 0.21404114, 1.]])] {
                 let destination = vork_scene::v2::OutputDestination { color_space: storage, .."frames.%06d.exr".into() };
                 let color = crate::output_device::RawColor::of(&canvas, &destination);
-                let encoded = encode_exr_canvas(1, 2, &picture, crate::ExrCodec::default(), (24, 1), color, 1)?;
+                let encoded = encode_exr_beauty(1, 2, &picture, crate::ExrCodec::default(), Some((24, 1)), color, 1)?;
                 let decoded = read().no_deep_data().largest_resolution_level().all_channels().all_layers().all_attributes()
                     .from_buffered(std::io::Cursor::new(&encoded[0].1))?;
                 let layer = &decoded.layer_data[0];
@@ -364,6 +364,44 @@
     }
 
     #[test]
+    fn beauty_zip_preserves_float_bits() -> Result<()> {
+        use exr::prelude::*;
+
+        let (width, height) = (191, 33);
+        // Exercise raw fallback with incompressible bits, and ZIP with repeated
+        // pixels. Use an odd row width and a partial final block in both cases.
+        for varying in [false, true] {
+            let mut state = 0x1234_5678u32;
+            let pixels: Vec<[f32; 4]> = (0..width * height).map(|_| {
+                if varying {
+                    std::array::from_fn(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        f32::from_bits(state)
+                    })
+                } else {
+                    [f32::from_bits(0x8000_0000), f32::from_bits(0x7fc0_0123), f32::INFINITY, 1.0]
+                }
+            }).collect();
+            let files = encode_exr_beauty(width, height, &pixels, crate::ExrCodec::Zip, None, Default::default(), 2)?;
+            if !varying {
+                assert!(files[0].1.len() < pixels.len() * 4, "repeated pixels should use compressed ZIP blocks");
+            }
+            let decoded = read().no_deep_data().largest_resolution_level().all_channels()
+                .all_layers().all_attributes().from_buffered(std::io::Cursor::new(&files[0].1))?;
+            for (index, name) in ["R", "G", "B", "A"].into_iter().enumerate() {
+                let channel = decoded.layer_data[0].channel_data.list.iter().find(|c| c.name == Text::from(name)).unwrap();
+                let FlatSamples::F32(values) = &channel.sample_data else {
+                    panic!("{name} must remain float32");
+                };
+                assert!(values.iter().map(|v| v.to_bits()).eq(pixels.iter().map(|p| p[index].to_bits())), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parallel_zip_keeps_float_bits_and_order_across_batches() -> Result<()> {
         use exr::prelude::*;
 
@@ -387,7 +425,7 @@
             let channels = names.iter().enumerate().map(|(i, &name)| {
                 AnyChannel::new(name, FlatSamples::F32(samples(i)))
             }).collect();
-            write_exr(width, height, channels, crate::ExrCodec::Zip, Some((24, 1)), Default::default(), batch)
+            write_exr(width, height, AnyChannels::sort(channels), crate::ExrCodec::Zip, Some((24, 1)), Default::default(), batch)
         };
 
         let serial = encode(1)?;

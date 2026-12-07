@@ -1,0 +1,15 @@
+Optional OpenUSD reader
+
+OpenUSD v25.11 (363a7c8da8d1937072a5f0989e91faf72eb1fa76), copyright
+Pixar, is licensed under the Tomorrow Open Source Technology License 1.0.
+The reader component carries OpenUSD's complete LICENSE.txt, including its
+third-party notices, and NOTICE.txt. Source: https://github.com/PixarAnimationStudios/OpenUSD
+
+oneTBB v2021.13.0 (1c4c93fc5398c4a1acb3492c02db4699f3048dea) is
+licensed under Apache 2.0. Its license ships in the component's licenses
+directory. Source: https://github.com/uxlfoundation/oneTBB
+
+The data-only OmniPhysics and PhysX schema resources are from NVIDIA PhysX
+f87feb8a733d81fe168e427656bdcc11be104187, copyright NVIDIA Corporation,
+BSD-3-Clause. The component includes the NVIDIA license and the unmodified
+schema declarations and plugin metadata. Source: https://github.com/NVIDIA-Omniverse/PhysX

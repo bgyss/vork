@@ -1,5 +1,6 @@
 //! CPU-side installation of the path paint table. One unit per Slang program,
 //! one word range per material, and one time value per local clock domain.
+use std::io::Write as _;
 use crate::{animation, disk_cache, programs};
 use anyhow::{Context, Result};
 use moda_scene::paint::PathProgram;
@@ -67,7 +68,7 @@ impl Paints {
                     &origin,
                     |compiler| {
                         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                            eprintln!("canvas path Slang compile {:?}", material.program);
+                            let _ = writeln!(std::io::stderr(), "canvas path Slang compile {:?}", material.program);
                         }
                         compiler.compile_paint(&abi, &source, &origin, &tag)
                     },
@@ -209,7 +210,7 @@ fn fragment_module(program: &vork_slang::PaintProgram) -> Result<moda_engine::pa
     Ok(source)
 }
 
-#[cfg(test)]
+#[cfg(all(test, vork_private_tests))] // Reads private examples/motion-graphics/path-paint/.
 mod tests {
     use super::*;
 

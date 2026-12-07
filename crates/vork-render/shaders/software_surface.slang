@@ -24,8 +24,7 @@ public Varying software_surface(uint object,uint primitive,float4 raster,float2 
         let r=g.word(draw*REG_RAY_SLOT_WORDS+2u);
         let history=r+REG_RAY_HIT_RECORD_WORDS;
         let buffer=g.word(history);let base=g.word(history+1u);let stride=g.word(history+2u);let next=g.word(history+3u);
-        let indices=g.word(r+3u);let first=g.word(r+4u)+primitive*3u;
-        let compact=(g.word(r+8u)&(1u<<26u))!=0u;
+        let compact=hit_points<FragmentGeometry>(g,r)!=REG_HIT_TRIANGLE_POINTS_NONE;
         float3 previous=float3(0.);float3 following=float3(0.);
         let weights=float3(1.-b.x-b.y,b);
         for(uint corner=0u;corner<3u;corner++) {
@@ -40,7 +39,7 @@ public Varying software_surface(uint object,uint primitive,float4 raster,float2 
                 }
                 continue;
             }
-            let index=g.load(indices,first+corner);
+            let index=hit_vertex_index<FragmentGeometry>(g,r,primitive*3u+corner);
             var row=index;
             if(compact) row/=g.load(g.word(r),g.word(r+1u)+1u);
             let at=base+row*stride;

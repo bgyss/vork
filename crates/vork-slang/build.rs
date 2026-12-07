@@ -50,6 +50,14 @@ fn main() {
             "vork-slang-filesystem"
         },
     );
+    let generated = output.parent().unwrap();
+    let (pi, tau) = (std::f32::consts::PI, std::f32::consts::TAU);
+    std::fs::write(
+        generated.join("program-prelude.h"),
+        format!(
+            "static constexpr char programPrelude[] = R\"slang(static const float PI = {pi:?};\nstatic const float TAU = {tau:?};\n)slang\";\n"
+        ),
+    ).expect("write authored Slang prelude");
     let mut command = tool.to_command();
     if tool.is_like_msvc() {
         command
@@ -57,6 +65,7 @@ fn main() {
             .arg("/EHsc")
             .arg("/MT")
             .arg(format!("/I{}", include.display()))
+            .arg(format!("/I{}", generated.display()))
             .arg("src/filesystem.cpp")
             .arg(format!("/Fe{}", output.display()))
             .arg(format!("/Fo{}", output.with_extension("obj").display()));
@@ -66,6 +75,8 @@ fn main() {
             .arg("-O2")
             .arg("-I")
             .arg(include)
+            .arg("-I")
+            .arg(generated)
             .arg("src/filesystem.cpp")
             .arg("-o")
             .arg(&output);

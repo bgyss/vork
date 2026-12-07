@@ -68,6 +68,9 @@ float ramp_hue(float a,float b,HueInterpolation mode) {
     return b;
 }
 // Stops are ordered by position. Empty ramps return transparent black.
+#ifdef VORK_PATH_MATERIAL_COLORS
+[ForceInline]
+#endif
 public float4 color_ramp<let N:int>(float factor,RampStop stops[N],
     RampInterpolation interpolation=RampInterpolation.Linear,RampColorMode mode=RampColorMode.RGB,
     HueInterpolation hue=HueInterpolation.Near) {
@@ -104,6 +107,9 @@ public float4 color_ramp<let N:int>(float factor,RampStop stops[N],
 // Blender's manual. No Blender source is incorporated.
 public enum BlendMode { Mix, Darken, Multiply, Burn, Lighten, Screen, Dodge, Add,
     Overlay, Soft_Light, Linear_Light, Difference, Exclusion, Subtract, Divide, Hue, Saturation, Color, Value };
+#ifdef VORK_PATH_MATERIAL_COLORS
+[ForceInline]
+#endif
 public float3 mix(float3 a,float3 b,float factor=0.5,BlendMode mode=BlendMode.Mix,
                   bool clamp_factor=true,bool clamp_result=false) {
     float f=clamp_factor?saturate(factor):factor;

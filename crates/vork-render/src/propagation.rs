@@ -58,6 +58,7 @@ mod tests {
     }
     #[test]
     #[ignore="real NVIDIA L4 and pinned Slang"]
+    #[cfg(vork_private_tests)]
     fn schwarzschild_actual_solver_matches_photon_sphere_deflection_and_capture()->Result<()> {
         let r=Renderer::new()?;
         // Execute the example's actual step function, not a Rust port of it.
@@ -79,7 +80,7 @@ import vork;
     results[id.x]=float4(d.x,d.z,float(absorbed),float(steps));
     if(id.x==0u) {{let radius=1.+sqrt(3.)*.5;results[4]=float4(radius,-gradient(float3(radius,0.,0.)).x*radius,0.,0.);}}
 }}
-"#,include_str!("../../../examples/black-hole/propagation.slang"));
+"#,include_str!("../../../examples/black-hole/propagation.slang")); // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
         let output=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("black hole oracle"),size:80,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let read=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("black hole oracle read"),size:80,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];

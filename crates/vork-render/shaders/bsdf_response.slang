@@ -139,6 +139,6 @@ float3 interface_reflection<V:IVariant>(Closure c,float3 view) {
     if (V.has_film && c.thin_film_weight>0. && c.thin_film_thickness>0. && dielectric_ior(c)==1. && c.specular_roughness>0.) {
         return surface_directional_albedo(c,view,c.geometry_thin_walled);
     }
-    let f=film_reflection(c,cosine,float3(fresnel(cosine,dielectric_ior(c))));
-    return c.geometry_thin_walled ? 2.*f/(1.+f) : f;
+    if(c.geometry_thin_walled) return dielectric_reflectance(c,cosine,true);
+    return film_reflection(c,cosine,float3(fresnel(cosine,dielectric_ior(c))));
 }

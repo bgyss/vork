@@ -79,6 +79,62 @@ fn material_link_slots(units: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
     (distinct, slots)
 }
 
+/// Metal caller and function-table descriptor inputs. Slot numbers index
+/// distinct linked functions in first-occurrence order, including aliases.
+#[derive(Debug)]
+pub struct StageTables {
+    distinct: Vec<usize>,
+    slots: Vec<usize>,
+    visible_count: usize,
+    stack_depth: Option<usize>,
+    intersection: Option<(&'static str, usize, usize)>,
+}
+
+impl StageTables {
+    pub const INTERSECTION_BUFFER: usize = 29;
+    pub const MATERIAL_BUFFER: usize = 30;
+
+    /// Stable encoding of the Metal function-table layout for setup archives.
+    pub fn archive_descriptor(&self) -> Vec<u8> {
+        fn number(bytes: &mut Vec<u8>, value: usize) {
+            bytes.extend_from_slice(&(value as u64).to_le_bytes());
+        }
+
+        let mut bytes = b"metal-stage-tables-v1\0".to_vec();
+        for indices in [&self.distinct, &self.slots] {
+            number(&mut bytes, indices.len());
+            for &index in indices {
+                number(&mut bytes, index);
+            }
+        }
+        number(&mut bytes, self.visible_count);
+        bytes.push(u8::from(self.stack_depth.is_some()));
+        if let Some(depth) = self.stack_depth {
+            number(&mut bytes, depth);
+        }
+        bytes.push(u8::from(self.intersection.is_some()));
+        if let Some((name, count, slot)) = self.intersection {
+            number(&mut bytes, name.len());
+            bytes.extend_from_slice(name.as_bytes());
+            number(&mut bytes, count);
+            number(&mut bytes, slot);
+        }
+        number(&mut bytes, Self::INTERSECTION_BUFFER);
+        number(&mut bytes, Self::MATERIAL_BUFFER);
+        bytes
+    }
+
+    pub fn new(entry: &str, units: Option<&[(String, String)]>) -> Self {
+        let (distinct, slots) = material_link_slots(units.unwrap_or_default());
+        Self {
+            visible_count: units.map_or(0, |_| slots.len().max(1)),
+            stack_depth: units.map(|_| 2),
+            intersection: (entry == "path_raygen").then_some(("vork_triangle_coverage", 1, 0)),
+            distinct, slots,
+        }
+    }
+}
+
 type DeviceResult<T> = Result<T, crate::DeviceError>;
 
 // Tier-2 argument buffers contain one 64-bit resource ID or device address per
@@ -502,6 +558,30 @@ fn fnv(seed: u64, parts: &[&[u8]]) -> u64 {
 }
 
 impl super::Device {
+    /// Serialize native allocation with resource creation when the worker has an allowance.
+    pub fn admit_memory(&self, label: Option<&str>, bytes: impl FnOnce() -> u64)
+        -> DeviceResult<Option<parking_lot::MutexGuard<'static, ()>>>
+    {
+        let Some(limit) = crate::worker_memory::limit() else { return Ok(None); };
+        static ALLOCATING: Mutex<()> = Mutex::new(());
+        let guard = ALLOCATING.lock();
+        self.check_worker_memory(limit, label, bytes())?;
+        Ok(Some(guard))
+    }
+
+    fn check_worker_memory(&self, limit: u64, label: Option<&str>, bytes: u64) -> DeviceResult<()> {
+        let device = &self.shared.device;
+        let used = device.currentAllocatedSize() as u64;
+        let ceiling = limit.min(device.recommendedMaxWorkingSetSize() as u64);
+        let free = ceiling.saturating_sub(used);
+        if used > ceiling || bytes > free {
+            return Err(crate::DeviceError::AllocationOutOfMemory(alloc::format!(
+                "{:?} needs {bytes} bytes, {free} bytes available after {used} bytes allocated within GPU memory budget of {limit} bytes",
+                label.unwrap_or("Metal resource"))));
+        }
+        Ok(())
+    }
+
     fn texture_descriptor(&self, desc: &crate::TextureDescriptor) -> Retained<MTLTextureDescriptor> {
         let mtl_format = self
         .shared
@@ -574,6 +654,22 @@ impl super::Device {
     }
 
     fn compile_passthrough_msl(&self, label: crate::Label<'_>, source: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+        let safe_math = super::passthrough_safe_math(source);
+        if let Some(packaged) = super::PACKAGED_LIBRARY.get().and_then(|load| load(source, safe_math)) {
+            match packaged.and_then(|bytes| {
+                super::library_from_metallib::new_library_from_metallib_bytes(&self.shared.device, &bytes)
+                    .map_err(|_| ())
+            }) {
+                Ok(library) => {
+                    log::debug!("Loaded packaged Metal library for {label:?}");
+                    return Ok(library);
+                }
+                Err(_) => {
+                    static WARNING: std::sync::Once = std::sync::Once::new();
+                    WARNING.call_once(|| eprintln!("warning: could not load a packaged Metal shader library, recompiling from source"));
+                }
+            }
+        }
         let options = MTLCompileOptions::new();
         // Match Naga modules: honor invariant vertex positions in passthrough MSL.
         if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
@@ -584,11 +680,7 @@ impl super::Device {
         // from the compile options. Fast ones carry fast-math flags, so
         // their results depend on the surrounding code. A module that
         // declares safe math compiles with precise library functions.
-        if source
-            .lines()
-            .take_while(|line| line.starts_with("#pragma"))
-            .any(|line| line.trim() == "#pragma METAL fp math_mode(safe)")
-        {
+        if safe_math {
             if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
                 options.setMathMode(objc2_metal::MTLMathMode::Safe);
                 options.setMathFloatingPointFunctions(
@@ -1016,7 +1108,7 @@ impl crate::Device for super::Device {
         };
         options.set(MTLResourceOptions::CPUCacheModeWriteCombined, map_write);
 
-        //TODO: HazardTrackingModeUntracked
+        let _admission = self.admit_memory(desc.label, || self.shared.device.heapBufferSizeAndAlignWithLength_options(desc.size as usize, options).size as u64)?;
 
         autoreleasepool(|_| {
             let raw = self
@@ -1071,6 +1163,7 @@ impl crate::Device for super::Device {
     ) -> DeviceResult<super::Texture> {
         autoreleasepool(|_| {
             let descriptor = self.texture_descriptor(desc);
+            let _admission = self.admit_memory(desc.label, || self.shared.device.heapTextureSizeAndAlignWithDescriptor(&descriptor).size as u64)?;
             let mtl_type = descriptor.textureType();
             let raw = self
                 .shared
@@ -1507,6 +1600,7 @@ impl crate::Device for super::Device {
                         let stages = conv::map_render_stages(layout.visibility);
                         let uses = conv::map_resource_usage(&layout.ty);
 
+                        let _admission = self.admit_memory(desc.label, || u64::from(declared_count.get()) * size_of::<MTLResourceID>() as u64)?;
                         let buffer = new_argument_buffer(declared_count, |length, options| {
                             self.shared.device.newBufferWithLength_options(length, options)
                         })?;
@@ -2325,20 +2419,21 @@ impl crate::Device for super::Device {
             )?;
 
             descriptor.setComputeFunction(Some(&cs.function));
-            let intersection = if desc.stage.entry_point == "path_raygen" {
-                cs.library.newFunctionWithName(&NSString::from_str("vork_triangle_coverage"))
+            let units = if desc.stage.entry_point == "path_raygen" {
+                self.pending_materials.current()
             } else { None };
+            let tables = StageTables::new(desc.stage.entry_point, units.as_deref());
+            let intersection = tables.intersection.and_then(|(name, _, _)| {
+                cs.library.newFunctionWithName(&NSString::from_str(name))
+            });
             if let Some(function) = &intersection {
                 let linked = objc2_metal::MTLLinkedFunctions::new();
                 linked.setFunctions(Some(&NSArray::from_retained_slice(&[function.clone()])));
                 descriptor.setLinkedFunctions(Some(&linked));
             }
-            let units = if desc.stage.entry_point=="path_raygen" {
-                self.pending_materials.current()
-            } else { None };
-            if units.is_some() {
+            if let Some(depth) = tables.stack_depth {
                 descriptor.setSupportAddingBinaryFunctions(true);
-                descriptor.setMaxCallStackDepth(2);
+                descriptor.setMaxCallStackDepth(depth);
             }
             let cs_source_bytes = cs.source_bytes;
 
@@ -2390,7 +2485,7 @@ impl crate::Device for super::Device {
                     )
                 })?;
 
-            let (raw, material_table, material_slots) = if let Some(units) = units.filter(|u| !u.is_empty()) {
+            let (raw, material_table, material_slots) = if let Some(units) = units.as_ref().filter(|u| !u.is_empty()) {
                 use objc2_metal::{MTLVisibleFunctionTable, MTLVisibleFunctionTableDescriptor};
                 let fail = |message: String| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE, message);
                 let mut functions = Vec::new();
@@ -2398,7 +2493,7 @@ impl crate::Device for super::Device {
                 let mut cache = self.material_functions.lock();
                 // The table can contain aliases. Install each distinct miss once,
                 // then reconstruct the original slot order for the handles.
-                let (distinct, slots) = material_link_slots(&units);
+                let (distinct, slots) = (&tables.distinct, &tables.slots);
                 let missing: Vec<_> = distinct.iter().map(|&i| &units[i])
                     .filter(|(name, _)| !cache.contains_key(name)).collect();
                 let built = missing.len();
@@ -2425,7 +2520,7 @@ impl crate::Device for super::Device {
                 }).map_err(fail)?;
                 drop(jobs);
                 let mut link_bytes = cs_source_bytes;
-                for &index in &distinct {
+                for &index in distinct {
                     let (name, source) = &units[index];
                     link_bytes = link_bytes.saturating_add(source.len() as u64);
                     let function = cache.get(name).map(|entry| &entry.raw)
@@ -2439,7 +2534,7 @@ impl crate::Device for super::Device {
                         .map_err(|e| compile_admission::Failure::new(&e, format!("Metal material link: {e}")))
                 }).map_err(fail)?;
                 let descriptor = MTLVisibleFunctionTableDescriptor::new();
-                descriptor.setFunctionCount(slots.len());
+                descriptor.setFunctionCount(tables.visible_count);
                 let table = linked.newVisibleFunctionTableWithDescriptor(&descriptor).ok_or_else(|| fail("material table allocation failed".into()))?;
                 let handles = functions.iter().map(|function| {
                     linked.functionHandleWithFunction(function).ok_or_else(|| fail("material handle unavailable".into()))
@@ -2461,17 +2556,27 @@ impl crate::Device for super::Device {
                     name.clone()
                 }).collect();
                 (linked, Some(table), material_slots)
+            } else if units.is_some() {
+                // A linkable caller can run with builtin materials only.
+                // Bind its table argument even though no slot can be called.
+                let table_desc = objc2_metal::MTLVisibleFunctionTableDescriptor::new();
+                table_desc.setFunctionCount(tables.visible_count);
+                let table = raw.newVisibleFunctionTableWithDescriptor(&table_desc)
+                    .ok_or_else(|| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE,
+                        "empty material table allocation failed".into()))?;
+                (raw, Some(table), Vec::new())
             } else { (raw, None, Vec::new()) };
             let intersection_table = if let Some(function) = intersection {
                 use objc2_metal::{MTLIntersectionFunctionTable, MTLIntersectionFunctionTableDescriptor};
                 let fail = |message: &str| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE,message.into());
                 let descriptor = MTLIntersectionFunctionTableDescriptor::new();
-                descriptor.setFunctionCount(1);
+                let (_, count, slot) = tables.intersection.unwrap();
+                descriptor.setFunctionCount(count);
                 let table = raw.newIntersectionFunctionTableWithDescriptor(&descriptor)
                     .ok_or_else(|| fail("closest intersection table allocation failed"))?;
                 let handle = raw.functionHandleWithFunction(&function)
                     .ok_or_else(|| fail("closest intersection function handle unavailable"))?;
-                unsafe { table.setFunction_atIndex(Some(&handle),0); }
+                unsafe { table.setFunction_atIndex(Some(&handle),slot); }
                 Some(table)
             } else { None };
             self.counters.compute_pipelines.add(1);
@@ -2599,6 +2704,7 @@ impl crate::Device for super::Device {
             match desc.ty {
                 wgt::QueryType::Occlusion => {
                     let size = desc.count as u64 * crate::QUERY_SIZE;
+                    let _admission = self.admit_memory(desc.label, || size)?;
                     let options = MTLResourceOptions::empty();
                     //TODO: HazardTrackingModeUntracked
                     let raw_buffer = self
@@ -2616,10 +2722,15 @@ impl crate::Device for super::Device {
                     })
                 }
                 wgt::QueryType::Timestamp => {
-                    let size = desc.count as u64 * crate::QUERY_SIZE;
+                    let size = desc.count as usize * crate::QUERY_SIZE as usize;
                     let device = &self.shared.device;
+                    let options = MTLResourceOptions::empty();
+                    let admission = self.admit_memory(desc.label, || {
+                        device.heapBufferSizeAndAlignWithLength_options(size, options).size as u64
+                    })?;
+                    // The timer-query blit fallback uses this for a dummy write.
                     let destination_buffer = device
-                        .newBufferWithLength_options(size as usize, MTLResourceOptions::empty())
+                        .newBufferWithLength_options(size, options)
                         .ok_or(crate::DeviceError::OutOfMemory)?;
 
                     let csb_desc = MTLCounterSampleBufferDescriptor::new();
@@ -2642,6 +2753,16 @@ impl crate::Device for super::Device {
                     };
                     csb_desc.setCounterSet(Some(&timestamp_counter));
 
+                    let limit = crate::worker_memory::limit();
+                    if let Some(limit) = limit {
+                        let sample_bytes = desc.count as usize * size_of::<objc2_metal::MTLCounterResultTimestamp>();
+                        self.check_worker_memory(
+                            limit,
+                            desc.label,
+                            objc2_foundation::NSRoundUpToMultipleOfPageSize(sample_bytes) as u64,
+                        )?;
+                    }
+
                     let counter_sample_buffer =
                         match device.newCounterSampleBufferWithDescriptor_error(&csb_desc) {
                             Ok(buffer) => buffer,
@@ -2657,6 +2778,12 @@ impl crate::Device for super::Device {
                             }
                         };
 
+                    // The counter buffer uses a driver-specific layout. Check
+                    // the actual charge before releasing the allocation lock.
+                    if let Some(limit) = limit {
+                        self.check_worker_memory(limit, desc.label, 0)?;
+                    }
+                    drop(admission);
                     self.counters.query_sets.add(1);
 
                     Ok(super::QuerySet {
@@ -2782,7 +2909,7 @@ impl crate::Device for super::Device {
         &self,
         descriptor: &crate::AccelerationStructureDescriptor,
     ) -> Result<super::AccelerationStructure, crate::DeviceError> {
-        // self.counters.acceleration_structures.add(1);
+        let _admission = self.admit_memory(descriptor.label, || descriptor.size)?;
         autoreleasepool(|_| {
             Ok(super::AccelerationStructure {
                 raw: self

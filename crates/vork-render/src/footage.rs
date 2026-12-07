@@ -1,6 +1,7 @@
 //! Display-frame media selection, adapted from an earlier portable
 //! decoder: timestamp/keyframe lookup, sequential raw-frame pipe, indexed backwards
 //! seeks. No clip is decoded into an unbounded in-memory frame collection.
+use std::io::Write as _;
 use anyhow::{Context, Result, ensure};
 use vork_limits::MAX_SEQUENCE_FIELD_DIGITS;
 use vork_time::exact::{Germ, Rational, decimal};
@@ -51,10 +52,13 @@ pub struct Opened {
     sequence_pins: PathMap<Result<Source, String>>,
     soundtracks: PathMap<Option<Arc<vork_audio::Source>>>,
     revisions: PathMap<Arc<vork_media::MediaRevision>>,
+    export_revisions: Arc<Mutex<std::collections::BTreeMap<(PathBuf, [u8; 32]), Arc<vork_media::MediaRevision>>>>,
+    /// Each pinned take revision's one parsed index, shared by admission and install.
+    takes: Arc<Mutex<Vec<(Arc<vork_media::MediaRevision>, vork_take::Reader)>>>,
 }
 impl Opened {
     pub(crate) fn pins(&self) -> Self {
-        Self { files: self.files.clone(), paint_sources: self.paint_sources.clone(), revisions: self.revisions.clone(), soundtracks: self.soundtracks.clone(), sequence_pins: self.sequence_pins.clone(), ..Default::default() }
+        Self { files: self.files.clone(), paint_sources: self.paint_sources.clone(), revisions: self.revisions.clone(), export_revisions: self.export_revisions.clone(), soundtracks: self.soundtracks.clone(), sequence_pins: self.sequence_pins.clone(), takes: self.takes.clone(), ..Default::default() }
     }
     pub(crate) fn handles_current(&self) -> bool {
         self.revisions.lock().unwrap().iter().all(|(path, pin)| pin.signal().is_some_and(|s| s.current(path)))
@@ -77,7 +81,13 @@ impl Opened {
                 Err(error) => Err(anyhow::anyhow!("{error}")),
             };
         }
-        sequence(path)
+        if self.files.export.is_some() {
+            let mut pins = self.sequence_pins.lock().unwrap();
+            let entry = pins.entry(self.files.key(path)?).or_insert_with(||
+                Source::open_sequence(path, self.files.clone()).map_err(|error| format!("{error:#}")));
+            return entry.as_ref().map(|source| source.files().to_vec()).map_err(|error| anyhow::anyhow!("{error}"));
+        }
+        sequence_in(path, &Default::default())
     }
 
     pub(crate) fn revision(&self, path: &Path) -> Result<Arc<vork_media::MediaRevision>> {
@@ -86,6 +96,20 @@ impl Opened {
         if let Some(known) = revisions.get(&key) { return Ok(known.clone()); }
         let file = self.files.source(path);
         let target = file.media_name(key.clone()).with_context(|| format!("open media {}", file.name.display()))?;
+        if let Some(inputs) = &self.files.export {
+            // Aliases can share a decoder only for the revision captured under
+            // each spelling. A rename between the two admissions can split them.
+            let backing = inputs.private_file(path)?;
+            let identity = (target.clone(), *inputs.digest(path)?.as_bytes());
+            let mut pinned = self.export_revisions.lock().unwrap();
+            let revision = match pinned.entry(identity) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::btree_map::Entry::Vacant(entry) =>
+                    entry.insert(vork_media::MediaRevision::from_snapshot(&target, backing)?).clone(),
+            };
+            revisions.insert(key, revision.clone());
+            return Ok(revision);
+        }
         let revision = match revisions.get(&target) {
             Some(known) => known.clone(),
             None => {
@@ -101,11 +125,30 @@ impl Opened {
         revisions.insert(key, revision.clone());
         Ok(revision)
     }
+    /// The take archive pinned at `path`, its index parsed once per pinned
+    /// revision. Every spelling that pins the same revision shares the reader.
+    pub(crate) fn take(&self, path: &Path) -> Result<vork_take::Reader> {
+        let revision = self.revision(path)?;
+        let mut takes = self.takes.lock().unwrap();
+        if let Some((_, reader)) = takes.iter().find(|(pinned, _)| Arc::ptr_eq(pinned, &revision)) {
+            return Ok(reader.clone());
+        }
+        let reader = vork_take::Reader::from_file(revision.independent_file()?)?;
+        takes.push((revision, reader.clone()));
+        Ok(reader)
+    }
+    /// Take indexes parsed, and export revisions captured, by this admission.
+    #[cfg(test)]
+    pub(crate) fn take_counts(&self) -> (usize, usize) {
+        (self.takes.lock().unwrap().len(), self.export_revisions.lock().unwrap().len())
+    }
     pub(crate) fn optional_audio(&self, path: &Path) -> Result<Option<Arc<vork_audio::Source>>> {
         let revision = self.revision(path)?;
         let mut sounds = self.soundtracks.lock().unwrap();
-        if let Some(source) = sounds.get(revision.original()) { return Ok(source.clone()); }
-        let key = revision.original().to_owned();
+        // Export admissions can capture different revisions under two aliases
+        // of the same original filename.
+        let key = if self.files.export.is_some() { self.files.key(path)? } else { revision.original().to_owned() };
+        if let Some(source) = sounds.get(&key) { return Ok(source.clone()); }
         let source = vork_audio::Source::open_revision(revision)?.map(Arc::new);
         sounds.insert(key, source.clone());
         Ok(source)
@@ -117,6 +160,11 @@ impl Opened {
         Ok(self.revisions.lock().unwrap().get(&self.files.key(path)?).cloned())
     }
     pub(crate) fn file_version(&self, path: &Path) -> Result<crate::asset_revision::FileVersion> {
+        if let Some(files) = &self.files.export {
+            return Ok(crate::asset_revision::FileVersion {
+                target: self.files.key(path)?, content: files.digest(path)?, binding: None,
+            });
+        }
         let Some(revision) = self.held(path)? else {
             return Ok(crate::asset_revision::FileVersion::read(path)?);
         };
@@ -130,6 +178,7 @@ impl Opened {
     }
     pub(super) fn read<T>(&self, path: &Path, with: impl FnOnce(&Source) -> Result<T>) -> Result<T> {
         let revision = if is_sequence(path) {
+            if self.files.export.is_some() { self.sequence_files(path)?; }
             if let Some(sequence) = self.sequence_pins.lock().unwrap().get(&self.files.key(path)?) {
                 return match sequence {
                     Ok(sequence) => with(sequence),
@@ -211,15 +260,19 @@ impl Source {
 
     pub fn open(path: &Path) -> Result<Self> {
         if is_sequence(path) {
-            let files=sequence(path)?;
-            let fps=if files[0].extension().is_some_and(|e|e.eq_ignore_ascii_case("exr")) {
-                exr::meta::MetaData::read_from_file(&files[0],false)?.headers[0].own_attributes.frames_per_second
-                    .map(|(n,d)|vork_time::Time::new(n.into(),d.into())).transpose().context("EXR sequence framesPerSecond must be positive")?
-            } else {None};
-            ensure!(fps.is_none_or(|fps|fps > vork_time::Time::ZERO),"EXR sequence framesPerSecond must be positive");
-            return Ok(Self::Sequence {files,fps,inputs:Default::default()});
+            return Self::open_sequence(path, Default::default());
         }
         Ok(Self::Video(Video::open(path).with_context(||format!("movie {}; restore a playable movie and install ffmpeg/ffprobe on PATH",path.display()))?))
+    }
+
+    fn open_sequence(path: &Path, inputs: crate::asset_revision::SourceFiles) -> Result<Self> {
+        let files = sequence_in(path, &inputs)?;
+        let fps=if files[0].extension().is_some_and(|e|e.eq_ignore_ascii_case("exr")) {
+            exr::meta::MetaData::read_from_unbuffered(inputs.source(&files[0]).open_regular()?,false)?.headers[0].own_attributes.frames_per_second
+                .map(|(n,d)|vork_time::Time::new(n.into(),d.into())).transpose().context("EXR sequence framesPerSecond must be positive")?
+        } else {None};
+        ensure!(fps.is_none_or(|fps|fps > vork_time::Time::ZERO),"EXR sequence framesPerSecond must be positive");
+        Ok(Self::Sequence {files,fps,inputs})
     }
     /// Natural canvas paint size, without decoding a frame before the device's limits are known.
     pub(crate) fn dimensions(&self) -> Result<[u32; 2]> {
@@ -244,11 +297,11 @@ impl Source {
             #[cfg(vork_nvdecode)]
             {
                 video.loss = r.errors.health().session.clone();
-                let uuid = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }
-                    .and_then(|hal| crate::footage_nvidia::device_uuid(&hal).ok());
-                if uuid != video.nvidia {
+                let nvidia = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                    .and_then(|hal| crate::footage_nvidia::device_uuid(&hal).ok()).map(|uuid| (uuid, r.device.clone()));
+                if nvidia != video.nvidia {
                     video.deep = None;
-                    video.nvidia = uuid;
+                    video.nvidia = nvidia;
                 }
             }
         }
@@ -315,7 +368,7 @@ impl Source {
         match self {
             Self::Sequence {files,inputs,..} => {
                 let path=&files[index];
-                crate::texture_source::decode(path,&inputs.source(path).read()?,max_side)
+                inputs.source(path).with_bytes(|bytes| crate::texture_source::decode(path,bytes,max_side))
                     .with_context(||format!("decode sequence frame {}; restore a valid frame or re-export the sequence",path.display()))
             }
             Self::Video(video) => video.frame_at(index,max_side),
@@ -354,7 +407,7 @@ impl Source {
                     FrameColor::Light => decode_light,
                     FrameColor::CanvasGraph => decode_canvas_graph,
                 };
-                decode(path, &inputs.source(path).read()?, max_side, explicit, upload)
+                inputs.source(path).with_bytes(|bytes| decode(path, bytes, max_side, explicit, upload))
                     .with_context(|| format!("decode sequence frame {}", path.display()))
             }
             Self::Video(video) => {
@@ -396,7 +449,9 @@ impl std::fmt::Display for SequenceFrame {
     }
 }
 
-pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
+/// The frames on disk that the sequence pattern `path` names, by frame number, from
+/// `entries` of its directory.
+fn sequence_frames<'a>(path: &Path, entries: impl IntoIterator<Item = &'a PathBuf>) -> Result<std::collections::BTreeMap<u64, PathBuf>> {
     let name = path.file_name().context("sequence needs a filename")?.to_str().context("sequence filename must be UTF-8")?;
     let start = name.find('%').context("sequence pattern missing %")?;
     let tail = &name[start+1..];
@@ -408,18 +463,41 @@ pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
     let prefix = &name[..start];
     let suffix = &tail[end+1..];
     ensure!(!suffix.contains('%'), "sequence must have one frame field");
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut frames = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(parent)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else {continue};
+    for entry in entries {
+        let Some(file) = entry.file_name().and_then(|name| name.to_str()) else { continue };
         let Some(number) = file.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)) else {continue};
         if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {continue;}
         let index = number.parse::<u64>()?;
         if format!("{index:0width$}") != number {continue;}
-        frames.insert(index, entry.path());
+        frames.insert(index, entry.to_owned());
     }
+    Ok(frames)
+}
+
+fn sequence_parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Every file on disk now that the sequence pattern `path` names, as the loader
+/// matches them, without checking that they form a sequence it can read. An error
+/// when the pattern or its directory cannot be read; none when the directory is absent.
+pub(crate) fn sequence_matches(path: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(sequence_parent(path)) {
+        Ok(entries) => entries.map(|entry| entry.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => Err(error),
+    }.with_context(|| format!("list the frames of {}", path.display()))?;
+    Ok(sequence_frames(path, &entries)?.into_values().collect())
+}
+
+fn sequence_in(path: &Path, inputs: &crate::asset_revision::SourceFiles) -> Result<Vec<PathBuf>> {
+    let parent = sequence_parent(path);
+    let entries = match &inputs.export {
+        Some(snapshot) => snapshot.directory(parent)?,
+        None => std::fs::read_dir(parent)?.map(|entry| entry.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>()?.into(),
+    };
+    let frames = sequence_frames(path, entries.iter())?;
     ensure!(!frames.is_empty(), "sequence {} has no frames", path.display());
     let mut missing = Vec::new();
     let mut previous = *frames.first_key_value().unwrap().0;
@@ -434,7 +512,11 @@ pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
         errors.push(anyhow::anyhow!("sequence {} missing frames: {}; restore the missing frames or correct the pattern", path.display(), missing.join(", ")));
     }
     for frame in frames.values() {
-        if let Err(error) = crate::source_file(frame) {
+        let admitted = match &inputs.export {
+            Some(snapshot) => snapshot.admit_reopenable(frame),
+            None => inputs.source(frame).open_regular().map(|_| ()),
+        };
+        if let Err(error) = admitted {
             errors.push(anyhow::Error::new(error).context(SequenceFrame(frame.clone())));
         }
     }
@@ -470,7 +552,7 @@ pub struct Video {
     session: Option<Session>,
     pub(super) hardware: bool,
     #[cfg(vork_nvdecode)]
-    nvidia: Option<[u8; 16]>,
+    nvidia: Option<([u8; 16], wgpu::Device)>,
     #[cfg(vork_nvdecode)]
     pub(super) loss: crate::failure::SessionLoss,
     #[cfg(vork_nvdecode)]
@@ -821,13 +903,13 @@ impl Video {
     pub(crate) fn frame_publication(&mut self,index:usize,max_side:u32)->Result<Arc<image::DynamicImage>> {
         self.check_limit(max_side)?;
         #[cfg(vork_nvdecode)]
-        if let Some(uuid) = self.nvidia {
+        if let Some((uuid, gpu)) = self.nvidia.clone() {
             if let Some((_, frame)) = self.frames.iter().find(|(i, _)| *i == index) {
                 return Ok(frame.clone());
             }
             let loss = self.loss.clone();
             let result = loss.native(|| self.deep.take().map_or_else(
-                || crate::footage_nvidia::DeepReader::open(self, uuid), Ok
+                || crate::footage_nvidia::DeepReader::open(self, uuid, &gpu), Ok
             ).and_then(|mut reader| {
                 let image = reader.frame(self, index)?;
                 self.deep = Some(reader);
@@ -843,7 +925,7 @@ impl Video {
                 Err(error) => {
                     loss.check()?;
                     self.nvidia = None;
-                    eprintln!("movie {} frame {index}: using software decoder ({error:#})", self.path.display());
+                    let _ = writeln!(std::io::stderr(), "movie {} frame {index}: using software decoder ({error:#})", self.path.display());
                 }
             }
         }
@@ -856,7 +938,7 @@ impl Video {
             Err(error) if self.hardware => {
                 self.hardware = false;
                 self.session = None;
-                eprintln!("movie {} frame {index}: retrying with software decode ({error:#})", self.path.display());
+                let _ = writeln!(std::io::stderr(), "movie {} frame {index}: retrying with software decode ({error:#})", self.path.display());
                 self.read_frame_at(index, true)
             }
             other => other,
@@ -1408,8 +1490,8 @@ mod tests {
         let width = MAX_SEQUENCE_FIELD_DIGITS;
         let frame = dir.path().join(format!("{:0width$}.png", 1));
         std::fs::write(&frame, [])?;
-        assert_eq!(sequence(&dir.path().join(format!("%0{width}d.png")))?, [frame]);
-        let error = sequence(&dir.path().join(format!("%0{}d.png", width + 1))).unwrap_err();
+        assert_eq!(sequence_in(&dir.path().join(format!("%0{width}d.png")), &Default::default())?, [frame]);
+        let error = sequence_in(&dir.path().join(format!("%0{}d.png", width + 1)), &Default::default()).unwrap_err();
         assert_eq!(error.to_string(), format!("sequence field width exceeds {width} digits"));
         Ok(())
     }
@@ -1540,7 +1622,7 @@ impl Upload {
                 for (row, pixels) in rgba.as_raw()[first..first + len].chunks_exact(row_values).enumerate() {
                     for (i, (&value, output)) in pixels.iter().zip(&mut packed).enumerate() {
                         let value = if linearize && i % 4 != 3 { crate::texture_source::decode_srgb(value) } else { value };
-                        *output = half::f16::from_f32(value).to_bits().to_le_bytes();
+                        *output = crate::texture_source::media_half(value).to_bits().to_le_bytes();
                     }
                     let offset = row * pitch;
                     data.slice(offset..offset + row_values * 2).copy_from_slice(bytemuck::cast_slice(&packed));
@@ -1692,8 +1774,7 @@ impl Installed {
         let picture=self.canvas.as_ref().expect("canvas picture");
         let node=s.nodes.iter().position(|n|n.node.name==picture.node())
             .with_context(||format!("image {}: canvas node {:?} is not installed",self.name,picture.node()))?;
-        s.animation.local_instant(samples,node,request)
-            .map(|base|s.animation.image_time_exact(samples,request,&self.name,base)).transpose()
+        s.animation.canvas_picture_instant(samples,request,&self.name,node)
     }
     /// Decoded media has source frames; a canvas has a continuous, sided local instant.
     /// Absence is a publication too, distinct from both a picture and an invalidated key.

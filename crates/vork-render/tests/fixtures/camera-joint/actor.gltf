@@ -1,0 +1,135 @@
+{
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [0, 4]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "hip",
+      "children": [1]
+    },
+    {
+      "name": "knee",
+      "translation": [1, -0.5, 0],
+      "children": [2]
+    },
+    {
+      "name": "foot",
+      "translation": [1, -0.5, 0],
+      "children": [3]
+    },
+    {
+      "name": "toe",
+      "translation": [0.5, 0, 0]
+    },
+    {
+      "name": "marker",
+      "mesh": 0,
+      "skin": 0
+    }
+  ],
+  "skins": [
+    {
+      "joints": [0, 1, 2, 3],
+      "skeleton": 0,
+      "inverseBindMatrices": 4
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "JOINTS_0": 1,
+            "WEIGHTS_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "emissiveFactor": [0.12, 0.7, 1],
+      "doubleSided": true
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [1.87, -1.13, 0],
+      "max": [2.13, -0.87, 0]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5121,
+      "count": 4,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5123,
+      "count": 6,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 4,
+      "type": "MAT4"
+    }
+  ],
+  "asset": {
+    "version": "2.0"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 48,
+      "byteLength": 16,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 64,
+      "byteLength": 64,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 128,
+      "byteLength": 12,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 140,
+      "byteLength": 256
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 396,
+      "uri": "data:application/octet-stream;base64,KVzvP9ejkL8AAAAA7FEIQNejkL8AAAAA7FEIQFK4Xr8AAAAAKVzvP1K4Xr8AAAAAAgAAAAIAAAACAAAAAgAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAEAAgAAAAIAAwAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAACAvwAAAD8AAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAMAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAACDAAACAPwAAAAAAAIA/"
+    }
+  ]
+}

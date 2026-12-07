@@ -213,11 +213,21 @@ mod platform {
             let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
             let physical = kib(&meminfo, "MemAvailable:")?;
             let status = fs::read_to_string("/proc/self/status").ok()?;
+            // An address-space ceiling constrains future allocations even when
+            // physical memory and the enclosing cgroup have spare capacity.
+            let mut limit = std::mem::MaybeUninit::uninit();
+            let address_space = if unsafe { libc::getrlimit(libc::RLIMIT_AS, limit.as_mut_ptr()) } == 0 {
+                let limit = unsafe { limit.assume_init() }.rlim_cur;
+                if limit == libc::RLIM_INFINITY { u64::MAX }
+                else { limit.saturating_sub(kib(&status, "VmSize:")?) }
+            } else { u64::MAX };
             Some(Sample {
                 rss: kib(&status, "VmRSS:")?,
                 peak: peak_resident_bytes(&status)?,
-                available: physical.min(cgroup),
-                source: if cgroup <= physical {
+                available: physical.min(cgroup).min(address_space),
+                source: if address_space < physical.min(cgroup) {
+                    "RLIMIT_AS"
+                } else if cgroup <= physical {
                     "cgroup"
                 } else {
                     "MemAvailable"
@@ -229,6 +239,28 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn address_space_limit_bounds_host_admission() {
+            const CHILD: &str = "VORK_ADDRESS_SPACE_LIMIT_TEST";
+            if std::env::var_os(CHILD).is_none() {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "host_memory::platform::tests::address_space_limit_bounds_host_admission"])
+                    .env(CHILD, "1").status().unwrap();
+                assert!(child.success());
+                return;
+            }
+            let monitor = Monitor::new().unwrap();
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let vm = kib(&status, "VmSize:").unwrap();
+            let remaining = 16 << 20;
+            let mut limits = std::mem::MaybeUninit::uninit();
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, limits.as_mut_ptr()) }, 0);
+            let mut limits = unsafe { limits.assume_init() };
+            limits.rlim_cur = limits.rlim_cur.min(vm + remaining);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limits) }, 0);
+            assert!(monitor.sample().unwrap().available <= remaining);
+        }
 
         #[test]
         fn cgroup_headroom_includes_clean_file_cache_at_each_limit() {

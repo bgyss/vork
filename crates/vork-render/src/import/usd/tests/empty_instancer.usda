@@ -1,0 +1,20 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 0
+    endTimeCode = 48
+    timeCodesPerSecond = 24
+)
+def PointInstancer "Scatter"
+{
+    rel prototypes = </Scatter/Triangle>
+    int[] protoIndices.timeSamples = {0: [], 24: [0]}
+    point3f[] positions.timeSamples = {0: [], 24: [(2, 0, 0)]}
+    def Mesh "Triangle"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}

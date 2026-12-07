@@ -6,6 +6,7 @@ license.workspace = true
 # Exposes the generated OpenPBR Closure to the renderer build (no native library).
 links = "vork_openpbr"
 [dependencies]
+vork-inputs = { path = "../vork-inputs" }
 vork-limits = { path = "../vork-limits" }
 vork-time = { path = "../vork-time" }
 anyhow = "1"
@@ -13,7 +14,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { package = "vork-json", path = "../vork-json" }
 glam = { version = "0.30", features = ["serde"] }
 schemars = "1"
-# Glyphs and words of a text node (UAX #29), for track indices.
+# Grapheme clusters and letter/number categories for text track indices.
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 unicode-segmentation = "1"
 # CSS Color 4 parsing for SVG text paints; shares cssparser with the text stack.
 cssparser = "0.37"
@@ -21,3 +23,7 @@ cssparser-color = "0.5"
 
 [features]
 test-support = []
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { package = "vork-json", path = "../vork-json" }

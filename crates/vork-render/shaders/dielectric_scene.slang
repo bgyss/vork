@@ -1,5 +1,7 @@
+import loop_bound;
 import vork_material_table;
 import point_sphere;
+import point_disc;
 import vork_ray_alpha;
 import curve_candidate;
 import catcher;
@@ -25,6 +27,7 @@ import stream;
 import closure;
 import path_boundary;
 #include "path_work_arguments.slang"
+#include "camera_crossing_layout.slang"
 struct DielectricHit { float t; uint instance; uint primitive; uint object; float2 barycentrics; float3x4 world_to_object; bool field; FieldHit field_hit;
 #if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
     float3 gaussian_point;
@@ -34,14 +37,17 @@ struct DielectricHit { float t; uint instance; uint primitive; uint object; floa
 // descriptor. A rejected root advances its distance before the next request.
 struct FieldRootCursor { uint index; float minimum; };
 bool next_field_root<G:IHitGeometry>(G g,DielectricHit closest,uint2 fields,float3 origin,float3 direction,float distance,uint mask,uint only_object,
-    inout FieldRootCursor cursor,out DielectricHit candidate) {
+    inout FieldRootCursor cursor,out DielectricHit candidate,bool gi_occluders=false) {
     candidate={};
     let maximum=closest.t>=0. ? closest.t : distance;
-    while(cursor.index<fields.y) {
+    for(uint trips=0u;;trips++) {
+        if(cursor.index>=fields.y) break;
+        if(loop_exhausted(trips,fields.y,REG_LOOP_SITE_FIELD_DESCRIPTOR)) return false;
         let at=fields.x+cursor.index*3u;
-        let object=g.word(at+1u);
-        if((only_object==~0u || only_object==object) && catcher_keeps(object) && (objects[object].metadata.y&mask)!=0u && !collapsed_endpoint(objects[object].model)) {
-            let root=field_intersection<G>(g,g.word(at+2u),object,origin,direction,cursor.minimum,maximum);
+        let object=g.word(at+1u);let descriptor=g.word(at+2u);
+        if((only_object==~0u || only_object==object) && catcher_keeps(object) && (objects[object].metadata.y&mask)!=0u && !collapsed_endpoint(objects[object].model)
+            && (!gi_occluders || field_gi_occluder(g,descriptor))) {
+            let root=field_intersection<G>(g,descriptor,object,origin,direction,cursor.minimum,maximum);
             bool nearer=root.found;
             if(nearer && closest.t>=0. && !closest.field) {
                 let field_error=surface_position_error(object,origin+direction*root.t);
@@ -67,10 +73,12 @@ void finish_field_root(inout FieldRootCursor cursor,float t,float maximum,bool a
 #ifdef VORK_FIELD_OUTLINE
 [noinline]
 #endif
-DielectricHit merge_field_hits<P:IProgram,G:IHitGeometry>(G g,DielectricHit h,uint2 fields,float3 origin,float3 direction,float distance,uint mask,uint only_object=0xffffffffu) {
+DielectricHit merge_field_hits<P:IProgram,G:IHitGeometry>(G g,DielectricHit h,uint2 fields,float3 origin,float3 direction,float distance,uint mask,uint only_object=0xffffffffu,bool gi_occluders=false) {
     FieldRootCursor cursor={};
     DielectricHit candidate;
-    while(next_field_root<G>(g,h,fields,origin,direction,distance,mask,only_object,cursor,candidate)) {
+    let limit=field_visit_limit(g,fields);
+    for(uint trips=0u;next_field_root<G>(g,h,fields,origin,direction,distance,mask,only_object,cursor,candidate,gi_occluders);trips++) {
+        if(loop_exhausted(trips,limit,REG_LOOP_SITE_MERGE_FIELD)) return h;
         let surface=field_surface<Unspecialized,P>(candidate.object,candidate.field_hit,direction,float2(0.),Lobe(0u,0.));
         let accepted=!surface.s.discarded && surface.s.closure.geometry_opacity>0.;
         finish_field_root(cursor,candidate.t,h.t>=0. ? h.t : distance,accepted);
@@ -163,7 +171,8 @@ DielectricHit merge_curve_hits<V:IVariant,P:IProgram,G:IHitGeometry>(G g,Raytrac
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_TRIANGLES,mask,ray);
     float pending=-1.;
     uint span=0u;float far_parameter=0.;
-    while(pending>=0. || query.Proceed()) {
+    for(uint trips=0u;pending>=0. || query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_DIELECTRIC_CURVE)) return closest;
         if(query.CandidateType()!=CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
         DielectricHit h={};
         h.object=query.CandidateInstanceID();
@@ -369,9 +378,60 @@ bool dielectric_candidate<G:IHitGeometry>(G g,RaytracingAccelerationStructure sc
             return intersect_point_sphere(pose.xyz,pose.w,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
                 ray.TMin,ray.TMax,distance);
         }
+        if(hit_geometry_kind<G>(g,record)==REG_HIT_KIND_DISC) {
+            let primitive=query.CandidatePrimitiveIndex();
+            candidate=RayIntersection(instance,query.CandidateInstanceID(),primitive,float2(-1.,0.));
+            let pose=point_pose<G>(g,record,primitive);
+            return point_disc_hit(pose.xyz,pose.w,point_disc_normal<G>(g,record,primitive),
+                query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),ray.TMin,ray.TMax,distance);
+        }
     }
 #endif
     return decode_surface_candidate(g,scene,query,mask,ray,candidate,distance);
+}
+// The hit-position interval in which other solids touch a crossing. False
+// when no other solid's bounds reach it, so no contact traversal is needed.
+bool contact_range<G:IHitGeometry>(G g,float3 origin,float3 direction,DielectricHit first,float3 world,float3 error,float3 face,
+    uint object,uint2 tables,out RayDesc ray,out float maximum) {
+    ray={};maximum=0.;
+    if(first.t<0.) return false;
+    let distance_error=boundary_distance_error(error,face,direction);
+    if(!boundary_contact_possible<G>(g,object,world,error+abs(direction)*distance_error,tables)) return false;
+    maximum=min(REG_FP32_MAX,first.t+distance_error);
+    ray.Origin=origin;ray.Direction=direction;ray.TMin=max(0.,first.t-distance_error);
+    ray.TMax=asfloat(min(asuint(REG_FP32_MAX),asuint(maximum)+1u));
+    return true;
+}
+enum ContactStep { Candidate, Skip, Done }
+// Classify the current query candidate. The caller owns traversal and its bound.
+ContactStep classify_contact<G:IHitGeometry,let N:uint>(G g,RaytracingAccelerationStructure scene,inout SurfaceQuery query,
+    uint mask,RayDesc ray,float maximum,DielectricHit first,float3 origin,float3 world,uint object,
+    BoundaryEvent<N> event,PathOccupancy<N> state,uint2 tables VORK_WORK_PARAMETER,out DielectricHit hit) {
+    hit={};
+#ifdef VORK_MEDIUM_WORK_LIMIT
+    if(!medium_work_step(medium_work)) return ContactStep.Done;
+#endif
+    RayIntersection candidate;
+    float distance;
+    if(!dielectric_candidate(g,scene,query,mask,ray,candidate,distance) || distance>maximum) return ContactStep.Skip;
+    let instance=candidate.instance_index;let primitive=candidate.primitive_index;
+    if(instance==first.instance && primitive==first.primitive) return ContactStep.Skip;
+    let identity=instance_solid<G>(g,instance,tables);
+    if(identity==0xffffffffu || !catcher_keeps(query.CandidateInstanceID())) return ContactStep.Skip;
+    if(identity==object || (event.count!=0u && event.contains(state,identity)) || !solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),world,tables)) return ContactStep.Skip;
+    hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=query.CandidateInstanceID();
+    hit.barycentrics=candidate.barycentrics;hit.world_to_object=query.CandidateWorldToObject3x4();
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+    hit.gaussian_point=origin+ray.Direction*distance;
+#endif
+#ifdef VORK_MEDIUM_WORK_LIMIT
+    if(!medium_work_step(medium_work)) return ContactStep.Done;
+#endif
+    return ContactStep.Candidate;
+}
+// A contact joins the event only as a solid, non-thin transmitting surface.
+bool contact_solid(HitSurface h) {
+    return !h.s.discarded && h.s.closure.geometry_opacity>0. && !h.s.closure.geometry_thin_walled && h.s.closure.transmission_weight>0.;
 }
 BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,let defer_single:bool=false>(G g,
     RaytracingAccelerationStructure scene,float3 origin,float3 direction,DielectricHit first,float3 world,float3 error,float3 face,
@@ -379,37 +439,18 @@ BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,
     BoundaryEvent<N> event={};
     if(N==0u) {path_cross(state,boundary,entering);return event;}
     if(!defer_single) event.add(state,boundary,entering);
-    if(event.exhausted || N<=1u || first.t<0.) return event;
-    let distance_error=boundary_distance_error(error,face,direction);
-    if(!boundary_contact_possible<G>(g,boundary.object,world,error+abs(direction)*distance_error,tables)) return event;
-    let minimum=max(0.,first.t-distance_error);
-    let maximum=min(REG_FP32_MAX,first.t+distance_error);
-    RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=minimum;
-    ray.TMax=asfloat(min(asuint(REG_FP32_MAX),asuint(maximum)+1u));
+    RayDesc ray;float maximum;
+    if(event.exhausted || N<=1u || !contact_range<G>(g,origin,direction,first,world,error,face,boundary.object,tables,ray,maximum)) return event;
     SurfaceQuery query;
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,mask,ray);
-    while(query.Proceed()) {
-#ifdef VORK_MEDIUM_WORK_LIMIT
-        if(!medium_work_step(medium_work)) {break;}
-#endif
-        RayIntersection candidate;
-        float distance;
-        if(!dielectric_candidate(g,scene,query,mask,ray,candidate,distance) || distance>maximum) continue;
-        let instance=candidate.instance_index;let primitive=candidate.primitive_index;
-        if(instance==first.instance && primitive==first.primitive) continue;
-        let identity=instance_solid<G>(g,instance,tables);
-        if(identity==0xffffffffu || !catcher_keeps(query.CandidateInstanceID())) continue;
-        if(identity==boundary.object || (event.count!=0u && event.contains(state,identity)) || !solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),world,tables)) continue;
-        DielectricHit hit={};hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=query.CandidateInstanceID();
-        hit.barycentrics=candidate.barycentrics;hit.world_to_object=query.CandidateWorldToObject3x4();
-#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
-        hit.gaussian_point=origin+direction*distance;
-#endif
-#ifdef VORK_MEDIUM_WORK_LIMIT
-        if(!medium_work_step(medium_work)) {break;}
-#endif
+    for(uint trips=0u;query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_DIELECTRIC_CONTACT)) {event.exhausted=true;return event;}
+        DielectricHit hit;
+        let step=classify_contact<G,N>(g,scene,query,mask,ray,maximum,first,origin,world,boundary.object,event,state,tables VORK_WORK_ARGUMENT,hit);
+        if(step==ContactStep.Skip) continue;
+        if(step==ContactStep.Done) break;
         let h=dielectric_surface<V,P,G>(g,hit,direction,pixel,contact_lobe);
-        if(h.s.discarded || h.s.closure.geometry_opacity<=0. || h.s.closure.geometry_thin_walled || h.s.closure.transmission_weight<=0.) continue;
+        if(!contact_solid(h)) continue;
         let b=boundary_descriptor<V,P,G,true>(g,hit,direction,h,tables,pixel,contact_lobe.index==LOBE_PICK);
         // A staged lone crossing needs no tagged transaction. Start one only
         // once a second distinct solid passes the normal contact tests.
@@ -438,58 +479,150 @@ void camera_interior<let N:uint>(inout PathOccupancy<N> state,PathBoundary b,flo
     state.set_entry(slot,e);
     state.resolve_iors();
 }
-PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint>(G g,RaytracingAccelerationStructure scene,float3 origin, float3 direction,uint2 tables,float2 pixel,uint field_offset,uint field_count VORK_WORK_PARAMETER, Lobe contact_lobe=Lobe(0u,0.)) {
-    PathOccupancy<N> state={};
-    if(N==0u) return state;
-    // Bounds reject impossible interiors; they never establish containment.
-    // Resolve each solid's nearest actual boundary before retaining a descriptor.
-    // In particular, arbitrarily many separated deforming/open solids may have
-    // infinite conservative bounds without consuming any interior-list slots.
-    var first_identity=0u;
-    for(;;) {
-        // Enumerate only identities encountered by the containment ray. A ray
-        // outside all finite bounds completes in one query, regardless of the
-        // scene's solid count. Increasing identity guarantees progress without
-        // retaining a scene-sized candidate set.
-        var selected=0xffffffffu;
+// Nearest crossing of one solid identity on the containment ray.
+struct CameraCrossing {uint identity;float t;uint instance;uint object;uint primitive;float2 barycentrics;};
+interface ICameraCrossings {
+    CameraCrossing read(uint i);
+    [mutating] void write(uint i, CameraCrossing c);
+}
+// Raster evaluates its authored programs inline.
+struct CameraLocalCrossings : ICameraCrossings {
+    CameraCrossing records[REG_CAMERA_SOLID_BATCH];
+    CameraCrossing read(uint i) { return records[i]; }
+    [mutating] void write(uint i, CameraCrossing c) { records[i]=c; }
+}
+// The path material caller keeps pending crossings in its queue's scratch.
+struct CameraBufferedCrossings : ICameraCrossings {
+    RWStructuredBuffer<uint> words;
+    uint base;
+    __init(RWStructuredBuffer<uint> words, uint base) {
+        this.words=words;
+        this.base=base;
+    }
+    CameraCrossing read(uint i) {
+        let at=base+i*PATH_CAMERA_CROSSING_WORDS;
+        return CameraCrossing(words[PATH_CAMERA_CROSSING_IDENTITY(at)],
+            asfloat(words[PATH_CAMERA_CROSSING_DISTANCE(at)]),words[PATH_CAMERA_CROSSING_INSTANCE(at)],
+            words[PATH_CAMERA_CROSSING_OBJECT(at)],words[PATH_CAMERA_CROSSING_PRIMITIVE(at)],
+            asfloat(uint2(words[PATH_CAMERA_CROSSING_BARYCENTRIC_X(at)],words[PATH_CAMERA_CROSSING_BARYCENTRIC_Y(at)])));
+    }
+    [mutating] void write(uint i, CameraCrossing c) {
+        let at=base+i*PATH_CAMERA_CROSSING_WORDS;
+        words[PATH_CAMERA_CROSSING_IDENTITY(at)]=c.identity;
+        words[PATH_CAMERA_CROSSING_DISTANCE(at)]=asuint(c.t);
+        words[PATH_CAMERA_CROSSING_INSTANCE(at)]=c.instance;
+        words[PATH_CAMERA_CROSSING_OBJECT(at)]=c.object;
+        words[PATH_CAMERA_CROSSING_PRIMITIVE(at)]=c.primitive;
+        words[PATH_CAMERA_CROSSING_BARYCENTRIC_X(at)]=asuint(c.barycentrics.x);
+        words[PATH_CAMERA_CROSSING_BARYCENTRIC_Y(at)]=asuint(c.barycentrics.y);
+    }
+}
+// One containment traversal: the nearest crossing of each of the smallest
+// batch of identities at or above `first` whose bounds hold the origin.
+struct CameraBatch<S:ICameraCrossings> {
+    S nearest;
+    uint kept;
+    bool deferred;
+    bool exhausted;
+    [mutating] void walk<G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,float3 origin,float3 direction,uint2 tables,uint first VORK_WORK_PARAMETER) {
+        kept=0u;deferred=false;exhausted=false;
         RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
         SurfaceQuery query;
         query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,255u,ray);
-        DielectricHit nearest={};nearest.t=-1.;
-        while(query.Proceed()) {
+        for(uint trips=0u;query.Proceed();trips++) {
+            // The probe runs to infinity and reports every primitive it crosses,
+            // solid or not, so its limit is the installed scene bound.
+            if(loop_exhausted(trips,ray_query_candidate_allowance(),REG_LOOP_SITE_DIELECTRIC_INTERIOR)) {exhausted=true;return;}
 #ifdef VORK_MEDIUM_WORK_LIMIT
             if(!medium_work_step(medium_work)) break;
 #endif
             if(!catcher_keeps(query.CandidateInstanceID())) continue;
             let instance=query.CandidateInstanceIndex();
             let identity=instance_solid<G>(g,instance,tables);
-            if(identity==0xffffffffu || identity<first_identity || identity>selected) continue;
+            if(identity==0xffffffffu || identity<first) continue;
             if(!solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),origin,tables)) continue;
+            // A full batch holds its smallest identities; larger ones wait.
+            if(kept==REG_CAMERA_SOLID_BATCH) {
+                if(identity>nearest.read(kept-1u).identity) {deferred=true;continue;}
+            }
             RayIntersection candidate;
             float distance;
             if(!dielectric_candidate(g,scene,query,255u,ray,candidate,distance)) continue;
-            if(identity==selected && nearest.t>=0. && distance>=nearest.t) continue;
-            selected=identity;
-            nearest.t=distance;nearest.instance=instance;nearest.object=query.CandidateInstanceID();
-            nearest.primitive=candidate.primitive_index;nearest.barycentrics=candidate.barycentrics;
-#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
-            nearest.gaussian_point=origin+direction*distance;
-#endif
-            nearest.world_to_object=query.CandidateWorldToObject3x4();
+            // Kept in identity order: find this identity or where it goes.
+            var slot=kept;
+            bool replace=false;
+            for(uint i=0u;i<kept;i++) {
+                let previous=nearest.read(i);
+                if(previous.identity<identity) continue;
+                slot=i;
+                replace=previous.identity==identity;
+                if(replace && distance>=previous.t) slot=~0u;
+                break;
+            }
+            if(slot==~0u) continue;
+            if(!replace) {
+                // A full batch gives up its largest identity to a later walk.
+                if(kept==REG_CAMERA_SOLID_BATCH) deferred=true; else kept++;
+                for(uint i=kept-1u;i>slot;i--) nearest.write(i,nearest.read(i-1u));
+            }
+            CameraCrossing c;c.identity=identity;c.t=distance;c.instance=instance;c.object=query.CandidateInstanceID();
+            c.primitive=candidate.primitive_index;c.barycentrics=candidate.barycentrics;
+            nearest.write(slot,c);
         }
-        if(nearest.t<0.) break;
-        first_identity=selected+1u;
-#ifdef VORK_MEDIUM_WORK_LIMIT
-        if(!medium_work_step(medium_work)) break;
-#endif
-        let h=dielectric_surface<V,P,G>(g,nearest,direction,pixel,contact_lobe);
-        if(h.entering || h.s.closure.geometry_thin_walled || h.s.closure.transmission_weight<=0.) continue;
-        camera_interior(state,boundary_descriptor<V,P,G,true>(g,nearest,direction,h,tables,pixel,contact_lobe.index==LOBE_PICK),nearest.t);
     }
+};
+// Retain a crossing's solid if the origin lies inside it: its nearest boundary
+// on the ray is an exit of a transmissive, not thin-walled surface. Each
+// sample evaluates the surface with its own lobe.
+void camera_crossing<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint>(inout PathOccupancy<N> state,G g,CameraCrossing c,float3 origin,float3 direction,uint2 tables,float2 pixel,Lobe contact_lobe) {
+    DielectricHit hit={};hit.t=c.t;hit.instance=c.instance;hit.object=c.object;
+    hit.primitive=c.primitive;hit.barycentrics=c.barycentrics;
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+    hit.gaussian_point=origin+direction*c.t;
+#endif
+    hit.world_to_object=(float3x4)object_normal(c.object);
+    let h=dielectric_surface<V,P,G>(g,hit,direction,pixel,contact_lobe);
+    if(h.entering || h.s.closure.geometry_thin_walled || h.s.closure.transmission_weight<=0.) return;
+    camera_interior(state,boundary_descriptor<V,P,G,true>(g,hit,direction,h,tables,pixel,contact_lobe.index==LOBE_PICK),hit.t);
+}
+// Walk the containment ray in batches until a walk meets no identity beyond
+// its batch: m crossed solids cost ceil(m/REG_CAMERA_SOLID_BATCH) traversals.
+void camera_walks<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(inout PathOccupancy<N> state,G g,RaytracingAccelerationStructure scene,float3 origin,float3 direction,uint2 tables,float2 pixel,uint solid_count,S storage VORK_WORK_PARAMETER,Lobe contact_lobe) {
+    var first=0u;
+    for(uint walks=0u;;walks++) {
+        CameraBatch<S> batch;
+        batch.nearest=storage;
+        batch.walk<G>(g,scene,origin,direction,tables,first VORK_WORK_ARGUMENT);
+        if(batch.exhausted) return;
+        if(batch.deferred) first=batch.nearest.read(REG_CAMERA_SOLID_BATCH-1u).identity+1u;
+        for(uint i=0u;i<batch.kept;i++) {
+#ifdef VORK_MEDIUM_WORK_LIMIT
+            if(!medium_work_step(medium_work)) return;
+#endif
+            camera_crossing<V,P,G,N>(state,g,batch.nearest.read(i),origin,direction,tables,pixel,contact_lobe);
+        }
+        if(!batch.deferred) return;
+        // A deferring walk resolved a full batch, so at most solid_count/batch of them.
+        if(loop_exhausted(walks,solid_count,REG_LOOP_SITE_SOLID_IDENTITY)) return;
+    }
+}
+PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(G g,RaytracingAccelerationStructure scene,float3 origin, float3 direction,uint2 tables,float2 pixel,uint field_offset,uint field_count,uint solid_count,S crossings VORK_WORK_PARAMETER, Lobe contact_lobe=Lobe(0u,0.),uint first_node=0u,uint row=0u) {
+    PathOccupancy<N> state={};
+    state.spill=first_node;state.limit=row;
+    if(N==0u) return state;
+    // Bounds reject impossible interiors; they never establish containment.
+    // Resolve each solid's nearest actual boundary before retaining a descriptor.
+    // In particular, arbitrarily many separated deforming/open solids may have
+    // infinite conservative bounds without consuming any interior-list slots.
+    // Only identities the containment ray meets are enumerated, in batches:
+    // a ray outside all finite bounds completes in one query, regardless of
+    // the scene's solid count, and no scene-sized candidate set is retained.
+    camera_walks<V,P,G,N,S>(state,g,scene,origin,direction,tables,pixel,solid_count,crossings VORK_WORK_ARGUMENT,contact_lobe);
     for(uint i=0u;i<field_count;i++) {
         let at=field_offset+i*3u;let instance=g.word(at);let object=g.word(at+1u);
         let identity=instance_solid<G>(g,instance,tables);
         if(!catcher_keeps(object) || (objects[object].metadata.y&~REG_OBJECT_IMPLICIT)==0u || collapsed_endpoint(objects[object].model) || identity==0xffffffffu || !solid_bounds_hold<G>(g,identity,(float3x4)object_normal(object),origin,tables)) continue;
+        if(state.find(identity)<state.count) continue;
         let root=field_intersection<G>(g,g.word(at+2u),object,origin,direction,0.,REG_FP32_MAX);
         if(!root.found) continue;
         let h=field_surface<V,P>(object,root,direction,pixel,contact_lobe);

@@ -1,6 +1,11 @@
 // Point coefficients and segment numerics for sampled path transport.
 // No lighting, camera, shadow, or attachment interface.
 import vork_constants;
+// Slang honours `precise` (no contraction) only on SPIR-V. Metal and WGSL
+// ignore it and warn (E56005) on every compile, so it is named only for SPIR-V.
+[ForceInline] float exact_product(float a,float b) {__target_switch {case spirv: {precise float r=a*b; return r;} default: return a*b;}}
+[ForceInline] float3 exact_product(float3 a,float3 b) {__target_switch {case spirv: {precise float3 r=a*b; return r;} default: return a*b;}}
+[ForceInline] float3 exact_sum(float3 a,float3 b) {__target_switch {case spirv: {precise float3 r=a+b; return r;} default: return a+b;}}
 public extern uint medium_word(uint index);
 public struct MediumTransportContext {
     public uint input_base;
@@ -18,8 +23,8 @@ public struct MediumSample { public float3 absorption; public float3 scattering;
 public float medium_ratio(float numerator,float denominator) {
     let exponent=int((asuint(denominator)>>23u)&255u)-127;
     let factor=asfloat(uint(127-exponent/2)<<23u);
-    precise float scaled_numerator=numerator*factor;
-    precise float scaled_denominator=denominator*factor;
+    let scaled_numerator=exact_product(numerator,factor);
+    let scaled_denominator=exact_product(denominator,factor);
     return scaled_numerator/scaled_denominator;
 }
 public float3 medium_ratio(float3 numerator,float3 denominator) {
@@ -79,9 +84,9 @@ public float3 medium_log_extinction(float3 absorption,float3 scattering,float lo
     let large=max(absorption,scattering)>float3(REG_FP32_MAX*.5);
     let scale=select(large,float3(.5),float3(1.));
     // Contracting the scale back out of this sum overflows before log.
-    precise float3 scaled_absorption=absorption*scale;
-    precise float3 scaled_scattering=scattering*scale;
-    precise float3 amplitude=scaled_absorption+scaled_scattering;
+    let scaled_absorption=exact_product(absorption,scale);
+    let scaled_scattering=exact_product(scattering,scale);
+    let amplitude=exact_sum(scaled_absorption,scaled_scattering);
     return log(amplitude)+(log_density+select(large,float3(log(2.)),float3(0.)));
 }
 public float3 medium_log_tau(float3 log_sigma,float slope,float distance,bool infinite) {

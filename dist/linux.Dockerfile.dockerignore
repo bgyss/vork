@@ -1,0 +1,7 @@
+# Keep the release checkout available to Cargo, including packages/.
+.git
+target
+**/node_modules
+
+# Preparation runs outside Docker.
+shader-reuse/preparation

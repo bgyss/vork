@@ -1,13 +1,67 @@
 #!/usr/bin/env python3
-"""Install a release, then compile authored materials and denoise without external tools."""
+"""Install release archives and exercise the bundled tools and optional USD reader."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform as host
 import shutil
+import struct
 import subprocess
 import tempfile
+
+from release_platforms import archive_name
+from package_native import verify_native_executables
+
+def checksum_entries(manifest, filename):
+    entries = []
+    for row in manifest.read_text().splitlines():
+        fields = row.split()
+        if len(fields) == 2 and fields[1] in (filename, "*" + filename):
+            entries.append(fields[0].lower())
+    return entries
+
+
+def archive_digest(archive):
+    with archive.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check_take_export(binary, root, env):
+    # A minimal VTAKE001 archive allows checking the installed CLI and both
+    # geometry writers on a host with no GPU or simulation toolchain.
+    magic = b'VTAKE001'
+    payload = bytearray(magic)
+    outputs = {}
+    for name, topology, arrays in (
+        ('cloud', 'Points', [('POSITION', 'F32', 3, '3f', (1, 2, 3))]),
+        ('mesh', 'Triangles', [('POSITION', 'F32', 3, '9f', (0, 0, 0, 1, 0, 0, 0, 1, 0)),
+                              ('indices', 'U32', 1, '3I', (0, 1, 2))]),
+    ):
+        columns = []
+        for semantic, scalar, components, fmt, values in arrays:
+            array = dict(semantic=semantic, scalar=scalar, components=components, count=len(values) // components)
+            columns.append(dict(array=array, offset=len(payload)))
+            payload.extend(struct.pack('<' + fmt, *values))
+        outputs[name] = [dict(time=[0, 1], topology=topology, columns=columns)]
+    take = root / 'package.vtake'
+    index = json.dumps(dict(generation='package-check', outputs=outputs)).encode()
+    take.write_bytes(payload + index + struct.pack('<Q', len(payload)) + magic)
+    exported = root / 'take-export'
+    subprocess.run([str(binary), 'take', 'export', str(take), '--output', str(exported)],
+                   cwd=root, env=env, check=True, timeout=30)
+    actual = json.loads((exported / 'index.json').read_text(encoding='utf-8'))
+    if set(actual['outputs']) != outputs.keys():
+        raise ValueError('installed take export wrote an unexpected output index')
+    for name, samples in actual['outputs'].items():
+        sample, = samples
+        abc = exported / f'{sample["file"]:08d}.abc'
+        with abc.open('rb') as stream:
+            if stream.read(6) != b'Ogawa\xff':
+                raise ValueError(f'installed take export wrote an invalid Alembic file for {name}')
+    print('release check: installed take export wrote points and triangles as Alembic Ogawa', flush=True)
+
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('archive', type=Path)
@@ -15,61 +69,147 @@ p.add_argument('--skip-setup', action='store_true',
                help='install with VORK_SKIP_SETUP=1')
 p.add_argument('--skip-render', action='store_true', help='GPU-free hosted check: verify installed assets/tools, without rendering')
 p.add_argument('--converter', type=Path, help='install the tested OpenVDB archive during plain setup')
+p.add_argument('--usd-mirror', type=Path, help='test USD using the exact final download mirror and checksums')
+p.add_argument('--usd-only', action='store_true', help='only install, test the USD reader and render the composed USD scene')
+p.add_argument('--usd-output', type=Path, help='retain the composed USD render here')
 a = p.parse_args()
 if a.converter and a.skip_setup:
     p.error('--converter requires setup')
 repo = Path(__file__).resolve().parents[1]
+version, os_name, arch_suffix = a.archive.name.removeprefix('vork-').rsplit('-', 2)
+platform = f'{os_name}-{arch_suffix.split(".")[0]}'
+reader_name = f'vork-usd-{version}-{platform}.tar.gz'
+component = a.archive.parent / 'usd' / reader_name
+usd = bool(a.usd_mirror or component.is_file())
+if a.usd_only and not usd:
+    p.error(f'USD qualification needs --usd-mirror or {component}')
+if a.usd_output and (not usd or a.skip_render):
+    p.error('--usd-output requires a USD render')
+if a.converter:
+    from vdb_dist import check_installed_converter, check_vdb_asset, vdb_asset
+
+    name = vdb_asset(version, platform)
+    if a.converter.name != name:
+        p.error(f'expected converter archive {name}')
+    check_vdb_asset(a.converter, version, platform)
 with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
     root = Path(tmp)
-    archive = root / a.archive.name
-    shutil.copy2(a.archive.resolve(), archive)
-    with archive.open('rb') as stream:
-        archive_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    checksums = [f'{archive_digest}  {archive.name}']
-    version, os_name, arch_suffix = archive.name.removeprefix('vork-').rsplit('-', 2)
-    platform = f'{os_name}-{arch_suffix.split(".")[0]}'
-    if a.converter:
-        from vdb_dist import check_vdb_asset, vdb_asset
-        name = vdb_asset(version, platform)
-        if a.converter.name != name:
-            p.error(f'expected converter archive {name}')
-        check_vdb_asset(a.converter, version, platform)
-        shutil.copy2(a.converter, root / name)
-        with (root / name).open('rb') as stream:
-            checksums.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}')
-    (root / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n')
+    mirror = a.usd_mirror.resolve() if a.usd_mirror else root
+    if a.usd_mirror:
+        native = {('Linux', 'x86_64'): 'linux-x64', ('Darwin', 'arm64'): 'darwin-arm64',
+                  ('Windows', 'amd64'): 'windows-x64'}.get((host.system(), host.machine().lower()))
+        if platform != native:
+            p.error(f'cannot qualify {platform} on this host ({native})')
+        if a.archive.resolve() != mirror / a.archive.name:
+            p.error('ARCHIVE must be in the supplied USD mirror')
+        if a.archive.name != archive_name(version, platform):
+            p.error('pass the release gzip or ZIP from the mirror')
+        if a.converter and a.converter.resolve() != mirror / a.converter.name:
+            p.error('the converter archive must be in the supplied USD mirror')
+        for name in (a.archive.name, reader_name, 'SHA256SUMS', 'install.sh', 'install.ps1'):
+            if not (mirror / name).is_file():
+                p.error(f'missing release download {name} in {mirror}')
+        sums = mirror / 'SHA256SUMS'
+        for name in (a.archive.name, reader_name):
+            matches = checksum_entries(sums, name)
+            if matches != [archive_digest(mirror / name)]:
+                p.error(f'expected one matching SHA256SUMS entry for {name}')
+    else:
+        archive = root / a.archive.name
+        shutil.copy2(a.archive.resolve(), archive)
+        checksums = [f'{archive_digest(archive)}  {archive.name}']
+        if usd:
+            matches = checksum_entries(component.parent / 'SHA256SUMS', reader_name)
+            if matches != [archive_digest(component)]:
+                p.error(f'expected one matching SHA256SUMS entry for {reader_name}')
+            shutil.copy2(component, root / reader_name)
+            checksums.append(f'{matches[0]}  {reader_name}')
+        if a.converter:
+            shutil.copy2(a.converter, root / a.converter.name)
+            with (root / a.converter.name).open('rb') as stream:
+                checksums.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {a.converter.name}')
+        (root / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n')
     env = os.environ.copy()
-    for key in ('VORK_SLANGC', 'VORK_OIDN'):
+    for key in ('VORK_SLANGC', 'VORK_OIDN', 'VORK_TAKE_IO'):
         env.pop(key, None)
-    env.update(VERSION=version, PREFIX=str(root / 'installed'), VORK_DOWNLOAD_BASE=root.as_uri(),
+    env.update(VERSION=version, PREFIX=str(root / 'installed'), VORK_DOWNLOAD_BASE=mirror.as_uri(), VORK_NO_MODIFY_PATH='1', VORK_NO_UPDATE_NOTIFIER='1',
                VORK_CACHE_DIR=str(root / 'cache'), HOME=str(root / 'home'), USERPROFILE=str(root / 'home'))
     if a.skip_setup:
         env['VORK_SKIP_SETUP'] = '1'
-    elif a.converter:
+    else:
         env.pop('VORK_SKIP_SETUP', None)
     (root / 'home').mkdir()
-    # Run a copy of the installer from a directory holding nothing else. Run from the checkout, it would take
-    # an archive packaged beside it (install.sh prefers a .tar.xz there) instead of the one named here. The
-    # download base holds only the named archive and its checksum, so a successful install installed it.
+    # The bundled-archive path selects the named gzip even when the mirror advertises xz.
     installer = root / 'installer'
     installer.mkdir()
     if os.name == 'nt':
-        shutil.copy2(repo / 'install.ps1', installer / 'install.ps1')
+        shutil.copy2((mirror if a.usd_mirror else repo) / 'install.ps1', installer / 'install.ps1')
         subprocess.run([shutil.which('pwsh') or 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
                         '-File', str(installer / 'install.ps1')], env=env, check=True)
         package = root / 'installed'
         binary = package / 'vork.exe'
     else:
-        shutil.copy2(repo / 'install.sh', installer / 'install.sh')
+        if a.usd_mirror:
+            (installer / a.archive.name).symlink_to(a.archive.resolve())
+            (installer / 'SHA256SUMS').symlink_to(mirror / 'SHA256SUMS')
+        shutil.copy2((mirror if a.usd_mirror else repo) / 'install.sh', installer / 'install.sh')
         subprocess.run(['sh', str(installer / 'install.sh')], env=env, check=True)
         package = root / 'installed/lib/vork'
         binary = root / 'installed/bin/vork'
     if a.converter:
-        from vdb_dist import check_installed_converter
         try:
             check_installed_converter(binary, version, cwd=root, env=env)
         except (ValueError, OSError) as error:
             p.error(str(error))
+    if usd:
+        reported = subprocess.check_output([str(binary), '--version'], cwd=root, env=env, text=True)
+        if reported.split()[:2] != ['vork', version]:
+            p.error(f'installed binary does not match release {version}: {reported.strip()}')
+        reader_install = binary.resolve().parent / 'usd' / version
+        if reader_install.exists():
+            p.error(f'found a USD reader before setup at {reader_install}')
+        print(f'Checking installed USD reader {reader_name} with {reported.strip()}', flush=True)
+        subprocess.run([str(binary), 'setup', '--usd'], cwd=root, env=env, check=True)
+        if not reader_install.is_dir():
+            p.error(f'USD setup did not install a reader at {reader_install}')
+        (root / 'model.usda').write_text("""#usda 1.0
+def Mesh "Triangle" {
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(-1,-1,0), (1,-1,0), (0,1,0)]
+}
+""", encoding='utf-8')
+        (root / 'composed.usda').write_text("""#usda 1.0
+(metersPerUnit = 1
+ upAxis = "Y")
+def Mesh "Asset" (
+    prepend references = @model.usda@</Triangle>
+) {}
+""", encoding='utf-8')
+        scene = root / 'composed.json'
+        scene.write_text(json.dumps({'version': 2, 'render': {'resolution': [96, 96]},
+                                    'nodes': [
+            {'type': 'camera', 'translation': [0, 0, 4], 'target': [0, 0, 0]},
+            {'type': 'asset', 'file': 'composed.usda'},
+            {'type': 'light', 'shape': 'rectangle', 'translation': [1, 2, 3],
+             'target': [0, 0, 0], 'energy': 700, 'size': 4},
+        ]}))
+        subprocess.run([str(binary), 'check', str(scene)], cwd=root, env=env, check=True)
+        if not a.skip_render:
+            frames = root / 'usd-frames'
+            subprocess.run([str(binary), 'render', str(scene), '--profile', 'std/final', '--at', '0',
+                            '--out', str(frames)], cwd=root, env=env, check=True)
+            frame = frames / '000000.png'
+            if not frame.is_file() or frame.stat().st_size == 0:
+                p.error('composed USD render produced no PNG')
+            if a.usd_output:
+                shutil.copytree(frames, a.usd_output)
+            print('release check: installed USD reader checked and rendered the composed stage')
+        if a.usd_only:
+            raise SystemExit(0)
+    check_take_export(binary, root, env)
+    verify_native_executables(package, platform)
     # Validate the installed immutable assets against the exact installed binary.
     from shader_bundle import package as verify_shaders
     verify_shaders(binary.resolve(), package / 'shaders', root / 'verified-shaders')
@@ -116,11 +256,12 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
     scene['render']['resolution'] = [64, 64]
     # Check authored-program compilation and OIDN separately so each required
     # installed capability has its own render result and failure context.
-    for name, denoiser in [('program', None), ('oidn', {})]:
+    for name, reconstruct in [('program', 'none'), ('oidn', 'oidn')]:
         scene_path = package / f'examples/release-check-{name}.json'
         scene_path.write_text(json.dumps(scene))
         profile = package / f'examples/release-check-{name}.profile.json'
-        profile.write_text(json.dumps({'version': 1, 'base': 'std/final', 'description': 'release check', 'settings': {'denoise': denoiser is not None}}))
+        profile.write_text(json.dumps({'version': 1, 'base': 'std/final',
+                                       'description': 'release check', 'reconstruct': reconstruct}))
         subprocess.run([str(binary), 'render', str(scene_path), '--profile', str(profile), '--at', '0', '--channels', 'color',
                         '--out', str(root / name)], cwd=root, env=env, check=True)
         if not (root / name / '000000.png').is_file():

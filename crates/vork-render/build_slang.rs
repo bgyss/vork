@@ -26,9 +26,24 @@ mod resolve_native;
 mod camera_native;
 #[path = "src/surface_native.rs"]
 mod surface_native;
+use surface_native::SurfaceInterface;
 #[path = "src/camera_dispatch_native.rs"]
 #[allow(dead_code)]
 mod camera_dispatch_native;
+
+struct ShaderUnit<'a> {
+    name: String,
+    path: PathBuf,
+    entry: &'a str,
+    stage: &'a str,
+    procedural_hits: bool,
+}
+
+impl<'a> ShaderUnit<'a> {
+    fn new(name: String, path: PathBuf, entry: &'a str, stage: &'a str) -> Self {
+        Self { name, path, entry, stage, procedural_hits: false }
+    }
+}
 
 /// Each shader owns its entry list beside its source (`<module>.entries`).
 fn entries() -> Vec<(String, String, String)> {
@@ -64,7 +79,10 @@ fn entries() -> Vec<(String, String, String)> {
 }
 
 // A pass owns resource-register defines and compiler options beside its source.
-fn module_options(command: &mut Command, module: &Path, target: Option<&str>) {
+fn module_options(command: &mut Command, module: &Path, entry: Option<&str>, target: Option<&str>) {
+    if let Some(flag) = forward_variant::raster_film_flag(module.file_stem().unwrap().to_str().unwrap(), entry) {
+        command.arg(flag);
+    }
     let path = module.with_extension("defines");
     if let Ok(defines) = fs::read_to_string(&path) {
         for define in defines.split_whitespace() {
@@ -100,6 +118,28 @@ fn targets(module: &Path) -> Vec<&'static str> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec!["spirv", "metal"],
         Err(e) => panic!("{}: {e}", module.display()),
     }
+}
+
+/// Reflection lists global parameters even when the entry never binds them.
+fn metal_needs_array_sizes(reflection: &serde_json::Value, entry: &str) -> bool {
+    fn unsized_array(ty: &serde_json::Value) -> bool {
+        (ty["kind"] == "array" && ty["elementCount"] == 0)
+            || ty.get("elementType").is_some_and(unsized_array)
+            || ty["fields"].as_array().into_iter().flatten()
+                .any(|field| unsized_array(&field["type"]))
+    }
+
+    let entry = reflection["entryPoints"].as_array().unwrap().iter()
+        .find(|point| point["name"] == entry).expect("missing Metal entry reflection");
+    let live = |resource: &serde_json::Value| {
+        resource["binding"]["used"] == 1
+            || resource["bindings"].as_array().into_iter().flatten()
+                .any(|binding| binding["used"] == 1)
+    };
+    reflection["parameters"].as_array().into_iter().flatten()
+        .filter(|parameter| unsized_array(&parameter["type"]))
+        .any(|parameter| entry["bindings"].as_array().into_iter().flatten()
+            .any(|resource| resource["name"] == parameter["name"] && live(resource)))
 }
 
 /// Keep shipped pipeline identity independent of when the code is hashed.
@@ -203,6 +243,12 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     // Generated modules live beside the outputs and are found through `-I`.
     let generated = out.join("slang-modules");
     fs::create_dir_all(&generated).unwrap();
+    fs::write(out.join("path_queue_tail.rs"), crate::path_queue_tail::rust()).unwrap();
+    fs::write(generated.join("path_queue_tail.slang"), crate::path_queue_tail::slang()).unwrap();
+    fs::write(generated.join("camera_crossing_layout.slang"), crate::path_queue_tail::camera_crossing_slang()).unwrap();
+    fs::write(out.join("path_uniform.rs"), crate::path_queue_tail::uniform_rust()).unwrap();
+    fs::write(generated.join("path_uniform.slang"), crate::path_queue_tail::uniform_slang()).unwrap();
+    fs::write(generated.join("path_uniform_flags.slang"), crate::path_queue_tail::uniform_flags_slang()).unwrap();
     fs::write(generated.join("vork_object.slang"), crate::object_abi::slang()).unwrap();
     fs::write(generated.join("material_bindings.slang"),crate::binding_abi::material_source()).unwrap();
     fs::write(
@@ -248,19 +294,28 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     camera_key.update(abi.cache_identity().unwrap().as_bytes());
     camera_key.update(&serde_json::to_vec(&abi.native_modules()).unwrap());
     let camera_key = camera_key.finalize().to_string();
-    let record = out.join("camera-modules.json");
+    let record = out.join("camera-build-inputs.json");
     let cached = fs::read(&record).ok().and_then(|bytes|
-        serde_json::from_slice::<(String, Vec<(String, String)>)>(&bytes).ok());
-    let modules = match cached {
-        Some((key, modules)) if key == camera_key => modules,
+        serde_json::from_slice::<(String, Vec<(String, String)>, String)>(&bytes).ok());
+    let (modules, image_environment) = match cached {
+        Some((key, modules, image_environment)) if key == camera_key => (modules, image_environment),
         _ => {
             let camera = compiler.compile_camera(&abi, &fs::read_to_string(camera_source).unwrap(),
                 Path::new("std/camera.slang"), "shippedcamera").expect("compile shipped standard camera");
             let modules = camera_dispatch_native::generate(&abi, [(1, &camera)]).modules;
-            fs::write(record, serde_json::to_vec(&(&camera_key, &modules)).unwrap()).unwrap();
-            modules
+            let origin = "std/environment_image.slang";
+            let source = fs::read_to_string(Path::new("../../libraries").join(origin)).unwrap();
+            let environment = compiler.compile_environment(&abi, &source, Path::new(origin), "shippedenvironment")
+                .expect("compile shipped image environment");
+            let image_environment = environment.camera_slang(false).unwrap();
+            fs::write(record, serde_json::to_vec(&(&camera_key, &modules, &image_environment)).unwrap()).unwrap();
+            (modules, image_environment)
         }
     };
+    // The shipped raster compositor owns this image program. At runtime Path
+    // links the scene's environment alongside the standard camera modules.
+    fs::write(generated.join("camera_environment.slang"), image_environment).unwrap();
+    fs::write(out.join("camera-dispatch-modules.json"), serde_json::to_vec(&modules).unwrap()).unwrap();
     for (name,source) in modules {
         let path=generated.join(format!("{name}.slang"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -268,10 +323,10 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     }
     // Entries, then the precompiled generic colour stages (one per stage and technique).
     let entries = entries();
-    let mut units: Vec<(String, PathBuf, &str, &str)> = entries
+    let mut units: Vec<_> = entries
         .iter()
         .map(|(module, entry, stage)| {
-            (
+            ShaderUnit::new(
                 format!("{module}_{entry}"),
                 Path::new("shaders").join(format!("{module}.slang")),
                 entry.as_str(),
@@ -279,34 +334,60 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             )
         })
         .collect();
-    for (name, path, entry, _) in &mut units {
+    let mut resolve_module = None;
+    for ShaderUnit { name, path, entry, .. } in &mut units {
         if path.file_stem().is_some_and(|s| s == "resolve") {
             let text = fs::read_to_string(&*path).unwrap();
             *path = generated.join(format!("{name}.slang"));
-            fs::write(&*path, resolve_native::source(&text, entry)).unwrap();
+            let (source, defines) = resolve_native::source(&text, entry);
+            fs::write(&*path, source).unwrap();
+            fs::write(path.with_extension("defines"), defines).unwrap();
+            resolve_module.get_or_insert_with(|| path.clone());
         }
     }
     fs::write(generated.join("camera_config.slang"),camera_native::config_source()).unwrap();
     fs::write(generated.join("decoupled.slang"),camera_native::evaluation_source(&fs::read_to_string("shaders/decoupled.slang").unwrap())).unwrap();
-    let camera_names:Vec<_>=[false,true].into_iter().flat_map(|msaa|[false,true].into_iter().flat_map(move |ray|["evaluate","evaluate_opaque","index","classify","prefix","scatter","combine","combine_diffusion","combine_unfiltered","combine_centroid"].into_iter().map(move |stage|(msaa,ray,stage)))).filter(|(msaa,_,stage)|!*msaa || stage.starts_with("combine")).collect();
+    let evaluation_entries = [
+        "evaluate", "evaluate_opaque", "evaluate_opaque_attributes", "index", "classify",
+        "classify_opaque", "prefix", "scatter", "scatter_opaque",
+    ];
+    let mut camera_names: Vec<_> = [false, true].into_iter().flat_map(|msaa| {
+        [false, true].into_iter().flat_map(move |ray| {
+            evaluation_entries.into_iter().filter(move |_| !msaa)
+                .chain(camera_native::COMPOSITION_ENTRIES.iter().copied())
+                .map(move |stage| (msaa, ray, stage))
+        })
+    }).collect();
+    camera_names.push((false, true, camera_native::SCALAR_COVERAGE_ENTRY));
     for &(msaa,ray,stage) in &camera_names {
         // Binning never traces rays. Keep both layout recipes below, but compile one module.
         if ray && camera_native::binning_entry(stage) {continue;}
         let name=format!("camera_{}_{}_{}",u8::from(msaa),u8::from(ray),stage);
         let path=generated.join(format!("{name}.slang"));
-        fs::write(&path,camera_native::entry_source(if matches!(stage,"combine_diffusion"|"combine_unfiltered") {"combine"} else {stage})).unwrap();
-        let mut defines=camera_native::defines(ray);
-        if matches!(stage,"index"|"classify"|"prefix"|"scatter") {defines.push("VORK_CAMERA_CLASSIFY".into());}
-        if stage.starts_with("combine") {defines.push("VORK_COMPOSE_STORED".into());}
-        if stage=="combine_unfiltered" || stage=="combine_diffusion" {defines.push("VORK_NO_SPATIAL_LIGHTING".into());}
+        let attributes = stage == "evaluate_opaque_attributes";
+        let entry_stage = if attributes { "evaluate_opaque" } else { stage };
+        fs::write(&path,camera_native::entry_source(entry_stage)).unwrap();
+        let mut defines=camera_native::defines(ray, stage);
+        if camera_native::binning_entry(stage) {defines.push("VORK_CAMERA_CLASSIFY".into());}
+        if matches!(stage, "classify_opaque" | "scatter_opaque") || stage.starts_with("combine_opaque") {
+            defines.push("VORK_CAMERA_OPAQUE_SLOTS".into());
+        }
+        if stage == "combine_opaque_color" {defines.push("VORK_CAMERA_NO_RECEIVERS".into());}
+        if camera_native::composition_entry(stage) {defines.push("VORK_COMPOSE_STORED".into());}
+        if matches!(stage, "combine_unfiltered" | "combine_diffusion" | "combine_opaque_unfiltered" | "combine_opaque_color" | "combine_environment_unfiltered") {
+            defines.push("VORK_NO_SPATIAL_LIGHTING".into());
+        }
+        if stage.starts_with("combine_environment") {defines.push("VORK_CAMERA_ENVIRONMENT".into());}
         if stage=="combine_centroid" {defines.push("VORK_CENTROID_COMPOSITION".into());}
         if stage=="combine_diffusion" {defines.push("VORK_RECEIVER_DIFFUSION".into());}
-        if stage=="evaluate_opaque" {defines.push("VORK_CAMERA_OPAQUE".into());}
+        if attributes {
+            defines.extend(["VORK_CAMERA_ATTRIBUTE_TABLE".into(), "VORK_HIT_ATTRIBUTE_TABLE".into()]);
+        }
         if msaa {defines.push("VORK_RASTER_MSAA".into());}
         fs::write(path.with_extension("defines"),defines.join(" ")).unwrap();
         fs::write(path.with_extension("flags"),camera_native::COMPILER_FLAGS.join(" ")).unwrap();
-        let entry=match stage {"evaluate"|"evaluate_opaque"=>"camera_evaluate","index"=>"camera_index","classify"=>"camera_classify","prefix"=>"camera_prefix","scatter"=>"camera_scatter",s if s.starts_with("combine")=>"camera_combine",_=>"camera_receivers"};
-        units.push((name,path,entry,"compute"));
+        let entry=match stage {s if s.starts_with("evaluate")=>"camera_evaluate","index"=>"camera_index","classify"|"classify_opaque"=>"camera_classify","prefix"=>"camera_prefix","scatter"|"scatter_opaque"=>"camera_scatter",s if camera_native::composition_entry(s)=>"camera_combine",_=>"camera_receivers"};
+        units.push(ShaderUnit::new(name, path, entry, "compute"));
     }
     let mut surfaces=Vec::new();
     for family in surface_native::SurfaceKernel::ALL {
@@ -322,6 +403,9 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                 let path=generated.join(format!("{name}.slang"));
                 fs::write(&path,forward_variant::late_variant_module(&family.source(),family.camera() && rays)).unwrap();
                 let mut defines=vec!["VORK_NO_IMPLICIT".to_owned(),"VORK_AOV_COUNT=0".to_owned(),"VORK_SURFACE_SLANG_OUTLINE".to_owned()];
+                if matches!(family, surface_native::SurfaceKernel::Gi | surface_native::SurfaceKernel::Reflections) {
+                    defines.push("VORK_NO_STUDIO_LIGHTING".into());
+                }
                 // All shipped surfaces require installation's no-containment proof.
                 // Candidate record layout is independent: opaque connections keep
                 // the compact reader without retaining the solid discovery walk.
@@ -337,8 +421,36 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                 }
                 fs::write(path.with_extension("defines"),defines.join(" ")).unwrap();
                 fs::write(path.with_extension("targets"),"spirv").unwrap();
-                units.push((name.clone(),path,"surface_main","compute"));
-                surfaces.push((family,rays,probes,coverage,boundaries,name));
+                let interface = SurfaceInterface { family, rays, probes, coverage, boundaries, packed_attributes: false };
+                units.push(ShaderUnit::new(name.clone(), path.clone(), "surface_main", "compute"));
+                surfaces.push((interface, name.clone()));
+                if family == surface_native::SurfaceKernel::Evaluate && !coverage {
+                    let name = format!("{name}_attributes");
+                    let packed = generated.join(format!("{name}.slang"));
+                    fs::copy(&path, &packed).unwrap();
+                    let mut packed_defines = defines.clone();
+                    packed_defines.extend(["VORK_HIT_ATTRIBUTE_TABLE".into(), "VORK_CAMERA_ATTRIBUTE_TABLE".into()]);
+                    fs::write(packed.with_extension("defines"), packed_defines.join(" ")).unwrap();
+                    fs::write(packed.with_extension("flags"), camera_native::COMPILER_FLAGS.join(" ")).unwrap();
+                    fs::write(packed.with_extension("targets"), "spirv").unwrap();
+                    units.push(ShaderUnit::new(name.clone(), packed, "surface_main", "compute"));
+                    surfaces.push((SurfaceInterface { packed_attributes: true, ..interface }, name));
+                }
+                if !probes && !coverage && matches!(family, surface_native::SurfaceKernel::Gi | surface_native::SurfaceKernel::Reflections) {
+                    // Built-in secondary shading can read named inputs from the
+                    // packed hit records without compiling the scene's varying width.
+                    let name = format!("surface_{}_packed_attributes", family.name());
+                    let packed = generated.join(format!("{name}.slang"));
+                    fs::copy(&path, &packed).unwrap();
+                    defines.extend(["VORK_HIT_ATTRIBUTE_TABLE".into(), "VORK_PACKED_SECONDARY_HITS".into(), "VORK_NO_FILM".into()]);
+                    fs::write(packed.with_extension("defines"), defines.join(" ")).unwrap();
+                    fs::write(packed.with_extension("targets"), "spirv").unwrap();
+                    units.push(ShaderUnit {
+                        procedural_hits: true,
+                        ..ShaderUnit::new(name.clone(), packed, "surface_main", "compute")
+                    });
+                    surfaces.push((SurfaceInterface { packed_attributes: true, ..interface }, name));
+                }
             }}}
         }
     }
@@ -359,7 +471,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             fs::write(&path, fs::read_to_string(format!("shaders/{module}.slang")).unwrap()).unwrap();
             fs::write(path.with_extension("defines"), format!("VORK_ATTRIBUTES={attributes}")).unwrap();
             streams.push((attributes, module, entry, name.clone()));
-            units.push((name, path, entry, stage));
+            units.push(ShaderUnit::new(name, path, entry, stage));
         }
     }
     let mut controls = Vec::new();
@@ -374,7 +486,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                 if denoise {defines.push_str(" VORK_DENOISE");}
                 fs::write(path.with_extension("defines"), defines).unwrap();
                 let (entry, stage) = key.entry();
-                units.push((name, path, entry, stage));
+                units.push(ShaderUnit::new(name, path, entry, stage));
             }
         }
     }
@@ -384,6 +496,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         &generated,
         Path::new("shaders"),
         Path::new("shaders/generated"),
+        Path::new("shaders/include"),
         closure_dir,
         Path::new("../../libraries"),
     ];
@@ -407,10 +520,22 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
     let validate = |module: &Path| {
         let mut command = Command::new(&slangc);
-        if module.file_stem().is_some_and(|s|s=="decoupled") {
-            command.arg(generated.join("decoupled.slang")).arg("-DVORK_CAMERA_SPLIT");
-        } else {command.arg(module);}
-        module_options(&mut command, module, None);
+        match module.file_stem().and_then(|stem| stem.to_str()) {
+            Some("decoupled") => {
+                command.arg(generated.join("decoupled.slang")).arg("-DVORK_CAMERA_SPLIT");
+                module_options(&mut command, module, None, None);
+            }
+            Some("resolve") => {
+                // The generated resolve module carries its diagnostic binding.
+                let source = resolve_module.as_deref().expect("generate a resolve entry");
+                command.arg(source);
+                module_options(&mut command, source, None, None);
+            }
+            _ => {
+                command.arg(module);
+                module_options(&mut command, module, None, None);
+            }
+        }
         for path in include {
             command.arg("-I").arg(path);
         }
@@ -437,7 +562,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     let host = host_targets();
     let jobs: Vec<_> = units
         .iter()
-        .flat_map(|u| [SPIRV_TARGET, METAL_TARGET].into_iter().filter(|t| host.iter().any(|h| h == t.1)).filter(move |t| targets(&u.1).contains(&t.1)).map(move |t| (u, t)))
+        .flat_map(|u| [SPIRV_TARGET, METAL_TARGET].into_iter().filter(|t| host.iter().any(|h| h == t.1)).filter(move |t| targets(&u.path).contains(&t.1)).map(move |t| (u, t)))
         .collect();
     // Each compiler process holds its own linked IR. Respect Cargo's build
     // parallelism instead of launching every entry/target at once on small hosts.
@@ -451,7 +576,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                     (&slangc, &dir, &include, &jobs, &next, &failed);
                 scope.spawn(move || -> Result<(), String> {
                     while !failed.load(Ordering::Relaxed) {
-                        let Some(&((name, path, entry, stage), (ext, target, flags))) =
+                        let Some(&(ShaderUnit { name, path, entry, stage, procedural_hits }, (ext, target, flags))) =
                             jobs.get(next.fetch_add(1, Ordering::Relaxed))
                         else {
                             break;
@@ -459,7 +584,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                         let stem = dir.join(format!("{name}.{ext}"));
                         let mut command = Command::new(slangc);
                         command.arg(path);
-                        module_options(&mut command, path, Some(target));
+                        module_options(&mut command, path, Some(entry), Some(target));
                         if target == "metal" {
                             if *stage == "vertex" {command.args(["-DVORK_MATERIAL_WORDS_REGISTER=t3","-DVORK_FRAME_LIGHTS_REGISTER=t30","-DVORK_FRAME_CLUSTERS_REGISTER=b29","-DVORK_POINT_WORDS_REGISTER=t2"]);}
                             command.args(forward_variant::hit_kernel_registers(
@@ -473,9 +598,11 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                             .args(["-target", target, "-entry", entry, "-stage", stage])
                             .args(SLANG_FLAGS)
                             .arg("-zero-initialize")
-                            .arg(NATIVE_OPTIMIZATION)
-                            .arg("-DVORK_NO_PROCEDURAL_HITS")
-                            .args(["-warnings-as-errors", "all"])
+                            .arg(NATIVE_OPTIMIZATION);
+                        if !procedural_hits {
+                            command.arg("-DVORK_NO_PROCEDURAL_HITS");
+                        }
+                        command.args(["-warnings-as-errors", "all"])
                             .args(flags)
                             .arg("-o")
                             .arg(&stem)
@@ -518,7 +645,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     // Preserve active outputs while compiling: warm cached Rust builds can still
     // reference them. Prune only entries absent from this branch's complete set.
     let expected: std::collections::BTreeSet<_> = units.iter().flat_map(|u| {
-        ["spv", "metal", "spv.json", "metal.json"].map(|ext| format!("{}.{ext}", u.0))
+        ["spv", "metal", "spv.json", "metal.json"].map(|ext| format!("{}.{ext}", u.name))
     }).collect();
     for file in fs::read_dir(&dir).unwrap() {
         let file = file.unwrap().path();
@@ -546,7 +673,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             name
         }).clone()
     };
-    for (name, module, entry, stage) in &units {
+    for ShaderUnit { name, path: module, entry, stage, .. } in &units {
         let metal = targets(module).contains(&"metal") && host.iter().any(|h| h == "metal");
         if !metal {
             let _ = fs::remove_file(dir.join(format!("{name}.metal.key")));
@@ -554,11 +681,22 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             fs::write(dir.join(format!("{name}.metal.json")), "").unwrap();
         }
         let path = |ext: &str| dir.join(format!("{name}.{ext}")).display().to_string();
+        let metal_reflection: Option<serde_json::Value> = metal.then(|| {
+            serde_json::from_str(&fs::read_to_string(path("metal.json")).unwrap()).unwrap()
+        });
+        let metal_needs_array_sizes = metal_reflection.as_ref()
+            .is_some_and(|reflection| metal_needs_array_sizes(reflection, entry));
         // Metal takes the threadgroup size of a passthrough compute module from the
         // descriptor; wgpu names it num_workgroups. Zero makes every dispatch a no-op.
         let threads = if *stage == "compute" {
-            let reflection: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(path(if metal { "metal.json" } else { "spv.json" })).unwrap()).unwrap();
+            let spirv_reflection;
+            let reflection = if let Some(reflection) = &metal_reflection {
+                reflection
+            } else {
+                spirv_reflection = serde_json::from_str::<serde_json::Value>(
+                    &fs::read_to_string(path("spv.json")).unwrap()).unwrap();
+                &spirv_reflection
+            };
             let size = reflection["entryPoints"]
                 .as_array()
                 .unwrap()
@@ -586,6 +724,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
              input_keys: [{spirv_key:?}, {{ \
              #[cfg(any(target_vendor = \"apple\", test))] const KEY: [u8; 32] = {metal_key:?}; \
              #[cfg(not(any(target_vendor = \"apple\", test)))] const KEY: [u8; 32] = {empty_metal_key:?}; KEY }}], \
+             #[cfg(any(target_os = \"macos\", test))] metal_needs_array_sizes: {metal_needs_array_sizes}, \
              threads: {threads:?}, \
              #[cfg(test)] stage: \"{stage}\", #[cfg(test)] spirv_reflection: include_str!({:?}), \
              #[cfg(test)] msl_reflection: include_str!({:?}) }};",
@@ -597,7 +736,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     }
     let all: Vec<_> = units
         .iter()
-        .map(|u| format!("&{}", u.0.to_uppercase()))
+        .map(|u| format!("&{}", u.name.to_uppercase()))
         .collect();
     writeln!(
         rust,
@@ -607,8 +746,18 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     .unwrap();
     let cameras:Vec<_>=camera_names.iter().map(|(m,r,stage)|format!("({}, {}, \"{}\", &CAMERA_{}_{}_{})",u8::from(*m),u8::from(*r),stage,u8::from(*m),u8::from(*r && !camera_native::binning_entry(stage)),stage.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const CAMERAS: &[(u8,u8,&str,&Compiled)]=&[{}];",cameras.join(",")).unwrap();
-    let surfaces:Vec<_>=surfaces.iter().map(|(family,rays,probes,coverage,boundaries,name)|format!("(crate::surface_native::SurfaceKernel::{family:?},{rays},{probes},{coverage},{boundaries},&{})",name.to_uppercase())).collect();
-    writeln!(rust,"pub(crate) const SURFACES: &[(crate::surface_native::SurfaceKernel,bool,bool,bool,u32,&Compiled)]=&[{}];",surfaces.join(",")).unwrap();
+    writeln!(rust, "use crate::surface_native::{{SurfaceInterface, SurfaceKernel}};").unwrap();
+    writeln!(rust, "pub(crate) const SURFACES: &[(SurfaceInterface, &Compiled)] = &[").unwrap();
+    for (interface, name) in surfaces {
+        let SurfaceInterface { family, rays, probes, coverage, boundaries, packed_attributes } = interface;
+        writeln!(
+            rust,
+            "    (SurfaceInterface {{ family: SurfaceKernel::{family:?}, rays: {rays}, probes: {probes}, \
+             coverage: {coverage}, boundaries: {boundaries}, packed_attributes: {packed_attributes} }}, &{}),",
+            name.to_uppercase(),
+        ).unwrap();
+    }
+    writeln!(rust, "];").unwrap();
     let stream_consts: Vec<_> = streams.iter().map(|(a,m,e,n)|format!("({a}, \"{m}\", \"{e}\", &{})",n.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const STREAMS: &[(u32,&str,&str,&Compiled)] = &[{}];",stream_consts.join(",")).unwrap();
     let control_consts: Vec<_> = controls.iter().map(|(a,d,s,n)|format!("({a},{d},{s},&{})",n.to_uppercase())).collect();
@@ -627,7 +776,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             .filter(|f| f.extension().is_some_and(|e| e == "slang"))
         {
             let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
-            if dir==&generated && !["std_opacity","vork_object","vork_constants","openpbr_core","vork_openpbr_constants","vork_sampling","program_trace","camera_config","decoupled","material_bindings"].contains(&stem.as_str()) {
+            if dir==&generated && !["path_queue_tail","camera_crossing_layout","path_uniform","path_uniform_flags","std_opacity","vork_object","vork_constants","openpbr_core","vork_openpbr_constants","vork_sampling","program_trace","camera_config","decoupled","material_bindings"].contains(&stem.as_str()) {
                 continue;
             }
             let bytes = fs::read(&file).unwrap();

@@ -3,6 +3,8 @@ use super::*;
 use ::vork_scene::v2;
 use vork_slang::{Compiler, MediumProgram};
 
+pub(crate) const DIVERGENT_WORLD_EMISSION: &str = "unbounded medium emission has no proven finite integral: a constant zero-extinction channel diverges; varying emission without asymptotic closure is unsupported; use a finite mesh boundary";
+
 /// Sampled transport cannot bound this scene's world medium: the scene's refusal, and the one
 /// refusal shader warm-up expects from a library scene.
 #[derive(Debug)]
@@ -23,23 +25,27 @@ pub(crate) struct Native {
     pub point_work: u32,
     pub world_only: bool,
     pub tracking: bool,
+    pub spatial_majorants: bool,
     pub sampled_error: Option<String>,
     pub modules: Vec<(String, String)>,
     pub includes: Vec<PathBuf>,
     /// Every installed view, including render images, has opaque film.
     pub opaque_views: bool,
     pub homogeneous: bool,
+    pub repeated_homogeneous_binding: bool,
     /// All finite components are homogeneous or named height fog.
     pub finite_analytic: bool,
     /// The scene has dense grids and no sparse one, so no program in its
     /// kernel can reach the sparse accessor and std/grid compiles without it.
     pub dense_grids_only: bool,
+    pub motion_grids: bool,
     pub time_dependent: bool,
     /// All installed medium instances prove zero scattering for every input pose.
     pub scattering_free: bool,
     pub emission_free: bool,
     pub mesh_sources: bool,
     pub local_lights: bool,
+    pub volume_emitters: bool,
     pub punctual_lights: bool,
 }
 impl Native {
@@ -158,6 +164,12 @@ pub(crate) fn compile(
     let dynamic = crate::materials::animated_inputs(scene)?.remove(name).unwrap_or_default();
     let generic_transport = crate::proofs::Group::Fog.disabled();
     if material.program == "std/height_fog" {
+        if world && scene.render.settings.integrator.is_path() {
+            admit_height_fog_world(&program.inputs, &words, &dynamic).with_context(|| {
+                let sites = crate::install::medium_use_sites(&scene.nodes, &[name].into_iter().collect());
+                format!("{}: inputs.emission", sites.join(", "))
+            })?;
+        }
         // Spatial transport is selected by the binding. Only static socket values
         // can remove a scattering or emission stage across all animation poses.
         let static_zero = |name: &str, zero_default: bool| -> Result<bool> {
@@ -195,6 +207,33 @@ pub(crate) fn compile(
     Ok((program, words))
 }
 
+fn admit_height_fog_world(layout: &vork_slang::InputLayout, packed: &[u32],
+    dynamic: &std::collections::BTreeSet<String>) -> Result<()> {
+    let input = |name: &str, default: f32, channel: usize| -> Option<f32> {
+        let (index, field) = layout.fields.iter().enumerate().find(|(_, field)| field.name == name)?;
+        if dynamic.contains(name) { return None; }
+        if packed[index / 32] & (1 << (index % 32)) == 0 { return Some(default); }
+        Some(f32::from_bits(packed[field.offset + channel]))
+    };
+    // Each exponential term with positive falloff has finite optical depth
+    // towards +Y. Only a constant positive extinction term can bound the
+    // integral of the world program's position-independent emission there.
+    // Leave animated or otherwise unknown coefficients to the frame guard.
+    for channel in 0..3 {
+        let no_tail = |density, falloff, color, absorption, default_density, default_falloff| {
+            input(density, default_density, 0) == Some(0.)
+                || input(falloff, default_falloff, 0).is_some_and(|v| v > 0.)
+                || (input(color, 1., channel) == Some(0.) && input(absorption, 0., channel) == Some(0.))
+        };
+        if input("emission", 0., channel).is_some_and(|v| v > 0.)
+            && no_tail("density", "falloff", "color", "absorption_color", 0.01, 0.1)
+            && no_tail("density2", "falloff2", "color2", "absorption_color2", 0., 0.) {
+            return Err(anyhow::Error::new(SampledRefusal(DIVERGENT_WORLD_EMISSION.into())));
+        }
+    }
+    Ok(())
+}
+
 fn force_tracking(program: &mut MediumProgram) {
     program.homogeneous = false;
     // Give the tracking variant its own bridge when the world uses this module.
@@ -209,7 +248,9 @@ mod numeric_tests;
 
 #[path = "medium_bounded.rs"]
 mod bounded;
-pub(crate) use bounded::EditLayout;
+pub(crate) use bounded::init_dense;
+pub(crate) use bounded::VacuumCertificate;
+pub(crate) use bounded::{EditLayout,sparse_sample_range};
 #[path = "medium_bound.rs"]
 pub(crate) mod bound;
 pub(crate) use bound::certification_times;
@@ -242,6 +283,32 @@ fn native_coefficients(program: &MediumProgram,id:u32,bounded:bool,native:&mut N
 pub(crate) fn test_pipeline(r: &Renderer, source: &str, native: &Native, entries: &[wgpu::BindGroupLayoutEntry], threads: (u32, u32, u32)) -> Result<wgpu::ComputePipeline> {
     test_pipeline_defines(r,source,native,entries,threads,&[])
 }
+/// Numerical kernels that call guarded engine helpers bind a real diagnostics
+/// buffer after their own resources in group zero.
+#[cfg(test)]
+pub(crate) fn test_loop_pipeline(r: &Renderer, source: &str, native: &Native, entries: &[wgpu::BindGroupLayoutEntry], threads: (u32,u32,u32)) -> Result<(wgpu::ComputePipeline,wgpu::Buffer)> {
+    test_loop_pipeline_defines(r, source, native, entries, threads, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn test_loop_pipeline_defines(r: &Renderer, source: &str, native: &Native,
+    entries: &[wgpu::BindGroupLayoutEntry], threads: (u32,u32,u32), extra: &[&str],
+) -> Result<(wgpu::ComputePipeline,wgpu::Buffer)> {
+    let binding = entries.iter().map(|entry| entry.binding).max().map_or(0, |index| index + 1);
+    let register = entries.iter().filter(|entry| matches!(entry.ty,
+        wgpu::BindingType::Buffer { .. } | wgpu::BindingType::AccelerationStructure { .. })).count();
+    let mut layout = entries.to_vec();
+    layout.push(pipelines::buffer_entry(binding, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage {read_only:false}));
+    let binding_define = format!("-DVORK_LOOP_ERROR_BINDING={binding}");
+    let register_define = format!("-DVORK_LOOP_ERROR_REGISTER=u{register}");
+    let mut defines = extra.to_vec();
+    defines.extend([binding_define.as_str(), register_define.as_str()]);
+    let pipeline = test_pipeline_defines(r, source, native, &layout, threads, &defines)?;
+    let errors = init(&r.device,"numerical kernel diagnostics",bytemuck::cast_slice(&materials::SHADER_DIAGNOSTICS_INIT),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    Ok((pipeline,errors))
+}
+
 #[cfg(test)]
 pub(crate) fn test_pipeline_defines(r: &Renderer, source: &str, native: &Native, entries: &[wgpu::BindGroupLayoutEntry], threads: (u32,u32,u32), extra: &[&str]) -> Result<wgpu::ComputePipeline> {
     let mut owned = programs::abi().native_modules();

@@ -4,7 +4,14 @@ Choose with --profile; profile settings are separate from scene content.
 Profile     Speed       Use                         Main omissions
 std/previs  fastest     clay shot blocking          pinhole, lit curves, no fog
 std/final   moderate    delivery (default)          approximate GI, 8 samples
-std/path    slowest     interiors, glass, caustics  finite depth/budget, 64 samples
+std/path    slowest     interiors, glass, bounces   finite depth/budget, 64 samples
+
+Std/previs uses clay surfaces and studio lights. A warning in the log and
+render metadata names the custom materials it replaces. To keep them, derive
+<!-- help-example previs-materials -->
+a profile with {"version":1,"base":"std/previs","shading":"material"}.
+<!-- /help-example -->
+Add "fragment":null to use scene lights.
 
 Send the std/previs clay clip as the reference video for camera, blocking and timing.
 Start with about five seconds. Previs supplies 1280x720 and 24 fps for fields the scene omits.
@@ -15,7 +22,10 @@ Resolution leaves the per-pixel budget unchanged.
 
 Final and previs report raster simplifications in the log and receipt. They omit fog
 and media, draw physical hair as lit curves, and use a pinhole for open apertures.
-Use std/path for these effects, multi-bounce lighting and caustics.
+Final samples the authored shutter for motion blur. Previs captures a single instant.
+Use std/path for these effects and multi-bounce lighting. For glass shadows and caustics under small lights, see vork help lights --all.
+Screen refraction can miss surfaces hidden from the camera.
+Final allows up to twelve secondary events, with limits of one diffuse, one glossy and twelve transmission events.
 Final's approximate GI can omit bounced paths such as camera → diffuse → glossy → light.
 When a custom surface disables spatial GI reconstruction, the whole view uses one-hit ray GI with whole-image denoising. The receipt names the material.
 More samples cannot recover omitted paths; choose --profile std/path for full bounce lighting.
@@ -43,35 +53,41 @@ See vork help limits --all for lighting approximations and scene-size limits.
 <!-- all -->
 PROFILE FILE REFERENCE
 Use --profile FILE with a JSON profile such as
-{"version":1,"base":"std/final","settings":{"samples":16,"denoise":true}}
-version is the file's own revision. description and settings are optional.
-base selects the execution strategy and its sample budget: std/previs,
-std/final or std/path. The command-line spelling --profile std/draft selects std/final.
-Set resolution and fps in scene.render or override them for one render with --set.
-Omitted fields inherit the bundled base, including denoise and the previs studio rig.
-settings accepts seed, samples and denoise. --set takes precedence.
-Custom std/path profiles default to 64 samples, independent of denoise.
-Adaptive path sampling stops converged pixels early; AOVs and catchers use the full budget.
-Camera optics and render.motion_blur belong to the scene.
+<!-- help-example samples -->
+{"version":1,"base":"std/final","sampling":{"samples":16}}.
+<!-- /help-example -->
+Relative profile paths on a render call resolve from the working directory,
+including in a kept session. To load a profile as std/NAME, put NAME.json in the
+installed libraries/std/profiles directory. Each file declares its own version.
+A base can be a std name or a file relative
+to the including file. Objects merge recursively. Omitted fields inherit.
+A root file must choose primary (raster or ray). Shading defaults to material.
+Use shading=clay for neutral matte surfaces. fragment=std/studio replaces the
+lighting for the render. Set fragment to null to use scene lights.
+delivery=std/delivery/previs supplies 720p24 when the scene omits those fields.
+Other installed fragments and delivery defaults use the same naming convention
+in libraries/std/fragments and libraries/std/delivery.
 
-A profile with base "std/path" may supply a path block. Omit the block to use
-the bundled path recipe. Override individual fields, for example {"version":1,"base":"std/path","path":{"bounces":{"total":8}}}.
+secondary.bounces defaults to zero. diffuse, glossy and transmission inherit
+the total bounce limit. secondary.indirect_clamp defaults to zero (unclamped).
+The current raster providers support total limits of 0 or 12, diffuse and glossy
+limits of 0 or 1, and transmission limits of 0 or 12. A positive indirect clamp
+requires primary=ray.
+sampling.samples accepts 1..4096 or auto. For auto, set sampling.auto_samples
+for the preferred budget and sampling.fallback_samples for native reconstruction.
+Both budgets accept 1..4096. sampling.seed defaults to zero.
+sampling.noise_target sets a positive relative error target for path sampling.
+Use null for fixed sampling. reconstruct accepts auto, oidn, film or none.
+sampling.budget_ms and sampling.ray_budget are reserved. Omit both fields.
 
-path.bounces limits transport events. Defaults are total 12, diffuse 4,
-glossy 4, transmission 12, volume 12 and transparent 8. Each is an integer
-from 0 to 255. Transparent crossings have a separate budget from total.
-path.sample_clamp limits direct and indirect sample contributions. Zero
-disables the limit. Defaults are direct 0 and indirect 10.
-path.caustics.reflective and .refractive allow glossy and transmission
-continuations after diffuse scattering. Both default to true.
-path.adaptive.enabled defaults to true. Lower noise_threshold (default 0.01)
-requests cleaner pixels before stopping. AOVs and catchers use fixed sampling.
-path.light_sampling_threshold defaults to 0.01 and controls weak-light
-sampling. Thresholds and clamps must be finite and nonnegative.
-path.specular_antialiasing defaults to true. Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve straight-through transmission on smooth thin glass.
+--set accepts resolution, fps, camera, samples, seed and denoise. Explicit call
+values win. --set denoise=true requests OIDN and permits CPU execution.
+With reconstruct=auto, ray profiles use OIDN with a CPU fallback.
+--set denoise=false uses raw samples for ray. For raster it preserves
+reconstruct=none and uses film for the other reconstruction modes.
 
-path.animated_seed defaults to false. Set true for frame-dependent samples.
-path.film_filter.method is "blackman_harris". width is the positive,
-finite support radius in pixels, 1.5 by default.
-path.subsurface selects "random_walk" (the default), "thickness", or "local"
-for local reflection. Random walks require eligible closed solids.
+The bundled std/path sets secondary.indirect_clamp to 10. To compare bright indirect light
+<!-- help-example unclamped-path -->
+with an unclamped reference, derive {"version":1,"base":"std/path","secondary":{"indirect_clamp":0}}.
+<!-- /help-example -->
+The clamp limits individual indirect path contributions.

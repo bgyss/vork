@@ -39,13 +39,30 @@ pub(super) fn full_schema() -> schemars::Schema {
     for (name, definition) in settings_defs.as_object().unwrap() {
         schema.get_mut("$defs").unwrap()[name.as_str()] = definition.clone();
     }
-    // Profile files overlay these records recursively before typed validation.
-    for name in ["PathPicks", "PathBounces", "SampleClamp", "Caustics", "AdaptiveSampling", "PathFilmFilter", "Clay", "StudioRig"] {
-        schema.get_mut("$defs").unwrap()[name].as_object_mut().unwrap().remove("required");
+    settings["required"] = serde_json::json!(["version"]);
+    settings["if"] = serde_json::json!({"not":{"required":["base"]}});
+    settings["then"] = serde_json::json!({"required":["primary"]});
+    let defs = schema.get_mut("$defs").unwrap();
+    for (block, field, minimum, maximum) in [
+        ("Sampling", "samples", 1., 4096.), ("Lobe", "resolution_scale", 0., 1.)
+    ] {
+        let choices = &mut defs[block]["properties"][field];
+        // Keep each field's limits local; other numeric-or-auto fields have different bounds.
+        if let Some(reference) = choices["$ref"].as_str() {
+            let target = reference.trim_start_matches("#/$defs/").to_owned();
+            let mut choice = defs[&target].clone();
+            let numeric = &mut choice["anyOf"][0];
+            numeric[if field == "resolution_scale" {"exclusiveMinimum"} else {"minimum"}] = minimum.into();
+            numeric["maximum"] = maximum.into();
+            defs[block]["properties"][field] = choice;
+        }
     }
-    settings["required"] = serde_json::json!(["base"]);
     settings.as_object_mut().unwrap().remove("$schema");
     schema.get_mut("$defs").unwrap()["Profile"] = settings;
+    // Render-call intent still supplies the typed CLI fields and their help.
+    let mut call = schemars::schema_for!(super::RenderSettings).to_value();
+    call.as_object_mut().unwrap().remove("$schema");
+    schema.get_mut("$defs").unwrap()["Settings"] = call;
     let mut destination = schemars::generate::SchemaSettings::draft2020_12().for_deserialize()
         .into_generator().into_root_schema_for::<super::OutputDestination>().to_value();
     let definitions = destination.as_object_mut().unwrap().remove("$defs").unwrap();
@@ -57,11 +74,14 @@ pub(super) fn full_schema() -> schemars::Schema {
     // Resolved settings serialize for in-memory round trips; they are not scene content.
     schema.get_mut("$defs").unwrap()["Render"]["default"].as_object_mut().map(|d| d.remove("settings"));
     schema.get_mut("properties").unwrap()["render"]["default"].as_object_mut().map(|d| d.remove("settings"));
-    // Every settings field is optional; omitted ones take the integrator's defaults.
-    let settings = &mut schema.get_mut("$defs").unwrap()["Settings"];
-    settings.as_object_mut().unwrap().remove("required");
-    settings["additionalProperties"] = serde_json::json!(false);
     let defs = schema.get_mut("$defs").unwrap();
+    defs["Geometry"]["if"] = serde_json::json!({
+        "required": ["topology"],
+        "properties": {"topology": {"const": "volume"}}
+    });
+    defs["Geometry"]["then"] = serde_json::json!({
+        "properties": {"attributes": {"minProperties": 1}}
+    });
     // Only the plain group branch may omit the discriminator.
     for branch in defs["Node"]["oneOf"].as_array_mut().unwrap() {
         if branch["properties"]["type"]["const"] == "node" {
@@ -130,6 +150,15 @@ pub(super) fn full_schema() -> schemars::Schema {
     dense_file["properties"]["grid"] = serde_json::json!({"type":"null"});
     defs["Buffer"]["oneOf"].as_array_mut().unwrap().push(dense_file);
     defs["Program"]["oneOf"][0]["properties"]["source_origin"]=serde_json::json!({"type":"null"});
+    for branch in defs["Program"]["oneOf"].as_array_mut().unwrap() {
+        branch["properties"]["program"] = serde_json::json!({"type":"null"});
+    }
+    defs["Program"]["oneOf"].as_array_mut().unwrap().push(serde_json::json!({
+        "title":"NamedProgram","required":["program"],"properties":{
+            "program":{"type":"string"},"file":{"type":"null"},"source":{"type":"null"},
+            "source_origin":{"type":"null"}
+        }
+    }));
     schema
 }
 
@@ -178,9 +207,20 @@ pub fn schema() -> schemars::Schema {
     for key in terrain["required"].as_array_mut().unwrap() {
         if key.as_str() == Some("name") { *key = "geo".into(); }
     }
-    defs["Geometry"] = serde_json::json!({"anyOf": [geometry, builder, terrain]});
+    let mut modelling = schemars::schema_for!(crate::libraries::modelling::Modelling).to_value();
+    for (name, definition) in modelling.as_object_mut().unwrap().remove("$defs").unwrap().as_object().unwrap() {
+        defs[name.as_str()] = definition.clone();
+    }
+    let mut geometries = vec![geometry, builder, terrain];
+    for mut variant in modelling["oneOf"].as_array().unwrap().clone() {
+        variant["title"] = match variant["properties"]["geo"]["const"].as_str() {
+            Some("boolean") => "BooleanGeometry", Some("bevel") => "BevelGeometry", _ => unreachable!()
+        }.into();
+        geometries.push(variant);
+    }
+    defs["Geometry"] = serde_json::json!({"anyOf": geometries});
     // Merged branch properties above follow map order; publish sorted keys.
-    serde_json::from_value(sorted_keys(schema.to_value())).unwrap()
+    serde_json::from_value(sorted_keys(super::experimental::stable_schema(schema.to_value()))).unwrap()
 }
 
 fn help_default(value: &serde_json::Value) -> String {
@@ -388,7 +428,12 @@ fn present_help(
 }
 
 /// Terse field facts come from attributes on the Rust input fields.
-pub fn reference(schema: &serde_json::Value) -> String {
+#[cfg(test)]
+pub(super) fn reference(schema: &serde_json::Value) -> String {
+    reference_with_visibility(schema, |_| true)
+}
+
+fn reference_with_visibility(schema: &serde_json::Value, visible: fn(&str) -> bool) -> String {
     fn visit(value: &serde_json::Value, lines: &mut std::collections::BTreeMap<String, String>) {
         if let (Some(path), Some(help)) = (value["x-help-path"].as_str(), value["x-help"].as_str())
         {
@@ -402,7 +447,7 @@ pub fn reference(schema: &serde_json::Value) -> String {
                             .resolve(&Default::default()).expect("bundled profile settings");
                         format!("{name} {}", settings.integrator.denoiser().is_some())
                     });
-                    line.push_str(&format!("; defaults: {}; custom profile files {default}", bundled.join(", ")));
+                    line.push_str(&format!("; defaults: {}; custom profiles inherit their base", bundled.join(", ")));
                 } else {
                     line.push_str(&format!("; default {default}"));
                 }
@@ -435,7 +480,9 @@ pub fn reference(schema: &serde_json::Value) -> String {
     }
     let mut lines = std::collections::BTreeMap::new();
     visit(schema, &mut lines);
-    for p in super::OpenPbrParam::supported() {
+    lines.extend(crate::libraries::terrain::option_help());
+    let parameters = || super::OpenPbrParam::supported().filter(|p| visible(&format!("std/openpbr.{}", p.name)));
+    for p in parameters() {
         let (ty, binding) = match p.kind {
             super::OpenPbrKind::Float => ("number", "constant|texture|attribute; animatable"),
             super::OpenPbrKind::Color3 => ("color3", "constant|texture|attribute; animatable"),
@@ -457,7 +504,7 @@ pub fn reference(schema: &serde_json::Value) -> String {
     }
     lines.insert("material.inputs (std/openpbr)".into(), format!(
         "material.inputs (std/openpbr): OpenPBR Surface; accepted inputs: {}",
-        super::OpenPbrParam::supported().map(|p| p.name).collect::<Vec<_>>().join(" ")));
+        parameters().map(|p| p.name).collect::<Vec<_>>().join(" ")));
     let (fields, variants) = tagged_help(schema);
     let reference = lines
         .into_values()
@@ -467,6 +514,7 @@ pub fn reference(schema: &serde_json::Value) -> String {
                 .map(str::to_owned),
         )
         .chain(variants)
+        .filter(|line| line.split_once(':').is_none_or(|(member, _)| visible(member)))
         .collect::<Vec<_>>()
         .join("\n");
     present_help(&reference, &fields)
@@ -749,11 +797,16 @@ fn sorted_keys(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
-pub fn documents() -> Vec<(&'static str, String)> {
-    let schema = sorted_keys(authored_schema().to_value());
-    let reference = reference(&schema);
-    let advanced = advanced_fields(&schema);
-    let shapes = help_shapes(&schema);
+/// Runtime reference for a process that opted in to held-back features.
+pub fn full_help_reference() -> (String, String) {
+    let (root, fields) = reference_stores(&authored_schema().to_value(), |_| true);
+    (api_page_fields(&root), fields)
+}
+
+fn reference_stores(schema: &serde_json::Value, visible: fn(&str) -> bool) -> (String, String) {
+    let reference = reference_with_visibility(schema, visible);
+    let advanced = advanced_fields(schema);
+    let shapes = help_shapes(schema);
     // One field store for `vork help TOPIC --all` and `vork help field PATH`:
     // advanced lines carry their tuning guidance in place of the plain line.
     let store = reference
@@ -774,6 +827,12 @@ pub fn documents() -> Vec<(&'static str, String)> {
             None => line.into(),
         }
     }).collect::<Vec<_>>().join("\n");
+    (root_store, store)
+}
+
+pub fn documents() -> Vec<(&'static str, String)> {
+    let schema = super::experimental::stable_schema(authored_schema().to_value());
+    let (root_store, store) = reference_stores(&schema, super::experimental::stable_visible);
     let mut rows = Vec::new();
     fn fields(area: &str, object: &serde_json::Value, rows: &mut Vec<String>) {
         if let Some(properties) = object["properties"].as_object() {
@@ -850,6 +909,8 @@ pub fn documents() -> Vec<(&'static str, String)> {
         EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS, MAX_AUDIO_WINDOW_SECONDS, MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES,
         MAX_HDR_PEAK_LUMINANCE, MAX_JSON_DEPTH, MAX_NODE_DEPTH, MAX_RENDER_SAMPLES,
         MAX_SEQUENCE_FIELD_DIGITS, MAX_SPECTRUM_SAMPLES, MIN_RENDER_SAMPLES, MIN_SPECTRUM_SAMPLES,
+        MAX_ASK_BUFFER_VALUES, ASK_COUNT_VALUES, MAX_GLB_BYTES, MAX_INSTALL_POINT_TRIANGLE_INSTANCES,
+        MAX_MP4_STREAM_COPY_FPS, MAX_OBJECT_ID, MIN_OBJECT_ID, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
     };
     // The authored defaults report is intentionally absent from public snapshots.
     // In a full checkout it is regenerated in either test configuration.
@@ -865,8 +926,8 @@ pub fn documents() -> Vec<(&'static str, String)> {
             .resolve(&Default::default()).expect("resolve bundled previs");
         let sample_unit = if previs.samples == 1 { "sample" } else { "samples" };
         let defaults = generated_section(&defaults, "previs", &format!(
-            "The bundled `std/previs` preset uses {} {sample_unit} per pixel, with emissive ray lighting {} and denoising {}. The underlying previs strategy gives custom profiles a direct-light raster baseline for blocking shots.",
-            previs.samples, on_off(previs.emissive_ray_lighting), on_off(previs.integrator.denoiser().is_some()),
+            "The bundled `std/previs` preset uses {} {sample_unit} per pixel, with denoising {}. Derived files inherit the clay shading, studio fragment and delivery defaults.",
+            previs.samples, on_off(previs.integrator.denoiser().is_some()),
         ));
         let start = "<!-- generated-defaults:start -->";
         let end = "<!-- generated-defaults:end -->";
@@ -893,6 +954,20 @@ the extension. A filename of {EXR_FRAME_FIELD}.exr uses directory sidecars in it
 The same naming rule applies to camera.json and timings.json.
 A --frame-start/--frame-end range of a directory or EXR sequence (a chunk) puts FIRST-LAST
 where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr.meta.json."#));
+    let setup_timeout_seconds = vork_limits::SETUP_STAGE_TIMEOUT.as_secs();
+    let public_limits = format!(r#"Setup allows {setup_timeout_seconds} seconds per required stage and for default GPU shader warmup. Use `vork setup --all` for warmup without a time limit.
+Scene JSON allows up to {MAX_JSON_DEPTH} nested arrays and objects, supporting node hierarchies {MAX_NODE_DEPTH} levels deep.
+`--set samples=N` accepts {MIN_RENDER_SAMPLES} to {MAX_RENDER_SAMPLES} camera samples.
+Audio windows allow up to {MAX_AUDIO_WINDOW_SECONDS} seconds. Spectrum queries accept power-of-two windows of {MIN_SPECTRUM_SAMPLES} to {MAX_SPECTRUM_SAMPLES} samples.
+One simulated buffer query batch can read up to {MAX_ASK_BUFFER_VALUES} scalar values.
+Animated glTF export allows up to {MAX_EXPORT_ANIMATION_SAMPLES} source frames and {MAX_EXPORT_NODE_SAMPLES} node samples. GLB files can hold up to {MAX_GLB_BYTES} bytes.
+Footage sequence padding allows up to {MAX_SEQUENCE_FIELD_DIGITS} digits. Stream-copy MP4 allows up to {MAX_MP4_STREAM_COPY_FPS} frames per second.
+Object IDs range from {MIN_OBJECT_ID} to {MAX_OBJECT_ID}. Numeric font weights range from {MIN_FONT_WEIGHT} to {MAX_FONT_WEIGHT}.
+Rec.2100 output peak luminance allows up to {MAX_HDR_PEAK_LUMINANCE} cd/m².
+Point sphere expansion is checked against {MAX_INSTALL_POINT_TRIANGLE_INSTANCES} triangle instances before tessellation."#);
+    // Read the prose at generation time to preserve edits outside the generated section.
+    let release_limits_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LIMITS.md");
+    let release_limits = std::fs::read_to_string(release_limits_path).expect("read release limits documentation");
     let mut documents = vec![
         ("docs/help/index.md", index),
         ("docs/help/profiles.md", limits_section(include_str!("../../../../docs/help/profiles.md"),
@@ -902,11 +977,11 @@ where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr
         ("docs/help/images.md", limits_section(include_str!("../../../../docs/help/images.md"),
             &format!("A footage sequence field accepts a padding width of up to {MAX_SEQUENCE_FIELD_DIGITS} digits."))),
         ("docs/help/ask.md", limits_section(include_str!("../../../../docs/help/ask.md"),
-            &format!("Spectrum window: {MIN_SPECTRUM_SAMPLES}..{MAX_SPECTRUM_SAMPLES} power-of-two samples at 48000 Hz."))),
+            &format!("Spectrum window: {MIN_SPECTRUM_SAMPLES}..{MAX_SPECTRUM_SAMPLES} power-of-two samples at 48000 Hz.\nSimulated buffer reads: at most {MAX_ASK_BUFFER_VALUES} values per batch (elements x components x times,\n{ASK_COUNT_VALUES} per count answer); a buffer that grows is charged its grown length, so read a\nrange of a growing buffer."))),
         ("docs/help/outputs.md", limits_section(&outputs,
             &format!("Rec.2100 writes 16-bit PNG whatever --png-depth says. peak_luminance (cd/m², default\n1000, at most {MAX_HDR_PEAK_LUMINANCE}) is the display's peak; reference_white (default 203) is where unit\nwhite lands; meta.json records both, and omits the SDR exposure report."))),
-        ("docs/help/limits.md", limits_section(include_str!("../../../../docs/help/limits.md"),
-            &format!("Scene JSON allows up to {MAX_JSON_DEPTH} nested arrays and objects. This supports node hierarchies {MAX_NODE_DEPTH} levels deep.\nThe audio mixer accepts windows up to {MAX_AUDIO_WINDOW_SECONDS} seconds."))),
+        ("docs/help/limits.md", limits_section(include_str!("../../../../docs/help/limits.md"), &public_limits)),
+        ("docs/LIMITS.md", limits_section(&release_limits, &public_limits)),
         ("docs/help/render.md", call_keys(include_str!("../../../../docs/help/render.md"))),
         ("packages/ts/src/lib/call-keys.ts", format!("// Generated from CallOverrides::KEYS; run scripts/generate-docs.\nexport const callKeys = {} as const;\n", serde_json::to_string(super::CallOverrides::KEYS).unwrap())),
         ("packages/python/vork/_call_keys.py", format!("# Generated from CallOverrides::KEYS; run scripts/generate-docs.\nCALL_KEYS = {}\n", serde_json::to_string(super::CallOverrides::KEYS).unwrap())),
@@ -919,6 +994,29 @@ where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr
             format!("{store}\n"),
         ),
     ];
+    // Keep the authored paragraph in SDK help so a release-row deletion restores both READMEs.
+    let sdk_help = include_str!("../../../../docs/help/sdk.md");
+    for (path, readme) in [
+        ("packages/ts/README.md", include_str!("../../../../packages/ts/README.md")),
+        ("packages/python/README.md", include_str!("../../../../packages/python/README.md")),
+    ] {
+        let mut output = String::new();
+        let mut rest = readme;
+        while let Some((before, block)) = rest.split_once("<!-- sdk-member ") {
+            let (member, block) = block.split_once(" -->\n").expect("SDK member name");
+            let (_, after) = block.split_once("<!-- /sdk-member -->").expect("SDK member end");
+            output.push_str(before);
+            output.push_str(&format!("<!-- sdk-member {member} -->\n"));
+            let start = format!("<!-- member {member} -->\n");
+            let (_, source) = sdk_help.split_once(&start).expect("SDK member in sdk help");
+            let (source, _) = source.split_once("<!-- /member -->").expect("SDK help member end");
+            if super::experimental::stable_visible(member) { output.push_str(source); }
+            output.push_str("<!-- /sdk-member -->");
+            rest = after;
+        }
+        output.push_str(rest);
+        documents.push((path, output));
+    }
     if let Some(defaults) = defaults { documents.push(("docs/DEFAULTS.md", defaults)); }
     documents
 }

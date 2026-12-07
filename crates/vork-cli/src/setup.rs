@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::{fs::File, io::{BufRead, BufReader}, path::Path, process::{Child, ExitStatus}, thread, time::{Duration, Instant}};
 use crate::supervise::{self, JOURNAL, Operation};
+use vork_limits::{SETUP_STAGE_TIMEOUT, SETUP_SUPERVISOR_POLL};
 
 const WARMING: &str = "warming shaders";
 
@@ -26,10 +27,11 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
     if skip_warmup { command.arg("--skip-warmup"); }
     for mode in stages { command.args(["--path-stage", &mode.to_string()]); }
     let mut child = command.spawn().context("start setup checks")?;
-    let status = wait_bounded(&mut child, &journal.path().join("setup"), Duration::from_secs(300), unbounded)?;
+    let defer_checks = !all && !skip_warmup && stages.is_empty();
+    let status = wait_bounded(&mut child, &journal.path().join("setup"), SETUP_STAGE_TIMEOUT, unbounded, defer_checks)?;
     let result = status.map(|status| supervise::check(status, journal.path(), Operation::Setup)).transpose()?;
     if result.is_none() {
-        output!("Shader warmup stopped at the 300 s limit; completed cache entries are retained. Rendering will compile remaining pipelines on demand. Run `vork setup` again to continue.");
+        output!("Setup stopped at its time limit. The rest will be prepared the first time it's needed.");
     }
     if let Some(status) = result.filter(|status| !status.success()) {
         // Preserve the worker’s diagnostic and typed CLI failure code.
@@ -39,7 +41,7 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
     Ok(())
 }
 
-fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, all: bool) -> Result<Option<ExitStatus>> {
+fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, all: bool, defer_checks: bool) -> Result<Option<ExitStatus>> {
     let mut start = Instant::now();
     let mut stage = "starting setup checks".to_owned();
     loop {
@@ -62,10 +64,10 @@ fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, all: bool) -> 
             if let Some(status) = stop_at_deadline(child).context("stop setup at its time limit")? {
                 return Ok(Some(status));
             }
-            if stage != WARMING { anyhow::bail!("setup timed out while {stage} ({} s limit)", budget.as_secs_f64()); }
+            if stage != WARMING && !defer_checks { anyhow::bail!("setup timed out while {stage} ({} s limit)", budget.as_secs_f64()); }
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(SETUP_SUPERVISOR_POLL);
     }
 }
 
@@ -128,18 +130,17 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn required_checks_fail_but_shader_timeout_is_optional() -> Result<()> {
+    fn plain_setup_defers_at_any_stage() -> Result<()> {
         let path = std::env::temp_dir().join(format!("vork-setup-test-{}",std::process::id()));
         for stage in ["checking FFmpeg", "opening GPU", "checking tools", WARMING] {
             std::fs::write(&path,format!("setup: {stage}\n"))?;
             let mut slow = Command::new("sh").args(["-c","exec sleep 30"]).spawn()?;
-            let result = wait_bounded(&mut slow,&path,Duration::from_millis(5),false);
-            if stage == WARMING { assert!(result?.is_none()); }
-            else { assert!(result.unwrap_err().to_string().contains(stage)); }
+            let result = wait_bounded(&mut slow,&path,Duration::from_millis(5),false,true);
+            assert!(result?.is_none());
             assert!(slow.try_wait()?.is_some());
         }
         let mut failed = Command::new("sh").args(["-c","exit 7"]).spawn()?;
-        assert_eq!(wait_bounded(&mut failed,&path,Duration::from_secs(5),false)?.unwrap().code(),Some(7));
+        assert_eq!(wait_bounded(&mut failed,&path,Duration::from_secs(5),false,true)?.unwrap().code(),Some(7));
         std::fs::remove_file(path)?;
         Ok(())
     }

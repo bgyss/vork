@@ -24,6 +24,8 @@ mod compile_admission;
 mod completion;
 mod conv;
 mod device;
+#[doc(hidden)]
+pub use device::StageTables;
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -1373,4 +1375,19 @@ pub enum OsType {
     Ios,
     Tvos,
     VisionOs,
+}
+/// A renderer may supply its packaged library for the exact finalized MSL.
+/// An error indicates that the package declared a library but it could not be read.
+pub static PACKAGED_LIBRARY: std::sync::OnceLock<fn(&str, bool) -> Option<Result<Vec<u8>, ()>>> =
+    std::sync::OnceLock::new();
+
+/// Apply the same argument array specialization as native pipeline creation.
+pub fn specialize_argument_arrays(source: &str, counts: &[(u32, u32)]) -> Result<String, String> {
+    crate::metal_shader::specialize_argument_arrays(source, counts)
+}
+
+/// Whether a passthrough module requests safe arithmetic and precise functions.
+pub fn passthrough_safe_math(source: &str) -> bool {
+    source.lines().take_while(|line| line.starts_with("#pragma"))
+        .any(|line| line.trim() == "#pragma METAL fp math_mode(safe)")
 }

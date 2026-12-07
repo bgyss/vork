@@ -156,7 +156,7 @@ impl Scene {
     /// The checks of a document with parts: node names are unique across all of it, the document around the parts
     /// is checked as a document, and so is every part. A world in a canvas selects its own camera; a canvas in a world
     /// is seen through a picture of it.
-    pub(super) fn validate_parts(&self, require_camera: bool) -> Result<()> {
+    pub(super) fn validate_parts(&self, require_camera: bool, require_selection: bool) -> Result<()> {
         fn names<'a>(nodes: &'a [Node], seen: &mut BTreeSet<&'a str>) -> Result<()> {
             for node in nodes {
                 ensure!(node.name.is_empty() || seen.insert(&node.name), "duplicate node name {:?}; node names must be unique", node.name);
@@ -165,7 +165,7 @@ impl Scene {
             Ok(())
         }
         names(&self.nodes, &mut BTreeSet::new())?;
-        self.without_compositions()?.validate_content(require_camera)?;
+        self.without_compositions()?.validate_with_camera(require_camera, require_selection)?;
         for node in self.composition_parts() {
             let name = &node.name;
             ensure!(!name.is_empty(), "a node with a composition needs a name");
@@ -216,19 +216,7 @@ struct AuthoredLayer<'a> {
 
 impl<'a> AuthoredLayer<'a> {
     fn new(settings: Layer, tracks: &'a [Track]) -> Result<Self> {
-        let mut span = settings.partition_span.clone();
-        if settings.looping && tracks.len() > 1 && span.endpoints.is_empty() && span.buffers.is_empty() {
-            for track in tracks {
-                match &track.keys {
-                    Keys::Inline(keys) => {
-                        for key in keys.first().into_iter().chain(keys.last()) {
-                            span.endpoints.push(serde_json::from_value(key[0].clone())?);
-                        }
-                    }
-                    Keys::Buffers { times, .. } => { span.buffers.insert(times.clone()); }
-                }
-            }
-        }
+        let span = settings.track_partition_span(tracks)?;
         Ok(Self { settings, tracks, span })
     }
 
@@ -522,9 +510,9 @@ mod tests {
         });
         let mut canvas = scene(document.clone()).unwrap();
         let mut profile = Profile::load("std/path").unwrap();
-        profile.path.as_mut().unwrap().quality.adaptive.enabled = false;
+        profile.blocks.sampling.noise_target = None;
         let settings = profile.resolve(&Default::default()).unwrap();
-        canvas.apply_settings(settings.clone(), &profile.name).unwrap();
+        canvas.apply_settings(settings.clone()).unwrap();
 
         let world = canvas.world_part("shot", [64, 32]).unwrap();
         assert_eq!(world.render.motion_blur, canvas.render.motion_blur);
@@ -545,7 +533,7 @@ mod tests {
                 document.as_object_mut().unwrap().remove("animation");
             }
             let mut canvas = scene(document).unwrap();
-            canvas.apply_settings(settings.clone(), &previs.name).unwrap();
+            canvas.apply_settings(settings.clone()).unwrap();
             let world = canvas.world_part("shot", [64, 32]).unwrap();
             assert!(world.render.settings.pinhole_instant);
             assert_eq!(world.render.motion_blur, canvas.render.motion_blur);

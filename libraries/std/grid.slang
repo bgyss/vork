@@ -1,4 +1,5 @@
 import vork;
+import vork_openpbr_constants;
 #ifndef VORK_DENSE_GRIDS_ONLY
 #define VORK_DENSE_GRIDS_ONLY 0
 #endif
@@ -40,10 +41,12 @@ float3 vork_dense_sample(uint slot, float3 position, uint type) {
         return clamp(result,asfloat(vork_input_word(slot+4u)),asfloat(vork_input_word(slot+5u)));
 }
 
-float3 grid_sample(uint slot, float3 position, uint type) {
+float3 vork_grid_endpoint(uint slot, float3 position, uint type) {
 #if VORK_DENSE_GRIDS_ONLY
     return vork_dense_sample(slot,position,type);
 #else
+    // A simulation channel points into this frame's retained NanoVDB payload.
+    if (vork_input_word(slot)==SPARSE_GRID_POINTER_TAG) slot += vork_input_word(slot+SPARSE_GRID_POINTER_OFFSET);
     if (vork_input_word(slot)==0xffffffffu) return vork_dense_sample(slot,position,type);
     pnanovdb_buf_t buf={slot+1u,vork_input_word(slot)};
     pnanovdb_grid_handle_t grid={pnanovdb_address_null()};
@@ -63,6 +66,37 @@ float3 grid_sample(uint slot, float3 position, uint type) {
     }
     return result;
 #endif
+}
+#if defined(VORK_VOLUME_MOTION)
+// Temporal descriptors reference two immutable grid snapshots and a shared
+// shutter record. Each endpoint traces the characteristic in its own field.
+float3 vork_motion_grid_sample(uint slot, float3 position, uint type) {
+    let left = slot + vork_input_word(slot+TEMPORAL_GRID_LEFT);
+    let params = slot + vork_input_word(slot+TEMPORAL_GRID_PARAMS);
+    let elapsed = asfloat(vork_input_word(params+TEMPORAL_PARAMS_ELAPSED));
+    if (elapsed == 0.) return vork_grid_endpoint(left,position,type);
+    let duration = asfloat(vork_input_word(params+TEMPORAL_PARAMS_DURATION));
+    let right = slot + vork_input_word(slot+TEMPORAL_GRID_RIGHT);
+    let left_velocity = params + vork_input_word(params+TEMPORAL_PARAMS_LEFT_VELOCITY);
+    let right_velocity = params + vork_input_word(params+TEMPORAL_PARAMS_RIGHT_VELOCITY);
+    let units = params + TEMPORAL_PARAMS_VELOCITY_SCALE;
+    let scale = asfloat(uint3(vork_input_word(units),vork_input_word(units+1u),vork_input_word(units+2u)));
+    let vl = scale * vork_grid_endpoint(left_velocity,position,PNANOVDB_GRID_TYPE_VEC3F);
+    let vr = scale * vork_grid_endpoint(right_velocity,position,PNANOVDB_GRID_TYPE_VEC3F);
+    let earlier = vork_grid_endpoint(left,position-vl*elapsed,type);
+    let later = vork_grid_endpoint(right,position+vr*(duration-elapsed),type);
+    let weight = saturate(elapsed/duration);
+    // A convex combination keeps the same range certificate as both grids.
+    return clamp(earlier*(1.-weight)+later*weight,min(earlier,later),max(earlier,later));
+}
+
+#endif
+
+float3 grid_sample(uint slot,float3 position,uint type) {
+#if defined(VORK_VOLUME_MOTION)
+    if (vork_input_word(slot)==TEMPORAL_GRID_TAG) return vork_motion_grid_sample(slot,position,type);
+#endif
+    return vork_grid_endpoint(slot,position,type);
 }
 // Positions use the medium's coordinate space; the grid's affine map converts
 // them to voxel index space. Missing sparse voxels retain the grid background.

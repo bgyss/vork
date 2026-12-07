@@ -1809,10 +1809,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let encoder = self.state.compute.as_ref().unwrap();
         encoder.setComputePipelineState(&pipeline.raw);
         if let Some(table) = &pipeline.intersection_table {
-            unsafe { encoder.setIntersectionFunctionTable_atBufferIndex(Some(table), 29) };
+            unsafe { encoder.setIntersectionFunctionTable_atBufferIndex(Some(table), super::StageTables::INTERSECTION_BUFFER) };
         }
         if let Some(table) = &pipeline.material_table {
-            unsafe { encoder.setVisibleFunctionTable_atBufferIndex(Some(table), 30) };
+            unsafe { encoder.setVisibleFunctionTable_atBufferIndex(Some(table), super::StageTables::MATERIAL_BUFFER) };
         }
 
         if let Some((index, sizes)) = self

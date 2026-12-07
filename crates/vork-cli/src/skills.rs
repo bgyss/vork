@@ -16,21 +16,7 @@ enum Command {
     Add,
 }
 
-const FILES: &[(&str, &[u8])] = &[
-    ("SKILL.md", include_bytes!("../../../skills/vork/SKILL.md")),
-    (
-        "references/shot.md",
-        include_bytes!("../../../skills/vork/references/shot.md"),
-    ),
-    (
-        "references/assets.md",
-        include_bytes!("../../../skills/vork/references/assets.md"),
-    ),
-    (
-        "scripts/chunk-export.py",
-        include_bytes!("../../../skills/vork/scripts/chunk-export.py"),
-    ),
-];
+const FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/skill-files.rs"));
 const DESTINATIONS: &[&str] = &[".agents/skills/vork", ".claude/skills/vork"];
 
 impl Args {

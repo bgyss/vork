@@ -1,9 +1,14 @@
-//! CPU read-back; loading and sampling never create a rendering device.
+//! Read-back. Loading and sampling run on the CPU; only a question about a
+//! buffer a GPU program writes opens a device, to run the simulation there.
 mod asset;
-mod evaluation;
+pub(crate) mod evaluation;
 mod fields;
+mod gpu;
 mod info;
+mod material;
+mod ray;
 mod spatial;
+mod worlds;
 
 use anyhow::{Context, Result, bail, ensure};
 use evaluation::{CpuScene, Pose};
@@ -21,6 +26,18 @@ struct Question {
     range: Option<[usize; 2]>,
     window: Option<[f64; 2]>,
     file: Option<String>,
+    ray: Option<ray::Ray>,
+}
+impl Question {
+    /// One value per requested time, as the question asked: a list for a
+    /// list of times, else the one value.
+    fn shape(&self, mut per_time: Vec<Value>) -> Result<Value> {
+        let expected = if self.many { self.times.len() } else { 1 };
+        ensure!(per_time.len() == expected,
+            "ask: internal answer error for {} {:?}: expected {expected} result(s), got {}",
+            self.kind, self.name, per_time.len());
+        Ok(if self.many { Value::Array(per_time) } else { per_time.pop().unwrap() })
+    }
 }
 impl Question {
     fn parse(value: &Value) -> Result<Self> {
@@ -33,7 +50,7 @@ impl Question {
         );
         let kinds = [
             "node", "field", "buffer", "image", "asset", "geometry", "grid", "text", "path", "audio",
-            "pixel", "ray",
+            "pixel", "ray", "material",
         ];
         let found: Vec<_> = kinds
             .into_iter()
@@ -45,18 +62,24 @@ impl Question {
         );
         let kind = found[0];
         ensure!(
-            matches!(kind, "node" | "field" | "buffer" | "image" | "asset" | "audio" | "text" | "path"),
+            matches!(kind, "node" | "field" | "buffer" | "image" | "asset" | "audio" | "text" | "path" | "material" | "ray"),
             "not built yet: {kind} answers"
         );
         ensure!(
             kind != "node" || object[kind].as_str() != Some(""),
             "ask: give the node a name before asking for it"
         );
-        let name = object[kind]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .context("ask: address names must be nonempty strings")?
-            .to_owned();
+        // A ray is addressed by its geometry, not by a name.
+        let ray = (kind == "ray").then(|| ray::Ray::parse(&object[kind])).transpose()?;
+        let name = if ray.is_some() {
+            String::new()
+        } else {
+            object[kind]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .context("ask: address names must be nonempty strings")?
+                .to_owned()
+        };
         let read = object
             .get("read")
             .map(|v| {
@@ -69,10 +92,11 @@ impl Question {
             ("node", Some("coverage" | "luminance")) => {
                 bail!("not built yet: node {}", read.as_deref().unwrap())
             }
-            ("node", Some("transform" | "bounds" | "screen"))
+            ("node", Some("transform" | "bounds" | "screen" | "rig"))
+            | ("material", Some("inputs"))
             | ("text", Some("size"))
             | ("path", Some("length"))
-            | ("field", None)
+            | ("field" | "ray", None)
             | ("buffer", None | Some("count"))
             | ("image" | "asset", Some("info"))
             | ("audio", None | Some("loudness" | "spectrum")) => {}
@@ -115,7 +139,9 @@ impl Question {
         } else {
             None
         };
-        if kind == "node" {
+        if read.as_deref() == Some("rig") {
+            ensure!(!object.contains_key("instance"), "ask: rig reads do not accept instance");
+        } else if kind == "node" {
             allowed.push("instance");
         }
         if read.as_deref() == Some("screen") {
@@ -191,6 +217,7 @@ impl Question {
             range,
             window,
             file,
+            ray,
         })
     }
 }
@@ -206,10 +233,11 @@ fn questions(value: &Value) -> Result<Vec<Question>> {
 
 /// Answer a complete ordered batch; a refusal produces no partial answer list.
 pub fn run(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value> {
-    // Questions are answered on the CPU from the document and its files: no device is opened.
-    run_on_cpu(path, value, camera).map_err(crate::failure::scene)
+    // Questions are answered from the document and its files; only simulated
+    // buffers open a device.
+    run_file(path, value, camera).map_err(crate::failure::scene)
 }
-fn run_on_cpu(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value> {
+fn run_file(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value> {
     let _warnings = crate::warnings::Collector::quiet().enter();
     let questions = questions(value)?;
     let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -218,7 +246,7 @@ fn run_on_cpu(path: &Path, value: &Value, camera: Option<&str>) -> Result<Value>
     if questions.iter().all(|q| q.kind == "audio") {
         return audio_answers(&crate::audio::Mix::new(&scene, base)?, questions);
     }
-    Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions)
+    Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions, None)
 }
 
 /// Session calls consume the last successfully opened document, never reread its JSON file.
@@ -229,7 +257,7 @@ pub fn scene(scene: vork_scene::Scene, base: &Path, value: &Value) -> Result<Val
         if questions.iter().all(|q| q.kind == "audio") {
             return audio_answers(&crate::audio::Mix::new(&scene, base)?, questions);
         }
-        Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions)
+        Reader::new(Arc::new(scene), base, Default::default(), None).batch(questions, None)
     })().map_err(crate::failure::scene)
 }
 
@@ -242,61 +270,179 @@ pub(crate) struct Reader {
     opened: crate::footage::Opened,
 }
 enum ReaderKind {
-    Picture(std::cell::OnceCell<CpuScene>),
+    Picture(std::cell::RefCell<Option<Built>>),
     Canvas {
         audio: std::cell::OnceCell<crate::audio::Mix>,
+        worlds: std::cell::OnceCell<worlds::Worlds>,
     },
+}
+/// The CPU inputs a reader answers from, with the resource view they were
+/// decoded from. Each answer that reads more deferred terrain builds only that
+/// terrain and adds it to them.
+struct Built {
+    cpu: CpuScene,
+    resources: Option<Arc<vork_scene::Scene>>,
+}
+impl Built {
+    /// Add built terrain to both scene views and decode only its columns.
+    /// Nothing else the inputs hold reads terrain nothing draws.
+    fn extend(&mut self, deferred: &crate::DeferredGeometry, base: &Path) -> Result<()> {
+        deferred.apply(Arc::make_mut(&mut self.cpu.scene));
+        if let Some(resources) = &mut self.resources {
+            deferred.apply(Arc::make_mut(resources));
+        }
+        let decoded_from = self.resources.as_deref().unwrap_or(&self.cpu.scene);
+        deferred.decode_into(decoded_from, &mut self.cpu.buffers, base)
+    }
 }
 impl Reader {
     pub fn new(scene: Arc<vork_scene::Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<Arc<vork_scene::Scene>>) -> Self {
         let kind = if scene.is_canvas() {
-            ReaderKind::Canvas { audio: Default::default() }
+            ReaderKind::Canvas { audio: Default::default(), worlds: Default::default() }
         } else {
             ReaderKind::Picture(Default::default())
         };
         Self { kind, base: base.to_owned(), scene, resources, opened }
     }
-    pub fn ask(&self, value: &Value) -> Result<Value> {
+    /// A simulated buffer reads back on `renderer`, or on a device opened for it.
+    pub fn ask(&self, value: &Value, renderer: Option<&crate::Renderer>) -> Result<Value> {
         let _warnings = crate::warnings::Collector::quiet().enter();
-        self.batch(questions(value)?)
+        self.batch(questions(value)?, renderer)
     }
-    fn batch(&self, questions: Vec<Question>) -> Result<Value> {
-        if !questions.iter().any(|q| q.kind == "asset") {
-            return self.scene_batch(questions);
+    fn batch(&self, questions: Vec<Question>, renderer: Option<&crate::Renderer>) -> Result<Value> {
+        if !questions.iter().any(|q| matches!(q.kind.as_str(), "asset" | "material")) {
+            return self.scene_batch(questions, renderer);
         }
-        let files = asset::Files::new(&self.base, &self.scene, self.resources.as_deref(), &self.opened.files)?;
-        let mut asset_answers = Vec::new();
+        let files = std::cell::OnceCell::new();
+        let mut materials = Vec::new();
+        let mut answers = vec![Value::Null; questions.len()];
         let mut ordinary = Vec::new();
-        let mut order = Vec::with_capacity(questions.len());
-        for q in questions {
-            let is_asset = q.kind == "asset";
-            order.push(is_asset);
-            if is_asset {
-                asset_answers.push(files.info(&q.name)?);
-            } else {
-                ordinary.push(q);
+        let mut slots = Vec::new();
+        for (index, q) in questions.into_iter().enumerate() {
+            match q.kind.as_str() {
+                "asset" => {
+                    if files.get().is_none() {
+                        let _ = files.set(asset::Files::new(
+                            &self.base, &self.scene, self.resources.as_deref(), &self.opened.files,
+                        )?);
+                    }
+                    answers[index] = files.get().unwrap().info(&q.name)?;
+                }
+                "material" => materials.push((index, q)),
+                _ => {
+                    slots.push(index);
+                    ordinary.push(q);
+                }
             }
         }
-        let mut asset_answers = asset_answers.into_iter();
-        let mut ordinary = self.scene_batch(ordinary)?;
-        let mut ordinary = ordinary.as_array_mut().unwrap().drain(..);
-        Ok(Value::Array(order.into_iter().map(|is_asset| {
-            if is_asset { asset_answers.next().unwrap() } else { ordinary.next().unwrap() }
-        }).collect()))
+        material::read_batch(
+            self.resources.as_deref().unwrap_or(&self.scene),
+            &self.base,
+            &self.opened,
+            &materials,
+            &mut answers,
+        )?;
+        let Value::Array(ordinary) = self.scene_batch(ordinary, renderer)? else {
+            bail!("ask: internal answer error: expected a batch of scene answers");
+        };
+        ensure!(slots.len() == ordinary.len(), "ask: internal answer error: incomplete scene batch");
+        for (index, answer) in slots.into_iter().zip(ordinary) {
+            answers[index] = answer;
+        }
+        Ok(Value::Array(answers))
     }
-    fn scene_batch(&self, questions: Vec<Question>) -> Result<Value> {
+    /// The deferred terrain an answer reads: the one a geometry field names;
+    /// all of it for the whole scene, a whole geometry or buffer table, or a
+    /// buffer the admitted tables do not hold (its owner is known only once
+    /// built). Any other answer, including one about an admitted buffer or
+    /// built geometry, builds none.
+    fn deferred_reads(scene: &vork_scene::Scene, question: &Question, reads: &mut std::collections::BTreeSet<String>) {
+        let deferred = &scene.deferred_geometry;
+        let path = question.name.as_str();
+        let all = match question.kind.as_str() {
+            "field" if matches!(path, "" | "geometry" | "buffers") => true,
+            "field" => {
+                if let Some(path) = path.strip_prefix("geometry.") {
+                    let names = scene.geometry.keys().chain(deferred.keys()).map(String::as_str);
+                    reads.extend(fields::named(path, names).map(|(name, _)| name)
+                        .filter(|name| deferred.contains_key(*name)).map(str::to_owned));
+                }
+                path.strip_prefix("buffers.")
+                    .is_some_and(|path| fields::named(path, scene.buffers.keys().map(String::as_str)).is_none())
+            }
+            "buffer" => !scene.buffers.contains_key(path),
+            _ => false,
+        };
+        if all {
+            reads.extend(deferred.keys().cloned());
+        }
+    }
+
+    /// CPU inputs that hold every terrain in `reads`: the kept ones, decoded
+    /// once per open, with only the terrain they still lack built onto them.
+    fn cpu_scene<'a>(&self, kept: &'a std::cell::RefCell<Option<Built>>, reads: &std::collections::BTreeSet<String>) -> Result<std::cell::Ref<'a, CpuScene>> {
+        {
+            let mut slot = kept.borrow_mut();
+            if slot.is_none() {
+                let cpu = CpuScene::new(self.scene.clone(), &self.base, self.opened.clone(), self.resources.as_deref())?;
+                *slot = Some(Built { cpu, resources: self.resources.clone() });
+            }
+            let built = slot.as_mut().unwrap();
+            let missing = reads.iter().filter(|name| built.cpu.scene.deferred_geometry.contains_key(*name)).cloned().collect();
+            if let Some(deferred) = crate::DeferredGeometry::build(&built.cpu.scene, Some(&missing), None)?
+                && let Err(error) = built.extend(&deferred, &self.base) {
+                // A partly extended view is never kept.
+                *slot = None;
+                return Err(error);
+            }
+        }
+        Ok(std::cell::Ref::map(kept.borrow(), |built| &built.as_ref().unwrap().cpu))
+    }
+
+    fn scene_batch(&self, questions: Vec<Question>, renderer: Option<&crate::Renderer>) -> Result<Value> {
         if questions.is_empty() {
             return Ok(json!([]));
         }
         match &self.kind {
-            ReaderKind::Picture(cpu) => {
-                if cpu.get().is_none() {
-                    let scene = CpuScene::new(self.scene.clone(), &self.base, self.opened.clone(), self.resources.as_deref())?;
-                    let _ = cpu.set(scene);
+            ReaderKind::Picture(kept) => {
+                gpu::admit(&self.scene, &questions)?;
+                // A session installs from its published copies, as its renders do,
+                // so a file edited after open does not change the answer.
+                let installed = self.resources.as_deref().unwrap_or(&self.scene);
+                let mut gpu = gpu::answers(installed, &self.base, &self.opened, &questions, renderer)?;
+                // A batch the GPU answers whole reads nothing drawn: its CPU
+                // scene (assets, animation) is not built.
+                let mut all_gpu = true;
+                for (index, q) in questions.iter().enumerate() {
+                    if gpu::needed(installed, q) {
+                        for at in 0..q.times.len() {
+                            ensure!(gpu.contains_key(&(index, at)),
+                                "ask: internal answer error for buffer {:?}: missing result at time index {at}", q.name);
+                        }
+                    } else {
+                        all_gpu = false;
+                    }
                 }
-                answer(cpu.get().unwrap(), questions)
+                if all_gpu {
+                    let answers = questions.iter().enumerate().map(|(index, q)|
+                        q.shape((0..q.times.len()).filter_map(|at| gpu.remove(&(index, at))).collect()))
+                        .collect::<Result<_>>()?;
+                    return Ok(Value::Array(answers));
+                }
+                // Terrain nothing draws is built only for answers that read it.
+                // Names are looked up in the kept scene, which holds what earlier answers built.
+                let known = kept.borrow().as_ref().map_or_else(|| self.scene.clone(), |built| built.cpu.scene.clone());
+                let mut reads = std::collections::BTreeSet::new();
+                for question in &questions {
+                    Self::deferred_reads(&known, question, &mut reads);
+                }
+                answer(&*self.cpu_scene(kept, &reads)?, questions, gpu)
             }
-            ReaderKind::Canvas { audio } => {
+            ReaderKind::Canvas { audio, worlds } => {
+                ensure!(
+                    !questions.iter().any(|q| q.ray.is_some()),
+                    "ask: rays require a 3D scene"
+                );
                 let scene = self.resources.as_ref().unwrap_or(&self.scene);
                 let base = &self.base;
                 let opened = &self.opened;
@@ -326,13 +472,24 @@ impl Reader {
                     }
                     Ok(evaluation.get().unwrap())
                 };
-                let mut answers = Vec::with_capacity(questions.len());
+                let mut answers = vec![Value::Null; questions.len()];
                 let mut bounds = None;
-                for q in &questions {
+                let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for (index, q) in questions.iter().enumerate() {
                     if q.kind == "audio" {
-                        answers.push(audio_answer(audio.get().unwrap(), q)?);
+                        answers[index] = audio_answer(audio.get().unwrap(), q)?;
                         continue;
                     }
+                    if q.kind == "node" && !document()?.has_node(&q.name) {
+                        if worlds.get().is_none() {
+                            let _ = worlds.set(worlds::Worlds::new(document()?, base, opened)?);
+                        }
+                        if let Some(owner) = worlds.get().unwrap().owner(&q.name)? {
+                            groups.entry(owner).or_default().push((index, q));
+                            continue;
+                        }
+                    }
+                    ensure!(q.read.as_deref() != Some("rig"), "ask: rig reads require a 3D scene");
                     ensure!(
                         q.instance.is_none() && q.camera.is_none(),
                         "ask: canvas nodes have no instance or camera selector"
@@ -360,11 +517,22 @@ impl Reader {
                             )?
                         });
                     }
-                    answers.push(if q.many {
-                        Value::Array(values)
-                    } else {
-                        values.remove(0)
-                    });
+                    answers[index] = q.shape(values)?;
+                }
+                for (owner, group) in groups {
+                    let worlds = worlds.get().unwrap();
+                    let Value::Array(values) = answer_at(
+                        worlds.cpu(owner)?,
+                        group.iter().map(|(_, question)| *question),
+                        Default::default(),
+                        |request, screen| worlds.at(owner, document()?, request, screen),
+                    )? else {
+                        bail!("ask: internal answer error: expected a batch of world answers");
+                    };
+                    ensure!(group.len() == values.len(), "ask: internal answer error: incomplete world batch");
+                    for ((index, _), value) in group.into_iter().zip(values) {
+                        answers[index] = value;
+                    }
                 }
                 Ok(Value::Array(answers))
             }
@@ -372,27 +540,72 @@ impl Reader {
     }
 }
 
-fn answer(scene: &CpuScene, questions: Vec<Question>) -> Result<Value> {
+pub(crate) struct ScreenPlacement {
+    pub matrix: glam::DMat4,
+    pub size: [u32; 2],
+    pub capture: [u32; 2],
+}
+
+fn answer(scene: &CpuScene, questions: Vec<Question>, gpu: std::collections::BTreeMap<(usize, usize), Value>) -> Result<Value> {
+    answer_at(scene, questions.iter(), gpu, |request, _| Ok(Some((request.clone(), None))))
+}
+
+fn answer_at<'a>(
+    scene: &CpuScene,
+    questions: impl Iterator<Item = &'a Question> + Clone,
+    mut gpu: std::collections::BTreeMap<(usize, usize), Value>,
+    at: impl Fn(&vork_time::Request, bool) -> Result<Option<(vork_time::Request, Option<ScreenPlacement>)>>,
+) -> Result<Value> {
     let audio = questions
-        .iter()
+        .clone()
         .any(|q| q.kind == "audio")
         .then(|| crate::audio::Mix::new_in(&scene.scene, &scene.base, &scene.opened))
         .transpose()?;
-    let mut poses: Vec<(vork_time::Clock, Pose)> = Vec::new();
-    let mut result = Vec::with_capacity(questions.len());
-    for question in questions {
+    // A transform and a rig read at the same time must share the same sampled pose.
+    // Register the requested rows before the first question at each time is answered.
+    let mut requested = Vec::<(_, crate::animation::ik::Misses)>::new();
+    for q in questions.clone().filter(|q| q.read.as_deref() == Some("rig")) {
+        let node = scene.node(&q.name)?;
+        let count = scene.nodes[node].node.rig.len();
+        for time in &q.times {
+            if let Some((request, _)) = at(&vork_time::Request::from(time), false)? {
+                let instant = request.exact()?;
+                let index = requested.iter().position(|(time, _)| *time == instant).unwrap_or_else(|| {
+                    requested.push((instant, Default::default()));
+                    requested.len() - 1
+                });
+                requested[index].1.entry(node).or_insert_with(|| vec![None; count]);
+            }
+        }
+    }
+    let mut poses = Vec::<(_, Pose, Option<crate::animation::ik::Misses>)>::new();
+    let mut result = Vec::new();
+    for (index, question) in questions.enumerate() {
         if question.kind == "audio" {
-            result.push(audio_answer(audio.as_ref().unwrap(), &question)?);
+            result.push(audio_answer(audio.as_ref().unwrap(), question)?);
             continue;
         }
         let mut per_time = Vec::with_capacity(question.times.len());
-        for time in &question.times {
-            let request = vork_time::Request::from(time);
+        for (time_index, time) in question.times.iter().enumerate() {
+            if let Some(value) = gpu.remove(&(index, time_index)) {
+                per_time.push(value);
+                continue;
+            }
+            let read = question.read.as_deref();
+            let Some((request, placement)) = at(&vork_time::Request::from(time), read == Some("screen"))
+                .with_context(|| format!("ask: {} of node {:?}", read.unwrap_or("read"), question.name))? else {
+                per_time.push(Value::Null);
+                continue;
+            };
+            let instant = request.exact()?;
             let pose_index =
-                if let Some(i) = poses.iter().position(|(t, _)| t.exact() == time.exact()) {
+                if let Some(i) = poses.iter().position(|(t, _, _)| *t == instant) {
                     i
                 } else {
-                    poses.push((time.clone(), scene.sample(&request)?));
+                    let mut misses = requested.iter().position(|(time, _)| *time == instant)
+                        .map(|i| requested.swap_remove(i).1);
+                    let pose = scene.sample_with_rig_misses(&request, misses.as_mut())?;
+                    poses.push((instant, pose, misses));
                     poses.len() - 1
                 };
             let pose = &poses[pose_index].1;
@@ -415,6 +628,19 @@ fn answer(scene: &CpuScene, questions: Vec<Question>) -> Result<Value> {
                             }).collect::<Result<Vec<_>>>()?;
                             values.into_iter().next().unwrap_or(Value::Null)
                         }
+                        "rig" => {
+                            let misses = &poses[pose_index].2.as_ref().unwrap()[&node];
+                            let rows = pose.nodes[node].node.rig.iter().zip(misses)
+                                .map(|(record, miss)| json!({
+                                    "name": record.name,
+                                    "ik": record.ik,
+                                    "weight": record.weight,
+                                    "reached": miss.map(|distance| distance <= 0.001),
+                                    "miss_distance": miss,
+                                }))
+                                .collect();
+                            Value::Array(rows)
+                        }
                         "bounds" => scene
                             .bounds(node, pose, &request, question.instance)?
                             .map_or(Value::Null, |(lo, hi)| {
@@ -427,6 +653,7 @@ fn answer(scene: &CpuScene, questions: Vec<Question>) -> Result<Value> {
                             &request,
                             question.instance,
                             question.camera.as_deref(),
+                            placement.as_ref(),
                         )?,
                         _ => unreachable!(),
                     }
@@ -436,15 +663,12 @@ fn answer(scene: &CpuScene, questions: Vec<Question>) -> Result<Value> {
                 }
                 "image" => scene.image_info(&question.name, pose, &request)?,
                 "field" => fields::read(scene, pose, &request, &question.name)?,
+                "ray" => scene.ray(pose, &request, question.ray.as_ref().unwrap())?,
                 other => bail!("not built yet: {other} answers"),
             };
             per_time.push(value);
         }
-        result.push(if question.many {
-            json!(per_time)
-        } else {
-            per_time.into_iter().next().unwrap()
-        });
+        result.push(question.shape(per_time)?);
     }
     Ok(json!(result))
 }
@@ -456,6 +680,7 @@ fn screen(
     request: &vork_time::Request,
     instance: Option<usize>,
     camera: Option<&str>,
+    placement: Option<&ScreenPlacement>,
 ) -> Result<Value> {
     let Some(bounds) = scene.bounds(node, pose, request, instance)? else {
         return Ok(Value::Null);
@@ -508,6 +733,7 @@ fn screen(
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
+    let mut capture_box = box_;
     for point in points {
         let p = projection * point.extend(1.);
         let x = (f64::from(p.x) / f64::from(p.w) + 1.) * width * 0.5;
@@ -528,12 +754,28 @@ fn screen(
         let ratio = f64::from(calibration[3][0]);
         let dx = defocus * f64::from(calibration[0][0]) * width * 0.5 / ratio.max(1.);
         let dy = defocus * f64::from(calibration[0][1]) * height * 0.5 * ratio.min(1.);
+        let (x, y, dx, dy) = if let Some(placement) = placement {
+            capture_box[0] = capture_box[0].min(x - dx);
+            capture_box[1] = capture_box[1].min(y - dy);
+            capture_box[2] = capture_box[2].max(x + dx);
+            capture_box[3] = capture_box[3].max(y + dy);
+            let matrix = placement.matrix;
+            let center = matrix.transform_point3(glam::DVec3::new(x, y, 0.));
+            let radius = matrix.x_axis.abs() * dx + matrix.y_axis.abs() * dy;
+            (center.x, center.y, radius.x, radius.y)
+        } else {
+            (x, y, dx, dy)
+        };
         box_[0] = box_[0].min(x - dx);
         box_[1] = box_[1].min(y - dy);
         box_[2] = box_[2].max(x + dx);
         box_[3] = box_[3].max(y + dy);
     }
+    let [width, height] = placement.map_or([width, height], |p| p.size.map(f64::from));
     let mut screen = screen_box(box_, width, height)?;
+    if let Some(placement) = placement {
+        screen["inside"] = json!(capture_inside(placement, capture_box));
+    }
     screen["depth"] = json!([near.max(clip.unwrap_or(0.)), far]);
     Ok(screen)
 }
@@ -561,6 +803,52 @@ pub(crate) fn screen_box(mut box_: [f64; 4], width: f64, height: f64) -> Result<
     };
     Ok(json!({"box":box_.map(|v| v as i64),"inside":inside}))
 }
+
+/// Clip the projected pixel footprint in the source image first. Otherwise
+/// a rotated output box can overlap the capture even for a wholly missed object.
+fn capture_inside(placement: &ScreenPlacement, bounds: [f64; 4]) -> f64 {
+    use glam::DVec3;
+    let [left, top, right, bottom] = [bounds[0].floor(), bounds[1].floor(), bounds[2].ceil(), bounds[3].ceil()];
+    let [w, h] = placement.capture.map(f64::from);
+    let [x0, y0, x1, y1] = [left.max(0.), top.max(0.), right.min(w), bottom.min(h)];
+    if x0 >= x1 || y0 >= y1 {
+        return 0.;
+    }
+    let matrix = placement.matrix;
+    let determinant = matrix.x_axis.x * matrix.y_axis.y - matrix.x_axis.y * matrix.y_axis.x;
+    let area = (right - left) * (bottom - top) * determinant.abs();
+    if !(area > 0.) {
+        return 0.;
+    }
+    let mut polygon = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+        matrix.transform_point3(DVec3::new(x, y, 0.)).truncate()
+    }).to_vec();
+    let [width, height] = placement.size.map(f64::from);
+    let mut clipped = Vec::with_capacity(8);
+    for (axis, edge, sign) in [(0, 0., 1.), (1, 0., 1.), (0, width, -1.), (1, height, -1.)] {
+        let Some(&last) = polygon.last() else { return 0. };
+        let mut previous = last;
+        for &point in &polygon {
+            let a = sign * (previous[axis] - edge);
+            let b = sign * (point[axis] - edge);
+            if (a < 0.) != (b < 0.) {
+                let mut crossing = previous.lerp(point, a / (a - b));
+                crossing[axis] = edge;
+                clipped.push(crossing);
+            }
+            if b >= 0. {
+                clipped.push(point);
+            }
+            previous = point;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+        clipped.clear();
+    }
+    let Some(&origin) = polygon.first() else { return 0. };
+    let twice = polygon.windows(2).map(|edge| (edge[0] - origin).perp_dot(edge[1] - origin)).sum::<f64>();
+    (twice.abs() * 0.5 / area).clamp(0., 1.)
+}
+
 fn audio_answer(mix: &crate::audio::Mix, question: &Question) -> Result<Value> {
     let mut per_time = Vec::with_capacity(question.times.len());
     for time in &question.times {
@@ -614,11 +902,7 @@ fn audio_answer(mix: &crate::audio::Mix, question: &Question) -> Result<Value> {
             per_time.push(value);
         }
     }
-    Ok(if question.many {
-        json!(per_time)
-    } else {
-        per_time.remove(0)
-    })
+    question.shape(per_time)
 }
 fn audio_answers(mix: &crate::audio::Mix, questions: Vec<Question>) -> Result<Value> {
     ensure!(
@@ -631,4 +915,25 @@ fn audio_answers(mix: &crate::audio::Mix, questions: Vec<Question>) -> Result<Va
             .map(|q| audio_answer(mix, q))
             .collect::<Result<Vec<_>>>()?,
     ))
+}
+
+
+#[cfg(test)]
+mod answer_shape_tests {
+    use super::*;
+
+    #[test]
+    fn a_successful_answer_has_one_value_per_requested_time() -> Result<()> {
+        let scalar = Question::parse(&json!({"buffer": "result", "at": 1}))?;
+        let many = Question::parse(&json!({"buffer": "result", "at": [1, 2]}))?;
+        for (question, counts) in [(&scalar, [0, 2]), (&many, [1, 3])] {
+            for count in counts {
+                let error = question.shape(vec![Value::Null; count]).unwrap_err();
+                assert!(error.to_string().contains("ask: internal answer error for buffer \"result\""));
+            }
+        }
+        assert_eq!(scalar.shape(vec![Value::Null])?, Value::Null);
+        assert_eq!(many.shape(vec![json!(1), json!(2)])?, json!([1, 2]));
+        Ok(())
+    }
 }

@@ -3,7 +3,7 @@
 // with the floor, so interpolation above it represents sub-cell film depths.
 // The lower positive sample closes within roundoff of that same floor; the
 // renderer's existing hemisphere guard retains the exact upper-cell normal.
-void compute(ComputeContext ctx,Inputs inputs) {
+void fluid_film_publish(ComputeContext ctx) {
  uint id=ctx.id.x;if(id>=film_surface_count) return;
  uint3 c=uint3(id%film_surface_dims.x,(id/film_surface_dims.x)%film_surface_dims.y,id/(film_surface_dims.x*film_surface_dims.y));
  float2 p=DOMAIN_ORIGIN.xz-DOMAIN_EXTENT.xz+2.*DOMAIN_EXTENT.xz*(float2(c.x,c.z)+.5)/float2(film_surface_dims.xz);
@@ -32,3 +32,9 @@ void compute(ComputeContext ctx,Inputs inputs) {
  // lower-face roundoff budget must not erase representable sub-cell depths.
  film_surface_store(id,y-depth+roundoff*1.1920928955078125e-7*1.1920928955078125e-7);
 }
+
+// Including this module defines the program's entry (fluid/entry.slang).
+// Its one pass also runs when a wrapper names none (wrappers before 0.9).
+#define FLUID_PASSES(PASS) \
+ PASS(0, fluid_film_publish)
+#include "fluid/entry.slang"

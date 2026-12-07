@@ -48,7 +48,6 @@ pub(super) struct Environment {
     pub specular: wgpu::TextureView,
     pub diffuse: wgpu::TextureView,
     pub brdf: wgpu::TextureView,
-    pub ltc: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
     pub image_sampler: wgpu::Sampler,
 }
@@ -73,7 +72,76 @@ impl Integral {
         pass.dispatch_workgroups(self.groups[0], self.groups[1], 1);
     }
 }
+// Layer zero holds the LTC fits. The remaining layers contain the brushed
+// dielectric fits and interpolate in anisotropy along the third dimension.
+fn scattering_texture(r: &Renderer, size: wgpu::Extent3d) -> wgpu::Texture {
+    crate::gpu_memory::texture(&r.device, &wgpu::TextureDescriptor {
+        label: Some("precomputed scattering fits"),
+        size,
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 impl Environment {
+    // Immutable fits are uploaded once per device. Scenes that can use a
+    // rough film return append its coefficient grid to the shared slabs.
+    pub(crate) fn scattering_volume(
+        r: &Renderer,
+        scene_inputs: bool,
+        materials: &[crate::materials::Material],
+        path_specular_aa: bool,
+    ) -> wgpu::TextureView {
+        if !scene_inputs {
+            return scattering_texture(r, wgpu::Extent3d::default()).create_view(&Default::default());
+        }
+        use vork_slang::registry::{
+            COATED_FILM_DEPTH, COATED_FILM_HEIGHT, COATED_FILM_WIDTH, SCATTERING_FIT_BASE_DEPTH,
+        };
+        const COATED: wgpu::Extent3d = wgpu::Extent3d {
+            width: COATED_FILM_WIDTH,
+            height: COATED_FILM_HEIGHT,
+            depth_or_array_layers: COATED_FILM_DEPTH,
+        };
+        let film = materials
+            .iter()
+            .any(|material| material.coated_glass_return.active(path_specular_aa));
+        let cache = if film { &r.coated_scattering_fits } else { &r.scattering_fits };
+        cache.get_or_init(|| {
+            let size = crate::constants::LTC_SIZE;
+            let ltc: Vec<u16> = include_bytes!("ltc/amplitude.rgba32f").chunks_exact(4)
+                .map(|v| half::f16::from_f32(f32::from_le_bytes(v.try_into().unwrap())).to_bits())
+                .collect();
+            const BRUSHED_DEPTH: u32 = SCATTERING_FIT_BASE_DEPTH - 1;
+            let brushed: &[u8; BRUSHED_DEPTH as usize * 64 * 64 * 8] = include_bytes!("environment/brushed/deficit.rgba16f");
+            let mut extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: SCATTERING_FIT_BASE_DEPTH };
+            if film {
+                extent.width = COATED.width;
+                extent.height = COATED.height;
+                extent.depth_or_array_layers += COATED.depth_or_array_layers;
+            }
+            let texture = scattering_texture(r, extent);
+            let upload = |z, width, height, depth, bytes: &[u8]| {
+                let mut destination = texture.as_image_copy();
+                destination.origin.z = z;
+                r.uploads.write_texture(destination, bytes, wgpu::TexelCopyBufferLayout {
+                    offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height),
+                }, wgpu::Extent3d { width, height, depth_or_array_layers: depth });
+            };
+            upload(0, size, size, 1, bytemuck::cast_slice(&ltc));
+            upload(1, size, size, BRUSHED_DEPTH, brushed);
+            if film {
+                let compressed = include_bytes!("environment/film/deficit.rgba16f.lz4");
+                let bytes = lz4_flex::block::decompress(compressed,
+                    (COATED.width * COATED.height * COATED.depth_or_array_layers * 8) as usize)
+                    .expect("embedded coated dielectric fits");
+                upload(SCATTERING_FIT_BASE_DEPTH, COATED.width, COATED.height, COATED.depth_or_array_layers, &bytes);
+            }
+            texture.create_view(&Default::default())
+        }).clone()
+    }
     pub(crate) fn has_media(&self)->bool {self.animated.as_ref().is_some_and(|a|a.program.has_media())}
     /// Whether the environment program reads `time`.
     pub(crate) fn uses_time(&self) -> bool {
@@ -156,7 +224,7 @@ impl Environment {
         Self {settings:environment_node::Settings {source:None,material:None,medium:None},
             primary:None,mean:[0.;3],lighting_is_black:false,animated:None,initial_filter_scale:1.,node:None,
             source,distribution:None,distribution_size:[1,1],specular:image.clone(),diffuse:image.clone(),
-            brdf:image.clone(),ltc:image,sampler:sampler.clone(),image_sampler:sampler}
+            brdf:image,sampler:sampler.clone(),image_sampler:sampler}
     }
     #[cfg(test)]
     pub fn new(
@@ -165,7 +233,7 @@ impl Environment {
         scene: &vork_scene::v2::Scene,
         base: &Path,
     ) -> Result<Self> {
-        Self::new_in(r, config, scene, base, &Default::default())
+        Self::new_in(r, config, scene, base, &Default::default(), crate::plan::EffectPlan::for_scene(scene))
     }
     /// [`Self::new`] within a document open, reading media through the sources that open read.
     pub(crate) fn new_in(
@@ -174,6 +242,7 @@ impl Environment {
         scene: &vork_scene::v2::Scene,
         base: &Path,
         opened: &crate::footage::Opened,
+        effects: crate::plan::EffectPlan,
     ) -> Result<Self> {
         let settings = config.has_radiance().then_some(&config);
         let d = &r.device;
@@ -193,20 +262,21 @@ impl Environment {
             let texture=environment_program::source_texture(r,[1,1]);
             r.queue.write_texture(texture.as_image_copy(),bytemuck::cast_slice(&[0f32;8]),wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(16),rows_per_image:Some(1)},texture.size());texture
         };
-        let source_transport=!primary.as_ref().is_some_and(|p|p.spatial) && scene.render.settings.integrator.is_path();
+        let source_transport=!primary.as_ref().is_some_and(|p|p.spatial)
+            && (effects.path || (settings.is_some() && effects.ray_indirect && !effects.probes));
         let proposal_needed=filtered.is_none() || program.is_some() || source_transport;
         let evaluation=(settings.is_some() && !primary.as_ref().is_some_and(|p|p.spatial)).then(||if proposal_needed {evaluated::Evaluation::new(r,&source)} else {evaluated::Evaluation::validation(r,&source)});
         // Release preparation only constructs shaders/resources. The no-op
         // device cannot evaluate radiance or produce readback metadata.
-        let (mut sh,filter_scale)=if r.release_preparation {([glam::DVec3::ZERO;4],1.)} else {
+        let (mut sh,filter_scale)=if r.noop() {([glam::DVec3::ZERO;4],1.)} else {
             evaluation.as_ref().map(|e|e.update(r)).transpose()?.unwrap_or(([glam::DVec3::ZERO;4],1.))
         };
         if !proposal_needed {sh=filtered.as_ref().unwrap().sh.map(glam::DVec3::from_array);}
         let [dw,dh]=evaluation.as_ref().map_or([1,1],|e|e.size);
         let distribution=std::cell::OnceCell::new();
         if let Some(buffer)=evaluation.as_ref().and_then(|e|e.distribution.clone()) {let _=distribution.set(buffer);}
-        // The shared filter layout needs a proposal even for first-device LUT
-        // initialization. A warm raster install dispatches neither, so creates none.
+        // Filtering and transport share a proposal. Constant worlds and
+        // filter-only cache hits have no source distribution to retain.
         let proposal=||distribution.get_or_init(||init(d,"uniform environment proposal",bytemuck::cast_slice(&[[1f32,1./(4.*std::f32::consts::PI)]]),wgpu::BufferUsages::STORAGE));
         let baked_source=source;
         let source=baked_source.create_view(&Default::default());
@@ -315,7 +385,7 @@ impl Environment {
                 let lut = texture(
                     "BRDF moments and dielectric directional albedo",
                     crate::constants::BRDF_SIZE,
-                    crate::constants::BRDF_HEIGHT,
+                    vork_slang::registry::BRDF_ATLAS_HEIGHT,
                     1,
                     wgpu::TextureFormat::Rgba16Float,
                     usage,
@@ -323,6 +393,22 @@ impl Environment {
                 brdf::initialize(r, |encoder, rows, timestamps| {
                     integrate(encoder, &lut, 2, 0, rows, timestamps);
                 })?;
+                const SIZE: u32 = crate::constants::BRDF_SIZE;
+                const ROWS: u32 = vork_slang::registry::FILM_LUT_ROWS;
+                let film: &[u8; (SIZE * ROWS * 8) as usize] =
+                    include_bytes!("environment/film/matched-sheet.rgba16f");
+                let mut destination = lut.as_image_copy();
+                destination.origin.y = crate::constants::BRDF_HEIGHT;
+                r.uploads.write_texture(
+                    destination,
+                    film,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SIZE * 8),
+                        rows_per_image: Some(ROWS),
+                    },
+                    wgpu::Extent3d { width: SIZE, height: ROWS, depth_or_array_layers: 1 },
+                );
                 *cached = Some(lut.create_view(&Default::default()));
             }
             cached.as_ref().expect("initialized BRDF lookup").clone()
@@ -344,55 +430,9 @@ impl Environment {
         if filtered.is_none() {if let Some(path)=filtered_path {
             cache::Filtered::capture(r,&specular,&diffuse,sh,path);
         }}
-        // Immutable LTC fits are uploaded once per device, shared by every scene
-        // and frame slot. RGBA16F supports filtering on both Vulkan and Metal.
-        let ltc = r.ltc.get_or_init(|| {
-            let bytes = include_bytes!("ltc/amplitude.rgba32f");
-            {
-                let values: Vec<u16> = bytes
-                    .chunks_exact(4)
-                    .map(|v| {
-                        half::f16::from_f32(f32::from_le_bytes(v.try_into().unwrap())).to_bits()
-                    })
-                    .collect();
-                let size = crate::constants::LTC_SIZE;
-                let texture = crate::gpu_memory::texture(
-                    &d,
-                    &wgpu::TextureDescriptor {
-                        label: Some("LTC GGX and sheen fit"),
-                        size: wgpu::Extent3d {
-                            width: size,
-                            height: size,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    },
-                );
-                r.uploads.write_texture(
-                    texture.as_image_copy(),
-                    bytemuck::cast_slice(&values),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(size * 8),
-                        rows_per_image: Some(size),
-                    },
-                    wgpu::Extent3d {
-                        width: size,
-                        height: size,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                texture.create_view(&Default::default())
-            }
-        });
-        // Camera rays read the program's compact inputs directly. Static raster
-        // lighting is already in its convolution; path transport retains only
-        // the lighting layer. Animated evaluations keep their shared bake.
+        // Camera rays read the program's compact inputs directly. Importance
+        // sampled transport retains only the lighting layer. Animated
+        // evaluations keep their shared bake.
         let retained_source=if settings.is_none() || primary.as_ref().is_some_and(|p|p.spatial) {
             source.clone()
         } else if program.is_some() {
@@ -435,7 +475,6 @@ impl Environment {
             specular: specular.create_view(&Default::default()),
             diffuse: diffuse.create_view(&Default::default()),
             brdf: brdf.clone(),
-            ltc: ltc.clone(),
             sampler,
             image_sampler,
         })

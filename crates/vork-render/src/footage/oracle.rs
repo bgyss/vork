@@ -250,8 +250,7 @@ fn compare_generated(mode: &str) -> Result<()> {
         }
         pictures += count;
     }
-    eprintln!(
-        "{} movies, {pictures} displayed PTS/anchor pairs, {} deep/canvas seek comparisons",
+    let _ = writeln!(std::io::stderr(), "{} movies, {pictures} displayed PTS/anchor pairs, {} deep/canvas seek comparisons",
         files.len(),
         files.len() * 16
     );
@@ -293,6 +292,9 @@ fn opened_movie_survives_replacement_between_readers() -> Result<()> {
         );
     }
     std::fs::copy(&old, &live)?;
+    // Admission resolves the media name before pinning the revision.
+    #[cfg(target_os = "macos")]
+    let original_path = live.canonicalize()?;
     let opened = Opened::default();
     let pin = opened.revision(&live)?;
     let prefix_open = Opened::default();
@@ -307,7 +309,7 @@ fn opened_movie_survives_replacement_between_readers() -> Result<()> {
     if let Err(e) = pin.independent_file() {
         let expected = format!(
             "{} was replaced after the scene opened it; reopen the scene",
-            live.display()
+            original_path.display()
         );
         ensure!(e.to_string() == expected, "{e}");
         let error = pending

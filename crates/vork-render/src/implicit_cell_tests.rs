@@ -161,7 +161,7 @@ struct SphereGrid : IImplicitGrid {{
     let d = &renderer.device;
     let entries: Vec<_> = (0..2).map(|binding| pipelines::buffer_entry(binding,
         wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage {read_only: binding==0})).collect();
-    let pipeline = medium::test_pipeline(&renderer, &source, &medium::Native::default(), &entries, (64,1,1))?;
+    let (pipeline,errors) = medium::test_loop_pipeline(&renderer, &source, &medium::Native::default(), &entries, (64,1,1))?;
     use wgpu::util::DeviceExt;
     let input = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("implicit cell cases"), contents: bytemuck::cast_slice(&cases), usage: wgpu::BufferUsages::STORAGE,
@@ -175,6 +175,7 @@ struct SphereGrid : IImplicitGrid {{
         layout: &pipeline.get_bind_group_layout(0), entries: &[
             wgpu::BindGroupEntry {binding: 0, resource: input.as_entire_binding()},
             wgpu::BindGroupEntry {binding: 1, resource: output.as_entire_binding()},
+            crate::entry(2,errors.as_entire_binding()),
         ]});
     let mut encoder = d.create_command_encoder(&Default::default());
     {let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -333,13 +334,13 @@ struct Grid:IImplicitGrid {{
 }}
 "#,count=cases.len());
     let entries:Vec<_>=(0..2).map(|binding|pipelines::buffer_entry(binding,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:binding==0})).collect();
-    let pipeline=medium::test_pipeline(&renderer,&shader,&medium::Native::default(),&entries,(64,1,1))?;
+    let (pipeline,errors) = medium::test_loop_pipeline(&renderer,&shader,&medium::Native::default(),&entries,(64,1,1))?;
     use wgpu::util::DeviceExt;
     let input=renderer.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("negative boundary cases"),contents:bytemuck::cast_slice(&words),usage:wgpu::BufferUsages::STORAGE});
     let bytes=(cases.len()*16) as u64;
     let output=renderer.device.create_buffer(&wgpu::BufferDescriptor {label:Some("negative boundary results"),size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
     let read=renderer.device.create_buffer(&wgpu::BufferDescriptor {label:Some("negative boundary readback"),size:bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-    let bind=renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry {binding:0,resource:input.as_entire_binding()},wgpu::BindGroupEntry {binding:1,resource:output.as_entire_binding()}]});
+    let bind=renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry {binding:0,resource:input.as_entire_binding()},wgpu::BindGroupEntry {binding:1,resource:output.as_entire_binding()},crate::entry(2,errors.as_entire_binding())]});
     let mut encoder=renderer.device.create_command_encoder(&Default::default());
     {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups((cases.len() as u32).div_ceil(64),1,1);}
     encoder.copy_buffer_to_buffer(&output,0,&read,0,bytes);

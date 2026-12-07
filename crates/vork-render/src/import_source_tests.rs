@@ -11,14 +11,14 @@
     fn admission(bytes: &[u8],base: &Path) -> Result<(serde_json::Value,Option<u64>,Vec<std::path::PathBuf>)> {
         let (gltf,length)=source_document(&mut std::io::Cursor::new(bytes),bytes.len() as u64)?;
         assert!(gltf.blob.is_none(),"admission must not manufacture a BIN payload");
-        let files=validate_sources(&gltf.document,length,base)?;
+        let files=validate_sources(ImageUse::Render, &gltf.document,length,base)?;
         Ok((serde_json::to_value(gltf.document.as_json())?,length,files))
     }
 
     fn assert_same_admission(bytes: &[u8],base: &Path) {
         let old=(|| -> Result<_> {
             let gltf=from_slice(bytes)?;let length=gltf.blob.as_ref().map(|b|b.len() as u64);
-            let files=validate_sources(&gltf.document,length,base)?;
+            let files=validate_sources(ImageUse::Render, &gltf.document,length,base)?;
             Ok((serde_json::to_value(gltf.document.as_json())?,length,files))
         })().map_err(|e|format!("{e:#}"));
         assert_eq!(admission(bytes,base).map_err(|e|format!("{e:#}")),old);
@@ -134,7 +134,7 @@
         let mut reader=Guard {bytes:std::io::Cursor::new(bytes),forbidden:bin_start..bin_start+32768};
         let (gltf,bin_length)=source_document(&mut reader,length)?;
         assert_eq!(bin_length,Some(32768));assert!(gltf.blob.is_none());
-        validate_sources(&gltf.document,bin_length,Path::new("."))?;
+        validate_sources(ImageUse::Render, &gltf.document,bin_length,Path::new("."))?;
         Ok(())
     }
 
@@ -153,7 +153,7 @@
         }
         let json=br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}]}"#;
         let path=root.join("valid.glb");std::fs::write(&path,container(&[(b"JSON",json),(b"BIN\0",&[0;4])]))?;
-        assert!(validate_file(&path,&root,|path| crate::source_file(path))?.required.is_empty());
+        assert!(validate_file(ImageUse::Render, &path,&root,|path| crate::source_file(path))?.required.is_empty());
         std::fs::remove_dir_all(root)?;Ok(())
     }
 
@@ -171,7 +171,7 @@
             ],
             "images":[{"uri":"missing-sampled-image.png"}]
         }))?)?;
-        assert_eq!(validate_sources(&document.document, document.blob.as_ref().map(|b|b.len() as u64), &root)?, vec![
+        assert_eq!(validate_sources(ImageUse::Render, &document.document, document.blob.as_ref().map(|b|b.len() as u64), &root)?, vec![
             root.join("three bytes.bin"), root.join("three bytes.bin"), root.join("missing-sampled-image.png")]);
         // Installation accepts these exact external paths and pads 3 bytes to 4.
         let payloads = buffers(&document.document, Some(&root), None)?;
@@ -179,3 +179,73 @@
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[test]
+    fn local_file_urls_resolve_for_admission_live_reads_and_captured_buffers() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("Blue Sky #1%.bin");
+        std::fs::write(&path, [1, 2, 3])?;
+        let uri = file_uri(&path)?;
+        let localhost = uri.as_str().replacen("file:///", "file://localhost/", 1);
+        let captured = vork_inputs::ExportBytes::default();
+        let mut inputs = crate::asset_revision::SourceFiles::default();
+        inputs.export = Some(captured.clone());
+        for uri in [uri.as_str(), localhost.as_str()] {
+            let document = from_slice(&serde_json::to_vec(&serde_json::json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": uri, "byteLength": 4}],
+            }))?)?.document;
+            assert_eq!(validate_sources(ImageUse::Render, &document, None, directory.path())?, vec![path.clone()]);
+            assert_eq!(buffers(&document, Some(directory.path()), None)?[0].0, [1, 2, 3, 0]);
+            assert_eq!(buffers_in(&document, Some(directory.path()), None, &inputs)?[0].0, [1, 2, 3, 0]);
+        }
+        Ok(())
+    }
+
+#[test]
+fn selected_nodes_handles_deep_hierarchies() -> Result<()> {
+    use serde_json::json;
+
+    let count = 16_384;
+    let nodes: Vec<_> = (1..count)
+        .map(|child| json!({"children": [child]}))
+        .chain([json!({})])
+        .collect();
+    let bytes = serde_json::to_vec(&json!({
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": nodes,
+    }))?;
+    let gltf = from_slice(&bytes)?;
+
+    // Keep the traversal's stack budget independent of the test runner.
+    let selected = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || SelectedNodes::new(&gltf.document))?
+        .join()
+        .unwrap()?;
+    assert!(selected.0.into_iter().eq((0..count).map(|index| (index, index))));
+    Ok(())
+}
+
+#[test]
+fn selected_nodes_preserves_authored_preorder() -> Result<()> {
+    let gltf = from_slice(br#"{
+        "asset": {"version": "2.0"},
+        "scene": 1,
+        "scenes": [{"nodes": [7]}, {"nodes": [5, 0]}],
+        "nodes": [
+            {"children": [6, 1]},
+            {},
+            {},
+            {"children": [4, 2]},
+            {},
+            {"children": [3]},
+            {},
+            {}
+        ]
+    }"#)?;
+    let selected = SelectedNodes::new(&gltf.document)?;
+    assert_eq!(selected.0, [(5, 0), (3, 1), (4, 2), (2, 2), (0, 0), (6, 1), (1, 1)]);
+    Ok(())
+}

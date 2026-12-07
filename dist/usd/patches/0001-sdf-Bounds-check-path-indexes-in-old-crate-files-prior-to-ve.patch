@@ -1,0 +1,29 @@
+sdf: Bounds-check path indexes in old crate files (prior to version 0.4.0) in
+prefer-safety-over-speed mode.
+
+(Internal change: 2385492)
+
+(cherry picked from commit 5dcc9ab8e831e5b63b3d9a726f04cbcdd0ff4084)
+---
+
+diff --git a/pxr/usd/sdf/crateFile.cpp b/pxr/usd/sdf/crateFile.cpp
+index 6a7cf80593..e3f0db8091 100644
+--- a/pxr/usd/sdf/crateFile.cpp
++++ b/pxr/usd/sdf/crateFile.cpp
+@@ -3746,6 +3746,16 @@ CrateFile::_ReadPathsImpl(Reader reader,
+     bool hasChild = false, hasSibling = false;
+     do {
+         auto h = reader.template Read<Header>();
++
++        // Bounds-check path index values in safety-over-speed mode.
++        if constexpr (SafetyOverSpeed) {
++            if (h.index.value >= _paths.size()) {
++                TF_RUNTIME_ERROR("Corrupt path index in crate file (%u > %zu)",
++                                 h.index.value, _paths.size());
++                return;
++            }
++        } // SafetyOverSpeed
++        
+         if (parentPath.IsEmpty()) {
+             parentPath = SdfPath::AbsoluteRootPath();
+             _paths[h.index.value] = parentPath;

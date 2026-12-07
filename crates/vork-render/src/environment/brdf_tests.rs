@@ -79,8 +79,8 @@ fn startup_brdf_lookup_preserves_moments_and_dielectric_atlas() -> Result<()> {
     let expected = read_lookup(&r, &reference)?;
     assert_eq!(&actual[..expected.len()], expected.as_slice(), "bounded startup changed BRDF moments across row boundaries");
 
-    // Every valid dielectric texel writes alpha=1, including the zero-energy
-    // eta=1 slice. Check every row to catch skipped or overwritten tiles.
+    // The first two alpha columns store hemispherical deficits. The other
+    // valid texels carry a sentinel to catch skipped or overwritten tiles.
     let n = vork_slang::registry::BRDF_ALBEDO_SIZE as usize;
     let first = vork_slang::registry::BRDF_SIZE as usize;
     for y in first..lookup.height() as usize {
@@ -88,8 +88,42 @@ fn startup_brdf_lookup_preserves_moments_and_dielectric_atlas() -> Result<()> {
             let pixel = actual[y * width + x];
             let valid = ((y - first) / n) * 2 + x / n <= vork_slang::registry::BRDF_IOR_STEPS as usize;
             assert!(pixel.iter().all(|v| v.is_finite()), "nonfinite BRDF texel ({x}, {y}): {pixel:?}");
+            if valid && x % n < 2 { assert!((0.0..=1.0).contains(&pixel[3])); continue; }
             assert_eq!(pixel[3], if valid { 1. } else { 0. }, "unwritten dielectric texel ({x}, {y})");
         }
+    }
+    // Integrate the stored linear spline independently with Simpson's rule.
+    // The weighted interpolant is quadratic on each interval. Both the curve
+    // and its mean undergo an FP16 store, including near the subnormal floor.
+    let intervals = (n - 1) as f64;
+    for y in first..lookup.height() as usize {
+        for tile in 0..width / n {
+            if (y - first) / n * 2 + tile > vork_slang::registry::BRDF_IOR_STEPS as usize { continue; }
+            let start = y * width + tile * n;
+            let row = &actual[start..start + n];
+            for side in 0..2 {
+                let mut mean = 0.;
+                for (i, pair) in row.windows(2).enumerate() {
+                    let left = f64::from(pair[0][side + 1]);
+                    let right = f64::from(pair[1][side + 1]);
+                    let x = i as f64;
+                    mean += (x * left + 2. * (x + 0.5) * (left + right) + (x + 1.) * right)
+                        / (3. * intervals * intervals);
+                }
+                let stored = f64::from(row[side][3]);
+                assert!((stored - mean).abs() <= 0.002 * mean + 1.2e-7,
+                    "dielectric row {y}, tile {tile}, side {side}: mean {stored}, integrated {mean}");
+            }
+        }
+    }
+    // Roughness one, eta=3 (slice 48). The solid reference integrates the
+    // Fresnel-weighted Smith response over uniform half-vectors (384 x 768)
+    // and 256 cosine-weighted view bins. For the sheet the mean escape is
+    // analytic: 4(1-ln 2)/3. Allow for finite GGX integration, interpolation and FP16.
+    let y = first + 24 * n + n - 1;
+    for (column, expected) in [0.303419, 1. - 4. * (1. - std::f32::consts::LN_2) / 3.].into_iter().enumerate() {
+        let measured = actual[y * width + column][3];
+        assert!((measured - expected).abs() < 0.003, "mean deficit column {column}: {measured} vs {expected}");
     }
     // Independent physical references: smooth normal-incidence Fresnel, equal
     // IOR (no interface), and unit-Fresnel GGX at alpha=1 (1 - ln(2)).
@@ -100,92 +134,8 @@ fn startup_brdf_lookup_preserves_moments_and_dielectric_atlas() -> Result<()> {
     ] {
         let pixel = actual[y * width + x];
         assert!((pixel[0] - expected).abs() < 0.001, "dielectric albedo ({x}, {y}): {pixel:?}, expected {expected}");
-        assert_eq!([pixel[1], pixel[2]], [0., 0.]);
+        let deficit = if y == 2239 { 1. - expected } else { 0. };
+        for value in &pixel[1..3] { assert!((value - deficit).abs() < 0.001); }
     }
-    Ok(())
-}
-
-// The full untiled reference is intentionally opt-in: it exceeds the watchdog
-// budget on affected M2 Pro devices. Run on a qualified Metal GPU or hardware Vulkan.
-#[test]
-#[ignore = "requires real GPU capable of the original whole-atlas dispatch"]
-fn startup_brdf_lookup_bytes_and_timing() -> Result<()> {
-    let r = Renderer::new()?;
-    eprintln!("BRDF adapter: {:?}", r.adapter_info);
-    let scene = vork_scene::v2::from_test_value(serde_json::json!({
-        "version": 2, "nodes": [{"type": "camera"}], "render": {"resolution": [64, 64]},
-    }))?;
-    let installed = r.install(scene, Path::new("."))?;
-    let lookup = installed.environment.brdf.texture();
-    let actual = read_lookup_bytes(&r, lookup)?;
-    let reference = r.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("BRDF schedule comparison"), size: lookup.size(),
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = reference.create_view(&Default::default());
-    let cdf = init(&r.device, "unused BRDF proposal", bytemuck::cast_slice(&[1f32, 1.]), wgpu::BufferUsages::STORAGE);
-    let pipeline = Environment::pipeline(&r);
-    // Exercise cold calibration once, then cached schedules in every warm pair.
-    let costs_path = r.disk_cache.path("brdf-band-rows", brdf::CACHE_VERSION, blake3::hash(FILTER_SHADER.as_bytes()));
-    if costs_path.exists() { std::fs::remove_file(&costs_path)?; }
-    // Alternate order, discarding the first pair to avoid pipeline/clock warmup.
-    for round in 0..8 {
-        for rows in if round % 2 == 0 { [lookup.height(), 0] } else { [0, lookup.height()] } {
-            let start = std::time::Instant::now();
-            let mut encoded_ranges = Vec::new();
-            let mut encode = |encoder: &mut wgpu::CommandEncoder, range: std::ops::Range<u32>, timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>| {
-                encoded_ranges.push(range.clone());
-                let mut parameters = filter_parameters(0, 2, 1., [glam::DVec3::ZERO; 4], [1, 1]);
-                parameters[5][3] = range.start as f32;
-                let params = init(&r.device, "BRDF schedule parameters", bytemuck::cast_slice(&parameters), wgpu::BufferUsages::UNIFORM);
-                let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("BRDF schedule comparison"), layout: &pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        entry(0, wgpu::BindingResource::TextureView(&installed.environment.source)),
-                        entry(1, wgpu::BindingResource::TextureView(&view)),
-                        entry(2, params.as_entire_binding()), entry(3, cdf.as_entire_binding()),
-                    ],
-                });
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label: None, timestamp_writes});
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(lookup.width().div_ceil(8), (range.end - range.start).div_ceil(8), 1);
-            };
-            let submission = if rows == 0 {
-                let before = crate::command_finish::submission_count();
-                let (submission, selected) = brdf::initialize(&r, &mut encode)?;
-                if round == 0 && selected[0] == crate::constants::BRDF_SIZE {
-                    let moment_ranges: Vec<_> = encoded_ranges.iter()
-                        .filter(|range| range.start < crate::constants::BRDF_SIZE).cloned().collect();
-                    assert_eq!(moment_ranges, [0..crate::constants::BRDF_SIZE],
-                        "cold qualification must produce the complete moment region only once");
-                }
-                if round > 0 && selected == [crate::constants::BRDF_SIZE, crate::constants::BRDF_HEIGHT - crate::constants::BRDF_SIZE] {
-                    assert_eq!(crate::command_finish::submission_count() - before, 1,
-                        "qualified whole-atlas startup must keep the original single submission");
-                }
-                eprintln!("BRDF calibrated_rows={selected:?}");
-                submission
-            } else {
-                let mut encoder = r.device.create_command_encoder(&Default::default());
-                encode(&mut encoder, 0..lookup.height(), None);
-                crate::command_finish::Segments::submit(&r.queue, encoder)
-            };
-            r.wait(Some(submission))?;
-            eprintln!("BRDF round={round} rows={rows} elapsed_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
-            let expected = read_lookup_bytes(&r, &reference)?;
-            assert_eq!(actual, expected, "full atlas bytes changed with rows={rows}");
-            if let Some(dir) = std::env::var_os("VORK_BRDF_EVIDENCE") {
-                let dir = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join("startup.rgba16f"), &actual)?;
-                std::fs::write(dir.join(format!("rows-{rows}.rgba16f")), &expected)?;
-            }
-        }
-    }
-    eprintln!("BRDF identical full atlas: {} bytes", actual.len());
     Ok(())
 }

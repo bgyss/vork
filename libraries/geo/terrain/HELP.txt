@@ -1,8 +1,22 @@
-terrain(scene, name, height, spacing, origin=(0, 0), noise=None, erode=None, strata=None, height_mask=None, slope_mask=None)
-Supply height rows along Z, columns along X, sample spacing and the first sample's X/Z origin.
-Lengths are metres and angles radians. Noise adds seeded smooth lattice noise with amplitude and wavelength.
-Erode routes rain per step through the catchment and relaxes loose soil at repose (default 0.593412).
-Strata repeats beds of thickness and relative erodibility from datum, with X/Z dip gradients and optional noise warp.
-Height and slope mask pairs set the zero and one endpoints of a smooth ramp.
+Build a terrain mesh from height samples.
+Bake a rectangular grid with optional erosion, rock beds and cliff refinement.
 The mesh carries _SOIL, _FLOW, _WEAR and _DEPOSITION. Strata adds _HARD_WEAR.
 Requesting masks adds _HEIGHT_MASK or _SLOPE_MASK.
+_TALUS measures thermally weathered debris retained within _SOIL (metres).
+_SLOPE measures inclination in radians. _CURVATURE is signed curvature in inverse metres,
+positive on crests and negative in hollows. With strata, _BED is the signed height
+of the rock top above the dipped, warped datum, including beneath loose soil.
+Enable cliffs with true to refine exposed walls and fit bed shelves and two intersecting joint families.
+Bed thickness and dip follow strata. Without strata the cliff beds repeat every 3 metres.
+Bind _CLIFF to std/terrain for baked exposure.
+
+The CLI requires a scene field or --scene FILE. An empty v2 scene is enough to bake terrain.
+For erosion settings alone, use vork help geo/terrain.erode.
+
+<!-- help-example builder -->
+<!-- geo-example -->
+<!-- /help-example -->
+
+Pass - as the argument to read JSON from stdin.
+Large buffers are written to content-named binary sidecars in the working directory.
+Use --output FILE to write the JSON reply and its sidecar beside FILE.

@@ -1,0 +1,335 @@
+Parameter notes for bundled Slang module help. Signatures and defaults come
+from the module sources. Use a parameter name, or function.parameter for
+a function-specific meaning. Optional example entries replace the generated
+example with a call using concrete arguments.
+
+[std/agx]
+ctx: renderer view context, including scene-linear color and output display
+inputs: AgX look, LUTs, exposure and gamma
+
+[std/agx_destination]
+ctx: renderer view context, including scene-linear color and output display
+cube: baked destination LUT image
+gamma: display gamma adjustment
+
+[std/bloom]
+ctx: compositor context, including UV and source dimensions
+inputs: bloom pyramid stage and its images and settings
+
+[std/camera]
+aspect: image width divided by height
+focus: focus-object depth in metres, or a negative value to use the input focus distance
+time: camera sample time passed through the calibration
+i: camera lens, sensor, projection and depth-of-field settings
+ctx: renderer camera context, including pixel and lens samples
+
+[std/color]
+nm: wavelength in nanometres
+temperature: blackbody temperature in kelvin
+hsv: hue in turns, saturation and value
+rgb: linear RGB color
+factor: interpolation or blend amount
+color_ramp.factor: position along the ramp
+stops: array of ramp stops ordered by position
+interpolation: interpolation between stops
+mode: color space for ramp interpolation
+mix.mode: blend operation
+hue: direction of interpolation around the hue circle
+a: base linear RGB color
+b: blend linear RGB color
+clamp_factor: clamp the blend factor to [0, 1]
+clamp_result: clamp each output channel to [0, 1]
+value: input coordinate on the curve
+points: array of curve points with left and right handles
+extrapolate: extend the endpoint tangents outside the curve
+
+[std/environment_image]
+ctx: environment context supplying the lookup direction
+i: lat-long image and optional lighting weight
+
+[std/gaussian]
+ctx: renderer shading context with the splat attributes
+i: Gaussian material input bindings
+
+[std/gaussian_math]
+q: rotation quaternion in XYZW order
+v: vector to rotate
+position: splat center in world space
+scale: splat radii along the local axes
+rotation: splat orientation as an XYZW quaternion
+opacity: splat opacity before Gaussian falloff
+origin: world-space ray origin
+direction: unit direction in world space
+minimum: nearest permitted ray parameter
+maximum: farthest permitted ray parameter
+radius: cutoff radius in Gaussian standard deviations
+coefficients: RGB spherical-harmonic coefficients in band order
+
+[std/grid]
+grid: bound scalar or vector grid
+position: world-space lookup position
+
+[std/ground]
+context: renderer shading context
+inputs: ground material input bindings
+
+[std/hair]
+ctx: renderer shading context with strand attributes
+i: hair color and scattering inputs
+
+[std/hair_bsdf]
+color: linear RGB strand color
+radial_roughness: azimuthal roughness around the strand
+melanin: melanin concentration control
+melanin_redness: fraction of reddish melanin
+roughness: longitudinal strand roughness
+coat: cuticle coat amount
+ior: strand index of refraction
+offset: cuticle tilt in radians
+m: evaluated hair coefficients
+t: strand tangent
+n: strand normal
+tangent: strand tangent
+normal: strand normal
+wo: outgoing unit direction
+wi: incoming unit direction
+pdf: output sampling density per steradian
+reflection_pdf: output density for the reflection order
+h: evaluated hair coefficients
+u: random variates in [0, 1)
+hair_emitter.u: emitter half-axis vector
+v: second emitter half-axis vector
+center: direction and distance to emitter center from the shading point
+ellipse: select an elliptical emitter instead of a rectangle
+radiance: emitter radiance
+absorption_coefficient: RGB absorption coefficients
+tint: linear RGB tint
+random_color: strength of per-strand color variation
+random_roughness: strength of per-strand roughness variation
+random: per-strand random variate
+outgoing: outgoing unit direction
+sine_theta: sine of the longitudinal angle
+hair_bundle_backscatter.m: precomputed transport moments
+neighbours: estimated neighboring strand count
+sine_i: sine of the incoming longitudinal angle
+sine_o: sine of the outgoing longitudinal angle
+phi: relative azimuth in radians
+extra_shift: additional longitudinal shift per RGB channel
+extra_variance: additional longitudinal variance per RGB channel
+azimuth_spread: enable azimuthal spreading
+
+[std/height_fog]
+c: medium context supplying the world-space sample position
+i: height-fog density, falloff and scattering settings
+
+[std/normal_filter]
+n: decoded normal before normalization
+n0: first normal in the four-sample footprint
+n1: second normal in the four-sample footprint
+n2: third normal in the four-sample footprint
+n3: fourth normal in the four-sample footprint
+variance: output normal dispersion along the two principal axes
+roughness: perceptual GGX roughness
+normal_variance: principal normal dispersions from filtered_normal
+
+[std/openpbr_core]
+roughness: perceptual GGX roughness
+eta: relative index of refraction
+weight: layer weight in [0, 1]
+c: cosine of the angle of incidence
+f0: RGB normal-incidence reflectance
+tint: linear RGB grazing tint
+base_color: linear RGB base color
+base_weight: base layer weight
+metalness: metal fraction
+specular_weight: specular reflection weight
+specular_color: linear RGB specular tint
+cosine: cosine of the angle to the interface normal
+transmission: transmission weight
+directional_reflectance: RGB specular energy already reflected
+base: RGB base albedo
+subsurface: RGB subsurface albedo
+anisotropy: subsurface scattering anisotropy
+thin: use thin-walled behavior
+transmitted: evaluate the transmitted side
+color: linear RGB attenuation color
+path: path length through the layer in units of its reference depth
+albedo: RGB substrate albedo
+exit_fresnel: Fresnel reflectance on exit from the coating
+amount: darkening strength
+nh: dot product of normal and half vector
+alpha: GGX slope roughness
+normal: unit surface normal
+half_vector: unit half vector
+no: dot product of normal and outgoing direction
+ni: dot product of normal and incoming direction
+denominator_floor: lower bound for the visibility denominator
+view: outgoing direction in the local shading frame
+u: two uniforms in [0, 1)
+vh: output dot product of the view direction and sampled half vector
+samples: integration sample count
+sheet: use thin-sheet scattering
+reflectance: RGB Fresnel reflectance
+oh: dot product of outgoing direction and half vector
+ih: dot product of incoming direction and half vector
+d: precomputed GGX normal distribution value
+pdf: output sampling density per steradian
+depth: reference attenuation distance in metres
+distance: traveled distance in metres
+f: single-interface Fresnel reflectance
+
+[std/procedurals]
+p: integer lattice coordinate
+vector: sample coordinate in the caller's chosen space
+options: construct with defaults and assign only the fields you want to change
+scale: multiplier applied to the sample coordinate
+detail: additional octaves after the base octave, with fractional blending
+roughness: amplitude multiplier per octave
+lacunarity: frequency multiplier per octave
+distortion: coordinate-warp amplitude
+normalize: normalize the fractal sum by its amplitude where applicable
+type: fractal algorithm
+dimensions: coordinate dimensions (1–4)
+w: coordinate used in 1D, or fourth coordinate in 4D
+offset: fractal offset used by the terrain and ridge variants
+gain: octave feedback gain for the hybrid and ridged variants
+randomness: jitter of feature points inside their cells (0–1)
+feature: Voronoi quantity to evaluate
+metric: distance metric used to select feature points
+smoothness: Smooth_F1 blend amount
+exponent: Minkowski distance exponent
+voronoi.normalize: divide distance by total octave weight and the metric's cell diagonal
+frequency: carrier oscillations per scaled coordinate unit
+anisotropy: alignment strength, from random (0) to aligned (1)
+gabor.dimensions: 2 for XY sampling, otherwise 3
+orientation: 2D carrier orientation in radians
+gabor.direction: 3D carrier axis, normalized internally
+wave.distortion: noise-driven phase offset amplitude
+detail_scale: frequency multiplier for the distortion noise
+detail_roughness: amplitude multiplier per distortion octave
+phase_offset: phase shift in radians
+wave.type: bands or rings
+wave.direction: band direction or ring axis
+profile: sine, sawtooth or triangular waveform
+brick.vector: sample coordinate (XY only)
+color1: first linear RGB brick color
+color2: second linear RGB brick color
+mortar: linear RGB mortar color
+mortar_size: mortar width measured inward from each brick edge in scaled coordinates
+mortar_smooth: fraction of the mortar width used for edge blending
+bias: bias added to the random brick color mix
+brick_width: brick width in scaled coordinates
+row_height: row height in scaled coordinates
+brick.offset: horizontal shift as a fraction of a brick width
+offset_frequency: offset every Nth row (0 disables)
+squash: width multiplier for the affected rows
+squash_frequency: change width every Nth row (0 disables)
+magic.distortion: multiplier in the coupled sine iterations
+depth: number of iterations (up to 10)
+example tex_random: float random = tex_random(int3(1, 2, 3));
+example noise: NoiseOptions options = NoiseOptions(); options.scale = 8.0; options.detail = 3.0; float value = noise(float3(0.12, 0.34, 0.56), options);
+example noise_color: NoiseOptions options = NoiseOptions(); options.distortion = 0.4; float3 color = noise_color(float3(0.12, 0.34, 0.56), options);
+example voronoi: VoronoiOptions options = VoronoiOptions(); options.randomness = 0.7; float cells = voronoi(float3(0.12, 0.34, 0.56), options).distance;
+example white_noise: float random = white_noise(float3(0.12, 0.34, 0.56)).value;
+example gabor: GaborOptions options = GaborOptions(); options.frequency = 3.0; float value = gabor(float3(0.12, 0.34, 0.56), options).value;
+example wave: WaveOptions options = WaveOptions(); options.phase_offset = 0.5; float bands = wave(float3(0.12, 0.34, 0.56), options);
+example brick: BrickOptions options = BrickOptions(); options.brick_width = 0.8; float3 color = brick(float3(0.12, 0.34, 0.56), options).color;
+example magic: MagicOptions options = MagicOptions(); options.depth = 4; float3 color = magic(float3(0.12, 0.34, 0.56), options).color;
+
+[std/sky]
+ctx: environment context supplying the view direction
+i: atmosphere and sun settings
+
+[std/soil]
+context: renderer shading context
+inputs: soil material input bindings
+
+[std/standard]
+ctx: renderer view context with scene-linear RGB
+inputs: exposure and gamma settings
+
+[std/stone]
+context: renderer shading context
+inputs: stone material input bindings
+
+[std/terrain]
+ctx: renderer shading context
+i: terrain material, attribute and image bindings
+
+[std/terrain_core]
+soil: soil coverage
+wear: erosion or wear mask
+slope: terrain slope mask
+ctx: renderer shading context
+a: sampled terrain attributes
+bed_height: height within the stratified terrain, in metres
+beds: implementation of ITerrainBeds supplying the strata
+rock: output rock color and roughness
+exposure: output rock exposure mask
+broad_weight: weight of broad terrain variation
+
+[std/terrain_scan]
+soil: soil coverage
+talus: talus coverage
+slope: terrain slope mask
+ctx: renderer displacement or shading context
+scan: rock scan images and mapping settings
+exposure: rock exposure weight
+mesh_edge: mesh sampling edge length in metres
+p: world-space sample position
+n: world-space normal
+dx: world-space position differential along pixel X
+dy: world-space position differential along pixel Y
+
+[std/texture]
+uv: texture coordinate
+dx: UV change across a pixel in X
+dy: UV change across a pixel in Y
+ctx: renderer shading context
+image: bound image to sample
+f: footprint from texture_footprint
+factors: per-axis strength of the decoded normal
+derived: reconstruct the tangent frame from position and UV differentials
+variance: output normal dispersion along the two principal axes
+
+[std/vector]
+normal: world-space unit normal
+position_dx: world-space position change along the first sample direction
+position_dy: world-space position change along the second sample direction
+height_dx: height change along the first sample direction
+height_dy: height change along the second sample direction
+strength: blend weight between original and perturbed normals
+distance: height-to-displacement scale in world units
+invert: reverse the sign of the height changes
+height: BumpHeight implementation evaluating height at a pixel offset
+pixel_x: world-space position change per pixel in X
+pixel_y: world-space position change per pixel in Y
+filter_width: height sample offset in pixels
+
+[std/view]
+c: RGB color
+view_decode_srgb.c: encoded sRGB color
+view_encode_srgb.c: linear sRGB color
+nits: RGB channel luminances in cd/m²
+peak: display peak luminance in cd/m²
+rgb: linear RGB in the scene working space
+ctx: renderer view context
+srgb: linear Rec.709 RGB
+gamma: display gamma adjustment
+
+[std/white_balance]
+color: linear Rec.709 RGB
+inputs: source white temperature in kelvin and tint adjustment
+
+[std/terrain_scan]
+soil: soil cover thickness in metres
+talus: loose rock thickness in metres
+slope: terrain slope mask
+ctx: renderer displacement or shading context
+scan: scanned rock maps and projection settings
+exposure: exposed rock fraction
+mesh_edge: local mesh edge length in metres
+p: object-space sampling position
+n: object-space surface normal
+dx: object-space position differential along screen X
+dy: object-space position differential along screen Y

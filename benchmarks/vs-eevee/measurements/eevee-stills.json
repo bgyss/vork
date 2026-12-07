@@ -1,0 +1,215 @@
+{
+  "blender_version": "5.2.1",
+  "gpu": "NVIDIA L4",
+  "samples": 64,
+  "denoiser": null,
+  "summary": [
+    {
+      "scene": "B-blocking",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "first",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 20.633368373999996,
+      "min_s": 20.174183855,
+      "max_s": 21.140262033,
+      "failures": []
+    },
+    {
+      "scene": "B-blocking",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.404634525000006,
+      "min_s": 2.3036388480000056,
+      "max_s": 2.6073817840000117,
+      "failures": []
+    },
+    {
+      "scene": "B-car-pan",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.4575511449999965,
+      "min_s": 1.7893410679999988,
+      "max_s": 2.6592572070000102,
+      "failures": []
+    },
+    {
+      "scene": "B-interior",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 4,
+      "reps": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "rows": 4,
+      "median_s": 2.891689904499998,
+      "min_s": 1.9416498829999966,
+      "max_s": 3.173053381999992,
+      "failures": []
+    },
+    {
+      "scene": "B-night",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.9630759939999933,
+      "min_s": 2.910975722999993,
+      "max_s": 3.1155768530000074,
+      "failures": []
+    },
+    {
+      "scene": "B-push-in",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.9121872860000053,
+      "min_s": 1.7943144490000122,
+      "max_s": 3.1667574290000005,
+      "failures": []
+    },
+    {
+      "scene": "B-turntable",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 4,
+      "reps": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "rows": 4,
+      "median_s": 3.147545813999983,
+      "min_s": 2.9583998690000044,
+      "max_s": 3.383579024000028,
+      "failures": []
+    },
+    {
+      "scene": "B-walking",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.6116603779999537,
+      "min_s": 1.689736049000004,
+      "max_s": 3.0257182169999624,
+      "failures": []
+    },
+    {
+      "scene": "C-SheenChair",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 3.114258370000016,
+      "min_s": 1.8435353589999863,
+      "max_s": 3.4818764010000223,
+      "failures": []
+    },
+    {
+      "scene": "C-ToyCar",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 3.2711932909999746,
+      "min_s": 2.307692658999997,
+      "max_s": 3.37943250699999,
+      "failures": []
+    },
+    {
+      "scene": "D-cube",
+      "config": "raster-64-1920x1080-png",
+      "tool": "blender",
+      "mode": "rerender",
+      "successful_reps": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rows": 5,
+      "median_s": 2.608002849000002,
+      "min_s": 1.7396444749999915,
+      "max_s": 3.025253488000004,
+      "failures": []
+    }
+  ]
+}

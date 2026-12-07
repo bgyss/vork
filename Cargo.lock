@@ -215,6 +215,9 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "blake3"
@@ -246,6 +249,12 @@ checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2",
 ]
+
+[[package]]
+name = "bnum"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f781dba93de3a5ef6dc5b17c9958b208f6f3f021623b360fb605ea51ce443f10"
 
 [[package]]
 name = "bumpalo"
@@ -710,6 +719,7 @@ dependencies = [
  "bit_field",
  "half",
  "lebe",
+ "libdeflater",
  "miniz_oxide 0.8.9",
  "num-complex",
  "pulp",
@@ -1554,6 +1564,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libdeflate-sys"
+version = "1.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7870e5fbd2766179a937c725fb11f4ca0ef025d982beb61bd3ce755425bd19c"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cbb8285d2e2bd4b8d4155840ae81929354b4ba0d7b3c272c84761ffa2141e1f"
+dependencies = [
+ "libdeflate-sys",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2056,8 +2084,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "opensubdiv-rs"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e614c044ae2cba17329acd083626fe8e3bc5f3f1c30b0291c705f97eb031b24"
+dependencies = [
+ "vork-limits",
+]
 
 [[package]]
 name = "ordered-float"
@@ -3531,7 +3560,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "hound",
@@ -3543,7 +3572,7 @@ dependencies = [
 
 [[package]]
 name = "vork-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3560,6 +3589,7 @@ dependencies = [
  "ureq",
  "url",
  "vork-json",
+ "vork-limits",
  "vork-render",
  "vork-scene",
  "vork-slang",
@@ -3571,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "vork-encode"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -3588,16 +3618,18 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "libc",
+ "tempfile",
+ "vork-limits",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vork-json"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3605,11 +3637,21 @@ dependencies = [
 
 [[package]]
 name = "vork-limits"
-version = "0.8.0"
+version = "0.9.0"
+
+[[package]]
+name = "vork-manifold"
+version = "3.5.5"
+dependencies = [
+ "anyhow",
+ "bnum",
+ "cc",
+ "vork-limits",
+]
 
 [[package]]
 name = "vork-media"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -3618,26 +3660,30 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vork-inputs",
+ "vork-limits",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vork-mesh"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "glam",
  "opensubdiv-rs",
  "proptest",
  "serde",
+ "tempfile",
+ "vork-limits",
 ]
 
 [[package]]
 name = "vork-render"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "ash",
+ "base64 0.22.1",
  "basisu_c_sys",
  "blake3",
  "bytemuck",
@@ -3660,6 +3706,8 @@ dependencies = [
  "moda-text",
  "moda-text-draw",
  "moxcms",
+ "num-bigint",
+ "num-traits",
  "objc2",
  "objc2-metal",
  "pkg-config",
@@ -3674,6 +3722,7 @@ dependencies = [
  "tempfile",
  "texture2ddecoder",
  "ufbx",
+ "url",
  "urlencoding",
  "vork-audio",
  "vork-encode",
@@ -3689,6 +3738,7 @@ dependencies = [
  "vork-std",
  "vork-take",
  "vork-time",
+ "vork-usd",
  "wgpu",
  "wgpu-types",
  "windows-sys 0.61.2",
@@ -3696,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3704,7 +3754,9 @@ dependencies = [
  "glam",
  "schemars",
  "serde",
+ "unicode-properties",
  "unicode-segmentation",
+ "vork-inputs",
  "vork-json",
  "vork-limits",
  "vork-time",
@@ -3712,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3731,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3740,10 +3792,12 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bytemuck",
+ "cc",
  "exr",
  "glam",
  "image",
@@ -3751,6 +3805,10 @@ dependencies = [
  "lyon_tessellation",
  "moda-engine",
  "moda-text",
+ "num-bigint",
+ "num-integer",
+ "num-rational",
+ "num-traits",
  "proptest",
  "rquickjs",
  "serde",
@@ -3758,26 +3816,30 @@ dependencies = [
  "tempfile",
  "vork-inputs",
  "vork-json",
+ "vork-limits",
+ "vork-manifold",
  "vork-scene",
+ "vork-slang",
  "vork-time",
+ "vork-usd",
  "windows-sys 0.61.2",
  "xberg-ttf-parser",
 ]
 
 [[package]]
 name = "vork-take"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "serde",
- "serde_json",
  "tempfile",
+ "vork-json",
  "vork-time",
 ]
 
 [[package]]
 name = "vork-time"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -3786,6 +3848,18 @@ dependencies = [
  "num-traits",
  "schemars",
  "serde",
+ "vork-json",
+]
+
+[[package]]
+name = "vork-usd"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "glam",
+ "libloading",
+ "serde",
+ "tempfile",
  "vork-json",
 ]
 
@@ -4057,6 +4131,7 @@ dependencies = [
  "js-sys",
  "log",
  "raw-window-handle",
+ "serde",
  "web-sys",
 ]
 

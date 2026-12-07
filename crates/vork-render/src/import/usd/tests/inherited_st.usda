@@ -1,0 +1,36 @@
+#usda 1.0
+(
+    subLayers = [@uv_coordinates.usda@]
+    metersPerUnit = 1
+)
+
+def Xform "Prototype"
+{
+    def Mesh "Quad" (prepend references = </Unmapped>)
+    {
+        uniform token subdivisionScheme = "bilinear"
+        custom uniform int vork:subdivisionLevel = 2
+    }
+}
+
+def Xform "InstanceA" (
+    prepend references = </Prototype>
+    instanceable = true
+)
+{
+    texCoord2f[] primvars:st = [(0.125, 0.25), (0.625, 0.75)] (
+        interpolation = "constant"
+    )
+    int[] primvars:st:indices = [1]
+}
+
+def Xform "InstanceB" (
+    prepend references = </Prototype>
+    instanceable = true
+)
+{
+    texCoord2f[] primvars:st = [(0.125, 0.25), (0.625, 0.75)] (
+        interpolation = "constant"
+    )
+    int[] primvars:st:indices = [0]
+}

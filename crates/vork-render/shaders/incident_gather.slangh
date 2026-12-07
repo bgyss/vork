@@ -8,7 +8,7 @@ struct ShadowFootprint<V:IVariant> : ISlotVisitor {
         if(slot_key(at).x!=object) {return;}
         // Rank zero selects the first retained evaluation for either slot layout.
         let index=evaluation_index(at,0u);
-        if(index>=evaluation_allocator[1]) {return;}
+        if(index>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {return;}
         let packed=evaluation_allocator[incident_address(index)+7u];
         let donor=(packed>>(4u*light))&15u;
         if(donor==15u || float(donor)<=distance+radius) {return;}
@@ -35,7 +35,10 @@ float neighboring_shadow_radius<V:IVariant>(SlotLayout layout,uint2 pixel,uint2 
             let index=uint(q.y)*size.x+uint(q.x);
             probe.distance=length(float2(offset));
             if(layout.local(index)>=layout.pixels) {continue;}
-            for(var at=layout.first(slots,index);at!=0xffffffffu;at=layout.next(slots,index,at)) {
+            let pool=layout.pool_size(slots);
+            let limit=REG_VISIBILITY_SLOTS+pool;
+            for(uint at=layout.first(slots,index,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,index,at,pool),visits++) {
+                if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_INCIDENT_SOURCE_SLOTS)) break;
                 probe.visit(at);
             }
         }}
@@ -75,7 +78,7 @@ struct IncidentNeighbors<V:IVariant> : ISlotVisitor {
     [mutating] void include(uint at,uint sample) {
         let local_light=((camera_config.local_lights>>light)&1u)!=0u;
         let index=evaluation_index(at,sample);
-        if(index>=evaluation_allocator[1]) {return;}
+        if(index>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {return;}
         let dst=incident_address(index);
         let count=evaluation_allocator[dst+6u];
         if(count==0u) {return;}
@@ -112,7 +115,7 @@ struct IncidentNeighbors<V:IVariant> : ISlotVisitor {
         if(light<camera_config.spatial_lights && ((camera_config.local_lights>>light)&1u)==0u) {
             let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
             let first=evaluation_metadata[record];let samples=evaluation_metadata[record+2u];
-            if(samples==0u || first>=evaluation_allocator[1] || samples>evaluation_allocator[1]-first) {return;}
+            if(samples==0u || first>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY] || samples>evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]-first) {return;}
             let e=evaluation_read<V>(first);
             let delta=e.world-world;
             if(abs(e.response.roughness-roughness)>.04 || abs(dot(normal,delta))>.12*length(delta)+1e-5) {return;}
@@ -217,7 +220,10 @@ void add_material_incident<V:IVariant>(uint at,uint2 pixel,SlotLayout layout,uin
                     : float(end-first)*exp(-2.*distance2/float(limit*limit));
                 let neighbor=uint(q.y)*size.x+uint(q.x);
                 if(layout.local(neighbor)>=layout.pixels) {continue;}
-                for(var at=layout.first(slots,neighbor);at!=0xffffffffu;at=layout.next(slots,neighbor,at)) {
+                let pool=layout.pool_size(slots);
+                let limit=REG_VISIBILITY_SLOTS+pool;
+                for(uint at=layout.first(slots,neighbor,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,neighbor,at,pool),visits++) {
+                    if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_INCIDENT_NEIGHBOR_SLOTS)) break;
                     taps.visit(at);
                 }
             }}

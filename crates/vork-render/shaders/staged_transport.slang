@@ -57,17 +57,8 @@ import path_sampler;
 // boundaries.xy are descriptor offsets; .z is the first logical sample plane; .w is the
 // ray-table offset of the per-solid object-space occupancy bounds.
 // propagation.x is the table offset. sampling.z bit 31 proves the camera is outside solids.
-struct PathSettings { uint4 bounces; uint4 limits; float4 clamp; uint4 sampling; float4 adaptive; uint4 boundaries; uint4 environment; uint4 implicit; uint4 matte; uint4 propagation; uint4 pool; uint4 tile;
-#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)
-    uint4 metal_dispatch;
-#endif
-    uint4 queue_layout;
-#ifdef VORK_STAGED_PROPAGATION
-    uint4 authored_flight;
-#else
-    property uint4 authored_flight {get {return uint4(0u);}}
-#endif
-};
+#include "path_uniform.slang"
+#include "path_uniform_flags.slang"
 import path_moment;
 [[vk::binding(11,0)]] RaytracingAccelerationStructure path_scene : register(t6);
 [[vk::binding(12,0)]] StructuredBuffer<uint> path_words : register(t7);
@@ -118,7 +109,7 @@ static float3 escaped_environment=float3(0.);
 uint output_address(uint sample, uint pixel, uint channel) {
     uint2 size = path_image_size();
     uint start = path_settings.pool.z;
-    uint stride = 4u*(1u+path_settings.environment.z) + (asuint(path_settings.adaptive.w)&1u);
+    uint stride = 4u*(1u+path_settings.environment.z) + (asuint(path_settings.adaptive.w)&PATH_ADAPTIVE);
     return start + (sample * size.x * size.y + pixel)*stride + 4u*channel;
 }
 static uint path_environment_plane = 0u;

@@ -15,11 +15,13 @@
 //! same animation plan, so an absent node draws nothing, children included, and a node's tracks run on its
 //! local time. A world (`composition: {space: "3d"}`) is drawn by the 3D renderer at its node's local time and
 //! placed as one picture (`canvas_world`).
+use std::io::Write as _;
 use crate::canvas_draw::Picture;
 use moda_engine::frame::publication::{PictureGraph, PictureHost, PicturePlans};
 use vork_limits::{EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS};
 use vork_scene::v2::canvas::DrawingRead;
 use moda_engine::external_texture::CaptureTexture;
+use moda_text::vector::VectorFontMiss;
 use crate::failure::{FailureKind, device, panicked, scene as scene_error, setup};
 use crate::shot::{self, Output, RenderedShot};
 use crate::Renderer;
@@ -136,6 +138,17 @@ impl crate::animation::ClockNode for SceneNode<'_> {
 }
 /// A paint: straight-alpha sRGB, or `none`.
 type Paint = Option<[f32; 4]>;
+#[cfg(test)]
+thread_local! {
+    static TEXT_PAINT_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn text_paint_intersection(spec: &moda_text::ops::TextNodeSpec, leaf: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    #[cfg(test)]
+    TEXT_PAINT_INTERSECTIONS.with(|count| count.set(count.get() + 1));
+    spec.unit_range.as_ref().map_or(leaf.clone(), |range| range.start.max(leaf.start)..range.end.min(leaf.end))
+}
+
 /// A text node laid out once: Moda's spec at rest, and, in the code points of Moda's canonical plain text
 /// (the space its unit transforms index), each glyph, word and line, with the ink box it covers at rest.
 #[derive(Clone)]
@@ -199,6 +212,8 @@ struct Laid {
     metrics: Vec<[f64; 2]>,
     /// Moda's vector layout; `None` when its vector lane declines the text and its degraded tier draws it.
     vector: Option<moda_text::vector::VectorLayout>,
+    /// Retained with the shared fallback layout so every node using it can report its font failure.
+    font_miss: Option<Box<VectorFontMiss>>,
     /// The box's width (px): the widest line when the text has no width of its own.
     width: f64,
     /// The text's height (px).
@@ -439,7 +454,7 @@ impl SoundPaints {
             let units = doc.evaluate_item(&samples, item, true, &mut styles, &specs, &mut node, &mut values)?;
             if doc.rest[item].text && !values.transform.scale[..2].contains(&0.) {
                 let style = styles[item].as_deref().filter(|_| node.is_some());
-                doc.prepare_text(item, units, style, &mut node, &mut specs, &mut values, &mut draws)?;
+                doc.prepare_text(&samples, item, units, style, &mut node, &mut specs, &mut values, &mut draws)?;
             }
             let mut movies = BTreeSet::new();
             let node = node.as_deref().unwrap_or(&doc.items[item].node);
@@ -468,9 +483,11 @@ impl MeasuredBounds {
     fn answer(&self, doc: &Document, item: usize, read: &str) -> Result<serde_json::Value> {
         if let Some(effect) = self.effect[item] {
             if doc.worlds.iter().any(|part| part.item == effect && part.is_group()) {
-                bail!("ask: {read} of {:?} depends on the compositor on {:?}; its output has no per-node bounds", doc.items[item].name, doc.items[effect].name);
+                bail!(anyhow::anyhow!("{read} of node {:?} depends on the compositor on {:?}; its output has no per-node bounds",
+                    doc.items[item].name, doc.items[effect].name).context(FailureKind::Usage));
             }
-            bail!("ask: bounds depend on mask, clip or filter on {:?}; remove it to measure the geometry", doc.items[effect].name);
+            bail!(anyhow::anyhow!("{read} of node {:?} depends on mask, clip or filter on {:?}; remove it to measure the geometry",
+                doc.items[item].name, doc.items[effect].name).context(FailureKind::Usage));
         }
         let Some([x, y, right, bottom]) = self.boxes[item] else {
             return Ok(serde_json::Value::Null);
@@ -647,6 +664,7 @@ struct TextSpecs {
 struct Fonts {
     host: Arc<moda_text::TextHost>,
     store: std::rc::Rc<moda_text::vector::VectorFontStore>,
+    collections: Arc<[Option<vork_std::moda::CollectionFaces>]>,
     /// The layouts in use, by content: an entry lives as long as a text item or draw holds it.
     layouts: std::rc::Rc<RefCell<Layouts>>,
 }
@@ -672,6 +690,7 @@ impl PublishedGroups {
 
 struct Frame {
     groups: Option<PublishedGroups>,
+    opaque_background: bool,
     paint_words: Arc<[u32]>,
     paint_images: Arc<crate::canvas_images::FrameImages>,
     /// The instant asked for, exactly: an authored view's `ctx.time`, and what its animated inputs are sampled
@@ -829,8 +848,7 @@ fn quantised(paint: Paint) -> Option<[u8; 4]> {
     paint.filter(|p| p[3] > 0.).map(|p| p.map(|c| (c.clamp(0., 1.) * 255.).round() as u8))
 }
 
-/// The HTML Moda's parser reads for a text node: one paragraph per line of `pre-line` text, else one
-/// paragraph; each stretch of one run a span with the node's CSS properties and the run's own. When tracks
+/// Moda reads one paragraph per preserved line and a span for each styled run on it. When tracks
 /// address the node's glyphs, every letter is its own glyph: ligatures are off (`liga`, `clig`, `dlig` and
 /// `hlig` 0, after the authored features), so a ligature spanning addressed glyphs draws as its letters.
 fn html(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: &[bool]) -> Result<String> {
@@ -865,16 +883,24 @@ fn text_colors(kind: &NodeKind) -> Result<Vec<[f32; 4]>> {
     let NodeKind::Text { content, fill, .. } = kind else { unreachable!() };
     content.runs().iter().chain([&v2::Run::default()]).map(|run| Ok(moda_text::vector::run_color(&run_fill(run, fill)?))).collect()
 }
+fn css_font_style(style: v2::FontStyle) -> &'static str {
+    match style {
+        v2::FontStyle::Normal => "normal",
+        v2::FontStyle::Italic => "italic",
+        v2::FontStyle::Oblique => "oblique",
+    }
+}
+
 /// A text node's HTML and its runs' colours. `named`: each run names its paint (the layout's HTML); else each
 /// run's `color` is its flat fill (the HTML as drawn, which the degraded tier rasters).
 fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: &[bool], named: bool) -> Result<(String, Vec<[f32; 4]>)> {
     let NodeKind::Text { content, font_size, font_weight, font_style, font_variation_settings, font_feature_settings, letter_spacing,
-        line_height, text_align, direction, white_space, fill, .. } = kind else { unreachable!() };
+        line_height, text_align, direction, white_space, tab_size, fill, .. } = kind else { unreachable!() };
     let runs = content.runs();
     let style = |index: usize, run: &v2::Run, paint: Option<usize>| -> Result<(String, String)> {
         let mut style = format!("font-family: '{}'; font-size: {}px; font-weight: {}; font-style: {}; letter-spacing: {}px", family(run.font.as_ref()),
             run.font_size.unwrap_or(*font_size), run.font_weight.unwrap_or(*font_weight).value(),
-            match run.font_style.unwrap_or(*font_style) { v2::FontStyle::Normal => "normal", v2::FontStyle::Italic => "italic", v2::FontStyle::Oblique => "oblique" },
+            css_font_style(run.font_style.unwrap_or(*font_style)),
             run.letter_spacing.unwrap_or(*letter_spacing));
         match line_height {
             v2::LineHeight::Normal(_) => style.push_str("; line-height: normal"),
@@ -903,14 +929,24 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
     let colors: Vec<[f32; 4]> = styled.iter().map(|(_, fill)| moda_text::vector::run_color(fill)).collect();
     let styles: Vec<String> = styled.into_iter().map(|(style, _)| style).collect();
     let span = |run: usize, text: &str| format!("<span style=\"{}\">{}</span>", styles[run], vork_std::moda::escape_html(text));
-    let block = format!("text-align: {}; direction: {}", text_align.css(), match direction { v2::Direction::Ltr => "ltr", v2::Direction::Rtl => "rtl" });
+    let mut block = format!("text-align: {}; direction: {}", text_align.css(), match direction { v2::Direction::Ltr => "ltr", v2::Direction::Rtl => "rtl" });
+    let preserve = white_space.preserves_spaces();
+    if preserve {
+        let mode = if *white_space == v2::WhiteSpace::Pre { "pre" } else { "pre-wrap" };
+        let size = tab_size.css().expect("validated tab size");
+        block.push_str(&format!("; white-space: {mode}; tab-size: {size}; {}", styles[runs.len()]));
+    }
     let laid = v2::laid_out_runs(content, *white_space);
-    let html = laid.split(|(c, _)| *c == '\n')
-        .map(|line| {
-            if line.is_empty() {
-                // The paragraph supplies the font metrics when there are no runs.
-                return format!("<p style=\"{block}; {}\"></p>", styles[runs.len()]);
-            }
+    let mut lines = laid.split(|(c, _)| *c == '\n').peekable();
+    let mut html = String::new();
+    while let Some(line) = lines.next() {
+        if preserve && line.is_empty() && !laid.is_empty() && lines.peek().is_none() {
+            break; // A terminal line feed ends the last line without starting another.
+        }
+        if line.is_empty() && !preserve {
+            // The paragraph supplies the font metrics when there are no runs.
+            html.push_str(&format!("<p style=\"{block}; {}\"></p>", styles[runs.len()]));
+        } else {
             let mut spans = String::new();
             let mut start = 0;
             while start < line.len() {
@@ -919,9 +955,9 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
                 spans.push_str(&span(run, &line[start..end].iter().map(|(c, _)| *c).collect::<String>()));
                 start = end;
             }
-            format!("<p style=\"{block}\">{spans}</p>")
-        })
-        .collect();
+            html.push_str(&format!("<p style=\"{block}\">{spans}</p>"));
+        }
+    }
     Ok((html, colors))
 }
 
@@ -973,12 +1009,23 @@ fn build_text(
     v2::Scene::validate_text(node, images)?;
     let files = |font: &v2::FontFiles| -> Vec<PathBuf> {font.files().iter().map(|file|base.join(file)).collect()};
     Ok(match &node.kind {
-                NodeKind::Text { font, content, width, white_space, stroke_width, .. } => {
+                NodeKind::Text { font, content, font_weight, font_style, width, white_space, stroke_width, .. } => {
                     let separate_letters = shaping.unwrap_or_else(|| separate_text_runs(&node.kind, &tracks, media));
-                    let family = |run_font: Option<&v2::FontFiles>| {
+                    let font_list = |run_font: Option<&v2::FontFiles>| {
                         let list = files(run_font.unwrap_or(font));
-                        vork_std::moda::family(lists.iter().position(|l| *l == list).expect("collected font list"))
+                        lists.iter().position(|l| *l == list).expect("collected font list")
                     };
+                    let family = |run_font: Option<&v2::FontFiles>| vork_std::moda::family(font_list(run_font));
+                    for run in content.runs().iter().filter(|run| !run.content.is_empty()) {
+                        let Some(collection) = &fonts.collections[font_list(run.font.as_ref())] else { continue };
+                        let weight = run.font_weight.unwrap_or(*font_weight).value();
+                        let style = css_font_style(run.font_style.unwrap_or(*font_style));
+                        if let Some(available) = collection.available_if_missing(weight, style) {
+                            crate::warnings::approximated("font_collection_face_unavailable",
+                                serde_json::json!({"node": node.name, "font": run.font.as_ref().unwrap_or(font), "weight": weight, "style": style}),
+                                format!("node {:?}: font collection list has no {style} face at weight {weight}; using CSS font matching. Available faces: {available}", node.name));
+                        }
+                    }
                     let TextHtml { layout: layout_html, colors } = text_html(&node.kind, &family, &separate_letters)?;
                     let layout_html: Arc<str> = layout_html.into();
                     let here = format!("node {:?}", node.name);
@@ -995,6 +1042,15 @@ fn build_text(
                     // text that tier draws, and there the spec holds it.
                     let drawn = || self::html(&node.kind, &family, &separate_letters);
                     let accepted = fonts.lay_out(&spec, layout_html.clone(), &here, &drawn)?;
+                    if let Some(miss @ (
+                        VectorFontMiss::CollectionExtractionFailed { .. } | VectorFontMiss::CollectionParseFailed { .. }
+                    )) = accepted.font_miss.as_deref() {
+                        crate::warnings::approximated(
+                            "font_collection_face_invalid",
+                            serde_json::json!({"node": node.name}),
+                            format!("{here} is using fallback text layout. {}", miss.detail()),
+                        );
+                    }
                     let is_degraded = accepted.vector.is_none();
                     if is_degraded { spec.html = drawn()?.into(); }
                     // Without a width the box is the widest line, so text-align places lines within it.
@@ -1041,7 +1097,7 @@ fn build_text(
                         tracks, layout: accepted, size,
                     })
                 }
-                NodeKind::Node {} | NodeKind::Path { .. } => None,
+                NodeKind::Node { .. } | NodeKind::Path { .. } => None,
                 _ => bail!("node {:?}: only group, text and path nodes are built in a 2D canvas", node.name),
             })
 }
@@ -1147,6 +1203,12 @@ pub(crate) fn sources(scene: &Scene, base: &Path, inputs: &mut crate::InputSourc
     result
 }
 
+fn world_capture(scene: &Scene, scale: [f64; 2]) -> ([f64; 4], [u32; 2]) {
+    let [x, y, w, h] = scene.canvas_view_box().map(f64::from);
+    ([x, y, x + w, y + h],
+        [(w * scale[0]).round().max(1.) as u32, (h * scale[1]).round().max(1.) as u32])
+}
+
 impl Document {
     /// Lay out every text node of a canvas scene and compile its tracks.
     pub(crate) fn new(scene: &Scene, base: &Path) -> Result<Self> {
@@ -1195,7 +1257,7 @@ impl Document {
         } else {
             let faces = vork_std::moda::read(&lists, |path| {
                 let source = opened.files.source(path);
-                let fix = "restore a readable .ttf or .otf file or correct its path";
+                let fix = "restore a readable .ttf, .otf, .ttc or .otc file or correct its path";
                 let bytes = source.read().map_err(|error| crate::source_error(error.into(),
                     || {
                         let (file, node, field) = &font_references[path];
@@ -1205,8 +1267,9 @@ impl Document {
                     |error| error.context(format!("font {}: {fix}", source.name.display()))));
                 (source.name, bytes)
             })?;
-            let host = Arc::new(vork_std::moda::host(&faces)?);
-            Fonts { store: std::rc::Rc::new(host.vector_font_store_lenient()), host, layouts: Default::default() }
+            let (host, collections) = vork_std::moda::canvas_host(faces)?;
+            let host = Arc::new(host);
+            Fonts { store: std::rc::Rc::new(host.vector_font_store_lenient()), host, collections: collections.into(), layouts: Default::default() }
         };
         // Which pieces' fields each text node's tracks key, and CSS colour keys read once.
         let mut keyed = HashMap::<&str, TextTracks>::new();
@@ -1291,10 +1354,9 @@ impl Document {
                 }
                 _ if boundary.is_some() && wanted.is_none() => {
                     // The world's picture fills the canvas's box, at the output's pixel density.
-                    let [x, y, vw, vh] = whole.canvas_view_box().map(f64::from);
-                    let px = [(vw * scale[0]).round().max(1.) as u32, (vh * scale[1]).round().max(1.) as u32];
+                    let (bounds, px) = world_capture(whole, scale);
                     worlds.push(PicturePart { item: items.len(), source: PictureSource::World(whole.world_part(&node.name, px)?) });
-                    crate::canvas_draw::Kind::World { bounds: [x, y, x + vw, y + vh] }
+                    crate::canvas_draw::Kind::World { bounds }
                 }
                 (NodeKind::Path { .. }, _) if selected => {
                     path_count += 1;
@@ -1417,8 +1479,6 @@ impl Document {
         let page = crate::canvas_draw::Page {
             keyed: (path_count >= crate::canvas_draw::MIN_PACKED_PATHS).then(|| Arc::new(
                 track_items.iter().flatten().copied().filter(|&i| rest[i].path.is_some()).collect())),
-            #[cfg(any(test, feature = "packing-oracle"))]
-            packing: crate::canvas_draw::packing_enabled(),
             size: [w, h], scale, offset, background, working: crate::canvas_draw::working_color(working) };
         let text_specs = RefCell::new((0..texts.len()).map(|_| None).collect());
         let styles = RefCell::new((0..items.len()).map(|_| None).collect());
@@ -1545,6 +1605,79 @@ impl Document {
 
     pub(crate) fn bounds_batch<'a>(&self, names: impl Iterator<Item = &'a str>) -> BoundsBatch {
         BoundsBatch { wanted: names.filter_map(|name| self.by_name.get(name).copied()).collect(), measured: None }
+    }
+
+    pub(crate) fn has_node(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    pub(crate) fn worlds(&self) -> impl Iterator<Item = (usize, &Scene)> {
+        self.worlds.iter().enumerate().filter_map(|(index, part)| match &part.source {
+            PictureSource::World(scene) => Some((index, scene)),
+            PictureSource::Group(_) => None,
+        })
+    }
+
+    pub(crate) fn capture_size(&self, scene: &Scene) -> [u32; 2] {
+        world_capture(scene, self.page.scale).1
+    }
+
+    pub(crate) fn node_instant(&self, name: &str, request: &vork_time::Request) -> Result<Option<vork_time::Request>> {
+        Ok(self.plan.node_instant(request, self.by_name[name])?.map(vork_time::Request::Exact))
+    }
+
+    pub(crate) fn world_read_at(
+        &self,
+        index: usize,
+        request: &vork_time::Request,
+        screen: bool,
+    ) -> Result<Option<(vork_time::Request, Option<crate::ask::ScreenPlacement>)>> {
+        let part = &self.worlds[index];
+        if !screen {
+            let time = self.plan.node_instant(request, part.item)?;
+            return Ok(time.map(|t| (vork_time::Request::Exact(t), None)));
+        }
+        let frame = self.frame(request)?;
+        let Some(time) = frame.worlds[index].clone() else { return Ok(None) };
+
+        let PictureSource::World(world) = &part.source else { unreachable!() };
+        let item = part.item;
+        let evaluated = self.evaluated.borrow();
+        let state = &evaluated.as_ref().unwrap().state;
+        if !state.shown[item] { return Ok(None) }
+        ensure!(self.view.as_ref().is_none_or(|scene| scene.compositor().is_empty()),
+            anyhow::anyhow!("the root composition.compositor has no per-node bounds").context(FailureKind::Usage));
+        let parents = std::iter::successors(Some(item), |&i| self.rest[i].parent);
+        let mut chain = Vec::new();
+        for i in parents {
+            let node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+            ensure!(node.clip_path.is_none() && node.mask.is_none() && node.filter.0.is_empty(),
+                anyhow::anyhow!("bounds depend on mask, clip or filter on {:?}; remove it to measure the geometry",
+                    self.items[i].name).context(FailureKind::Usage));
+            ensure!(!self.worlds.iter().any(|part| part.item == i && part.is_group()),
+                anyhow::anyhow!("the compositor on {:?} has no per-node bounds",
+                    self.items[i].name).context(FailureKind::Usage));
+            chain.push(&state.values[i].transform);
+        }
+        ensure!(world.composition.as_ref().is_none_or(|c| c.compositor.is_empty()),
+            anyhow::anyhow!("the compositor on {:?} has no per-node bounds",
+                self.items[item].name).context(FailureKind::Usage));
+        let crate::canvas_draw::Kind::World { bounds: [x, y, right, bottom] } =
+            self.items[item].node.kind else { unreachable!() };
+        // The canvas stretches the capture over this rectangle before applying
+        // the node's placement and the page's viewBox.
+        let [width, height] = world.render.resolution.map(f64::from);
+        let picture = glam::DMat4::from_scale_rotation_translation(
+            glam::DVec3::new((right - x) / width, (bottom - y) / height, 1.),
+            glam::DQuat::IDENTITY,
+            glam::DVec3::new(x, y, 0.),
+        );
+        let placement = glam::DMat4::from_cols_array(&crate::canvas_draw::placed_matrix(&self.page, &chain)?);
+        Ok(Some((time, Some(crate::ask::ScreenPlacement {
+            matrix: placement * picture,
+            size: self.page.size,
+            capture: world.render.resolution,
+        }))))
     }
 
     pub(crate) fn measure(
@@ -1725,15 +1858,16 @@ impl Document {
         let state = &mut evaluated.as_mut().unwrap().state;
         let mut specs = self.text_specs.borrow_mut();
         let mut styles = self.styles.borrow_mut();
+        let samples = self.samples.borrow();
         for i in refreshed {
             let mut text = self.evaluation_text(i, &mut specs);
             if let Some(spec) = text.as_mut().and_then(|(_, slot)| slot.as_mut()) { spec.style_revision = None; }
             let mut draws = Vec::new();
-            let units = self.evaluate_item(&self.samples.borrow(), i, state.shown[i], &mut styles, &specs,
+            let units = self.evaluate_item(&samples, i, state.shown[i], &mut styles, &specs,
                 &mut state.nodes[i], &mut state.values[i])?;
             if state.drawing[i] {
                 let style = styles[i].as_deref().filter(|_| state.nodes[i].is_some());
-                self.prepare_text(i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
+                self.prepare_text(&samples, i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
             }
             state.draws.replace(i, &mut draws);
         }
@@ -1840,12 +1974,17 @@ impl Document {
             Ok((name.clone(), self.plan.image_time_exact(samples, scene_instant, name, base)?))
         }).collect::<Result<Vec<_>>>()?;
         // World clocks advance even when the canvas around them stands.
-        let worlds = || self.worlds.iter().map(|part| {
-            self.plan.local_instant(samples, part.item, scene_instant).map(vork_time::Request::Exact)
-        }).collect();
+        let frame = |background: Paint| Frame {
+            groups: None, opaque_background: background.is_some_and(|color| color[3] >= 1.),
+            paint_words, paint_images, request: request.clone(), images,
+            worlds: self.worlds.iter().map(|part| {
+                self.plan.local_instant(samples, part.item, scene_instant).map(vork_time::Request::Exact)
+            }).collect(),
+        };
         if same {
             // The table stands, and the scene is owed nothing new.
-            return Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds: worlds(), images }, Changed::Nothing));
+            let evaluated = self.evaluated.borrow();
+            return Ok((frame(evaluated.as_ref().expect("evaluated frame").state.background), Changed::Nothing));
         }
         // Do not publish a partially evaluated state after an error.
         let previous = self.evaluated.borrow_mut().take();
@@ -1860,10 +1999,10 @@ impl Document {
                 if let Some(same_draws) = self.evaluate_changed(samples, &mut old.state, &mut items, &mut styled, &mut specs)? {
                     #[cfg(debug_assertions)]
                     self.assert_whole(samples, &old.state, &old.present, &mut styled, &mut specs)?;
-                    let worlds = worlds();
+                    let frame = frame(old.state.background);
                     if !same_draws { self.text.borrow_mut().take(); }
                     *self.evaluated.borrow_mut() = Some(old);
-                    return Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds, images }, Changed::Items(items, bound)));
+                    return Ok((frame, Changed::Items(items, bound)));
                 }
                 // A scale reached or left zero: which nodes draw changed after all, and every item is evaluated.
                 crate::canvas_host_memory::require_serial_growth()?;
@@ -1899,14 +2038,13 @@ impl Document {
             if !state.drawing[i] { continue; }
             let mut draws = Vec::new();
             let style = styled[i].as_deref().filter(|_| state.nodes[i].is_some());
-            self.prepare_text(i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
+            self.prepare_text(samples, i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
             state.draws.replace(i, &mut draws);
         }
-        let worlds = worlds();
         // Every item was evaluated: the text builder is owed its batches.
         self.text.borrow_mut().take();
         *self.evaluated.borrow_mut() = Some(Evaluated { present, state });
-        Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds, images }, Changed::Every))
+        Ok((frame(background), Changed::Every))
     }
 
     /// The values an item's slot holds before its first evaluation writes them.
@@ -2042,7 +2180,7 @@ impl Document {
             if zero(&state.values[i].transform) != was_zero || references != (node.clip_path, node.mask) { return Ok(None); }
             if self.rest[i].text && state.drawing[i] {
                 let style = styled[i].as_deref().filter(|_| state.nodes[i].is_some());
-                self.prepare_text(i, units, style, &mut state.nodes[i], specs, &mut state.values[i], &mut draws)?;
+                self.prepare_text(samples, i, units, style, &mut state.nodes[i], specs, &mut state.values[i], &mut draws)?;
             }
             // The tracks' account names what of the item changed: the scene writes the named parts alone.
             #[cfg(debug_assertions)]
@@ -2096,7 +2234,7 @@ impl Document {
             let units = self.evaluate_item(samples, i, shown[i], styled, specs, &mut node, &mut values)?;
             if self.rest[i].text && state.drawing[i] {
                 let style = styled[i].as_deref().filter(|_| node.is_some());
-                self.prepare_text(i, units, style, &mut node, specs, &mut values, &mut draws)?;
+                self.prepare_text(samples, i, units, style, &mut node, specs, &mut values, &mut draws)?;
             }
             let same_node = match (&state.nodes[i], &node) {
                 (None, None) => true,
@@ -2314,7 +2452,7 @@ impl Document {
         Ok(units)
     }
 
-    fn prepare_text(&self, i: usize, units: Option<UnitValues>, style: Option<&StyledItem>, node: &mut Option<Arc<crate::canvas_draw::Node>>,
+    fn prepare_text(&self, samples: &crate::animation::Samples, i: usize, units: Option<UnitValues>, style: Option<&StyledItem>, node: &mut Option<Arc<crate::canvas_draw::Node>>,
         specs: &mut [Option<TextSpecs>], values: &mut crate::canvas_draw::Values, draws: &mut Vec<Draw>) -> Result<()> {
         let item = &self.items[i];
         let (original, slot) = self.evaluation_text(i, specs).context("missing text layout")?;
@@ -2326,9 +2464,18 @@ impl Document {
         if slot.as_ref().is_none_or(|c| c.units != keyed || c.style_revision != Some(style_revision)) {
             let shaped = self.keyed_text_shape(i, text, &keyed, style)?;
             let text = shaped.as_ref().unwrap_or(text);
-            for ((unit,index),_) in &keyed.0 {
-                let count=text.units[unit].len();
-                ensure!(*index<count,"node {:?}: {} has {count} pieces at this time; index {index} is past the end",item.name,unit.segment());
+            for &((unit, index), _) in &keyed.0 {
+                let count = text.units[&unit].len();
+                if index >= count {
+                    let track = self.tracks_of(i).iter()
+                        .filter_map(|&flat| self.plan.sampled_at(samples, flat as usize))
+                        .find_map(|(target, _, weight, _)| match target {
+                            TrackTarget::Text { unit: tracked_unit, index: tracked_index, .. }
+                                if weight != 0. && (*tracked_unit, *tracked_index) == (unit, index) => Some(target),
+                            _ => None,
+                        }).expect("sampled unit values come from active text tracks");
+                    bail!("track {track}: node {:?} has {count} {}; index {index} is past the end", item.name, unit.segment());
+                }
             }
             let mut bitmap_brushes = Vec::new();
             let (text_specs, mut composition) = if text.degraded() {
@@ -2576,7 +2723,7 @@ impl Document {
             xform.opacity == 0. && program.is_some() || xform.opacity > 0. && xform.opacity < 1.
                 && quantised(shape_colour(&fills[cp])).is_some() && quantised(shape_colour(&strokes[cp])).is_some()
         });
-        let finish = |mut specs: Vec<moda_text::ops::TextNodeSpec>| {
+        let finish = |mut specs: Vec<moda_text::ops::TextNodeSpec>, fill_count| {
             if let Some(program) = &program {
                 for spec in &mut specs {
                     let first = spec.unit_range.as_ref().map_or(0, |r| r.start);
@@ -2586,7 +2733,7 @@ impl Document {
                     spec.program = Some(Arc::new(p));
                 }
             }
-            if compose { self.compose_units(text, units, specs, &[]) } else { (specs, Vec::new()) }
+            if compose { self.compose_units(text, units, specs, fill_count, &[]) } else { (specs, Vec::new()) }
         };
         let rgba = |q: [u8; 4]| q.map(|c| f32::from(c) / 255.);
         let stroke_keyed = text.tracks.paint_units[1].is_some() && text.stroke_width > 0.;
@@ -2595,7 +2742,7 @@ impl Document {
                 base.stroke_color = Some(css(rgba(colour)));
                 base.stroke_width = Some(text.stroke_width);
             }
-            return Ok(finish(vec![base]));
+            return Ok(finish(vec![base], 1));
         }
         if base.unit_transforms.is_empty() {
             base.unit_transforms = Arc::new(vec![moda_text::vector::ops::GlyphXform::IDENTITY; n]);
@@ -2611,6 +2758,7 @@ impl Document {
         } else {
             specs.push(base.clone());
         }
+        let fill_count = specs.len();
         let no_fill = Arc::new(vec![0.; n]);
         for range in text.paint_ranges(true) {
             let colour = quantised(shape_colour(&strokes[range.start]));
@@ -2622,7 +2770,7 @@ impl Document {
             spec.unit_range = Some(range);
             specs.push(spec);
         }
-        Ok(finish(specs))
+        Ok(finish(specs, fill_count))
     }
 
     fn text_program(&self, i: usize, text: &TextItem, fills: &[PaintSource], strokes: &[PaintSource],
@@ -2705,7 +2853,9 @@ impl Document {
         if let Some(layout) = &text.layout.vector {
             for range in layout.intrinsic_ranges() { intrinsic_fill[range.start..range.end.min(n)].fill(true); }
         }
+        let mut fill_count = 0;
         for (stroke, sources) in [(false, fills), (true, strokes)] {
+            if stroke { fill_count = specs.len(); }
             let keyed = text.tracks.paint_units[usize::from(stroke)].is_some() && (!stroke || text.stroke_width > 0.);
             let coverage = Arc::new(vec![if stroke { 0. } else { 1. }; n]);
             for painted in text.paint_ranges(stroke) {
@@ -2769,15 +2919,14 @@ impl Document {
               }
             }
         }
-        Ok(self.compose_units(text, units, specs, &paints))
+        Ok(self.compose_units(text, units, specs, fill_count, &paints))
     }
 
     /// Keep independently faded unit pictures separate; range batches share their full layout.
     /// A word/line contains its glyph pictures; its opacity applies after those children compose.
     /// Paint order inside each picture remains all fills followed by all strokes.
     fn compose_units(&self, text: &TextItem, units: &UnitValues,
-        mut specs: Vec<moda_text::ops::TextNodeSpec>, paints: &[Option<moda_scene::value::Value>]) -> (Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>) {
-        use crate::canvas_draw::TextPart;
+        mut specs: Vec<moda_text::ops::TextNodeSpec>, fill_count: usize, paints: &[Option<moda_scene::value::Value>]) -> (Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>) {
         // All paint ranges share the same transforms. Lift fractional opacity
         // into the groups once. A programmed glyph at zero opacity still evaluates
         // over its ink before the transparent group is composited.
@@ -2795,34 +2944,48 @@ impl Document {
             let opacity = units.get(&(level, index))?.opacity.clamp(0., 1.);
             grouped(opacity).then_some((level, index, opacity))
         }).collect()).collect();
-        fn emit(paths: &[Vec<(TextUnit, usize, f32)>], range: std::ops::Range<usize>, depth: usize,
-            specs: &[moda_text::ops::TextNodeSpec], paints: &[Option<moda_scene::value::Value>], size: [f64; 2], out: &mut Vec<moda_text::ops::TextNodeSpec>) -> Vec<TextPart> {
-            let mut parts = Vec::new();
-            let mut start = range.start;
-            while start < range.end {
-                let key = paths[start].get(depth);
-                let end = (start + 1..range.end).find(|&cp| paths[cp].get(depth) != key).unwrap_or(range.end);
-                if let Some(&(_, _, opacity)) = key {
-                    parts.push(TextPart::Group { opacity, children: emit(paths, start..end, depth + 1, specs, paints, size, out) });
-                } else {
-                    for (index, spec) in specs.iter().enumerate() {
-                        let range = spec.unit_range.as_ref().map_or(start..end, |r| r.start.max(start)..r.end.min(end));
-                        if range.is_empty() { continue; }
-                        let mut spec = spec.clone();
-                        spec.unit_range = Some(range.clone());
-                        if spec.unit_transforms[range].iter().any(|x| x.opacity > 0.) {
+        let mut out = Vec::new();
+        let composition = Self::compose_text_parts(&paths, 0..paths.len(), 0, &specs, &mut [0..fill_count, fill_count..specs.len()], paints, text.size, &mut out);
+        (out, composition)
+    }
+
+    fn compose_text_parts(paths: &[Vec<(TextUnit, usize, f32)>], range: std::ops::Range<usize>, depth: usize,
+        specs: &[moda_text::ops::TextNodeSpec], passes: &mut [std::ops::Range<usize>; 2],
+        paints: &[Option<moda_scene::value::Value>], size: [f64; 2], out: &mut Vec<moda_text::ops::TextNodeSpec>) -> Vec<crate::canvas_draw::TextPart> {
+        use crate::canvas_draw::TextPart;
+
+        let mut parts = Vec::new();
+        let mut start = range.start;
+        while start < range.end {
+            let key = paths[start].get(depth);
+            let end = (start + 1..range.end).find(|&cp| paths[cp].get(depth) != key).unwrap_or(range.end);
+            if let Some(&(_, _, opacity)) = key {
+                parts.push(TextPart::Group { opacity, children: Self::compose_text_parts(paths, start..end, depth + 1, specs, passes, paints, size, out) });
+            } else {
+                // Leaves arrive in code-point order. In each pass the ranges are
+                // ordered and disjoint, so only the current range can reach the next leaf.
+                for pass in &mut *passes {
+                    while pass.start < pass.end {
+                        let index = pass.start;
+                        let spec = &specs[index];
+                        let range = text_paint_intersection(spec, start..end);
+                        if !range.is_empty() && spec.unit_transforms[range.clone()].iter().any(|x| x.opacity > 0.) {
+                            let mut spec = spec.clone();
+                            spec.unit_range = Some(range);
                             parts.push(TextPart::from_paint(out.len(), paints.get(index).cloned().flatten(), size));
                             out.push(spec);
                         }
+                        if spec.unit_range.as_ref().is_some_and(|range| range.end <= end) {
+                            pass.start += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
-                start = end;
             }
-            parts
+            start = end;
         }
-        let mut out = Vec::new();
-        let composition = emit(&paths, 0..paths.len(), 0, &specs, paints, text.size, &mut out);
-        (out, composition)
+        parts
     }
 
     /// Bring the installed scene to the evaluated table and plan it through Moda's retained geometry caches. Text
@@ -3061,10 +3224,11 @@ impl Fonts {
                 width: vector.box_width(), height: vector.height(),
                 lines: vector.lines().iter().map(|line| line.source.iter().flat_map(|source| source.values()).flatten().collect()).collect(),
                 vector: Some(vector),
+                font_miss: None,
             },
-            Err(moda_text::vector::VectorDecline { reason, cause, families, outlines: true }) =>
+            Err(moda_text::vector::VectorDecline { reason, cause, families, outlines: true, .. }) =>
                 bail!("{here}: Moda's vector text lane declined this text ({reason} ({cause}; families {families:?}))"),
-            Err(_) => {
+            Err(decline) => {
                 let engine = self.host.canvas_engine();
                 let mut spec = spec.clone();
                 spec.html = drawn()?.into();
@@ -3076,7 +3240,7 @@ impl Fonts {
                 let lines = || layout["paragraphs"].as_array().into_iter().flatten().flat_map(|p| p["lines"].as_array().into_iter().flatten());
                 Laid {
                     metrics: lines().map(|l| Ok([l["segments"].as_array().context("missing line segments")?.iter().map(|s| s["width"].as_f64().context("missing segment advance")).sum::<Result<f64>>()?, l["baselineY"].as_f64().context("missing baseline")?])).collect::<Result<_>>()?,
-                    vector: None, width: spec.width.unwrap_or(0.),
+                    vector: None, font_miss: decline.font_miss, width: spec.width.unwrap_or(0.),
                     height: layout["totalHeightPx"].as_f64().unwrap_or_else(|| lines()
                         .map(|line| line["lineTopY"].as_f64().unwrap_or(0.) + line["lineHeightPx"].as_f64().unwrap_or(0.)).fold(0., f64::max)),
                     lines: lines().map(|line| line["segments"].as_array().into_iter().flatten()
@@ -3482,8 +3646,11 @@ impl<'a> FramePictures<'a> {
 
     fn snapshot_fits(&self, readers: usize) -> bool {
         let stages = self.installed.graph.as_ref().map_or(&[][..], |g| g.stage_bytes());
-        PicturePlans::root_bytes(self.root_engine.publication_engine(), self.document.page.size, stages, readers)
-            <= moda_engine::pixel::pool::TexturePool::budget_from_env()
+        let mut room = moda_engine::pixel::pool::TexturePool::budget_from_env();
+        if wgpu::hal::worker_memory::limit().is_some() {
+            room = room.min(crate::residency::gpu_headroom(&self.renderer.device).unwrap_or(0));
+        }
+        PicturePlans::root_bytes(self.root_engine.publication_engine(), self.document.page.size, stages, readers) <= room
     }
 
     fn root_slots(&self) -> Vec<Option<Picture>> {
@@ -3709,7 +3876,7 @@ impl Pictures {
                             continue;
                         }
                         crate::shot::worker::ValueEdit::Reinstall(reason) => {
-                            if std::env::var_os("VORK_TRACE_OPEN").is_some() { eprintln!("embedded world reinstall: {reason}"); }
+                            if std::env::var_os("VORK_TRACE_OPEN").is_some() { let _ = writeln!(std::io::stderr(), "embedded world reinstall: {reason}"); }
                         }
                     }
                 }
@@ -3730,7 +3897,7 @@ impl Pictures {
                         engine
                     }
                 };
-                let page = crate::canvas_draw::Page { keyed: None, #[cfg(any(test, feature = "packing-oracle"))] packing: false, size: document.page.size, scale: [1.; 2], offset: [0.; 2],
+                let page = crate::canvas_draw::Page { keyed: None, size: document.page.size, scale: [1.; 2], offset: [0.; 2],
                     background: None, working: crate::canvas_draw::working_color(working) };
                 // A graph's mutable uploads and scratch are consumed in queue order.
                 // Identical entry bindings in this document can share that installation
@@ -3937,6 +4104,7 @@ fn view_picture(renderer: &Renderer, view: &crate::display_program::PictureStage
 /// One frame in flight: its finished pixels stay on the GPU until acceptance and encoder release.
 struct Slot {
     work: crate::canvas_parallel::FrameWork,
+    expect_full_coverage: bool,
     frame: wgpu::Texture,
     stats: crate::display_stats::Stats,
     /// The slot's entry in the submission ring, as a 3D frame slot has: the encoders' surfaces, the frame they
@@ -4015,12 +4183,13 @@ fn stop_canvas_workers(pool: CanvasWorkers, joins: Vec<std::thread::ScopedJoinHa
 }
 
 impl Target {
-    fn new(renderer: &Renderer, size: [u32; 2], document: &Document, base: &Path) -> Result<Self> {
-        Self::with_previous(renderer, size, document, base, None)
+    fn new(renderer: &Renderer, document: &Document, base: &Path) -> Result<Self> {
+        Self::with_previous(renderer, document, base, None)
     }
 
-    fn with_previous(renderer: &Renderer, size: [u32; 2], document: &Document, base: &Path,
+    fn with_previous(renderer: &Renderer, document: &Document, base: &Path,
         previous: Option<(&Kept, bool)>) -> Result<Self> {
+        let size = document.page.size;
         let limit = renderer.device.limits().max_texture_dimension_2d;
         ensure!(size[0] <= limit && size[1] <= limit,
             crate::gpu_memory::device_limit("render resolution", format_args!("{}x{} pixels", size[0], size[1]), format_args!("max_texture_dimension_2d={limit} pixels per axis"), "reduce render.resolution"));
@@ -4136,6 +4305,7 @@ impl Target {
         ring.encoder_surfaces = surfaces;
         Slot {
             work: Default::default(),
+            expect_full_coverage: false,
             frame: renderer.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("canvas frame"),
                 size: wgpu::Extent3d { width: self.size[0], height: self.size[1], depth_or_array_layers: 1 },
@@ -4170,6 +4340,8 @@ impl Target {
 
     fn encode_drawn(&self, renderer: &Renderer, drawn: wgpu::Texture, frame: &Frame, slot: &mut Slot,
         prefix: Option<moda_engine::scratch::FramePrefix>) -> Result<OutputCommand> {
+        ensure!(drawn.size() == slot.frame.size(), "canvas picture and delivery extents differ");
+        slot.expect_full_coverage = frame.opaque_background && self.pictures.graph.is_none();
         slot.group_paints = frame.groups.as_ref().and_then(|group| group.paints.clone());
         *self.drawn.borrow_mut() = Some(drawn);
         let _profile = moda_engine::prof::span("canvas.output.convert_record");
@@ -4274,7 +4446,7 @@ impl Target {
 
     /// A slot's frame once its submission is done: its exposure, with a readback its RGBA8 pixels, and with a
     /// raw read the picture after its view as associated float RGBA.
-    fn collect(&self, renderer: &Renderer, slot: &mut Slot, submission: wgpu::SubmissionIndex) -> Result<(crate::Exposure, Option<Arc<crate::png_output::CanvasPixels>>, Option<Vec<[f32; 4]>>)> {
+    fn collect(&self, renderer: &Renderer, slot: &mut Slot, submission: wgpu::SubmissionIndex) -> Result<(crate::display_stats::Reduction, Option<Arc<crate::png_output::CanvasPixels>>, Option<Vec<[f32; 4]>>)> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mapped = [slot.stats.pending().context("canvas exposure was not recorded")?].into_iter().chain(slot.readback.then_some(&slot.ring.readback)).chain(&slot.picture_errors).chain(slot.group_paints.iter().map(|p| &p.readback)).chain(slot.raw.as_ref().map(|raw| &raw.readback)).chain(slot.diagnostic_gpu.iter().flat_map(|gpu| gpu.readbacks())).collect::<Vec<_>>();
         for buffer in &mapped {
@@ -4360,7 +4532,7 @@ fn check_document(scene: &Scene, base: &Path, renderer: &Renderer, opened: &crat
         let pictures = Pictures::new(renderer, &document, base, true)?;
         for part in &pictures.worlds {
             if let EmbeddedPicture::World(world) = &*part.borrow() {
-                world.warn_enclosing_lights(&vork_time::Request::Numeric(0.));
+                world.warn_view_enclosures(&vork_time::Request::Numeric(0.));
             }
         }
     }
@@ -4381,10 +4553,10 @@ fn check_document(scene: &Scene, base: &Path, renderer: &Renderer, opened: &crat
 /// so it stops there.
 pub(crate) fn warm(scene: &Scene, base: &Path, renderer: &Renderer, display: crate::output_device::Target) -> Result<()> {
     let document = Document::new(scene, base)?;
-    let target = Target::new(renderer, scene.render.resolution, &document, base)?;
+    let target = Target::new(renderer, &document, base)?;
     target.set_display(renderer, &document, scene, base, display)?;
     target.set_raw(renderer, &document, base)?;
-    if renderer.release_preparation { return Ok(()); }
+    if renderer.noop() && renderer.recipe_capture.is_none() { return Ok(()); }
     document.install_images()?;
     let mut slot = target.slot(renderer, true, true, Vec::new());
     let frame = document.frame(&vork_time::Request::Numeric(0.))?;
@@ -4436,6 +4608,7 @@ fn same_delivery_settings(old: &vork_scene::Settings, new: &vork_scene::Settings
     }
     comparable.reconstruct = new.reconstruct;
     comparable.explicit_denoise = new.explicit_denoise;
+    comparable.fallback = new.fallback;
     comparable == *new
 }
 
@@ -4466,7 +4639,6 @@ impl Kept {
             (self.scene.clone(), self.admission_warnings.clone())
         })
     }
-    pub(crate) fn opened(&self) -> &crate::footage::Opened { &self.document.opened }
     #[cfg(test)]
     pub(crate) fn assert_movie_prepared(&self, renderer: &Renderer) -> Result<()> {
         self.document.media.borrow().assert_movie_prepared(renderer)
@@ -4479,7 +4651,7 @@ impl Kept {
         let mut hash = blake3::Hasher::new();
         hash.update(base.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
-        crate::identity::write(&mut hash, scene)?;
+        crate::identity::write::<_, vork_scene::v2::SceneFields>(&mut hash, scene)?;
         Ok(hash.finalize())
     }
 
@@ -4647,7 +4819,7 @@ impl Kept {
         let (document, document_warnings) = crate::warnings::Notices::capture(||
             Document::new_with_paints(&scene, base, None, opened)).map_err(scene_error)?;
         let (mut target, target_warnings) = crate::warnings::Notices::capture(||
-            Target::with_previous(renderer, scene.render.resolution, &document, base, previous)).map_err(scene_error)?;
+            Target::with_previous(renderer, &document, base, previous)).map_err(scene_error)?;
         // The view stage for the display the session's renders encode for: an authored view's program, inputs
         // and images are proved here, and the render finds the stage built.
         target.set_display(renderer, &document, &scene, base, display).map_err(scene_error)?;
@@ -4683,6 +4855,10 @@ pub(crate) struct Request {
     pub first_frame: usize,
     pub last_frame: usize,
     pub selected: Option<std::ops::RangeInclusive<u32>>,
+    pub chunk: Option<std::ops::RangeInclusive<u32>>,
+    pub output_start: usize,
+    pub cancellable_still: bool,
+    pub pipeline_timings_before: BTreeMap<String, f64>,
     pub png_depth: crate::PngDepth,
     pub exr_codec: crate::ExrCodec,
     /// Each destination's EXR storage (`output.color_space`), by path.
@@ -4694,18 +4870,20 @@ pub(crate) struct Request {
     pub diagnostics: bool,
     pub stop: Option<Arc<dyn crate::shot::StopSignal>>,
     pub profile_record: serde_json::Value,
-    pub export_identity: Option<String>,
+    pub export_identity: Option<shot::export_identity::Identity>,
     pub device_reused: bool,
     /// A session's document and GPU side from an earlier render on the same renderer, reused when this render
     /// resolves to the same scene.
     pub kept: Option<Box<Kept>>,
     pub published_canvas: bool,
     pub admission_warnings: crate::warnings::Notices,
+    /// The files the scene reads, which no output may replace.
+    pub inputs: crate::output_run::Inputs,
 }
 
 /// Render a canvas to the destinations a 3D shot writes: a PNG still, a directory of frames, EXR frames, MP4 or MOV.
 pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHandle<'_, Result<Arc<Renderer>>>, warnings: &crate::warnings::Collector, wall: Instant) -> Result<RenderedShot> {
-    let Request { reply_pixels, sample_window, scene, call, base, out, outputs, still, first_frame, last_frame, selected, png_depth, exr_codec, raw_colors, display, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused, sound, kept, published_canvas, opened, admission_warnings } = request;
+    let Request { reply_pixels, sample_window, scene, call, base, out, outputs, still, first_frame, last_frame, selected, chunk, output_start, cancellable_still, pipeline_timings_before, png_depth, exr_codec, raw_colors, display, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused, sound, kept, published_canvas, opened, admission_warnings, inputs } = request;
     let _capture = diagnostics.then(|| moda_engine::prof::capture(crate::canvas_timing::category));
     let parse_start = Instant::now();
     let [w, h] = scene.render.resolution;
@@ -4738,8 +4916,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         .clamp(1, crate::constants::CANVAS_MAX_WORKERS).min(frames);
     let may_replicate = limit > 1 && (forced_workers.is_some() || frames >= crate::constants::CANVAS_PARALLEL_MIN_FRAMES);
     let mut host_memory = may_replicate.then(|| crate::canvas_host_memory::Guard::new(diagnostics)).flatten();
-    let still_index = still.as_ref().map(|still| still.index);
-    let output_index = |frame: usize| still_index.unwrap_or((first_frame + frame) as u32);
+    let output_index = |frame: usize| (output_start + frame) as u32;
     if video {
         ensure_usage!(!no_write && !gpu_only, "video output cannot be combined with --no-write or --gpu-only");
         ensure_usage!(w % 2 == 0 && h % 2 == 0, "video output requires even dimensions");
@@ -4801,14 +4978,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     if diagnostics {
         shot::report_adapter(&renderer.adapter_info);
     }
-    // Receipts describe this request: timings from earlier renders on a retained device are excluded.
-    let pipeline_timings_before: std::collections::BTreeMap<String, f64> =
-        if device_reused { renderer.pipeline_timings().into_iter().collect() } else { Default::default() };
     let _gpu_capture = diagnostics.then(moda_engine::gpu_profile::capture_state);
     let gpu_profile = moda_engine::prof::gpu() && !diagnostics;
     if gpu_profile {
         let available = moda_engine::gpu_profile::enable(&renderer.device, &renderer.queue);
-        eprintln!("canvas GPU timestamps available: {available}; query resolution serializes frames");
+        let _ = writeln!(std::io::stderr(), "canvas GPU timestamps available: {available}; query resolution serializes frames");
     }
     for prepared in &prepared { prepared.validate_fallback_with_health(frames as u64, Some(&renderer.device), renderer.errors.health()).map_err(device)?; }
     let install_start = Instant::now();
@@ -4824,7 +4998,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             (target, notices)
         }
         None => crate::warnings::Notices::capture(||
-            Target::with_previous(&renderer, [w, h], &document, &base,
+            Target::with_previous(&renderer, &document, &base,
                 previous_delivery.as_deref().map(|kept| (kept, true)))).map_err(scene_error)?,
     };
     drop(previous_delivery);
@@ -4875,17 +5049,16 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let capacity = crate::canvas_parallel::ring_limit(free, output_slot_bytes, serial_capacity, full_capacity);
     let worker_limit = if free.is_some() { crate::canvas_parallel::replicas_for_ring(limit, capacity, full_capacity) } else { 1 };
     if diagnostics && can_replicate && worker_limit == 1 {
-        eprintln!("canvas concurrency: optional output ring unavailable; keep serial");
+        let _ = writeln!(std::io::stderr(), "canvas concurrency: optional output ring unavailable; keep serial");
     }
     let mut workers = 1;
     // Native encoders keep the serial ring. Optional output slots and histories
     // are reserved only when main's existing policy admits parallel rendering.
     let mut in_flight = serial_capacity;
-    // A range of a sequence is a chunk: it names its own sidecars. A still keeps the output's.
-    let chunk = selected.clone().filter(|_| still.is_none());
     // Replace the previous export only once the new picture and encoder settings are admitted.
     let output_run = if no_write || gpu_only { None } else {
-        Some(crate::output_run::OutputRun::begin(&out, selected.clone(), chunk.is_some())?)
+        Some(crate::output_run::OutputRun::begin(&out, &[Output::Color], selected.clone().unwrap_or(first_frame as u32..=last_frame as u32),
+            crate::output_run::Selection::of(still.is_some(), chunk.is_some()), &inputs)?)
     };
     let before_encoder = host_memory.as_ref().filter(|_| video).and_then(|host| host.sample(None));
     let encoder_open_start = diagnostics.then(Instant::now);
@@ -4897,17 +5070,16 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let encoder_start_ms = if video { encoder_prepare_ms + encoder_open_start.map_or(0., |s| s.elapsed().as_secs_f64() * 1000.) } else { 0. };
     let native_frames = RefCell::new(surfaces.into_iter().map(|surfaces| NativeCanvasFrame { surfaces, frame: None, diagnostic_gpu: None }).collect::<Vec<_>>());
     target.pictures.sample_window = sample_window;
-    let cancellable_still = reply_pixels.is_some() || (at.is_some() && !video && stop.as_ref().is_some_and(|s| s.superseding()));
     target.pictures.stop_still = stop.clone().filter(|_| cancellable_still);
     let mut slots: Vec<Option<Slot>> = (0..in_flight).map(|_| Some(target.slot(&renderer, pngs || reply_pixels.is_some(), raws, Vec::new()))).collect();
     let png_writers: Vec<_> = directory_paths.iter().filter(|path| pngs && !is_exr(path)).map(|path|
-        crate::png_output::FrameOutputWriter::canvas(path.clone(), w, h, in_flight, output_index(0) as usize, display.display)).collect();
+        crate::png_output::FrameOutputWriter::canvas(path.clone(), output_run.as_ref().expect("canvas output run").sink(path), w, h, in_flight, output_index(0) as usize, display.display)).collect();
     let raw_writers: Vec<_> = directory_paths.iter().filter(|path| raws && is_exr(path)).map(|path|
-        crate::png_output::FrameOutputWriter::canvas_exr(path.clone(), w, h, exr_codec, in_flight, output_index(0) as usize,
+        crate::png_output::FrameOutputWriter::canvas_exr(path.clone(), output_run.as_ref().expect("canvas output run").sink(path), w, h, exr_codec, in_flight, output_index(0) as usize,
             (fps.numerator() as i32, fps.denominator() as u32), raw_colors[path])).collect();
     let groups = document.worlds.iter().filter(|part| part.is_group()).count();
     let group_count = if groups > 0 { format!(", {groups} group compositor(s)") } else { String::new() };
-    eprintln!("render: canvas {w}x{h}; {frames} frames; {} text and {} path node(s), {} world(s){group_count}", document.texts.len(),
+    let _ = writeln!(std::io::stderr(), "render: canvas {w}x{h}; {frames} frames; {} text and {} path node(s), {} world(s){group_count}", document.texts.len(),
         document.items.iter().filter(|item| matches!(item.node.kind, crate::canvas_draw::Kind::Path(_))).count(), document.worlds.len() - groups);
     let world_settings: Vec<_> = target.pictures.worlds.iter().enumerate().filter_map(|(index, picture)| {
         let mut settings = match &*picture.borrow() {
@@ -4915,13 +5087,13 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             EmbeddedPicture::Group(_) => return None,
         };
         let name = document.items[document.worlds[index].item].name.as_str();
-        eprintln!("render: canvas world {index} {name:?}; {}; {}",
+        let _ = writeln!(std::io::stderr(), "render: canvas world {index} {name:?}; {}; {}",
             profile_record["name"].as_str().unwrap_or_default(), shot::world_settings_summary(&settings));
         settings["composition_index"] = index.into();
         settings["composition"] = (!name.is_empty()).then_some(name).into();
         Some(settings)
     }).collect();
-    vork_slang::progress::phase("Rendering frames", frames);
+    vork_slang::progress::phase(vork_slang::progress::Phase::Render("Rendering frames"), frames);
     let setup_host = diagnostics.then(moda_engine::prof::take_capture);
     let loop_start = Instant::now();
     let mut metadata_frames = Vec::new();
@@ -4937,7 +5109,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let optional_budget = host_memory.as_ref().and_then(|host| crate::canvas_parallel::budget(&renderer.device,
         cfg!(not(target_os = "macos")) && renderer.adapter_info.device_type == wgpu::DeviceType::DiscreteGpu, host.clone()));
     if diagnostics && worker_limit > 1 && optional_budget.is_none() {
-        eprintln!("canvas concurrency: memory counters unavailable; keep serial");
+        let _ = writeln!(std::io::stderr(), "canvas concurrency: memory counters unavailable; keep serial");
     }
     let worker_limit = if optional_budget.is_some() { worker_limit } else { 1 };
     let result = std::thread::scope(|scope| -> Result<()> {
@@ -4971,7 +5143,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     let engine = moda_engine::Engine::from_draw_resources(draw).map_err(device)?;
                     let mut engine = crate::canvas_draw::Engine::with_engine(renderer, engine);
                     engine.share_images(shared_images);
-                    let mut target = Target::with_pictures(renderer, [w, h], prepared.float, pictures, std::rc::Rc::new(engine));
+                    let mut target = Target::with_pictures(renderer, prepared.page.size, prepared.float, pictures, std::rc::Rc::new(engine));
                     *target.finish.get_mut() = finish;
                     *target.picture.get_mut() = raw_stage.map(|stage| InstalledStage { stage, warnings: Default::default() });
                     if let Some(stage) = display_stage {
@@ -5145,7 +5317,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     slots[frame % in_flight] = Some(slot);
                     let submission = submission.map_err(RetryCanvas::error)?;
                     if diagnostics && !reported_worker_frame {
-                        eprintln!("canvas concurrency: worker completed frame {}", output_index(frame));
+                        let _ = writeln!(std::io::stderr(), "canvas concurrency: worker completed frame {}", output_index(frame));
                         reported_worker_frame = true;
                     }
                     submission
@@ -5173,7 +5345,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 let _profile = moda_engine::prof::span("canvas.output.wait_readback");
                 target.collect(&renderer, slot, submission.clone())
             };
-            let (mut e, rgba, raw) = match collected {
+            let (reduction, rgba, raw) = match collected {
                 Ok(collected) => collected,
                 // A video cannot skip a frame; per-frame files can, so the rest of the range renders.
                 Err(error) if encoders.is_empty() && refused.skip(output_index(frame), &error) => {
@@ -5190,7 +5362,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             // display: a full channel is the colour asked for. A float canvas (a world, an authored view, an
             // image graph, linear light) and Display P3 code values shown as sRGB pass a view whose result can
             // run out of display range.
+            let mut e = reduction.exposure;
             if as_authored { e.clipped = None; }
+            shot::warn_incomplete_coverage(Some(e), reduction.uncovered_pixels, slot.expect_full_coverage, output_index(frame));
             let _profile = moda_engine::prof::span("canvas.output.deliver");
             if let Some(path) = video_paths.iter().find(|path| mp4 && shot::mp4_destination(path)) {
                 ensure_usage!(e.coverage == 1.,
@@ -5341,7 +5515,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                             slot_bytes.saturating_mul(extra as u64))
                     });
                     if diagnostics {
-                        eprintln!("canvas concurrency: host admission at frame {frame}; worker_bytes={bytes}, available={}, source={}, reserve={reserve}, wanted={wanted}, admitted={}",
+                        let _ = writeln!(std::io::stderr(), "canvas concurrency: host admission at frame {frame}; worker_bytes={bytes}, available={}, source={}, reserve={reserve}, wanted={wanted}, admitted={}",
                             sample.available, sample.source, admitted.unwrap_or(workers));
                     }
                     if let Some(count) = admitted {
@@ -5364,7 +5538,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                                     host.release_workers(lane_claims.drain(workers - 1..).sum());
                                     slots.truncate(in_flight + crate::canvas_parallel::extra_slots(in_flight, capacity, workers));
                                     if workers == 1 { target.engine.publish_masks(false); }
-                                    if diagnostics { eprintln!("canvas concurrency: thread unavailable at frame {frame}; keep {workers} workers"); }
+                                    if diagnostics { let _ = writeln!(std::io::stderr(), "canvas concurrency: thread unavailable at frame {frame}; keep {workers} workers"); }
                                     break;
                                 }
                                 Err(error) => return Err(error),
@@ -5383,7 +5557,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 schedule.resized(in_flight);
                 if diagnostics && previous != workers {
                     let reason = if previous < workers { "host memory admitted" } else { "throughput retired lane" };
-                    eprintln!("canvas concurrency: {previous} -> {workers} at frame {frame}; {reason}; slots={in_flight}");
+                    let _ = writeln!(std::io::stderr(), "canvas concurrency: {previous} -> {workers} at frame {frame}; {reason}; slots={in_flight}");
                 }
             }
             let window = if !pool.is_empty() || encoders.is_empty() || completion_handoff { in_flight } else { crate::constants::FRAMES_IN_FLIGHT.div_ceil(2).min(in_flight) };
@@ -5512,11 +5686,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 moda_engine::gpu_profile::resolve_into_prof(&renderer.device, &renderer.queue);
             }
             if moda_engine::prof::on() {
-                eprintln!("canvas profile frame {frame} cumulative: {}", moda_engine::prof::report_json());
-                eprintln!("canvas residency frame {frame} cumulative: {}", target.engine.profile_counters());
-                eprintln!("canvas change kinds frame {frame} cumulative: {}", document.change_counters());
+                let _ = writeln!(std::io::stderr(), "canvas profile frame {frame} cumulative: {}", moda_engine::prof::report_json());
+                let _ = writeln!(std::io::stderr(), "canvas residency frame {frame} cumulative: {}", target.engine.profile_counters());
+                let _ = writeln!(std::io::stderr(), "canvas change kinds frame {frame} cumulative: {}", document.change_counters());
                 if let Some(retained) = document.retained.borrow().as_ref() {
-                    eprintln!("canvas plan cache frame {frame} cumulative: {}", retained.profile_counters());
+                    let _ = writeln!(std::io::stderr(), "canvas plan cache frame {frame} cumulative: {}", retained.profile_counters());
                 }
             }
             pending.push_back((frame, time, frame_start, Some(submission)));
@@ -5544,10 +5718,10 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 schedule.plan_refreshed(in_flight);
                 stable_after_refresh = Some((0, target.engine.serial_mask_captures()));
                 crate::canvas_host_memory::take_serial_growth();
-                if diagnostics { eprintln!("canvas concurrency: plan refresh at frame {retry_from}; {reason}; resume serial publication"); }
+                if diagnostics { let _ = writeln!(std::io::stderr(), "canvas concurrency: plan refresh at frame {retry_from}; {reason}; resume serial publication"); }
             } else {
                 memory_refused = true;
-                if diagnostics { eprintln!("canvas concurrency: memory reservation refused; retry serial at frame {retry_from}"); }
+                if diagnostics { let _ = writeln!(std::io::stderr(), "canvas concurrency: memory reservation refused; retry serial at frame {retry_from}"); }
             }
             continue;
         }
@@ -5592,14 +5766,12 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     // An interrupted render's count is the frames it delivered; the refused ones were rendered too.
     refused.finish(if interrupted { frames + refused.count() } else { frames })?;
     if gpu_profile {
-        eprintln!("canvas counted GPU work: {}", serde_json::to_string(&moda_engine::gpu_profile::take_counters())?);
+        let _ = writeln!(std::io::stderr(), "canvas counted GPU work: {}", serde_json::to_string(&moda_engine::gpu_profile::take_counters())?);
     }
     if moda_engine::prof::on() {
-        eprintln!("canvas host profile (inclusive process totals): {}", moda_engine::prof::report_json());
+        let _ = writeln!(std::io::stderr(), "canvas host profile (inclusive process totals): {}", moda_engine::prof::report_json());
     }
-    let mut sidecars = Vec::new();
-    let mut exposures = Vec::new();
-    let mut pending_metadata = Vec::new();
+    let mut publication = shot::Publication::default();
     let mut render_settings = serde_json::json!({
         "profile": profile_record, "resolution": [w, h], "frames": frames, "canvas": true,
     });
@@ -5612,7 +5784,6 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         render_settings["worlds"] = world_settings.into();
     }
     for path in out.iter().filter(|_| output_run.is_some()) {
-        let meta_path = shot::sidecar_path(path, "meta.json", chunk.as_ref());
         // The exposure report and the display's name describe the frame encoded for the display: PNG and video.
         // An EXR holds the picture a reader takes, unclamped, and names its colour itself.
         let viewed = !is_exr(path);
@@ -5620,55 +5791,27 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             if !viewed { frame["exposure"] = serde_json::Value::Null; }
             frame
         }).collect();
-        let mut meta = serde_json::json!({
-            "version": 3, "fps": fps, "frames": frame_rows, "object_ids": {},
-            "warnings": warnings.snapshot(), "profile": profile_record, "render_settings": render_settings, "canvas": {"size": [w, h]},
-        });
-        if shot::mp4_destination(path) && let Some(identity) = &export_identity {
-            shot::export_identity::record(&mut meta, identity, path)?;
-        }
-        if let Some(summary) = shot::exposure_summary(&frame_exposures).filter(|_| viewed) {
-            meta["exposure"] = summary.clone();
-            exposures.push(serde_json::json!({"output": path, "exposure": summary}));
-        }
-        // Every viewed picture's sidecar names the display it is encoded for, sRGB included, as its PNG's colour
-        // chunk and its video stream do. An EXR is not encoded for a display and names its colour itself.
-        if viewed {
-            meta["output_display"] = serde_json::to_value(display.display)?;
-            if !is_video(path) { meta["output_png_depth"] = 8.into(); }
-        }
-        if let Some(parent) = meta_path.parent() { std::fs::create_dir_all(parent)?; }
-        pending_metadata.push((meta_path.clone(), serde_json::value_to_vec_pretty(&meta)?));
-        sidecars.push(meta_path);
+        let meta = serde_json::json!({"object_ids": {}, "canvas": {"size": [w, h]}});
+        publication.picture_meta(path, chunk.as_ref(), fps, frame_rows, warnings, &render_settings, meta,
+            export_identity.as_ref(), display, png_depth, viewed, if viewed { &frame_exposures } else { &[] })?;
     }
-    let pipeline_creation_ms: Vec<_> = renderer.pipeline_timings().into_iter().filter_map(|(name, ms)| {
-        let delta = ms - pipeline_timings_before.get(&name).copied().unwrap_or(0.);
-        (delta > 0.).then_some((name, delta))
-    }).collect();
     let stages_end = Instant::now();
-    let mut report = serde_json::json!({
-        "version": 4, "device": renderer.adapter_info.name, "backend": format!("{:?}", renderer.adapter_info.backend),
-        "pipeline_cache_supported": renderer.pipeline_cache_supported(), "pipeline_cache_status": renderer.compiler.cache_report().status,
-        "pipeline_cache_input_bytes": renderer.compiler.cache_report().input_bytes, "pipeline_cache_rejection": renderer.compiler.cache_report().rejection,
-        "pipeline_creation_ms": pipeline_creation_ms,
-        "frames": frames, "frame_start": at.is_none().then_some(first_frame), "still_time": at, "resolution": [w, h], "canvas": true,
-        "png_write": pngs, "exr_write": raws, "video_write": video, "output": out,
-        "encoder_finish_ms": encoder_finish_ms, "scene_parse_ms": scene_parse_ms, "install_ms": install_ms,
-        "device_ms": if device_reused { 0. } else { renderer.startup.as_secs_f64() * 1000. },
-        "first_frame_ms": first_frame_ms, "ready_ms": (loop_start - wall).as_secs_f64() * 1000.,
-        "loop_wall_ms": (stages_end - loop_start).as_secs_f64() * 1000., "wall_ms": (stages_end - wall).as_secs_f64() * 1000.,
-    });
-    // The completed rows already are JSON values; json! would serialize a
-    // borrowed copy of every per-frame diagnostic into a second value tree.
-    report["samples"] = serde_json::Value::Array(samples);
-    // Canvas painting records no per-pass GPU spans; its compile and encode stages are timed.
-    let (stages, pipeline_cache_saves) = crate::timing::stages(&renderer.device, wall, stages_end, crate::timing::StageTotals {
+    let mut report = shot::Publication::report_header(&renderer, &pipeline_timings_before, wall, stages_end, crate::timing::StageTotals {
         setup_ms: (loop_start - wall).as_secs_f64() * 1000., first_frame_ms, frames_ms: (stages_end - loop_start).as_secs_f64() * 1000.,
         gpu_spans_ms: Vec::new(), denoise_busy_ms: 0., denoise_wait_ms: 0.,
-    });
-    report["stages"] = stages;
-    report["pipeline_cache_saves"] = serde_json::to_value(pipeline_cache_saves)?;
-    report["pipeline_cache_save_pending"] = renderer.compiler.save_pending().into();
+    }, device_reused,
+        frames, first_frame, at, [w, h], &out, serde_json::json!({
+            "canvas": true,
+            "png_write": pngs,
+            "exr_write": raws,
+            "video_write": video,
+            "encoder_backend": shot::common_encoder_backend(&encoders),
+            "encoder_finish_ms": encoder_finish_ms,
+            "scene_parse_ms": scene_parse_ms,
+            "install_ms": install_ms
+        }))?;
+    report["samples"] = serde_json::Value::Array(samples);
+
     if diagnostics {
         report["breakdown"] = crate::canvas_timing::total(report["samples"].as_array().unwrap(), setup_host.as_ref().unwrap(), encoder_start_ms, encoder_finish_ms);
         report["stages"]["gpu_ms"] = report["breakdown"]["gpu_busy_ms"].clone();
@@ -5676,19 +5819,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         report["retained_gpu_bytes"] = renderer.residency.retained_bytes().into();
     }
     report["render_settings"] = render_settings;
-    report["device_reused"] = device_reused.into();
     report["install_reused"] = install_reused.into();
-    if diagnostics { eprintln!("render: {workers} canvas frame worker(s)"); }
-    report["interrupted"] = interrupted.into();
-    report["warnings"] = serde_json::to_value(warnings.snapshot())?;
-    report["sidecars"] = serde_json::to_value(sidecars)?;
-    report["exposure"] = exposures.into();
-    if let Some(run) = &output_run {
-        shot::write_picture_timings(&out, chunk.as_ref(), &mut report)?;
-        run.complete(&pending_metadata)?;
-    }
-    #[cfg(feature = "frame-profile")]
-    crate::frame_profile::report(&report);
+    if diagnostics { let _ = writeln!(std::io::stderr(), "render: {workers} canvas frame worker(s)"); }
+    publication.finish(&mut report, interrupted, warnings, &out, chunk.as_ref(), output_run.as_ref())?;
     Ok(RenderedShot::canvas(report, install_reused, encoders, renderer, Kept { scene, base, call, document, target,
         admission_warnings, document_warnings, target_warnings, image_warnings }))
 }
@@ -5709,6 +5842,62 @@ mod paint_tests;
 mod canvas_regressions {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn faded_text_visits_paint_ranges_linearly() {
+        use crate::canvas_draw::TextPart;
+        use moda_text::{ops::TextNodeSpec, vector::ops::GlyphXform};
+
+        const N: usize = 512;
+        let paths: Vec<_> = (0..N).map(|cp| vec![(TextUnit::Words, cp / 2, 0.75), (TextUnit::Glyphs, cp, 0.5)]).collect();
+        let transforms = Arc::new(vec![GlyphXform::IDENTITY; N]);
+        let mut specs: Vec<_> = (0..N).map(|cp| TextNodeSpec {
+            node_id: "fill".into(),
+            unit_range: Some(cp..cp + 1),
+            unit_transforms: transforms.clone(),
+            ..Default::default()
+        }).collect();
+        specs.extend((0..N).step_by(4).map(|cp| TextNodeSpec {
+            node_id: "stroke".into(),
+            unit_range: Some(cp..cp + 2),
+            unit_transforms: transforms.clone(),
+            ..Default::default()
+        }));
+
+        let paints: Vec<_> = (0..N).map(|cp| Some(moda_scene::value::Value::String(cp.to_string()))).collect();
+        TEXT_PAINT_INTERSECTIONS.with(|count| count.set(0));
+        let mut out = Vec::new();
+        let parts = Document::compose_text_parts(&paths, 0..N, 0, &specs, &mut [0..N, N..specs.len()], &paints, [1., 1.], &mut out);
+        let mut next = 0;
+        assert_eq!(parts.len(), N / 2);
+        for (word, part) in parts.iter().enumerate() {
+            let TextPart::Group { opacity, children } = part else { panic!("expected word group") };
+            assert_eq!(*opacity, 0.75);
+            assert_eq!(children.len(), 2);
+            for (offset, part) in children.iter().enumerate() {
+                let cp = word * 2 + offset;
+                let TextPart::Group { opacity, children } = part else { panic!("expected glyph group") };
+                assert_eq!(*opacity, 0.5);
+                assert_eq!(children.len(), if word % 2 == 0 { 2 } else { 1 });
+                for (part, name) in children.iter().zip(["fill", "stroke"]) {
+                    match part {
+                        TextPart::Paint { sub, paint, .. } if name == "fill" => {
+                            assert_eq!(*sub, next);
+                            assert_eq!(Some(paint), paints[cp].as_ref());
+                        }
+                        TextPart::Batch(index) if name == "stroke" => assert_eq!(*index, next),
+                        _ => panic!("unexpected text part {part:?}"),
+                    }
+                    assert_eq!(out[next].node_id, name);
+                    assert_eq!(out[next].unit_range, Some(cp..cp + 1));
+                    next += 1;
+                }
+            }
+        }
+        assert_eq!(out.len(), N + N / 2);
+        let intersections = TEXT_PAINT_INTERSECTIONS.with(|count| count.get());
+        assert!(intersections <= 4 * N, "visited {intersections} paint ranges");
+    }
 
     #[test]
     #[ignore = "requires case-sensitive storage, supported GPU and pinned Slang"]

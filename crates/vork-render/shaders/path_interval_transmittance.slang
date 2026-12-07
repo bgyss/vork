@@ -9,18 +9,21 @@
         }
         if(segment.varying) {
             let validate_only=segment.majorant<=0. && !segment.exponential;
-            float candidate=segment.end;
-            if(segment.majorant>0.) candidate=medium_candidate(cursor,segment.majorant,rng VORK_WORK_ARGUMENT);
+            float candidate=segment.end,proposal_rate=0.;
+            if(segment.majorant>0.) candidate=next_medium_proposal(segment,origin,direction,cursor,segment.end,false,proposal_rate,rng VORK_WORK_ARGUMENT);
             else if(validate_only) candidate=lerp(cursor,segment.end,path_random(rng));
             // A zero bound still requires one coefficient validation, even if
             // rounding places the sample exactly at the interval endpoint.
-            while(validate_only || candidate<segment.end) {
+            let ratio_proposals_limit=medium_distance_steps(cursor,segment.end);
+            for(uint trips=0u;;trips++) {
+                if(!validate_only && !(candidate<segment.end)) break;
+                if(loop_exhausted(trips,ratio_proposals_limit,REG_LOOP_SITE_RATIO_PROPOSALS)) {return float3(0.);}
                 let point=medium_at(segment,origin+direction*candidate VORK_WORK_ARGUMENT);
                 if(!point.valid) {return float3(0.);}
                 if(validate_only) break;
-                attenuation*=float3(1.)-medium_finite_extinction(point)/segment.majorant;
+                attenuation*=float3(1.)-medium_finite_extinction(point)/proposal_rate;
                 if(!any(attenuation>float3(0.))) {return float3(0.);}
-                candidate=medium_candidate(candidate,segment.majorant,rng VORK_WORK_ARGUMENT);
+                candidate=next_medium_proposal(segment,origin,direction,candidate,segment.end,false,proposal_rate,rng VORK_WORK_ARGUMENT);
             }
         }else
 #endif

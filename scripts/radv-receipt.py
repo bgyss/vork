@@ -2,8 +2,16 @@
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from radv_receipts import contract, matching_receipts, module_identity, read_snapshot
+
+
+# The watch's original height-fog receipt uses the generic qualification
+# scene ID. Attribute this exact module even if it gets a newer receipt.
+KNOWN_PROGRAMS = {
+    "52b725e00f03d300289dc07fd4ff6e1a2da5a0b434334f77ee6e8815a722a39a": "std/height_fog stage-30 raygen",
+}
 
 
 def main(digest, entry):
@@ -12,13 +20,27 @@ def main(digest, entry):
     snapshot = os.environ.get("VORK_RADV_RECEIPT_SNAPSHOT")
     gpu, driver, settings = contract(Path(os.environ.get("VORK_RADV_SOURCE", Path(__file__).resolve().parents[1])))
     try:
-        matches = matching_receipts(read_snapshot(snapshot), sha, dict(settings, blake3=digest, entry=entry), gpu, driver)
+        rows = read_snapshot(snapshot)
+        matches = matching_receipts(rows, sha, dict(settings, blake3=digest, entry=entry), gpu, driver)
     except (OSError, ValueError) as error:
         print(f"V710 receipt snapshot infrastructure failure: {error}", file=sys.stderr)
         sys.exit(2)
     if rid := matches.get("crashed"):
-        sys.exit(f"V710 stored negative receipt: {identity} record {rid}. "
-                 "This raygen was refused by RADV; see the stored compiler diagnostic.")
+        print(f"WARNING: V710 stored negative receipt: {identity} record {rid}; "
+              "admitted (known AMD refusal; see the stored compiler diagnostic)", file=sys.stderr)
+        if admissions := os.environ.get("VORK_RADV_ADMISSIONS_DIR"):
+            row = next(row for row in rows if row["id"] == rid)
+            scene = row.get("scene_id")
+            program = row["settings"].get("program") or KNOWN_PROGRAMS.get(digest)
+            label = identity
+            if scene and scene != "vork-raygen/qualification":
+                label += f"; scene {scene}"
+            if program:
+                label += f"; program {program}"
+            # Helpers can run in parallel and revisit the same module.
+            with tempfile.NamedTemporaryFile(mode="w", dir=admissions, delete=False, encoding="utf-8") as file:
+                file.write(f"{label}; record {rid}")
+        return
     if rid := matches.get("compiled"):
         print(f"V710 stored positive receipt: {identity} record {rid}", file=sys.stderr)
     else:

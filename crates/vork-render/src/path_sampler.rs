@@ -292,6 +292,52 @@ import path_sampler;
 }
 
 #[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn photon_slots_cover_all_wavelength_strata() -> Result<()> {
+    // Compile the launcher's stratum assignment without the transport queues.
+    let (_, spectral) = include_str!("passes/path_photons.slang")
+        .split_once("static const uint photon_wavelength_strata").unwrap();
+    let (assignment, _) = spectral.split_once("float photon_wavelength(").unwrap();
+    let source = format!(r#"
+import vork_sampling;
+static const uint photon_wavelength_strata{assignment}
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
+    let seed = pixel_hash(id.x / 2048u + 17u);
+    let pass_index = id.x % 2048u;
+    for (uint group = 0; group < 5; ++group) {{
+        let slot = group * 4u;
+        output[id.x * 5u + group] = float4(
+            photon_slot_stratum(slot, pass_index, seed),
+            photon_slot_stratum(slot + 1u, pass_index, seed),
+            photon_slot_stratum(slot + 2u, pass_index, seed),
+            photon_slot_stratum(slot + 3u, pass_index, seed));
+    }}
+}}"#);
+    let values = sample_shader(&source, 128, 5)?;
+    let passes = values.len() / 5;
+    let mut balanced = true;
+    for slots in [8, 16, 17] {
+        let mut bins = [0; 16];
+        for pass in values.chunks_exact(5) {
+            let offset = pass[0][0] as usize;
+            for (slot, &stratum) in pass.iter().flatten().take(slots).enumerate() {
+                let stratum = stratum as usize;
+                assert_eq!(stratum, (slot + offset) % bins.len());
+                bins[stratum] += 1;
+            }
+        }
+        let expected = (slots * passes) as f64 / 16.;
+        let extra = (slots % 16) as f64 / 16.;
+        let tolerance = 6. * (passes as f64 * extra * (1. - extra)).sqrt();
+        eprintln!("{slots} slots over {passes} passes: {bins:?}, expected {expected} ± {tolerance}");
+        balanced &= bins.iter().all(|&count| (count as f64 - expected).abs() <= tolerance);
+    }
+    assert!(balanced, "emitted photon strata are imbalanced");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn analytic_roulette_preserves_support_and_weights_sampler_bins() -> Result<()> {
     let source = r#"
@@ -323,57 +369,60 @@ import path_sampler;
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn opaque_pilot_sample_counts_follow_rgb_tolerance() -> Result<()> {
+fn pilot_sample_counts_follow_relative_luminance_error() -> Result<()> {
     let source = r#"
 import path_moment;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let cap = 64u;
-    let thresholds = float3(0., .01, 1.);
-    float4 counts = 0.;
-    for (uint j = 0; j < 3; j++) {
-        let budget = path_required_samples(1., 1., 0., cap, thresholds[j]);
-        for (uint i = 0; i < cap; ++i) {
-            if (path_admitted(uint2(2,2), uint(counts[j]), budget, cap)) counts[j]++;
-        }
-    }
-    // Quiet at the first checkpoint. The opposite monitor sees light
-    // before the next doubling, so the last 32 planes should be traced.
+    let budget = path_required_samples(.5, cap, .125);
+    PathMoment m = {};
     for (uint i = 0; i < cap; ++i) {
-        let required = path_required_samples(i < 32u ? 0. : 1., 0., 0., cap, .01);
-        if (path_admitted(uint2(2,2), uint(counts.w), required, cap)) counts.w++;
+        if (i == 16u)
+            m.tail_fraction = path_tail_fraction(cap, i, m.squared_weights, budget);
+        if (!path_selected(uint2(2,2), i, m, cap, id.x)) continue;
+        let w = path_sample_weight(uint2(2,2), i, m, cap, id.x);
+        m.squared_weights = (1. - w) * (1. - w) * m.squared_weights + w * w;
+        m.count++;
     }
-    output[id.x] = counts;
+    output[id.x] = float4(path_required_samples(.5, cap, 0.), budget,
+                          path_required_samples(.5, cap, 1.), 1. / m.squared_weights);
 }"#;
-    // Equal deviation and allowance allocate one quarter of the 48 follow-up samples.
-    assert_eq!(sample_shader(source, 1, 1)?[0], [64., 28., 17., 48.]);
+    let row = sample_shader(source, 1, 1)?[0];
+    assert_eq!(row[..3], [64., 32., 16.]);
+    // Sixteen pilot planes and 7/16 and 14/32 of the tail blocks.
+    let effective = 64_f32.powi(2) / (16. + 16_f32.powi(2) / 7. + 32_f32.powi(2) / 14.);
+    ensure!((row[3] - effective).abs() < 0.001, "effective sample count {}", row[3]);
     Ok(())
 }
 
 #[test]
-#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn calibration_observes_translated_periodic_bands() -> Result<()> {
+#[ignore = "requires supported GPU and pinned Slang"]
+fn own_pilot_preserves_fixed_exposure_weight() -> Result<()> {
+    // Condition on a bright pilot followed by a different, time-varying
+    // suffix. Only the independent choice within each group changes.
     let source = r#"
 import path_moment;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
-    float4 observed = 0.;
-    for (uint i = 0; i < 1024; ++i) {
-        for (uint f = 0; f < 4; ++f) {
-            let p = calibration_pair(uint2(i % 32, i / 32), uint2(2048, 64), 7, f);
-            if (((p + id.x) % 64u) < 32u) observed[f]++;
-        }
+    let cap = 87u;
+    let xy = uint2(2,2);
+    PathMoment m = {};
+    float sum = 0.;
+    for (uint i = 0; i < cap; i++) {
+        let value = i < 16u ? 3. : float((i * 17u) % 23u) / 23.;
+        sum += value;
+        if (i == 16u) m.tail_fraction = path_tail_fraction(cap, i, 1. / 16., 19.);
+        if (i == 64u) m.tail_fraction = 1.;
+        if (!path_selected(xy, i, m, cap, id.x)) continue;
+        m.mean.x += (value - m.mean.x) * path_sample_weight(xy, i, m, cap, id.x);
+        m.count++;
     }
-    output[id.x] = observed;
+    output[id.x] = float4(m.mean.x, sum / float(cap), 0., 0.);
 }"#;
-    let samples = sample_shader(source, 1, 1)?;
-    // Exactly half of the full image is bright for every translation.
-    for observations in &samples {
-        for &hits in observations {
-            assert!((hits - 512.).abs() < 80., "{observations:?}");
-        }
-    }
-    assert!(samples.iter().any(|v| v[0] != v[1]));
+    let rows = sample_shader(source, 256, 1)?;
+    let residual = rows.iter().map(|row| f64::from(row[0] - row[1])).sum::<f64>() / rows.len() as f64;
+    ensure!(residual.abs() < 0.004, "mean error against the fixed exposure {residual}");
     Ok(())
 }
 
@@ -471,4 +520,101 @@ fn sample_shader(source: &str, groups: u32, vectors_per_thread: u64) -> Result<V
     let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
     r.errors.check()?;
     Ok(values.to_vec())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn localized_pilot_features_match_fixed_exposures() -> Result<()> {
+    use serde_json::json;
+    let r = test_renderer()?;
+    // Each 16-pixel cell contains one feature. Four columns and eight rows
+    // cover the monitor lattice. Three bands hold luminous features. The fourth samples a black silhouette.
+    let (width, height) = (64usize, 512usize);
+    let camera = r#"
+struct Inputs {};
+CameraRay camera(CameraContext c, Inputs i) {
+    let pixel = uint2(c.uv * c.film_size);
+    let cell = pixel / 16u;
+    let local = int2(pixel % 16u) - int2(4u + cell.x, 4u + cell.y % 8u);
+    let shape = cell.y / 8u;
+    let feature = all(local >= 0) && local.x < (shape == 0u ? 1 : 2)
+                                  && local.y < (shape == 2u ? 2 : 1);
+    // Fine aperture stripes keep the light well supported but noisy under a
+    // stratified prefix. Every ray hits the same opaque emissive surface.
+    let bright = frac(657. * c.lens_sample.x + 317. * c.lens_sample.y) < .5;
+    CameraRay ray;
+    ray.origin = c.origin; ray.direction = c.forward;
+    ray.t_min = .01; ray.t_max = 10.;
+    ray.weight = float3(feature ? (bright ? 1.32 : .68) : 1.);
+    if (shape == 3u) {
+        ray.origin.x = feature && bright ? 3. : 5.;
+        ray.weight = float3(1.);
+    }
+    return ray;
+}"#;
+    let doc = json!({"version":2,"render":{"resolution":[width,height],"camera":"cam","background":"transparent"},
+        "programs":{"striped":{"source":camera}},
+        "materials":{"black":{"inputs":{"base_weight":0,"specular_weight":0}},"emitter":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1,"emission_color":[1,1,1]}}},
+        "nodes":[{"type":"camera","name":"cam","translation":[0,0,1],"material":{"program":"striped"}},
+                 {"type":"mesh","geometry":{"std":"box","size":[2,2,0.01]},"materials":["emitter"]},
+                 {"type":"mesh","translation":[3,0,0],"geometry":{"std":"box","size":[1,1,0.01]},"materials":["black"]}]});
+    let render = |seed, adaptive| -> Result<_> {
+        let mut scene = test_scene(doc.clone(), Path::new("."))?;
+        scene.render.settings = vork_scene::Profile::load("std/path")?
+            .resolve(&serde_json::from_value(json!({"samples":64,"seed":seed,"denoise":false}))?)?;
+        let vork_scene::v2::Integrator::Path(path) = &mut scene.render.settings.integrator else { unreachable!() };
+        path.quality.film_filter.width = 0.49;
+        path.quality.adaptive.enabled = adaptive;
+        path.quality.adaptive.noise_threshold = 0.01;
+        let mut scene = r.install(scene, Path::new("."))?;
+        let mut slot = scene.create_frame_slot(&r, ReadbackPrecision::Float)?;
+        let image = scene.render_frame(&r, &mut slot, 0.)?.linear_rgba.context("missing film")?;
+        let counts = if adaptive {
+            let moments = scene.transients.buffer(&r.device, "path adaptive moments",
+                (width * height) as u64 * constants::PATH_MOMENT_BYTES,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+            emitter_weights::tests::read(&r, &moments)?.chunks_exact(constants::PATH_MOMENT_BYTES as usize / 4)
+                .map(|m| m[5].to_bits()).collect()
+        } else { Vec::new() };
+        Ok((image, counts))
+    };
+    let mut squared = [0.; 4];
+    let mut counts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for seed in [17u32, 31, 53, 79] {
+        let (fixed, _) = render(seed, false)?;
+        let (adaptive, admitted) = render(seed, true)?;
+        for row in 0..32 {
+            let shape = row / 8;
+            for col in 0..4 {
+                for dy in 0..(1 + usize::from(shape == 2)) {
+                    for dx in 0..(1 + usize::from(shape > 0)) {
+                        let x = col * 16 + 4 + col + dx;
+                        let y = row * 16 + 4 + row % 8 + dy;
+                        if x % 4 == (y / 4) % 2 && y % 4 == 1 { continue; }
+                        let i = y * width + x;
+                        counts[shape].push(admitted[i]);
+                        let channel = if shape == 3 {
+                            ensure!(fixed[i][0] == 0. && fixed[i][3] > 0. && fixed[i][3] < 1.,
+                                "expected black silhouette with fractional coverage");
+                            3
+                        } else { 0 };
+                        squared[shape] += (f64::from(adaptive[i][channel]) - f64::from(fixed[i][channel])).powi(2);
+                    }
+                }
+            }
+        }
+    }
+    let mut rms = [0.; 4];
+    for shape in 0..4 {
+        counts[shape].sort_unstable();
+        let n = counts[shape].len();
+        rms[shape] = (squared[shape] / n as f64).sqrt();
+        eprintln!("shape {shape} nonmonitor samples min/median/max {}/{}/{}, linear RMS {}",
+            counts[shape][0], counts[shape][n/2], counts[shape][n-1], rms[shape]);
+    }
+    for shape in 0..4 {
+        ensure!(counts[shape][0] > 16 && rms[shape] <= 0.016,
+            "localized feature {shape} retired early or exceeded linear RMS tolerance");
+    }
+    Ok(())
 }

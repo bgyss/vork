@@ -180,7 +180,7 @@ fn check_vectors(gpu: Option<&crate::Renderer>) -> Result<()> {
         let mut deep = gpu.map(|gpu| -> Result<_> {
             let hal = unsafe { gpu.device.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan")?;
             let uuid = crate::footage_nvidia::device_uuid(&hal)?;
-            Ok((crate::footage_nvidia::DeepReader::open(&video, uuid)?, Source::open(&path)?))
+            Ok((crate::footage_nvidia::DeepReader::open(&video, uuid, &gpu.device)?, Source::open(&path)?))
         }).transpose()?;
         for (i, frame) in frames.iter().enumerate() {
             let mut rgba = vec![0; W * H * 4];

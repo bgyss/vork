@@ -1,4 +1,3 @@
-use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,13 +43,11 @@ fn word(bytes: &[u8], offset: usize) -> Result<u32, String> {
     Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_at(file: &mut Cursor<&[u8]>, offset: u64, size: usize) -> Result<Vec<u8>, String> {
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|error| error.to_string())?;
-    let mut bytes = vec![0; size];
-    file.read_exact(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    Ok(bytes)
+fn read_at(file: &[u8], offset: u64, size: usize) -> Result<&[u8], String> {
+    let range = offset..offset + size as u64;
+    let start = usize::try_from(range.start).map_err(|_| "truncated font")?;
+    let end = usize::try_from(range.end).map_err(|_| "truncated font")?;
+    file.get(start..end).ok_or_else(|| "truncated font".into())
 }
 
 fn checksum(bytes: &[u8]) -> u32 {
@@ -61,12 +58,13 @@ fn checksum(bytes: &[u8]) -> u32 {
     })
 }
 
-fn extract(file: &mut Cursor<&[u8]>, index: u32) -> Result<Vec<u8>, String> {
+/// Rebase one TrueType or OpenType collection face into a standalone sfnt.
+pub fn extract_collection_face(file: &[u8], index: u32) -> Result<Vec<u8>, String> {
     let header = read_at(file, 0, 12)?;
-    if &header[..4] != b"ttcf" || index >= word(&header, 8)? {
+    if &header[..4] != b"ttcf" || index >= word(header, 8)? {
         return Err("invalid collection face".into());
     }
-    let offset = word(&read_at(file, 12 + u64::from(index) * 4, 4)?, 0)?;
+    let offset = word(read_at(file, 12 + u64::from(index) * 4, 4)?, 0)?;
     let header = read_at(file, u64::from(offset), 12)?;
     let count = u16::from_be_bytes([header[4], header[5]]) as usize;
     let records = read_at(file, u64::from(offset) + 12, count * 16)?;
@@ -76,19 +74,19 @@ fn extract(file: &mut Cursor<&[u8]>, index: u32) -> Result<Vec<u8>, String> {
         if &tag == b"DSIG" {
             continue;
         }
-        let mut bytes = read_at(
+        let bytes = read_at(
             file,
             u64::from(word(record, 8)?),
             word(record, 12)? as usize,
         )?;
-        if &tag == b"head" && bytes.len() >= 12 {
-            bytes[8..12].fill(0);
-        }
         tables.push((tag, bytes));
     }
     tables.sort_by_key(|(tag, _)| *tag);
     let count = tables.len();
-    let selector = if count == 0 { 0 } else { count.ilog2() as u16 };
+    if !(1..=4095).contains(&count) {
+        return Err("invalid collection table count".into());
+    }
+    let selector = count.ilog2() as u16;
     let search_range = (1u16 << selector) * 16;
     let mut output = vec![0; 12 + count * 16];
     output[..4].copy_from_slice(&header[..4]);
@@ -100,14 +98,17 @@ fn extract(file: &mut Cursor<&[u8]>, index: u32) -> Result<Vec<u8>, String> {
     for (position, (tag, bytes)) in tables.iter().enumerate() {
         let record = 12 + position * 16;
         let offset = output.len();
-        output[record..record + 4].copy_from_slice(tag);
-        output[record + 4..record + 8].copy_from_slice(&checksum(bytes).to_be_bytes());
-        output[record + 8..record + 12].copy_from_slice(&(offset as u32).to_be_bytes());
-        output[record + 12..record + 16].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+        let table_offset = u32::try_from(offset).map_err(|_| "collection face is too large")?;
+        output.extend_from_slice(bytes);
         if tag == b"head" && bytes.len() >= 12 {
+            output[offset + 8..offset + 12].fill(0);
             head = Some(offset);
         }
-        output.extend_from_slice(bytes);
+        let sum = checksum(&output[offset..]);
+        output[record..record + 4].copy_from_slice(tag);
+        output[record + 4..record + 8].copy_from_slice(&sum.to_be_bytes());
+        output[record + 8..record + 12].copy_from_slice(&table_offset.to_be_bytes());
+        output[record + 12..record + 16].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
         output.resize((output.len() + 3) & !3, 0);
     }
     if let Some(head) = head {
@@ -128,7 +129,7 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, String> {
     if let Ok(bytes) = std::fs::read(&cached) {
         return Ok(bytes);
     }
-    let bytes = extract(&mut Cursor::new(source.as_slice()), face.index)?;
+    let bytes = extract_collection_face(&source, face.index)?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if std::fs::create_dir_all(&face.cache_dir).is_ok() {
         let temporary = cached.with_extension(format!(

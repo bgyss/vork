@@ -4,7 +4,7 @@
 enum GeometryInput {
     Predecessor(u32),
     Previous(u32),
-    Reference,
+    Reference(tick_order::Sample),
 }
 struct GeometryInputBinding {
     binding: u32,
@@ -48,16 +48,10 @@ impl PreviousState {
     fn bind(&mut self, r: &Renderer, pages: &[wgpu::Buffer], page: usize) -> &wgpu::Buffer {
         self.pages.entry(page).or_insert_with(|| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some("read-only previous geometry stage state"), size: pages[page].size(),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         }))
     }
-    fn capture(&self, encoder: &mut wgpu::CommandEncoder, pages: &[wgpu::Buffer], schedule: ComputeSchedule) {
-        for &(role, page, offset, bytes) in &self.ranges {
-            if role == schedule {
-                encoder.copy_buffer_to_buffer(&pages[page], offset, &self.pages[&page], offset, bytes);
-            }
-        }
-    }
+
 }
 fn readonly_accessor(header:&mut String, name:&str, layout:&AttributeBinding, kind:v2::BufferType, pages:&BTreeSet<u32>,table:&mut BindingTable) -> Result<()> {
     let record=table.add(layout,None,pages)?;
@@ -74,12 +68,6 @@ fn geometry_input_header(
     for &page in used {
         let binding = first_binding + bindings.len() as u32;
         bindings.push(GeometryInputBinding { binding, input: GeometryInput::Previous(page) });
-    }
-    for (column, (alias, buffer)) in material.buffer_inputs().enumerate() {
-        let previous=format!("previous_{alias}");
-        writeln!(header,"property uint {previous}_count {{get {{return {alias}_count;}}}}")?;
-        writeln!(header,"uint _vork_{previous}_load(uint word) {{return vork_previous_read(_vork_{alias}_address(word),{column}u);}}")?;
-        typed_element_accessors(header,&previous,scene.buffers[buffer].element_type,false)?;
     }
     if let Some(geometry) = geometry {
         let packed = (packed || geometry_has_deformation(scene,geometry)).then(|| predecessor_plan(named,geometry)).transpose()?;
@@ -119,8 +107,41 @@ fn geometry_input_header(
         let binding=3;
         let count_record=table.records.len();
         table.records.push([crate::geometry_reference::names(scene).len().try_into()?,0,0,0]);
-        header.push_str(&crate::geometry_reference::header(binding,count_record));
-        bindings.push(GeometryInputBinding {binding,input:GeometryInput::Reference});
+        let endpoint = (scene.programs[&material.program].schedule == Some(ComputeSchedule::Simulation))
+            .then(|| first_binding + bindings.len() as u32);
+        header.push_str(&crate::geometry_reference::header(binding, count_record, endpoint));
+        if scene.programs.get(&material.program).and_then(|program| program.bundled_compute.as_deref()) == Some("sim/rigid_sample_collider") {
+            // The rigid builder binds supplementary handles in zero-padded body order.
+            // Keep them in install data so scenes share the same sampling kernel.
+            let slots: BTreeMap<_, _> = crate::geometry_reference::names(scene).into_iter()
+                .enumerate().map(|(slot, name)| (name, slot as u32)).collect();
+            let mut count = 0usize;
+            for (key, input) in &material.inputs {
+                if !key.starts_with("collider_") { continue; }
+                let v2::Input::Geometry(target) = input else { bail!("expected a collider geometry for {key}"); };
+                if count % 4 == 0 { table.geometry_slots.push([0; 4]); }
+                table.geometry_slots[count / 4][count % 4] = slots[&target.geometry];
+                count += 1;
+            }
+            if count == 0 {
+                header.push_str("Geometry collider_for_lane(Geometry first,uint lane){return first;} bool distinct_colliders(){return false;}\n");
+            } else {
+                let base = table.records.len() + table.spans.len();
+                table.records[count_record][2] = base.try_into()?;
+                table.records[count_record][3] = count.try_into()?;
+                writeln!(header,"bool distinct_colliders() {{return true;}}
+                    Geometry collider_for_lane(Geometry first,uint lane) {{
+                        uint4 descriptor = vork_binding_record({count_record}u);
+                        if(lane==0u || lane>descriptor.w) return first;
+                        uint i=lane-1u;
+                        return vork_geometry(vork_binding_record(descriptor.z+i/4u)[i%4u]);
+                    }}")?;
+            }
+        }
+        bindings.push(GeometryInputBinding { binding, input: GeometryInput::Reference(tick_order::Sample::Start) });
+        if let Some(binding) = endpoint {
+            bindings.push(GeometryInputBinding { binding, input: GeometryInput::Reference(tick_order::Sample::End) });
+        }
     }
     Ok(bindings)
 }

@@ -1,0 +1,218 @@
+{
+  "blender_version": "5.2.1",
+  "gpu": "NVIDIA L4",
+  "samples": 64,
+  "ray_tracing": true,
+  "trials": [
+    {
+      "scene": "D-cube",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 48.253728253,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "D-cube",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 48.02539238500002,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-blocking",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 87.88740452100001,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-blocking",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 88.25643571899997,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-interior",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 106.14424563899999,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-interior",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 107.90741212700001,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-car-pan",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 93.708170318,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-car-pan",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 93.27020476799999,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-night",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 214.051859196,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "B-night",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 212.902694983,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "C-ToyCar",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 81.249620679,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "C-ToyCar",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 81.34120128799998,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "C-SheenChair",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 0,
+      "wall": 61.25101551600001,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    },
+    {
+      "scene": "C-SheenChair",
+      "engine": "BLENDER_EEVEE",
+      "kind": "video",
+      "rep": 1,
+      "wall": 61.170625355,
+      "resolution": [
+        1920,
+        1080
+      ],
+      "frames": [
+        1,
+        240
+      ]
+    }
+  ]
+}

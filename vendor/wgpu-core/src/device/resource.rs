@@ -1657,8 +1657,10 @@ impl Device {
     pub fn create_texture(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
+        memory: hal::MemoryFlags,
     ) -> Result<Arc<Texture>, resource::CreateTextureError> {
-        let (hal_desc, format_features) = self.texture_descriptor(desc)?;
+        let (mut hal_desc, format_features) = self.texture_descriptor(desc)?;
+        hal_desc.memory_flags |= memory;
         let hal_usage = hal_desc.usage;
         let raw_texture = unsafe { self.raw().create_texture(&hal_desc) }
             .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
@@ -2842,8 +2844,7 @@ impl Device {
                 })?;
         }
 
-        let mut bgl_flags = conv::bind_group_layout_flags(self.features);
-        bgl_flags.set(hal::BindGroupLayoutFlags::VARIABLE_TEXTURE_COUNT, entry_map.variable_texture_count);
+        let bgl_flags = super::native_layout_flags(self.features, entry_map.variable_texture_count);
 
         let hal_bindings = entry_map.values().copied().collect::<Vec<_>>();
         let hal_desc = hal::BindGroupLayoutDescriptor {

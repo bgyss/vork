@@ -1,0 +1,343 @@
+{
+  "buffers": {
+    "density": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "temperature": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "fuel": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "d1": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "t1": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "fuel1": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "velocity": {
+      "type": "vec3",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "v1": {
+      "type": "vec3",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "v2": {
+      "type": "vec3",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "rhs": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "pressure": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    },
+    "flame": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ]
+    }
+  },
+  "programs": {
+    "advect": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_advect"
+    },
+    "sources": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_sources"
+    },
+    "forces": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_forces"
+    },
+    "divergence": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_divergence"
+    },
+    "pressure": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_pressure"
+    },
+    "project": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_project"
+    },
+    "pressure_black": {
+      "schedule": "simulation",
+      "dispatch": 8,
+      "program": "sim/smoke_pressure"
+    }
+  },
+  "simulation": {
+    "t0": 0,
+    "dt": 0.008333333333333333,
+    "seed": 19,
+    "state": [
+      "density",
+      "temperature",
+      "fuel",
+      "d1",
+      "t1",
+      "fuel1",
+      "velocity",
+      "v1",
+      "v2",
+      "rhs",
+      "pressure",
+      "flame"
+    ],
+    "init": [
+      "advect"
+    ],
+    "steps": [
+      "advect",
+      "sources",
+      "forces",
+      "divergence",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "pressure",
+      "pressure_black",
+      "project"
+    ]
+  },
+  "version": 2,
+  "nodes": [],
+  "materials": {
+    "advect": {
+      "program": "advect",
+      "inputs": {
+        "d": {
+          "buffer": "density"
+        },
+        "t": {
+          "buffer": "temperature"
+        },
+        "fuel": {
+          "buffer": "fuel"
+        },
+        "v": {
+          "buffer": "velocity"
+        },
+        "d1": {
+          "buffer": "d1"
+        },
+        "t1": {
+          "buffer": "t1"
+        },
+        "fuel1": {
+          "buffer": "fuel1"
+        },
+        "v1": {
+          "buffer": "v1"
+        }
+      }
+    },
+    "sources": {
+      "program": "sources",
+      "inputs": {
+        "d1": {
+          "buffer": "d1"
+        },
+        "t1": {
+          "buffer": "t1"
+        },
+        "fuel1": {
+          "buffer": "fuel1"
+        },
+        "d": {
+          "buffer": "density"
+        },
+        "t": {
+          "buffer": "temperature"
+        },
+        "fuel": {
+          "buffer": "fuel"
+        },
+        "flame": {
+          "buffer": "flame"
+        }
+      }
+    },
+    "forces": {
+      "program": "forces",
+      "inputs": {
+        "d": {
+          "buffer": "density"
+        },
+        "t": {
+          "buffer": "temperature"
+        },
+        "fuel": {
+          "buffer": "fuel"
+        },
+        "v1": {
+          "buffer": "v1"
+        },
+        "v2": {
+          "buffer": "v2"
+        }
+      }
+    },
+    "divergence": {
+      "program": "divergence",
+      "inputs": {
+        "v2": {
+          "buffer": "v2"
+        },
+        "rhs": {
+          "buffer": "rhs"
+        },
+        "pressure": {
+          "buffer": "pressure"
+        }
+      }
+    },
+    "pressure": {
+      "program": "pressure",
+      "inputs": {
+        "rhs": {
+          "buffer": "rhs"
+        },
+        "pressure": {
+          "buffer": "pressure"
+        }
+      }
+    },
+    "project": {
+      "program": "project",
+      "inputs": {
+        "v2": {
+          "buffer": "v2"
+        },
+        "pressure": {
+          "buffer": "pressure"
+        },
+        "v": {
+          "buffer": "velocity"
+        }
+      }
+    },
+    "pressure_black": {
+      "program": "pressure_black",
+      "inputs": {
+        "rhs": {
+          "buffer": "rhs"
+        },
+        "pressure": {
+          "buffer": "pressure"
+        }
+      }
+    }
+  }
+}

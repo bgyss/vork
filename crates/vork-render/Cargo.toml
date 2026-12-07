@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+num-traits = "0.2"
+base64 = "0.22"
+num-bigint = "0.4"
+vork-usd = { path = "../vork-usd" }
 ufbx = { path = "../../vendor/ufbx" }
 vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
@@ -30,10 +34,12 @@ anyhow = "1"
 svgtypes = "0.16"
 smallvec = { version = "1", features = ["union"] }
 wgpu = { version = "29", features = ["noop"] }
+wgpu-types = { version = "29", features = ["serde"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 gltf = { version = "1.4", features = ["extras", "KHR_lights_punctual", "KHR_texture_transform", "extensions", "KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_ior", "KHR_materials_emissive_strength"] }
 blake3 = "1"
+url = "2.5"
 sha2 = "0.10"
 # Avoid zero-filling worst-case compression output; retain checked, safe cache reads.
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
@@ -58,8 +64,6 @@ lzma-rs = { version = "0.3", default-features = false }
 texture2ddecoder = "0.1.2"
 serde = { version = "1", features = ["derive"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
-# The allocation contract tests include the vendored wgpu module directly.
-wgpu-types = "29"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 intel_tex_2 = "0.5.0"
@@ -84,15 +88,9 @@ features = ["test-support"]
 
 [features]
 macci-capture = ["wgpu/macci-capture"]
-# Enables the packed/individual equivalence test on the normal CLI entry points.
-packing-oracle = []
 # Internal CPU-stage measurements; absent from ordinary builds.
 frame-profile = []
-test-support = ["vork-scene/test-support"]
-
-[[example]]
-name = "profile_conformance"
-required-features = ["test-support"]
+test-support = ["vork-scene/test-support", "vork-std/test-support"]
 
 [[example]]
 name = "render_test"
@@ -105,10 +103,4 @@ features = ["test-support"]
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Ioctl",
-    "Win32_System_LibraryLoader",
-    "Win32_System_ProcessStatus",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
 ] }

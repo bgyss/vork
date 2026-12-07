@@ -8,6 +8,28 @@ use std::cmp::Ordering;
 
 pub type Rational = num_rational::BigRational;
 
+/// Largest power-of-ten magnitude [`decimal`] builds, after fraction digits
+/// and trailing zeros are folded into the exponent. Binary64 spans decimal
+/// exponents -324..=308 and time values are stored as i64 rationals, so no
+/// consumer can use more; the power of ten is built before any range check.
+const MAX_DECIMAL_EXPONENT: u32 = 1000;
+
+/// An optionally signed run of ASCII digits: (negative, digits). As in an
+/// integer `BigInt` parses, `_` may separate digits but cannot lead them.
+fn signed_digits(text: &str) -> Option<(bool, &str)> {
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    (!digits.starts_with('_') && digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')).then_some((negative, digits))
+}
+
+/// The digits of a run [`signed_digits`] accepted, without separators.
+fn digit_bytes(digits: &str) -> impl DoubleEndedIterator<Item = u8> + Clone + '_ {
+    digits.bytes().filter(|&b| b != b'_')
+}
+
 /// Decode authored decimal seconds without passing through binary floating point.
 pub fn decimal(text: &str) -> Result<Rational> {
     if let Some((n, d)) = text.split_once('/') {
@@ -16,22 +38,41 @@ pub fn decimal(text: &str) -> Result<Rational> {
         ensure!(!d.is_zero(), "time denominator must be nonzero");
         return Ok(Rational::new(n, d));
     }
+    // Validate by scanning; nothing numeric is built until the power of ten
+    // the value needs is known to be in range.
     let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let exponent: BigInt = exponent.parse()?;
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    ensure!(!whole.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()), "invalid decimal time");
-    let digits: BigInt = format!("{whole}{fraction}").parse()?;
-    if digits.is_zero() { return Ok(Rational::zero()); }
-    let scale = BigInt::from(fraction.len()) - exponent;
-    let mut magnitude = scale.abs();
-    let mut power = BigInt::one();
-    let mut factor = BigInt::from(10);
-    while !magnitude.is_zero() {
-        if magnitude.is_odd() { power *= &factor; }
-        magnitude >>= 1;
-        if !magnitude.is_zero() { factor = &factor * &factor; }
-    }
-    Ok(if !scale.is_negative() { Rational::new(digits, power) } else { Rational::from_integer(digits * power) })
+    let (signed_whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let Some((negative, whole)) = signed_digits(signed_whole) else { anyhow::bail!("invalid decimal time") };
+    ensure!(
+        !signed_whole.is_empty()
+            && !(whole.is_empty() && fraction.is_empty())
+            && fraction.bytes().all(|b| b.is_ascii_digit()),
+        "invalid decimal time"
+    );
+    let Some((exponent_negative, exponent)) = signed_digits(exponent).filter(|(_, digits)| !digits.is_empty())
+    else { anyhow::bail!("invalid decimal time exponent") };
+    let digits = || digit_bytes(whole).chain(fraction.bytes());
+    if digits().all(|b| b == b'0') { return Ok(Rational::zero()); }
+    // The value is significant * 10^power: fraction digits lower the written
+    // exponent and trailing zeros raise it, so the bound applies to the power
+    // actually built, not to how the exponent was written.
+    let trailing = digits().rev().take_while(|&b| b == b'0').count();
+    let exponent: i128 = digit_bytes(exponent)
+        .try_fold(0i64, |value, b| value.checked_mul(10)?.checked_add(i64::from(b - b'0')))
+        .ok_or_else(|| anyhow::anyhow!("decimal time: its power of ten is outside ±{MAX_DECIMAL_EXPONENT}"))?
+        .into();
+    let power = if exponent_negative { -exponent } else { exponent } - fraction.len() as i128 + trailing as i128;
+    ensure!(
+        power.unsigned_abs() <= MAX_DECIMAL_EXPONENT.into(),
+        "decimal time: power of ten 10^{power} is outside ±{MAX_DECIMAL_EXPONENT}"
+    );
+    let mut significant = String::with_capacity(whole.len() + fraction.len() + 1);
+    if negative { significant.push('-'); }
+    let count = digits().count() - trailing;
+    significant.extend(digits().take(count).skip_while(|&b| b == b'0').map(char::from));
+    let significant: BigInt = significant.parse()?;
+    let scale = BigInt::from(10).pow(power.unsigned_abs() as u32);
+    Ok(if power < 0 { Rational::new(significant, scale) } else { Rational::from_integer(significant * scale) })
 }
 
 /// Numeric controls and decoded buffers mean their stored IEEE value.
@@ -448,6 +489,55 @@ impl Progression {
 
 #[cfg(test)]
 mod tests {
+
+    /// Building the power of ten for an authored exponent once took time and
+    /// memory exponential in its digits; it is refused before that.
+    #[test]
+    fn decimal_exponents_beyond_any_time_value_are_refused() -> Result<()> {
+        for text in ["1e1000000000", "1e-1000000000000", "2.5E1002", "30e1000"] {
+            let error = decimal(text).unwrap_err().to_string();
+            assert!(error.contains("is outside ±1000"), "{text}: {error}");
+        }
+        assert_eq!(decimal("1.5e3")?, Rational::from_integer(1500.into()));
+        assert_eq!(decimal("25e-1")?, Rational::new(5.into(), 2.into()));
+        assert_eq!(decimal("1e1000")?, Rational::from_integer(BigInt::from(10).pow(1000)));
+        Ok(())
+    }
+
+    /// The bound applies to the value's power of ten, not to the written
+    /// exponent: fraction digits and trailing zeros compensate it, and zero
+    /// needs no power at all.
+    #[test]
+    fn written_exponents_compensated_by_their_digits_are_exact() -> Result<()> {
+        let one = format!("0.{}1e1001", "0".repeat(1000));
+        assert_eq!(decimal(&one)?, Rational::one());
+        let tenth = format!("1{}e-1001", "0".repeat(1000));
+        assert_eq!(decimal(&tenth)?, Rational::new(1.into(), 10.into()));
+        assert_eq!(decimal("30e999")?, Rational::from_integer(BigInt::from(3) * BigInt::from(10).pow(1000)));
+        assert_eq!(decimal("2.5E1001")?, Rational::from_integer(BigInt::from(25) * BigInt::from(10).pow(1000)));
+        assert_eq!(decimal("0e99999999999")?, Rational::zero());
+        assert_eq!(decimal("0.000e-99999999999")?, Rational::zero());
+        for text in [format!("0.{}1e2003", "0".repeat(1000)), "0.5e-1000".to_owned()] {
+            let error = decimal(&text).unwrap_err().to_string();
+            assert!(error.contains("is outside ±1000"), "{text}: {error}");
+        }
+        assert!(decimal("x0e5").is_err() && decimal(".5e1").is_err());
+        // `_` separates digits of the whole part and the exponent, never
+        // leading them, and the fraction stays digits only.
+        assert_eq!(decimal("1_000.5e-0_3")?, Rational::new(2001.into(), 2000.into()));
+        assert_eq!(decimal("2_0_e1_")?, Rational::from_integer(200.into()));
+        for text in ["_1", "-_1", "1e_1", "1e-_1", "1.0_5", "1e"] {
+            assert!(decimal(text).is_err(), "{text}");
+        }
+        // A long run of zeros is scanned, not converted: it folds into the
+        // power, or the input is refused before any digits are built.
+        let zeros = "0".repeat(1_000_000);
+        assert_eq!(decimal(&format!("-1{zeros}e-1000000"))?, -Rational::one());
+        assert_eq!(decimal(&format!("{zeros}3.{zeros}e1"))?, Rational::from_integer(30.into()));
+        let error = decimal(&format!("1{zeros}e1001")).unwrap_err().to_string();
+        assert!(error.contains("is outside ±1000") && error.len() < 200, "{error}");
+        Ok(())
+    }
 
     #[test]
     fn retained_instant_keys_preserve_subframes_and_approached_sides() -> Result<()> {

@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from shader_bundle import NATIVE, digest, validate_seed, write_pipeline_seeds
+from shader_bundle import NATIVE, validate_seed, write_pipeline_seeds
 
 
 def export(binary, cache, archive):
@@ -26,13 +26,13 @@ def export(binary, cache, archive):
         output.replace(archive)
 
 
-def install(binary, archive):
+def install(binary, archive, *, render=False):
     directory = binary.resolve().parent / "shaders" / "pipeline-seeds"
     directory.mkdir(parents=True, exist_ok=True)
-    binary_hash = digest(binary)
     with tempfile.TemporaryDirectory(dir=directory) as staging, tarfile.open(archive) as bundle:
         seeds = []
         families = set()
+        expanded = 0
         for member in bundle:
             if not member.isreg() or not NATIVE.fullmatch(member.name):
                 raise ValueError(f"unexpected cache archive member {member.name!r}")
@@ -40,13 +40,16 @@ def install(binary, archive):
             if family in families:
                 raise ValueError(f"duplicate {family} cache")
             families.add(family)
+            expanded += member.size
+            if render and expanded > 2 * 1024**3:
+                raise ValueError("render archive expands beyond its size bound")
             seed = Path(staging) / member.name
             with bundle.extractfile(member) as src, seed.open("w+b") as dst:
                 shutil.copyfileobj(src, dst)
                 dst.seek(0)
-                validate_seed(dst, member.name, binary_hash)
+                validate_seed(dst, member.name)
             seeds.append(seed)
-        if "general" not in families:
+        if not families or (not render and "general" not in families):
             raise ValueError("missing general cache")
         for seed in seeds:
             seed.replace(directory / seed.name)
@@ -60,6 +63,8 @@ if __name__ == "__main__":
         command.add_argument("binary", type=Path, help="installed vork executable")
         if name == "export":
             command.add_argument("cache", type=Path, nargs="?", help="existing isolated setup cache; omitted to run setup --all")
+        else:
+            command.add_argument("--render", action="store_true", help="accept a bounded, partial render generation")
         command.add_argument("archive", type=Path)
     args = parser.parse_args()
     if args.command == "export":
@@ -72,4 +77,4 @@ if __name__ == "__main__":
         else:
             export(args.binary, args.cache, args.archive)
     else:
-        install(args.binary, args.archive)
+        install(args.binary, args.archive, render=args.render)

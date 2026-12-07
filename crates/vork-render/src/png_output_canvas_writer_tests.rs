@@ -1,4 +1,5 @@
     use super::*;
+    use crate::output_run::{OutputRun, Selection};
 
     fn read(path: &std::path::Path, expected: &[u8]) {
         let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()))
@@ -15,7 +16,9 @@
         let root = std::env::temp_dir().join(format!("vork-canvas-writer-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
-        let writers: Vec<_> = ["a", "b"].into_iter().map(|p| FrameOutputWriter::canvas(root.join(p), 2, 1, 2, 7, Default::default())).collect();
+        let paths = ["a", "b"].map(|p| root.join(p));
+        let run = OutputRun::begin(&paths, &[Output::Color], 7..=12, Selection::Clip, &Default::default()).unwrap();
+        let writers: Vec<_> = paths.iter().map(|p| FrameOutputWriter::canvas(p.clone(), run.sink(p), 2, 1, 2, 7, Default::default())).collect();
         let credits: [Arc<crate::ring::Credit>; 2] = Default::default();
         let pixels = |frame: usize| vec![frame as u8, 34, 56, 78, 90, 123, 210, 255];
         // More frames than credits exercises backpressure and Finish accounting for ready inputs.
@@ -31,7 +34,9 @@
         for destination in ["a", "b"] {
             for frame in 7..13 { read(&root.join(destination).join(format!("{frame:06}.png")), &pixels(frame)); }
         }
-        let still = FrameOutputWriter::canvas(root.join("still.png"), 2, 1, 1, 42, Default::default());
+        let path = root.join("still.png");
+        let run = OutputRun::begin(std::slice::from_ref(&path), &[Output::Color], 42..=42, Selection::Still, &Default::default()).unwrap();
+        let still = FrameOutputWriter::canvas(path.clone(), run.sink(&path), 2, 1, 1, 42, Default::default());
         still.push_canvas(42, Arc::new(CanvasPixels::new(pixels(42), wgpu::TextureFormat::Rgba8Unorm)), Arc::new(credits[0].acquire())).unwrap();
         still.finish().unwrap();
         read(&root.join("still.png"), &pixels(42));
@@ -43,11 +48,13 @@
         let root = std::env::temp_dir().join(format!("vork-canvas-writer-failure-{}", std::process::id()));
         std::fs::create_dir_all(root.join("blocked.png")).unwrap();
         let credit: Arc<crate::ring::Credit> = Default::default();
-        let writer = FrameOutputWriter::canvas(root.join("blocked.png"), 1, 1, 1, 0, Default::default());
+        let paths = [root.join("blocked.png"), root.join("invalid.png")];
+        let run = OutputRun::begin(&paths, &[Output::Color], 0..=0, Selection::Clip, &Default::default()).unwrap();
+        let writer = FrameOutputWriter::canvas(paths[0].clone(), run.sink(&paths[0]), 1, 1, 1, 0, Default::default());
         writer.push_canvas(0, Arc::new(CanvasPixels::new(vec![1, 2, 3, 255], wgpu::TextureFormat::Rgba8Unorm)), Arc::new(credit.acquire())).unwrap();
         assert!(writer.finish().is_err());
         assert_eq!(Arc::strong_count(&credit), 1, "all writer leases were released");
-        let writer = FrameOutputWriter::canvas(root.join("invalid.png"), 2, 2, 1, 0, Default::default());
+        let writer = FrameOutputWriter::canvas(paths[1].clone(), run.sink(&paths[1]), 2, 2, 1, 0, Default::default());
         writer.push_canvas(0, Arc::new(CanvasPixels::new(vec![1], wgpu::TextureFormat::Rgba8Unorm)), Arc::new(credit.acquire())).unwrap();
         assert!(writer.finish().is_err());
         assert_eq!(Arc::strong_count(&credit), 1);

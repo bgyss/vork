@@ -4,7 +4,6 @@
 //! (the Noto punctuation-fallback cascade).
 
 use crate::family_normalization::{family_name_candidates, CandidateKind};
-use crate::types::FontKey;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -533,53 +532,6 @@ impl Catalog {
             .iter()
             .find(|v| v.weight == weight && v.style == style)?;
         Some(Arc::new((v.ttf_url.clone()?, v.variations.clone())))
-    }
-
-    /// `getFallbacksForKey` (`msdfFallbacks.ts:14-38`).
-    pub fn get_fallbacks_for_key(&self, key: &FontKey) -> Vec<FontKey> {
-        let use_serif = crate::runs::is_serif_family_name(&key.family);
-        let fallback_family = if use_serif { "Noto Serif" } else { "Noto Sans" };
-        let style = if key.style == "italic" {
-            "italic"
-        } else {
-            "normal"
-        };
-
-        let variants: Vec<MsdfVariant> = self
-            .get_msdf_variants(fallback_family)
-            .into_iter()
-            .filter(|v| v.style == style)
-            .collect();
-        let mut weights: Vec<i64> = variants.iter().map(|v| v.weight).collect();
-        weights.sort();
-
-        let mut ordered: Vec<i64> = Vec::new();
-        if let Some(nearest) = self.resolve_nearest_variant(fallback_family, key.weight, style) {
-            ordered.push(nearest.weight);
-        }
-        for w in [700, 400] {
-            if weights.contains(&w) && !ordered.contains(&w) {
-                ordered.push(w);
-            }
-        }
-        let mut remaining: Vec<i64> = weights
-            .iter()
-            .copied()
-            .filter(|w| !ordered.contains(w))
-            .collect();
-        // JS Array.sort is stable; sort_by on (|Δ|) with stable Rust sort matches.
-        remaining.sort_by_key(|w| (w - key.weight).abs());
-        ordered.extend(remaining);
-
-        ordered
-            .into_iter()
-            .take(3)
-            .map(|w| FontKey {
-                family: fallback_family.to_string(),
-                weight: w,
-                style: style.to_string(),
-            })
-            .collect()
     }
 }
 

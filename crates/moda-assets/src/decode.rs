@@ -135,7 +135,7 @@ pub fn upright_dimensions(path: &std::path::Path) -> image::ImageResult<(u32, u3
     raster_dimensions(image::ImageReader::open(path)?)
 }
 
-fn raster_dimensions(reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>) -> image::ImageResult<(u32, u32)> {
+pub fn raster_dimensions(reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>) -> image::ImageResult<(u32, u32)> {
     use image::metadata::Orientation::*;
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();

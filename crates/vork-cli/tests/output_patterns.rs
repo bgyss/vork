@@ -43,7 +43,7 @@ fn png_still_paths_preserve_literal_characters() {
             assert!(path.is_file());
             let metadata = path.with_file_name(format!("{}.meta.json", path.file_name().unwrap().to_string_lossy()));
             let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
-            assert_eq!(metadata["profile"]["base"], "std/final", "{metadata}");
+            assert_eq!(metadata["profile"]["name"], "std/final", "{metadata}");
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -115,22 +115,35 @@ fn failed_overwrite_cannot_retain_success_metadata() {
     for manifest in &manifests { assert!(manifest.is_file(), "{}", manifest.display()); }
     // Every written render reports its timings beside its metadata.
     assert!(out.join("timings.json").is_file());
-    // An output I/O failure, after a previous successful run.
+    // Replace the previous timing report with a foreign directory. The next
+    // render must refuse during admission and name the obstruction.
+    // Measure preservation from after the external change, including the
+    // earlier completion records and every other output.
     std::fs::remove_file(out.join("timings.json")).unwrap();
     std::fs::create_dir(out.join("timings.json")).unwrap();
+    let snapshot = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = [dir.as_path(), out.as_path()].into_iter()
+            .flat_map(|folder| std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()))
+            .filter(|path| path.is_file()).map(|path| { let bytes = std::fs::read(&path).unwrap(); (path, bytes) }).collect();
+        files.sort();
+        files
+    };
+    let before = snapshot();
     let failed = render(true);
     assert!(!failed.status.success());
-    for manifest in &manifests {
-        assert!(!manifest.exists(), "failed overwrite retained {}", manifest.display());
-    }
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("timings.json") && stderr.contains("in the way"), "{stderr}");
+    for manifest in &manifests { assert!(manifest.is_file(), "{}", manifest.display()); }
+    assert!(out.join("timings.json").is_dir(), "a refused rerender keeps the obstruction");
+    assert_eq!(snapshot(), before, "a refused rerender changes nothing");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "renders images; requires a supported GPU, pinned Slang and OIDN"]
 fn shorter_overwrite_and_benchmarks_do_not_claim_old_frames() {
-    let dir = std::env::temp_dir().join(format!("vork-short-overwrite-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
     let scene = dir.join("scene.json");
     std::fs::write(&scene, r#"{"version":2,"render":{"resolution":[8,8],"duration":1,"fps":4},"nodes":[{"type":"camera"}]}"#).unwrap();
     let out = dir.join("frames");
@@ -144,45 +157,59 @@ fn shorter_overwrite_and_benchmarks_do_not_claim_old_frames() {
     assert!(out.join("000003.png").exists());
     assert!(out.join("camera.json").exists());
     std::fs::write(out.join("notes.txt"), "keep").unwrap();
-    let preserved: Vec<_> = [0, 2, 3].into_iter().flat_map(|frame| {
-        [".png", ".depth.png"].into_iter().map(move |suffix| format!("{frame:06}{suffix}"))
-    }).map(|name| {
-        let bytes = std::fs::read(out.join(&name)).unwrap();
-        (name, bytes)
-    }).collect();
+    let read = |name: &str| std::fs::read(out.join(name)).unwrap();
+    let snapshot = |names: &[&str]| {
+        names.iter().map(|&name| (name.to_owned(), read(name))).collect::<Vec<_>>()
+    };
+    let assert_preserved = |files: &[(String, Vec<u8>)]| {
+        for (name, bytes) in files {
+            assert_eq!(read(name), *bytes, "preserve {name}");
+        }
+    };
+    let assert_completion = |meta: &[u8], index: u32, timing: &str| {
+        let meta: serde_json::Value = serde_json::from_slice(meta).unwrap();
+        assert_eq!(meta["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["frames"][0]["index"], index);
+        let mut files: Vec<_> = meta["files"].as_array().unwrap().iter()
+            .map(|file| file["name"].as_str().unwrap()).collect();
+        let frame = format!("{index:06}.png");
+        let mut expected = [frame.as_str(), timing];
+        files.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(files, expected);
+    };
+    let preserved = snapshot(&[
+        "000000.png", "000002.png", "000003.png",
+        "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png",
+        "camera.json", "meta.json", "timings.json", "notes.txt",
+    ]);
     render(&["--frame-start", "1", "--frame-end", "1"]);
     assert!(out.join("000001.png").exists());
-    for (name, bytes) in &preserved {
-        assert_eq!(std::fs::read(out.join(name)).unwrap(), *bytes, "preserve {name}");
-    }
-    // A chunk clears the whole clip's records: they describe frames it replaced.
-    for name in ["000001.depth.png", "camera.json", "meta.json", "timings.json"] {
-        assert!(!out.join(name).exists(), "stale {name}");
-    }
+    // Each invocation leaves files it did not select, including old receipts.
+    assert_preserved(&preserved);
     // Every written render writes its own timing report; a chunk's sidecars name its frames.
     let timing: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("000001-000001.timings.json")).unwrap()).unwrap();
     assert_eq!(timing["frames"], 1);
     assert!(timing["stages"]["wall_ms"].as_f64().unwrap() > 0.);
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("000001-000001.meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["frames"].as_array().unwrap().len(), 1);
-    assert_eq!(meta["frames"][0]["index"], 1);
-    // A shorter whole clip still replaces the entire generated namespace.
+    assert_completion(&read("000001-000001.meta.json"), 1, "000001-000001.timings.json");
+    let preserved = snapshot(&[
+        "000001.png", "000002.png", "000003.png",
+        "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png",
+        "camera.json", "000001-000001.meta.json", "000001-000001.timings.json", "notes.txt",
+    ]);
+    // A shorter whole render publishes receipts for the frames it wrote.
     std::fs::write(&scene, r#"{"version":2,"render":{"resolution":[8,8],"duration":0.25,"fps":4},"nodes":[{"type":"camera"}]}"#).unwrap();
     render(&[]);
     assert!(out.join("000000.png").exists());
-    for name in ["000001.png", "000002.png", "000003.png", "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png", "camera.json",
-        "000001-000001.meta.json", "000001-000001.timings.json"] {
-        assert!(!out.join(name).exists(), "stale {name}");
-    }
-    assert!(out.join("notes.txt").exists());
-    let meta = std::fs::read(out.join("meta.json")).unwrap();
-    let timing = std::fs::read(out.join("timings.json")).unwrap();
+    assert_preserved(&preserved);
+    let receipts = snapshot(&["meta.json", "timings.json"]);
+    assert_completion(&receipts[0].1, 0, "timings.json");
+    let timing: serde_json::Value = serde_json::from_slice(&receipts[1].1).unwrap();
+    assert_eq!(timing["frames"], 1);
     for flag in ["--no-write", "--gpu-only"] {
         render(&["--diagnostics", flag]);
-        assert_eq!(std::fs::read(out.join("meta.json")).unwrap(), meta);
-        assert_eq!(std::fs::read(out.join("timings.json")).unwrap(), timing);
+        assert_preserved(&receipts);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -190,8 +217,8 @@ fn shorter_overwrite_and_benchmarks_do_not_claim_old_frames() {
 #[ignore = "renders images; requires a supported GPU, pinned Slang and OIDN"]
 fn interrupted_overwrite_has_no_completion_record() {
     use std::os::unix::process::ExitStatusExt;
-    let dir = std::env::temp_dir().join(format!("vork-interrupted-overwrite-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
     let scene = dir.join("scene.json");
     std::fs::write(&scene, r#"{"version":2,"render":{"resolution":[8,8],"duration":10000,"fps":24},"nodes":[{"type":"camera"}]}"#).unwrap();
     let out = dir.join("frames");
@@ -202,7 +229,8 @@ fn interrupted_overwrite_has_no_completion_record() {
     };
     let first = command().args(["--frame-end", "99"]).output().unwrap();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
-    assert!(out.join("000000-000099.meta.json").exists());
+    let chunk_files = ["000000-000099.meta.json", "000000-000099.timings.json"];
+    let chunk_receipts = chunk_files.map(|name| std::fs::read(out.join(name)).unwrap());
     let previous = std::fs::read(out.join("000001.png")).unwrap();
     let mut changed: serde_json::Value = serde_json::from_slice(&std::fs::read(&scene).unwrap()).unwrap();
     changed["render"]["background"] = serde_json::json!([0.8, 0.1, 0.1]);
@@ -223,8 +251,10 @@ fn interrupted_overwrite_has_no_completion_record() {
     assert!(wrote, "{}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     assert_eq!(status.signal(), Some(2), "expected SIGINT: {}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     assert!(!out.join("meta.json").exists());
-    assert!(!out.join("000000-000099.meta.json").exists(), "a whole clip clears chunk records");
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(!out.join("timings.json").exists());
+    for (name, bytes) in chunk_files.into_iter().zip(chunk_receipts) {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes, "preserve {name}");
+    }
 }
 
 #[cfg(windows)]

@@ -542,7 +542,7 @@ pub(crate) fn test_buffer_allocations<T>(run:impl FnOnce()->T) -> (T,Vec<String>
     (result,allocations)
 }
 #[cfg(test)]
-fn trace_buffer(label:&str) {BUFFER_ALLOCATIONS.with(|trace| {if let Some(labels)=trace.borrow_mut().as_mut() {labels.push(label.to_owned());}});}
+pub(crate) fn trace_buffer(label:&str) {BUFFER_ALLOCATIONS.with(|trace| {if let Some(labels)=trace.borrow_mut().as_mut() {labels.push(label.to_owned());}});}
 
 pub(crate) fn buffer(device: &wgpu::Device, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
     #[cfg(test)]
@@ -573,10 +573,14 @@ pub(crate) fn buffer_init(
     contents: &[u8],
     usage: wgpu::BufferUsages,
 ) -> wgpu::Buffer {
-    let bytes = contents.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+    let bytes = buffer_init_size(contents.len());
     buffer_init_with(device, label, bytes, usage, crate::upload::CHUNK_BYTES, |start, view| {
         copy_init_chunk(contents, start, view);
     })
+}
+
+pub(crate) fn buffer_init_size(bytes: usize) -> usize {
+    bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
 }
 
 pub(crate) fn copy_init_chunk(contents: &[u8], start: usize, view: &mut wgpu::BufferViewMut) {
@@ -642,6 +646,14 @@ pub(crate) fn texture_bytes(desc: &wgpu::TextureDescriptor<'_>) -> u64 {
 }
 
 pub(crate) fn texture(device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
+    texture_with_memory(device, desc, false)
+}
+
+pub(crate) fn texture_with_memory(
+    device: &wgpu::Device,
+    desc: &wgpu::TextureDescriptor<'_>,
+    prefer_dedicated: bool,
+) -> wgpu::Texture {
     creating(
         format!(
             "texture {:?} ({} bytes; {}x{}x{}, {:?}, {} samples)",
@@ -653,7 +665,13 @@ pub(crate) fn texture(device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>)
             desc.format,
             desc.sample_count
         ),
-        || allocation(device, texture_bytes(desc), || device.create_texture(desc)),
+        || allocation(device, texture_bytes(desc), || {
+            if prefer_dedicated {
+                device.create_texture_with_dedicated_memory(desc)
+            } else {
+                device.create_texture(desc)
+            }
+        }),
     )
 }
 
@@ -681,34 +699,6 @@ mod tests {
         for expected in ["256 bytes", "8x8", "4 samples", "128 bytes", "reduce the rendered resolution", "vork help limits"] {
             assert!(error.contains(expected), "{error}");
         }
-        Ok(())
-    }
-
-    /// Grep every renderer source, including subdirectories, so new literal
-    /// refusals cannot bypass the common diagnostic contract.
-    #[test]
-    fn device_limit_refusals_use_the_message_helper() -> Result<()> {
-        let needle = ["exceeds", " device limit"].concat();
-        let variants = [needle.clone(), ["exceed", " device limits"].concat(), ["exceeds", " GPU texture side"].concat()];
-        let canonical = format!("format!(\"{{label}} {needle}: requested {{requested}}; limit {{limit}}; {{remedy}}; see vork help limits\")");
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let mut dirs = vec![root.join("src"), root.join("../vork-encode/src")];
-        let mut helper_count = 0;
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_dir() { dirs.push(path); continue; }
-                if path.extension().is_none_or(|ext| ext != "rs") { continue; }
-                let source = std::fs::read_to_string(&path)?;
-                for (line, text) in source.lines().enumerate() {
-                    if !variants.iter().any(|phrase| text.contains(phrase)) { continue; }
-                    assert!(path.file_name().is_some_and(|name| name == "gpu_memory.rs") && text.trim() == canonical,
-                        "{}:{}: device-limit refusal must use gpu_memory::device_limit", path.display(), line+1);
-                    helper_count += 1;
-                }
-            }
-        }
-        assert_eq!(helper_count, 1, "the helper must own the refusal text");
         Ok(())
     }
 

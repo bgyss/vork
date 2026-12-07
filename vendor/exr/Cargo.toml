@@ -197,6 +197,9 @@ version = "2.1.0"
 [dependencies.lebe]
 version = "^0.5.2"
 
+[dependencies.libdeflater]
+version = "1.26.1"
+
 [dependencies.miniz_oxide]
 version = "^0.8.0"
 

@@ -56,5 +56,10 @@ pub fn cases(png: &Path) -> Vec<Value> {
         json!({"out":{"reply":"rgba8"},"continue_from":0,"set":{"samples":1}}),
         json!({"out": png,"sample_budget":1,"set":{"samples":1}}),
         json!({"out": png,"set":{"camera":"missing"}}),
+        json!({"out":{"reply":"rgba8"},"view":{"lens":35},"set":{"camera":"cam"}}),
+        json!({"out":{"reply":"rgba8"},"view":{"lense":35}}),
+        json!({"out":{"reply":"rgba8"},"view":{"rotation":[0,0,0,0]}}),
+        json!({"out":{"reply":"rgba8"},"view":{"translation":[0,1]}}),
+        json!({"out":{"reply":"rgba8"},"view":{"lens":{"image":"plate"}}}),
     ]
 }

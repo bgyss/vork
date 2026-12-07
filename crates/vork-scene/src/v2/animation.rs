@@ -40,6 +40,37 @@ pub struct PartitionSpan {
 }
 
 impl Layer {
+    /// Preserve the timing of the original tracks before routing a subset.
+    pub fn track_partition_span(&self, tracks: &[Track]) -> anyhow::Result<PartitionSpan> {
+        let mut span = self.partition_span.clone();
+        if self.looping && tracks.len() > 1 && span.endpoints.is_empty() && span.buffers.is_empty() {
+            for track in tracks {
+                match &track.keys {
+                    Keys::Inline(keys) => {
+                        for key in keys.first().into_iter().chain(keys.last()) {
+                            span.endpoints.push(serde_json::from_value(key[0].clone())?);
+                        }
+                    }
+                    Keys::Buffers { times, .. } => { span.buffers.insert(times.clone()); }
+                }
+            }
+        }
+        Ok(span)
+    }
+
+    /// Drop tracks while keeping the authored layer clock.
+    pub fn retain_tracks(&mut self, mut keep: impl FnMut(&Track) -> bool) -> anyhow::Result<bool> {
+        let Some(tracks) = &self.tracks else { return Ok(false) };
+        let kept: Vec<_> = tracks.iter().map(&mut keep).collect();
+        if !kept.contains(&true) { return Ok(false); }
+        if kept.contains(&false) {
+            self.partition_span = self.track_partition_span(tracks)?;
+            let mut kept = kept.into_iter();
+            self.tracks.as_mut().unwrap().retain(|_| kept.next().unwrap());
+        }
+        Ok(true)
+    }
+
     /// Common playback settings. The compiler already borrows the owner's tracks.
     pub fn from_node(layer: &NodeLayer) -> Self {
         Self { partition_span: layer.partition_span.clone(), source_span: None, source_clock_span: vec![],
@@ -67,6 +98,20 @@ pub struct Clip {
     pub name: Option<String>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.clip.index", "x-help" = "u32|null; XOR name"))]
     pub index: Option<u32>,
+    /// Transfer the sampled source performance in aligned character coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retarget: Option<Retarget>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Retarget {
+    pub bone_map: Table<String>,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    pub source_pose: Table<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    pub target_pose: Table<[f32; 4]>,
 }
 /// A keyed property.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -109,7 +154,7 @@ struct AuthoredTrack {
     /// Segments naming the keyed property, e.g. ["nodes","Bone.001","rotation"].
     #[serde(deserialize_with = "path_segments")]
     #[schemars(with = "Vec<PathSegment>")]
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.track.path", "x-help" = "(string|index)[]; [\"nodes\",node,property...] | [\"nodes\",asset,\"nodes\",imported-name|#index,property...] | [\"materials\",material,\"inputs\",input] | [\"animation\",layer,\"weight\"] | [\"render\",property...] | [\"nodes\",text-node,\"glyphs\"|\"words\"|\"lines\",index,translation|rotation|scale|opacity|fill|stroke|transform-origin]", "x-help-extra" = "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.track.path", "x-help" = "(string|index)[]; [\"nodes\",node,property...] | [\"nodes\",asset,\"nodes\",imported-name|#index,property...] | [\"materials\",material,\"inputs\",input] | [\"animation\",layer,\"weight\"] | [\"render\",property...] | [\"nodes\",text-node,\"glyphs\"|\"words\"|\"lines\",index,translation|rotation|scale|opacity|fill|stroke|transform-origin]", "x-help-extra" = "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path words: zero-based whitespace-separated runs containing a Unicode letter or number after white-space processing, including attached punctuation.\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre"))]
     path: Vec<String>,
     #[schemars(extend("x-source" = "vork; glTF 2.0 animation samplers", "x-help-path" = "animation.track.keys", "x-help" = "[[time, value], ...] | {times: buffer, values: buffer}; time increasing; CUBICSPLINE [time, value, in_tangent, out_tangent] (tangents per second) or [time, value] (zero tangents); rotation values as in node.rotation"))]
     keys: Keys,
@@ -154,9 +199,9 @@ pub enum Keys {
 }
 impl TryFrom<AuthoredTrack> for Track {
     type Error = String;
-    fn try_from(t: AuthoredTrack) -> std::result::Result<Self, String> {
+    fn try_from(mut t: AuthoredTrack) -> std::result::Result<Self, String> {
         let path = display_path(&t.path);
-        let (times, values, interpolation) = match &t.keys {
+        let (times, values, interpolation) = match &mut t.keys {
             Keys::Buffers { times, values } => (Times::Buffer(times.clone()), Values::Buffer(values.clone()),
                 t.interpolation.unwrap_or_default()),
             Keys::Inline(keys) => {
@@ -164,8 +209,24 @@ impl TryFrom<AuthoredTrack> for Track {
                 let clock_value=matches!(t.path.as_slice(),[root,_,field] if root=="images" && field=="time")
                     || matches!(t.path.as_slice(),[.., time, speed] if time=="time" && speed=="speed");
                 let css = css_path(&t.path);
-                let discrete = !clock_value && !css && keys.first().and_then(|k| k.get(1)).is_some_and(|v| v.is_string() || v.is_boolean());
-                let interpolation = t.interpolation.unwrap_or(if discrete { Interpolation::Step } else { Interpolation::Linear });
+                let first = keys.first().and_then(|key| key.get(1));
+                let literal_style = css && t.path.last().and_then(|field| StyleProperty::parse(field))
+                    .is_some_and(|property| property.interpolation() == StyleInterpolation::Discrete);
+                let string = !clock_value && (!css || literal_style) && first.is_some_and(|value| value.is_string());
+                let switch = !css && first.is_some_and(|value| value.is_boolean());
+                let authored_cubic = matches!(t.interpolation, Some(Interpolation::Cubic));
+                let interpolation = if string {
+                    Interpolation::Step
+                } else {
+                    t.interpolation.unwrap_or(if switch { Interpolation::Step } else { Interpolation::Linear })
+                };
+                // Cubic keys may carry authored tangents. A held value has no tangents;
+                // keep its serialized keys consistent with the effective interpolation.
+                if string && authored_cubic {
+                    for key in keys.iter_mut().filter(|key| key.len() == 4) {
+                        key.truncate(2);
+                    }
+                }
                 let cubic = matches!(interpolation, Interpolation::Cubic);
                 let mut times = Vec::with_capacity(keys.len());
                 let mut values = Vec::with_capacity(keys.len() * if cubic { 3 } else { 1 });
@@ -251,7 +312,7 @@ mod key_tests {
             for suffix in [vec!["fill"], vec!["filter"], vec!["direction"], vec!["glyphs", "1", "fill"], vec!["words", "0", "stroke"], vec!["lines", "0", "transform-origin"]] {
                 let path: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
                 let t = track(serde_json::json!({"path":path,"keys":[[0,"a"],[1,"b"]]})).unwrap();
-                assert!(matches!(t.interpolation, Interpolation::Linear), "{path:?}");
+                assert_eq!(matches!(t.interpolation, Interpolation::Step), suffix == ["direction"], "{path:?}");
                 let t = track(serde_json::json!({"path":path,"interpolation":"STEP","keys":[[0,"a"],[1,"b"]]})).unwrap();
                 assert!(matches!(t.interpolation, Interpolation::Step));
             }
@@ -260,6 +321,15 @@ mod key_tests {
             let t = track(serde_json::json!({"path":["materials","m","inputs",field],"keys":[[0,0],[1,1]]})).unwrap();
             assert!(matches!(t.interpolation, Interpolation::Linear));
         }
+    }
+
+    #[test]
+    fn literal_string_keys_ignore_cubic_tangents_on_round_trip() {
+        let t = track(serde_json::json!({"path":["nodes","title","content"],"interpolation":"CUBICSPLINE",
+            "keys":[[0,"A",0,0],[1,"AB",0,0]]})).unwrap();
+        let saved = serde_json::to_value(t).unwrap();
+        assert_eq!(saved["keys"], serde_json::json!([[0,"A"],[1,"AB"]]));
+        assert!(matches!(track(saved).unwrap().interpolation, Interpolation::Step));
     }
 
     #[test]
@@ -329,4 +399,25 @@ mod output_rate_tests {
         Ok(())
     }
 
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Rig {
+    pub name: Option<String>,
+    pub ik: Vec<String>,
+    pub target: String,
+    pub pole: Option<String>,
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    pub limits: Table<JointLimit>,
+    #[serde(default = "constants::layer_unit")]
+    pub weight: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JointLimit {
+    pub axis: [f32; 3],
+    pub swing: f32,
+    pub twist: [f32; 2],
 }

@@ -201,6 +201,7 @@ struct Library {
   }
 };
 #include "checked_imports.hpp"
+#include "program-prelude.h"
 
 static int vork_slang_compile(const char *library,
                                   const char *compilerDirectory, const std::string &materialModule, int argc,
@@ -226,7 +227,15 @@ static int vork_slang_compile(const char *library,
           drop(p);
       }
     };
-    static Session session{create(nullptr), destroy};
+    static Session session{[&] {
+      auto addBuiltins = lib.get<decltype(&spAddBuiltins)>("spAddBuiltins");
+      auto global = create(nullptr);
+      // Slang's builtin scope is outside program modules and their imports.
+      // An authored PI or TAU therefore shadows the builtin with no source rewrite.
+      if (global)
+        addBuiltins(global, "<vork prelude>", programPrelude);
+      return global;
+    }(), destroy};
     if (!session.p)
       throw std::runtime_error("cannot create Slang session");
     // Slang's optional SPIR-V backends belong to the selected toolchain, not

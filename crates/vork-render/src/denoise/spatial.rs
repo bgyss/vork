@@ -88,7 +88,7 @@ mod tests {
     #[cfg(vork_private_tests)]
     fn raster_hdr_silhouette_without_surface_guides_stays_unfiltered() -> Result<()> {
         let r = crate::test_renderer()?;
-        let mut value: serde_json::Value = serde_json::from_str(include_str!("../../../../examples/compositor-bloom.json"))?;
+        let mut value: serde_json::Value = serde_json::from_str(include_str!("../../../../examples/compositor-bloom.json"))?; // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
         value["render"]["resolution"] = serde_json::json!([128, 72]);
         value["composition"]["space"] = "3d".into(); value["composition"]["compositor"] = serde_json::json!([]);
         value["render"]["settings"] = serde_json::json!({"integrator":"raster","samples":32,"denoiser":null,"reconstruct":false});

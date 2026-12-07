@@ -57,6 +57,7 @@ pub(crate) fn entries(composite: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
             });
         }
         entries.push(pipelines::buffer_entry(5, stage, wgpu::BufferBindingType::Uniform));
+        entries.push(pipelines::buffer_entry(7, stage, wgpu::BufferBindingType::Storage {read_only:false}));
         entries.push(pipelines::buffer_entry(6, stage, wgpu::BufferBindingType::Storage {read_only:false}));
     }
     entries
@@ -71,6 +72,7 @@ impl Resources {
         resolved: &wgpu::TextureView,
         resolved_ambient: &wgpu::TextureView,
         slots: &wgpu::Buffer,
+        shader_errors: &wgpu::Buffer,
         records: &wgpu::Buffer,
         receiver: Option<&wgpu::TextureView>,
         recorder: &mut graph::Recorder,
@@ -123,6 +125,7 @@ impl Resources {
                             buffer:&parameters,offset:(index*stride*4) as u64,size:std::num::NonZeroU64::new(16),
                         })),
                         entry(6,accumulation.as_entire_binding()),
+                        entry(7,shader_errors.as_entire_binding()),
                     ],
                 });
                 graph::Dispatch::new(&pipeline,bind,[w.div_ceil(8),h.div_ceil(8),1])

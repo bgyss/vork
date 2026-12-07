@@ -22,6 +22,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from release_inventory import stage_library_inputs
+
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
@@ -137,6 +139,12 @@ class Cloud:
                        stdout=sys.stderr)
 
 
+def artifact_file(name):
+    path = Path(name)
+    return (path.as_posix() == name and not path.is_absolute() and '..' not in path.parts
+            and (len(path.parts) == 1 or len(path.parts) >= 3 and path.parts[0] == 'libraries'))
+
+
 def validate(directory, identity):
     if (directory / 'receipt.json').is_symlink():
         raise ValueError('artifact receipt is a symlink')
@@ -146,10 +154,14 @@ def validate(directory, identity):
     files = receipt['files']
     if not files or 'vork' not in files or 'vork-slang-filesystem' not in files:
         raise ValueError('artifact is missing required workspace binaries')
-    if set(p.name for p in directory.iterdir()) != set(files) | {'receipt.json'}:
-        raise ValueError('unexpected artifact files')
+    expected_files = set(files) | {'receipt.json'}
+    expected_dirs = {parent for name in expected_files for parent in Path(name).parents}
+    for path in directory.rglob('*'):
+        relative = path.relative_to(directory)
+        if relative.as_posix() not in expected_files and (relative not in expected_dirs or path.is_symlink() or not path.is_dir()):
+            raise ValueError(f'unexpected artifact entry: {relative}')
     for name, expected in files.items():
-        if Path(name).name != name or name in ('.', '..', 'receipt.json'):
+        if name == 'receipt.json' or not artifact_file(name):
             raise ValueError('unsafe artifact name')
         p = directory / name
         if p.is_symlink() or not p.is_file() or digest(p) != expected:
@@ -164,8 +176,8 @@ def unpack(archive, directory):
             if member.name in names:
                 raise ValueError('duplicate archive member')
             names.add(member.name)
-            if not member.isfile() or Path(member.name).name != member.name or member.name in ('.', '..'):
-                raise ValueError('archive must contain only flat regular files')
+            if not member.isfile() or not artifact_file(member.name):
+                raise ValueError('archive contains a nonregular file or unexpected path')
         tf.extractall(directory, filter='data')
 
 
@@ -342,7 +354,9 @@ def build(a, sha, expected, stage, jobs, build_fds):
     binaries.add(target / 'release/vork-slang-filesystem')
     for binary in binaries:
         shutil.copy2(binary, stage / binary.name)
-    receipt = dict(identity=expected, files={p.name: digest(p) for p in stage.iterdir()},
+    stage_library_inputs(stage / 'vork', source, stage)
+    receipt = dict(identity=expected, files={p.relative_to(stage).as_posix(): digest(p)
+                                            for p in stage.rglob('*') if p.is_file()},
         build_seconds=time.monotonic() - start,
         build_cpu_seconds=after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime,
         cpu_note='waited children; sccache server work excluded', cargo_fresh=cargo_fresh, created=time.time())
@@ -417,8 +431,9 @@ def main():
                     with producer(a, sha) as (jobs, build_fds):
                         manifest = build(a, sha, expected, stage, jobs, build_fds)
                     with tarfile.open(archive, 'w') as tf:
-                        for path in sorted(stage.iterdir()):
-                            tf.add(path, arcname=path.name)
+                        for path in sorted(stage.rglob('*')):
+                            if path.is_file():
+                                tf.add(path, arcname=path.relative_to(stage).as_posix())
                     manifest['archive_sha256'] = digest(archive)
                     cloud.copy(archive, 'gs://' + a.bucket + '/' + archive_name)
                     if cloud.request('POST', manifest_name, encoded(manifest), generation=0) is None:

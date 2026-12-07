@@ -1,5 +1,8 @@
 //! Complete ordered shot rendering, encoding and CPU output delivery.
+use std::io::Write as _;
 pub(crate) mod export_identity;
+mod publication;
+pub(crate) use publication::Publication;
 pub mod worker;
 pub use crate::png_output::Output;
 use crate::png_output::{FrameOutputWriter, Outputs};
@@ -13,6 +16,8 @@ macro_rules! ensure_usage {
         if !$condition { return Err(anyhow::anyhow!($($message)*).context(FailureKind::Usage)); }
     };
 }
+pub mod view;
+pub use view::{VIEW_CAMERA, View};
 use std::{
     path::{Path, PathBuf},
     time::Instant,
@@ -49,11 +54,17 @@ pub struct SampleWindow {
 /// Output and scheduling values for a shot; structural GPU resources stay installed.
 #[derive(Clone)]
 pub struct Shot {
+    #[cfg(test)]
+    pub(crate) test_compute_fault_frames: Vec<u32>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) test_settle_after_first_submit: bool,
     /// Finish submitted frames and close output files when requested by the caller.
     pub stop: Option<Arc<dyn StopSignal>>,
     /// Destination for a single display-referred RGBA8 still.
     pub sample_window: Option<SampleWindow>,
     pub reply_pixels: Option<Arc<std::sync::OnceLock<Vec<u8>>>>,
+    /// Destination for the same still's object IDs (a session's object_index reply).
+    pub reply_ids: Option<Arc<std::sync::OnceLock<ReplyIds>>>,
     pub scene: PathBuf,
     /// Empty selects the built-in control set and every scene-declared AOV.
     pub outputs: Vec<Output>,
@@ -87,6 +98,8 @@ pub struct Shot {
     /// A kept-alive session's first picture: one sample, no denoise, labelled in the
     /// receipt and the sidecar; never a final output. A one-shot render never sets it.
     pub provisional: bool,
+    /// A kept-alive session's view camera, drawn instead of a scene camera.
+    pub view: Option<View>,
     /// Rewrites loaded content with resolved settings (and the scene file's directory)
     /// before renderer-support validation and the resolution override.
     pub edit: Option<SceneEdit>,
@@ -96,7 +109,7 @@ pub struct Shot {
     pub document: Option<Vec<u8>>,
 }
 /// A caller's scene rewrite, such as a caller-provided content transform.
-pub type SceneEdit = fn(&mut vork_scene::Scene, &Path) -> Result<()>;
+pub type SceneEdit = fn(&mut vork_scene::Scene) -> Result<()>;
 
 /// Finished files and their timings, retaining GPU ownership until dropped.
 /// Library callers reclaim resources normally. A one-shot process can exit with
@@ -138,58 +151,46 @@ struct AdmittedLook {
     scene: Arc<Scene>,
     call: crate::canvas::LookOverrides,
     notices: crate::warnings::Notices,
+    /// The files admission resolved (an asset's own buffers and images), so a render
+    /// that reuses this look still refuses an output over one of them.
+    files: Option<std::collections::BTreeSet<PathBuf>>,
     /// Source admission can reflect a material. A new delivery installation
     /// inherits those lookups even when the matching CPU look skips reflection.
     compiler: Option<vork_slang::InstalledInputs>,
 }
 impl AdmittedLook {
-    fn new(scene: Arc<Scene>, call: crate::canvas::LookOverrides, notices: crate::warnings::Notices) -> Self {
+    fn new(scene: Arc<Scene>, files: Option<std::collections::BTreeSet<PathBuf>>, call: crate::canvas::LookOverrides,
+        notices: crate::warnings::Notices) -> Self {
         let compiler = crate::programs::session_inputs::current().map(|capture| capture.lock().unwrap().clone());
-        Self { scene, call, notices, compiler }
+        Self { scene, call, notices, files, compiler }
     }
 
-    fn replay(&self) -> Result<(Arc<Scene>, crate::warnings::Notices)> {
+    fn replay(&self) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>, crate::warnings::Notices)> {
         if let Some(inputs) = &self.compiler && let Some(capture) = crate::programs::session_inputs::current() {
             capture.lock().unwrap().include(inputs)?;
         }
         self.notices.replay();
-        Ok((self.scene.clone(), self.notices.clone()))
+        Ok((self.scene.clone(), self.files.clone(), self.notices.clone()))
     }
-}
-
-/// GPU owners a kept-alive worker lends to a shot and takes back afterwards
-/// (`RenderedShot::into_retained`). The worker proves the document current; the
-/// shot checks the delivery shape and resolved settings, and reinstalls on the
-/// retained device when they differ.
-pub struct Retained {
-    pub renderer: Renderer,
-    /// An installation with the delivery identity it was installed under.
-    pub installed: Option<(InstalledScene, String)>,
-    /// A 2D canvas's document and GPU side, reused when the next render resolves to the same scene.
-    pub(crate) canvas: Option<crate::canvas::Kept>,
 }
 
 /// Pass ownership through the worker and nested render scopes without putting
 /// each installation result and its intermediate moves on the caller's stack.
-struct RetainedState {
+pub(crate) struct RetainedState {
     progressive_slot: Option<Box<FrameSlot>>,
     renderer: Arc<Renderer>,
     installed: Option<(Box<InstalledScene>, String)>,
     canvas: Option<Box<crate::canvas::Kept>>,
 }
 
-impl RenderedShot {
-    /// Keep the device and installation for another shot. Output delivery has
-    /// completed, so frame rings and finished encoders are released here.
-    pub fn into_retained(self) -> Option<Retained> {
-        self.into_retained_state().map(|RetainedState { renderer, installed, canvas, .. }| Retained {
-            renderer: Arc::into_inner(renderer).expect("public shot owns its renderer"),
-            installed: installed.map(|(scene, delivery)| (*scene, delivery)),
-            canvas: canvas.map(|canvas| *canvas),
-        })
-    }
+struct SessionCall<'a> {
+    decoded: worker::SessionInput<'a>,
+    pages: crate::install::StaticResources,
+    opened: crate::footage::Opened,
+}
 
-    fn into_retained_state(self) -> Option<RetainedState> {
+impl RenderedShot {
+    pub(crate) fn into_retained_state(self) -> Option<RetainedState> {
         let Self { _encoders, mut _slots, mut _scene, _canvas, _renderer, delivery, .. } = self;
         drop(_encoders);
         if let Some(scene) = &mut _scene && crate::frame::RayHistory::supports(scene) {
@@ -217,7 +218,7 @@ impl RenderedShot {
         if let Some(renderer) = &self._renderer {
             renderer.finish_pipeline_save();
             if let Err(error) = renderer.errors.health().session.check() {
-                eprintln!("Error: {error:#}");
+                let _ = writeln!(std::io::stderr(), "Error: {error:#}");
                 exit_gpu_lost();
             }
         }
@@ -270,10 +271,23 @@ fn immediate_exit(code: i32) -> ! {
     #[cfg(not(unix))]
     std::process::exit(code)
 }
+/// A session still's object IDs: one `pass_index` per pixel (0 = background), top-down,
+/// and the installation's `object_ids` table mapping each to its node, as meta.json has it.
+#[derive(Clone, Debug)]
+pub struct ReplyIds {
+    pub ids: Vec<u16>,
+    pub object_ids: Arc<serde_json::Value>,
+}
+
 impl Default for Shot {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            test_compute_fault_frames: Vec::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            test_settle_after_first_submit: false,
             reply_pixels: None,
+            reply_ids: None,
             stop: None,
             sample_window: None,
             scene: PathBuf::new(),
@@ -296,6 +310,7 @@ impl Default for Shot {
             exr_codec: Default::default(),
             png_depth: Default::default(),
             provisional: false,
+            view: None,
             edit: None,
             document: None,
         }
@@ -337,7 +352,7 @@ impl Refusals {
     /// and the caller's error stands.
     pub(crate) fn skip(&mut self, index: u32, error: &anyhow::Error) -> bool {
         let Some(refusal) = crate::failure::cause::<crate::FrameRefused>(error) else { return false };
-        eprintln!("warning: frame {index} refused and not written: {refusal}");
+        let _ = writeln!(std::io::stderr(), "warning: frame {index} refused and not written: {refusal}");
         self.frames.push((index, refusal.0.clone()));
         self.device |= crate::failure::kind(error) != Some(FailureKind::Scene);
         true
@@ -356,6 +371,79 @@ impl Refusals {
         Err(if self.device { device(summary) } else { scene_error(summary) })
     }
 }
+/// A successor drained during redo can leave a gap in the replacement's
+/// image history. Validate its capture before permitting another submission.
+fn restore_deferred_capture(
+    renderer: &Renderer, installed: &mut InstalledScene, slots: &mut [FrameSlot],
+    exposure: (u32, vork_time::Request), outputs: crate::ReadbackOutputs,
+) -> Result<()> {
+    let index = exposure.0;
+    replay_producers(renderer, installed, slots, [exposure], outputs)
+        .with_context(|| format!("successor needs the image history refused at frame {index}"))
+}
+/// Restore the state at the end of a refused exposure on a fresh installation.
+/// Earlier outputs have already been delivered. Only their producer history is needed.
+pub(crate) fn replay_producers(
+    renderer: &Renderer, installed: &mut InstalledScene, slots: &mut [FrameSlot],
+    requests: impl IntoIterator<Item = (u32, vork_time::Request)>, outputs: crate::ReadbackOutputs,
+) -> Result<()> {
+    let count = slots.len();
+    for (i, (index, request)) in requests.into_iter().enumerate() {
+        expose_until_accepted(renderer, installed, slots, i % count, index, &request, outputs, |_, _| {})
+            .with_context(|| format!("could not restore producer state at frame {index}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn expose_until_accepted(renderer: &Renderer, installed: &mut InstalledScene, slots: &mut [FrameSlot],
+    slot: usize, index: u32, request: &vork_time::Request, outputs: crate::ReadbackOutputs,
+    record_redo: impl FnMut(u32, f64)) -> Result<crate::FrameReadback> {
+    retry_exposure(renderer, installed, slots, slot, index, |scene, frame| {
+        frame.submit_indexed_outputs(scene, renderer, index, request.clone(), outputs)?;
+        frame.collect_readback(renderer)
+    }, record_redo)
+}
+
+/// Refresh a resident slot before recording. A redo grows the whole slot set and
+/// restores producer history at the caller's frame (zero for an embedded world).
+pub(crate) fn retry_exposure(renderer: &Renderer, installed: &mut InstalledScene, slots: &mut [FrameSlot],
+    slot: usize, history_frame: u32,
+    mut expose: impl FnMut(&InstalledScene, &mut FrameSlot) -> Result<crate::FrameReadback>,
+    mut record_redo: impl FnMut(u32, f64)) -> Result<crate::FrameReadback> {
+    if slots[slot].reservations != installed.reservations {
+        installed.refresh_frame_slot(renderer, &mut slots[slot])?;
+    }
+    loop {
+        match expose(installed, &mut slots[slot]) {
+            Ok(pixels) => return Ok(pixels),
+            Err(error) => {
+                let Some(redo) = error.downcast_ref::<crate::FrameRedo>() else { return Err(error); };
+                let started = Instant::now();
+                let growths = installed.redo_frame(renderer, slots, redo.0, history_frame as usize)?;
+                record_redo(growths, started.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+    }
+}
+
+struct Collected {
+    row: serde_json::Value,
+    camera: crate::CameraRecord,
+    exposure: Option<(usize, crate::Exposure)>,
+}
+fn collected(installed: &InstalledScene, p: &crate::FrameReadback, index: u32, request: &vork_time::Request,
+    invalid_count: u64) -> Result<Collected> {
+    let row = serde_json::json!({
+        "index": index, "time": request.numeric().expect("validated output time"),
+        "camera": if installed.view_node().is_some() { VIEW_CAMERA } else { installed.camera_name_at_request(request)? },
+        "depth_unit_m": p.camera.depth_unit_m,
+        "terminated_medium_paths": p.timing.terminated_medium_paths, "discarded_medium_radiance": p.timing.discarded_medium_radiance,
+        "dropped_path_samples": p.timing.dropped_path_samples, "dropped_light_samples": p.timing.dropped_light_samples,
+        "invalid_pixel_count": invalid_count, "invalid_pixels": &p.timing.invalid_pixels, "exposure": p.exposure.map(|e| e.json())
+    });
+    Ok(Collected { row, camera: p.camera, exposure: p.exposure.map(|e| (index as usize, e)) })
+}
+
 fn push_encoders(encoders: &mut [Encoder], slot: &mut FrameSlot, frame: usize, submission: &wgpu::SubmissionIndex) -> Result<f64> {
     if encoders.is_empty() {
         slot.ring.frame = Some(frame);
@@ -370,32 +458,6 @@ fn push_encoders(encoders: &mut [Encoder], slot: &mut FrameSlot, frame: usize, s
     crate::timing::encoded(start);
     Ok(start.elapsed().as_secs_f64() * 1000.)
 }
-/// File sidecars retain the destination name, including its format, without an
-/// EXR frame placeholder: `x.%06d.exr` → `x.exr.meta.json`, `exr/%06d.exr` →
-/// `exr/meta.json` (as a directory destination).
-pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    use std::ffi::{OsStr, OsString};
-    let original = path.file_name().unwrap_or_default();
-    let mut name = if let Some((before, after)) = crate::output_run::split_field(original) {
-        let bytes = before.as_encoded_bytes();
-        let end = bytes.iter().rposition(|b| !matches!(b, b'.' | b'_' | b'-')).map_or(0, |i| i + 1);
-        // SAFETY: trimming only trailing ASCII bytes preserves an OsStr boundary.
-        let mut name = OsString::from(unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..end]) });
-        name.push(after);
-        name
-    } else {
-        original.to_owned()
-    };
-    let bytes = name.as_encoded_bytes();
-    if bytes.starts_with(b".") && !bytes[1..].contains(&b'.') {
-        name.clear();
-    } else {
-        name.push(".");
-    }
-    name.push(suffix);
-    path.with_file_name(name)
-}
-
 pub(crate) fn report_adapter(info: &wgpu::AdapterInfo) {
     let identity = serde_json::json!({
         "name": info.name,
@@ -406,25 +468,8 @@ pub(crate) fn report_adapter(info: &wgpu::AdapterInfo) {
     vork_slang::progress::line(format!("adapter: {identity}"));
 }
 
-/// A trailing separator (`frames.v2/`) marks a directory destination.
-pub(crate) fn directory_marked(path: &Path) -> bool {
-    path.as_os_str().to_string_lossy().ends_with(std::path::is_separator)
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Destination { Directory, Png, Exr, Video, Audio, Unknown }
-impl Destination {
-    pub(crate) fn of(path: &Path) -> Self {
-        if directory_marked(path) { return Self::Directory; }
-        match path.extension() {
-            None => Self::Directory,
-            Some(e) if e.eq_ignore_ascii_case("png") => Self::Png,
-            Some(e) if e.eq_ignore_ascii_case("exr") => Self::Exr,
-            Some(e) if e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov") => Self::Video,
-            Some(e) if e.eq_ignore_ascii_case("wav") => Self::Audio,
-            _ => Self::Unknown,
-        }
-    }
-}
+pub(crate) use crate::output_run::{Destination, directory_marked};
+use crate::output_run::sidecar;
 pub(crate) fn video_destination(path: &Path) -> bool { Destination::of(path) == Destination::Video }
 pub(crate) fn mp4_destination(path: &Path) -> bool {
     video_destination(path) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
@@ -475,6 +520,7 @@ pub struct DeliveryScene {
     aovs: Vec<vork_scene::v2::Aov>,
     omitted_delivery: vork_scene::v2::DeliveryOmissions,
     canvas: bool,
+    needs_camera_selection: bool,
     // The largest relative stage suffices: each extent is monotone in the scale.
     relative_stage: Option<vork_scene::v2::CompositeResolution>,
 }
@@ -483,10 +529,10 @@ impl DeliveryScene {
     fn from_scene(scene: &Scene) -> Self {
         Self { fps: scene.render.fps, duration: scene.render.duration.clone(),
             resolution: scene.render.resolution, aovs: scene.render.aovs.clone(),
-            omitted_delivery: scene.omitted_delivery(), canvas: scene.is_canvas(), relative_stage: None }
+            omitted_delivery: scene.omitted_delivery(), canvas: scene.is_canvas(), needs_camera_selection: false, relative_stage: None }
     }
 
-    fn for_read_ahead(scene: &Scene) -> Self {
+    fn for_read_ahead(scene: &Scene, needs_camera_selection: bool) -> Self {
         use vork_scene::v2::{CompositeEntry, CompositeResolution};
         let largest = |entries: &[CompositeEntry]| entries.iter().filter_map(|entry| match entry {
             CompositeEntry::Node(node) => match node.resolution {
@@ -504,7 +550,8 @@ impl DeliveryScene {
                 }
             });
         }
-        Self { relative_stage: (scale > 1.).then_some(CompositeResolution::Relative(scale)),
+        Self { needs_camera_selection,
+            relative_stage: (scale > 1.).then_some(CompositeResolution::Relative(scale)),
             ..Self::from_scene(scene) }
     }
 }
@@ -516,6 +563,56 @@ struct DeliveryPlan {
     implicit_still: bool,
     exr_rate: (i32, u32),
     fps: vork_scene::Time,
+}
+
+/// Output requirements that form part of the installation identity.
+struct PictureDelivery<'a> {
+    video_paths: Vec<&'a PathBuf>,
+    directory_paths: Vec<&'a PathBuf>,
+    frames: usize,
+    still_pass: bool,
+    readback: crate::ReadbackOutputs,
+    install_readback: crate::ReadbackOutputs,
+}
+
+impl DeliveryPlan {
+    fn picture<'a>(&self, paths: &'a [PathBuf], outputs: &Outputs, reply: bool, gpu_only: bool,
+        depth: crate::PngDepth) -> PictureDelivery<'a> {
+        let (video_paths, directory_paths): (Vec<_>, Vec<_>) = paths.iter().partition(|p| video_destination(p));
+        let video = !video_paths.is_empty();
+        let frames = if self.still.is_some() && !video { 1 } else { self.last + 1 - self.first };
+        let still_pass = video && self.still.is_some() && !directory_paths.is_empty();
+        let readback = outputs.readback(reply || directory_paths.iter().any(|p| !exr_destination(p)),
+            directory_paths.iter().any(|p| exr_destination(p)), depth);
+        let install_readback = if still_pass || !(gpu_only || (video && directory_paths.is_empty())) {
+            readback
+        } else { Default::default() };
+        PictureDelivery { video_paths, directory_paths, frames, still_pass, readback, install_readback }
+    }
+
+    fn frame_request(&self, index: usize, video: bool) -> vork_time::Request {
+        match self.still.as_ref().filter(|_| !video) {
+            Some(still) => still.request.clone(),
+            None => vork_time::Request::Frame((self.first + index) as u32, self.fps),
+        }
+    }
+
+    fn medium_requests(&self, picture: &PictureDelivery<'_>, gpu_only: bool)
+        -> impl Iterator<Item = (vork_time::Request, crate::ReadbackOutputs)> + '_ {
+        let video = !picture.video_paths.is_empty();
+        let outputs = picture.frame_outputs(gpu_only);
+        let still = self.still.as_ref().filter(|_| picture.still_pass)
+            .map(|still| (still.request.clone(), picture.readback));
+        (0..picture.frames).map(move |index| (self.frame_request(index, video), outputs)).chain(still)
+    }
+}
+
+impl PictureDelivery<'_> {
+    fn frame_outputs(&self, gpu_only: bool) -> crate::ReadbackOutputs {
+        if gpu_only || (!self.video_paths.is_empty() && (self.directory_paths.is_empty() || self.still_pass)) {
+            Default::default()
+        } else { self.readback }
+    }
 }
 
 fn exr_rate(fps: vork_scene::Time) -> Result<(i32, u32)> {
@@ -615,20 +712,6 @@ pub(crate) fn validate_unique_destinations(out: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// `chunk` is the run's frame range (None for a whole clip or a still); a chunk of a sequence names its own sidecars.
-pub(crate) fn sidecar_path(path: &Path, suffix: &str, chunk: Option<&std::ops::RangeInclusive<u32>>) -> PathBuf {
-    match Destination::of(path) {
-        Destination::Directory | Destination::Exr => crate::output_run::sidecar(path, suffix, chunk),
-        Destination::Png | Destination::Video => sidecar(path, suffix),
-        _ => path.join(suffix),
-    }
-}
-pub(crate) fn write_sidecar(path: &Path, suffix: &str, chunk: Option<&std::ops::RangeInclusive<u32>>, bytes: &[u8]) -> Result<PathBuf> {
-    let path = sidecar_path(path, suffix, chunk);
-    crate::output_run::write_atomic(&path, bytes)?;
-    Ok(path)
-}
-
 /// Frame placeholders belong to the basename; parent directories are literal.
 pub(crate) fn has_frame_pattern(path: &Path) -> bool {
     let Some(name) = path.file_name() else { return false; };
@@ -669,16 +752,29 @@ fn resolve_outputs(outputs: Vec<Output>, aovs: &[vork_scene::v2::Aov]) -> Vec<Ou
 }
 
 impl Shot {
-    /// Check options that do not need an open scene, a device or an encoder.
-    /// The session also uses this before letting a replacement stop pending work.
-    pub fn validate_request_options(&self) -> Result<()> {
-        vork_scene::CallOverrides::resolve(self.settings.clone()).context(FailureKind::Usage)?;
+    /// Resolve a shot before selecting a device or taking ownership of a kept installation.
+    fn resolve_call(&self) -> Result<ResolvedCall> {
+        let profile = match self.profile.clone() {
+            Some(profile) => profile,
+            None => vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?,
+        };
+        let overrides = vork_scene::CallOverrides::resolve(self.settings.clone()).context(FailureKind::Usage)?;
+        let settings = profile.resolve(&overrides.settings).context(FailureKind::Usage)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let settings = vork_scene::test_settings(&settings, &self.test_techniques)?;
+        self.validate_destinations()?;
+        Ok(ResolvedCall { profile, overrides, settings })
+    }
+
+    fn validate_destinations(&self) -> Result<()> {
         let paths: Vec<_> = self.out.iter().map(|d| d.file.clone()).collect();
-        ensure_usage!(!paths.is_empty() || self.reply_pixels.is_some(), "at least one output destination is required");
+        ensure_usage!(!paths.is_empty() || self.reply_pixels.is_some() || self.reply_ids.is_some(), "at least one output destination is required");
         crate::output_device::target(&self.out)?;
         validate_png_depth(self.png_depth, self.no_write, self.gpu_only, &paths, &self.outputs)?;
         let audio = |path: &PathBuf| Destination::of(path) == Destination::Audio;
         if paths.iter().any(audio) {
+            // A caller-supplied edit must be admitted before reporting WAV options.
+            if self.edit.is_some() { return Ok(()); }
             return validate_audio_options(paths.iter().all(audio), self.at.is_some(), self.gpu_only,
                 &self.outputs, self.provisional, self.png_depth);
         }
@@ -692,84 +788,129 @@ impl Shot {
 
     /// Only a plain color still can interrupt without consulting the worker's
     /// scene, installed camera and encoder. Other requests run in arrival order.
+    /// The still goes to the caller in memory: RGBA8 pixels, object IDs, or both.
+    pub fn replies(&self) -> bool {
+        self.reply_pixels.is_some() || self.reply_ids.is_some()
+    }
+
     pub fn admits_eager_replacement(&self, scene: &DeliveryScene) -> bool {
-        !self.settings.contains_key("camera")
+        (self.view.is_some() || !scene.needs_camera_selection)
+            && !self.settings.contains_key("camera")
             && self.outputs == [Output::Color]
             && self.png_depth == crate::PngDepth::Eight
             && self.out.iter().all(|d| png_destination(&d.file)
                 && d.display.is_none() && d.color_space.is_none())
-            && self.validate_request_options().is_ok() && self.validate_scene_options(scene.clone(), None).is_ok()
+            && self.resolve_call().and_then(|call| self.validate_scene_options(scene.clone(), None, &call)).is_ok()
     }
 
     /// Validate the requested delivery against the decoded publication, before
     /// the worker gives the shot ownership of its installation and sample prefix.
-    fn validate_scene_options(&self, mut scene: DeliveryScene, decoded: Option<&worker::Decoded>) -> Result<()> {
-        let default_profile;
-        let profile = match &self.profile {
-            Some(profile) => profile,
-            None => {
-                default_profile = vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)?;
-                &default_profile
-            }
-        };
-        let call = vork_scene::CallOverrides::resolve(self.settings.clone()).context(FailureKind::Usage)?;
-        profile.resolve(&call.settings).context(FailureKind::Usage)?;
-        let defaults = profile.delivery_defaults();
-        let effective = defaults.resolve(&call, scene.omitted_delivery);
+    fn validate_scene_options(&self, mut scene: DeliveryScene, decoded: Option<&worker::Decoded>, resolved: &ResolvedCall) -> Result<DeliveryPlan> {
+        let call = &resolved.overrides;
+        let defaults = resolved.profile.delivery_defaults();
+        let effective = defaults.resolve(call, scene.omitted_delivery);
         scene.fps = effective.fps.unwrap_or(scene.fps);
         scene.resolution = self.resolution.or(effective.resolution).unwrap_or(scene.resolution);
         let paths = self.out.iter().map(|d| d.file.clone()).collect::<Vec<_>>();
-        plan_delivery(&scene, &paths, &self.outputs, self.at.as_ref(), self.frame_start,
-            self.frame_end, self.reply_pixels.is_some(), self.png_depth)?;
+        let delivery = plan_delivery(&scene, &paths, &self.outputs, self.at.as_ref(), self.frame_start,
+            self.frame_end, self.replies(), self.png_depth)?;
+        view::require_compatible_scene(self.view.as_ref(), scene.canvas)?;
         if let Some(decoded) = decoded {
             let audio_only = !paths.is_empty() && paths.iter().all(|p| Destination::of(p) == Destination::Audio);
-            decoded.validate_overrides(&call, defaults, self.resolution, audio_only)?;
+            decoded.validate_overrides(call, defaults, self.resolution, audio_only, self.view.is_some())?;
         } else if let (Some(size), Some(stage)) = (effective.resolution, scene.relative_stage) {
             stage.extent(size).map_err(scene_error)?;
         }
-        Ok(())
+        Ok(delivery)
+    }
+
+    fn validate_retained_medium(&self, world: &InstalledScene, scene: &Scene,
+        delivery: &DeliveryPlan, resolved: &ResolvedCall,
+        target: crate::output_device::Target, renderer: &Renderer) -> Result<()> {
+        let call = &resolved.overrides;
+        let paths: Vec<_> = self.out.iter().map(|destination| destination.file.clone()).collect();
+        if paths.iter().any(|path| Destination::of(path) == Destination::Audio) { return Ok(()); }
+        let camera = call.camera.as_deref().or(scene.render.camera.as_deref());
+        // Camera changes can affect shutter times through cuts and active windows.
+        let plays_cuts = call.camera.is_none() && has_camera_cuts(scene);
+        if world.render().fps != delivery.fps || world.animation.plays_camera_cuts() != plays_cuts
+            || (world.scene().render.camera.as_deref() != camera
+            && (world.animation.plays_camera_cuts() || world.animation.has_clocks()))
+        {
+            return Ok(());
+        }
+        let settings = &resolved.settings;
+        if !matches!(settings.integrator, vork_scene::Integrator::Path(_)) { return Ok(()); }
+        if world.render().settings.pinhole_instant != settings.pinhole_instant { return Ok(()); }
+        let budget = crate::denoise::default_budget(renderer, settings);
+        let outputs = Outputs::new(resolve_outputs(self.outputs.clone(), &scene.render.aovs));
+        let picture = delivery.picture(&paths, &outputs, self.replies(), self.gpu_only, target.png_depth(self.png_depth));
+        world.validate_medium_exposures(delivery.medium_requests(&picture, self.gpu_only), budget, self.sample_window)
+            .map_err(scene_error)
+    }
+
+    fn requests_export(&self) -> bool {
+        let requests_identity = self.export_identity || self.frame_start.is_some() || self.frame_end.is_some();
+        requests_identity && !self.no_write && !self.gpu_only && self.out.iter()
+            .any(|out| mp4_destination(&out.file) || Destination::of(&out.file) == Destination::Audio)
+    }
+
+    pub fn render_cli_with_profile(mut self, spec: &str) -> Result<RenderedShot> {
+        let _command = self.requests_export().then(vork_inputs::ExportCommand::enter).transpose()?;
+        self.profile = Some(vork_scene::Profile::load_with(spec, |path| match vork_inputs::ExportBytes::current() {
+            Some(inputs) => inputs.parsed_document(path),
+            None => std::fs::read(path).map(Arc::from),
+        })
+            .map_err(|error| error.context(FailureKind::Usage))?);
+        self.render_with_warnings(crate::warnings::Collector::for_receipt())
     }
 
     pub fn render(self) -> Result<RenderedShot> {
-        // Device startup follows source admission and must finish before any error can
-        // return to the caller and tear down the process or GPU runtime.
+        self.render_with_warnings(Default::default())
+    }
+
+    fn render_with_warnings(self, warnings: crate::warnings::Collector) -> Result<RenderedShot> {
+        // Device work must finish before any error can return to the caller
+        // and tear down the process or GPU runtime.
         let loss = crate::failure::SessionLoss::default();
-        let result = std::thread::scope(|scope| self.render_scoped_with(scope, None, None, None, None, loss.clone(), Default::default()));
+        let result = self.render_independent(None, loss.clone(), warnings);
         crate::failure::after_gpu(&loss, result)
     }
 
-    /// Render with a kept-alive worker's device and, when its delivery identity
-    /// matches, its installation. Both come back in the result; on an error they
-    /// are dropped with it, so a failed request cannot leave a half-updated install.
-    /// A device that lacks what the scene needs is replaced by one that provides it
-    /// (`Renderer::providing`), and the installation is built again on that one.
-    pub fn render_retained(self, retained: Retained) -> Result<RenderedShot> {
-        let loss = retained.renderer.errors.health().session.clone();
-        let Retained { renderer, installed, canvas } = retained;
-        let retained = RetainedState {
-            progressive_slot: None, renderer: Arc::new(renderer),
-            installed: installed.map(|(scene, delivery)| (Box::new(scene), delivery)),
-            canvas: canvas.map(Box::new),
-        };
-        let result = std::thread::scope(|scope| self.render_scoped_with(scope, Some(retained), None, None, None, loss.clone(), Default::default()));
-        crate::failure::after_gpu(&loss, result)
+    fn render_independent(self, renderer: Option<Arc<Renderer>>, loss: crate::failure::SessionLoss,
+        warnings: crate::warnings::Collector) -> Result<RenderedShot> {
+        let call = self.resolve_call()?;
+        let retained = renderer.map(|renderer| RetainedState { renderer, installed: None, canvas: None, progressive_slot: None });
+        std::thread::scope(|scope| self.render_scoped_with(scope, call, None, retained, loss, warnings))
     }
 
     /// Render the exact expansion against which the worker established identity,
     /// with what the worker holds: nothing before its first device.
-    fn render_retained_decoded(self, retained: Option<RetainedState>, decoded: worker::SessionInput<'_>, pages: crate::install::StaticResources, opened: crate::footage::Opened, loss: crate::failure::SessionLoss) -> Result<RenderedShot> {
-        std::thread::scope(|scope| self.render_scoped_with(scope, retained, Some(decoded), Some(pages), Some(opened), loss, Default::default()))
+    fn render_session(self, call: ResolvedCall, session: SessionCall<'_>, retained: Option<RetainedState>,
+        loss: crate::failure::SessionLoss) -> Result<RenderedShot> {
+        std::thread::scope(|scope| self.render_scoped_with(scope, call, Some(session), retained, loss,
+            crate::warnings::Collector::for_receipt()))
     }
 
-    fn render_scoped_with<'scope>(self, scope: &'scope std::thread::Scope<'scope, '_>, retained: Option<RetainedState>, mut decoded: Option<worker::SessionInput<'_>>, pages: Option<crate::install::StaticResources>, opened: Option<crate::footage::Opened>, loss: crate::failure::SessionLoss, warnings: crate::warnings::Collector) -> Result<RenderedShot> {
+    fn render_scoped_with<'scope>(self, scope: &'scope std::thread::Scope<'scope, '_>, call: ResolvedCall,
+        session: Option<SessionCall<'_>>, retained: Option<RetainedState>, loss: crate::failure::SessionLoss,
+        warnings: crate::warnings::Collector) -> Result<RenderedShot> {
         let _warning_scope = warnings.enter();
         let wall = Instant::now();
-        let kept = retained.is_some() || decoded.is_some();
-        let (previous_renderer, mut previous_install, mut previous_canvas, progressive_slot) = match retained {
+        let kept = session.is_some();
+        let (mut decoded, pages, mut opened) = match session {
+            Some(SessionCall { decoded, pages, opened }) => (Some(decoded), Some(pages), opened),
+            None => (None, None, Default::default()),
+        };
+        let (mut previous_renderer, mut previous_install, mut previous_canvas, progressive_slot) = match retained {
             Some(RetainedState { renderer, installed, canvas, progressive_slot }) => (Some(renderer), installed, canvas, progressive_slot),
             None => (None, None, None, None),
         };
         let Self {
+            #[cfg(test)]
+            test_compute_fault_frames,
+            #[cfg(all(test, target_os = "linux"))]
+            test_settle_after_first_submit,
             scene: scene_path,
             outputs,
             out,
@@ -777,10 +918,9 @@ impl Shot {
             frame_start,
             frame_end,
             resolution,
-            profile,
-            settings,
+            profile: _, settings: _,
             #[cfg(any(test, feature = "test-support"))]
-            test_techniques,
+            test_techniques: _,
             no_audio,
             export_identity: requested_identity,
             build_version,
@@ -790,21 +930,15 @@ impl Shot {
             exr_codec,
             png_depth,
             provisional,
+            view,
             edit,
             stop,
             document,
-            reply_pixels, sample_window,
+            reply_pixels, reply_ids, sample_window,
         } = self;
         let destinations = out;
         let out: Vec<PathBuf> = destinations.iter().map(|d| d.file.clone()).collect();
-        ensure_usage!(
-            !out.is_empty() || reply_pixels.is_some(),
-            "at least one output destination is required"
-        );
-        // What a destination asks for is refused before any encoder is probed.
         let target = crate::output_device::target(&destinations)?;
-
-        validate_png_depth(png_depth, no_write, gpu_only, &out, &outputs)?;
         if !no_write && !gpu_only {
             for path in &out {
                 if video_destination(path) {
@@ -815,32 +949,32 @@ impl Shot {
                 }
             }
         }
-        let audio_only = !out.is_empty() && out.iter().all(|p| !directory_marked(p) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")));
+        let audio_only = !out.is_empty() && out.iter().all(|p| Destination::of(p) == Destination::Audio);
+        let erosion = (!audio_only && decoded.is_none()).then(|| {
+            crate::terrain_erosion::ErosionDevice::new(previous_renderer.as_deref(), crate::DeviceNeeds::ALL, loss.clone())
+        });
         let parse_start = Instant::now();
-        let profile = match profile { Some(profile) => profile, None => vork_scene::Profile::load(vork_scene::DEFAULT_PROFILE)? };
-        let profile_record = serde_json::json!({"name": profile.name, "version": profile.version, "base": profile.base, "path": profile.path, "clay": profile.clay});
-        let overrides = vork_scene::CallOverrides::resolve(settings)
-            .map_err(|error| error.context(FailureKind::Usage))?;
-        let settings = profile.resolve(&overrides.settings).map_err(|error| error.context(FailureKind::Usage))?;
-        let default_denoise = profile.default_denoise_fallback(&settings, &overrides)
-            .map(|samples| (profile.name.clone(), samples, profile.keeps_sample_budget_on_fallback(&overrides)));
-        #[cfg(any(test, feature = "test-support"))]
-        let settings = vork_scene::test_settings(&settings, &test_techniques)?;
+        let ResolvedCall { profile, overrides, settings } = call;
+        let profile_record = serde_json::json!({"name": profile.name, "version": profile.blocks.version, "blocks": profile.blocks});
         // Until the device is asked for, everything that fails is the document, its files or
         // the call: each refusal below is the scene's unless it says otherwise.
         let base = decoded.as_ref().map_or_else(|| scene_path.parent().unwrap_or(Path::new(".")), |input| input.base);
-        // Session revisions can read private snapshots and carry live state.
-        // Chunk manifests are for independent, one-shot renders.
+        // Only independently admitted inputs can be certified. A kept device
+        // is fine, but preview installations can read private revision files.
         let writable_export = !kept && !no_write && !gpu_only
             && (audio_only || out.iter().any(|path| mp4_destination(path)));
         ensure_usage!(!requested_identity || writable_export,
             "--export-identity requires a one-shot render that writes MP4 or WAV");
         let identify_export = writable_export
             && (requested_identity || frame_start.is_some() || frame_end.is_some());
-        let export_inputs = identify_export.then(crate::programs::session_inputs::Capture::default);
+        let export_inputs = identify_export.then(|| {
+            let inputs = crate::programs::session_inputs::Capture::default();
+            let files = vork_inputs::ExportBytes::current().unwrap_or_default();
+            inputs.lock().unwrap().host = vork_inputs::Receipt::for_export(files);
+            inputs
+        });
         let _export_inputs = export_inputs.as_ref().map(|inputs| crate::programs::session_inputs::enter(Some(inputs.clone())));
-        let opened = opened.or_else(|| previous_canvas.as_ref().map(|kept| kept.opened().clone()))
-            .or_else(|| previous_install.as_ref().map(|(scene, _)| scene.opened.clone())).unwrap_or_default();
+        if identify_export { opened.files.export = vork_inputs::ExportBytes::current(); }
         let warnings = warnings.with_sources(&opened.files);
         let _warning_scope = warnings.enter();
         let identity = if identify_export { crate::InputIdentity::Export } else { crate::InputIdentity::Reuse };
@@ -858,104 +992,122 @@ impl Shot {
             Ok(())
         };
         let published_canvas = decoded.as_ref().is_some_and(|input| input.published_canvas) && edit.is_none();
+        let retained_canvas_files = decoded.as_ref().filter(|_| published_canvas && !audio_only && camera.is_none())
+            .and_then(|input| input.admitted_files());
         let world_look = decoded.as_mut().and_then(|input| input.world_look.take()).filter(|_| !audio_only);
         let admitted = if let Some(look) = world_look.as_deref().and_then(Option::as_ref)
             .filter(|look| look.call == call && look.scene.render.settings == settings)
         {
-            let (mut scene, notices) = look.replay()?;
+            let (mut scene, files, notices) = look.replay()?;
             // The worker validated the selector against the same source revision.
             // When it is omitted, restore the open document's authored choice.
             let selected = camera.or_else(|| decoded.as_ref().and_then(|input| input.authored_camera()));
             if scene.render.camera.as_deref() != selected {
                 Arc::make_mut(&mut scene).render.camera = selected.map(str::to_owned);
             }
-            Some((scene, notices))
+            Some((scene, files, notices))
         } else {
             decoded.as_ref().filter(|input| input.published_canvas && !audio_only && camera.is_none())
                 .and_then(|_| previous_canvas.as_ref()?.admitted(base, &settings, call))
+                .map(|(scene, notices)| (scene, None, notices))
         };
-        let ((scene, files), admission_warnings) = if let Some((scene, notices)) = admitted {
-            ((scene, None), notices)
+        let reused_canvas_admission = admitted.as_ref().is_some_and(|(scene, ..)| scene.is_canvas());
+        let ((scene, files), admission_warnings) = if let Some((scene, files, notices)) = admitted {
+            ((scene, files), notices)
         } else {
             let admitted = crate::warnings::Notices::capture(|| {
-                let (scene, files) = if audio_only {
-                    let mut scene = match (decoded, &document) {
-                        (Some(input), _) => input.scene()?,
-                        (None, Some(bytes)) => Arc::new(crate::decode_scene_document(bytes, &scene_path)?),
-                        (None, None) => Arc::new(crate::load_scene_document(&scene_path)?),
-                    };
+                let validated = decoded.is_some();
+                let mut scene = match decoded {
+                    Some(input) => input.scene()?,
+                    None => load_document(&scene_path, document.as_deref(), erosion.as_ref())?,
+                };
+                let (mut scene, files) = if audio_only {
                     if scene.render.settings != settings { Arc::make_mut(&mut scene).render.settings = settings; }
                     scene.validate_content(false).map_err(scene_error)?;
-                    if let Some(edit) = edit { edit(Arc::make_mut(&mut scene), base).map_err(scene_error)?; }
+                    if let Some(edit) = edit { edit(Arc::make_mut(&mut scene)).map_err(scene_error)?; }
                     select_camera(&mut scene, camera_validated)?;
-                    let files = if identify_export {
-                        crate::inspect_files(&scene, base, identity, &opened)
-                            .context("cannot establish export identity")?
-                    } else { None };
-                    (scene, files)
+                    (effective_scene(scene, &overrides, defaults, resolution, true, edited_audio, false)?, None)
                 } else {
-                    let picture_edit = edit.map(|edit| move |scene: &mut Scene, base: &Path| {
-                        edit(scene, base)?;
-                        crate::camera_program::apply_selection(scene, base, camera)
-                    });
-                    match (decoded, &document) {
-                        (Some(input), _) => {
-                            let mut scene = input.scene()?;
-                            if edit.is_none() { select_camera(&mut scene, camera_validated)?; }
-                            admit_validated_with_settings(scene, &scene_path, settings, &profile.name, picture_edit, identity, &opened).map_err(scene_error)?
-                        }
-                        (_, Some(bytes)) => {
-                            let mut scene = Arc::new(crate::decode_scene_document(bytes, &scene_path)
-                                .with_context(|| format!("load scene {}", scene_path.display())).map_err(scene_error)?);
-                            if edit.is_none() { select_camera(&mut scene, false)?; }
-                            admit_decoded_with_settings(scene, &scene_path, settings, &profile.name, picture_edit, identity, &opened).map_err(scene_error)?
-                        }
-                        (None, None) => {
-                            let mut scene = Arc::new(crate::load_scene_document(&scene_path).with_context(|| format!("load scene {}", scene_path.display()))?);
-                            if edit.is_none() { select_camera(&mut scene, false)?; }
-                            Arc::make_mut(&mut scene).render.settings = settings;
-                            crate::admit_scene(scene, &scene_path, &profile.name, picture_edit, identity, &opened, crate::validate)?
-                        }
-                    }
+                    admit_picture(scene, &scene_path, &profile, settings, &overrides, resolution,
+                        edit, validated, camera_validated, view.is_none(), identity, &opened)?
                 };
-                let scene = effective_scene(scene, &overrides, defaults, resolution, audio_only, edited_audio)?;
+                if let Some(inputs) = &export_inputs {
+                    let bytes = opened.files.export.as_ref().context("missing export snapshot")?;
+                    let mut capture = || -> Result<()> {
+                        if audio_only {
+                            export_identity::capture_sound(&mut scene, base, bytes)
+                        } else {
+                            export_identity::resolve_programs(&scene, base, inputs)?;
+                            crate::capture_export_inputs(&mut scene, base, bytes, files.as_ref().context("complete export closure")?)
+                        }
+                    };
+                    capture().context("cannot establish export identity").map_err(scene_error)?;
+                }
                 Ok((scene, files))
             })?;
             if let Some(slot) = world_look {
-                let ((scene, _), notices) = &admitted;
-                *slot = Some(AdmittedLook::new(scene.clone(), call, notices.clone()));
+                let ((scene, files), notices) = &admitted;
+                *slot = Some(AdmittedLook::new(scene.clone(), files.clone(), call, notices.clone()));
             }
             admitted
         };
-        // What the scene can encode for the display is refused with the scene's other errors, before device work.
+        let expansion_renderer = erosion.and_then(crate::terrain_erosion::ErosionDevice::into_opened);
+        view::require_compatible_scene(view.as_ref(), scene.is_canvas())?;
+        // An identified export hashes the effective camera. Session look admission
+        // keeps the authored scene shared until a new device installation needs the view.
+        let (scene, install_view) = match view.as_ref() {
+            Some(view) if identify_export => (view.apply(scene)?, None),
+            view => (scene, view),
+        };
+        let selects_camera = camera.is_some() || view.is_some();
+        // Validate display output before device installation.
         crate::output_device::admit(&scene, &destinations, target).map_err(scene_error)?;
+        // No output may replace a file the scene reads: the authored file, not a
+        // session's private revision of it.
+        let inputs = if no_write { Default::default() } else {
+            let retained = retained_canvas_files.as_deref().filter(|_| reused_canvas_admission)
+                .into_iter().flatten().map(|(path, _)| path.as_path());
+            let dependencies = files.iter().flatten().map(PathBuf::as_path).chain(retained);
+            crate::output_run::Inputs::of_scene(&scene, &scene_path, dependencies, &opened.files).map_err(scene_error)?
+        };
         let raw_colors: std::collections::BTreeMap<_, _> = destinations.iter()
             .map(|destination| (destination.file.clone(), crate::output_device::RawColor::of(&scene, destination))).collect();
-        let DeliveryPlan {first: first_frame, last: last_frame, still, implicit_still, exr_rate, fps} = plan_delivery(
-            &DeliveryScene::from_scene(&scene), &out, &outputs, at.as_ref(), frame_start, frame_end,
-            reply_pixels.is_some(), png_depth)?;
-        let export_identity = if let Some(inputs) = &export_inputs {
-            let keep_samples = default_denoise.as_ref().map(|(_, _, keep_samples)| *keep_samples);
-            let proof = || export_identity::identify(&scene, base,
+        let delivery_plan = plan_delivery(&DeliveryScene::from_scene(&scene), &out, &outputs, at.as_ref(),
+            frame_start, frame_end, reply_pixels.is_some() || reply_ids.is_some(), png_depth)?;
+        let DeliveryPlan { first: first_frame, last: last_frame, ref still, implicit_still, exr_rate, fps } = delivery_plan;
+        let suppress_camera_cuts = selects_camera && has_camera_cuts(&scene);
+        let picture_identity = if let Some(inputs) = export_inputs.as_ref().filter(|_| !audio_only) {
+            let proof = || export_identity::picture(&scene, base,
                 files.context("scene input enumeration is incomplete")?,
-                &profile, keep_samples, build_version, &opened, inputs);
-            Some(proof().context("cannot establish export identity").map_err(scene_error)?)
+                &profile, build_version, inputs, &opened, suppress_camera_cuts);
+            Some(proof().context("cannot establish picture export identity").map_err(scene_error)?)
         } else {
             None
         };
+        // Use fresh decoder lookup tables to observe all sound inputs, sharing
+        // the picture's pinned bytes for any source that both streams consume.
+        let mut sound_opened = crate::footage::Opened::default();
+        sound_opened.files = opened.files.clone();
         let wav = |p: &PathBuf| {
-            !directory_marked(p) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            Destination::of(p) == Destination::Audio
         };
         if out.iter().any(wav) {
-            validate_audio_options(out.iter().all(wav), at.is_some(), gpu_only, &outputs, provisional, png_depth)?;
-            let mix = crate::audio::Mix::new_in(&scene, base, &opened).map_err(scene_error)?;
-            let root = scene
-                .render
-                .root
-                .as_deref()
-                .map(|n| mix.node(n))
-                .transpose().map_err(scene_error)?;
-            let frames = mix.render_range(first_frame, last_frame, scene.render.fps, root).map_err(scene_error)?;
+            drop(pages);
+            if edit.is_some() {
+                validate_audio_options(out.iter().all(wav), at.is_some(), gpu_only, &outputs, provisional, png_depth)?;
+            }
+            let mix = || {
+                let mix = crate::audio::Mix::new_in(&scene, base, if identify_export { &sound_opened } else { &opened })?;
+                let root = scene.render.root.as_deref().map(|n| mix.node(n)).transpose()?;
+                mix.render_range(first_frame, last_frame, scene.render.fps, root)
+            };
+            let (frames, export_identity) = if identify_export {
+                let (frames, audio) = export_identity::sound(&scene, base, build_version, mix)
+                    .context("cannot establish audio export identity").map_err(scene_error)?;
+                (frames, Some(export_identity::Identity { picture: None, audio: Some(audio) }))
+            } else {
+                (mix().map_err(scene_error)?, None)
+            };
             let render_settings = serde_json::json!({
                 "profile": profile_record, "samples": null, "adaptive": false, "denoise": false, "seed": null,
             });
@@ -968,22 +1120,22 @@ impl Shot {
                             .unwrap_or(Path::new(".")),
                     )?;
                 }
-                // The owner picture delivery uses: lock the destinations, withdraw the previous
-                // completion record before replacing any data, publish the new one last.
-                let run = crate::output_run::OutputRun::begin(&out, None, false)?;
+                // The owner picture delivery uses: lock the destinations, refuse sidecar
+                // names it does not own, publish the new completion record last.
+                let run = crate::output_run::OutputRun::begin(&out, &[], first_frame as u32..=last_frame as u32, crate::output_run::Selection::Clip, &inputs)?;
                 for path in &out {
-                    crate::output_run::write_wav(path, &frames)?;
+                    run.write_wav(path, &frames)?;
                 }
                 let mut metadata = Vec::new();
                 for path in &out {
-                    let meta = sidecar(path, "meta.json");
-                    let timings = sidecar(path, "timings.json");
+                    let meta = sidecar(path, "meta.json", None);
+                    let timings = sidecar(path, "timings.json", None);
                     let mut record = serde_json::json!({"version":1,"kind":"audio","fps":scene.render.fps,"frame_start":first_frame,"frame_end":last_frame,"warnings":[],"render_settings":render_settings,"audio":{"sample_rate":vork_audio::SAMPLE_RATE,"channels":["L","R"],"samples":frames.len()}});
                     if let Some(identity) = &export_identity {
                         export_identity::record(&mut record, identity, path)?;
                     }
                     metadata.push((meta.clone(), serde_json::to_vec(&record)?));
-                    crate::output_run::write_atomic(
+                    run.write_sidecar(
                         &timings,
                         &serde_json::to_vec(
                             &serde_json::json!({"version":1,"audio":true,"wall_ms":wall.elapsed().as_secs_f64()*1000.}),
@@ -1015,21 +1167,30 @@ impl Shot {
         };
         // A range of a sequence is a chunk: it names its own sidecars. A still keeps the output's.
         let chunk = selected.clone().filter(|_| still_index.is_none());
-        let sound = if !no_audio && !no_write && !gpu_only && out.iter().any(|p| video_destination(p)) {
-            crate::audio::MovieSound::prepare(
-                &scene,
-                base,
-                first_frame,
-                last_frame,
-                &out, &opened,
-            ).map_err(scene_error)?
+        let (sound, audio_identity) = if !no_audio && !no_write && !gpu_only && out.iter().any(|p| video_destination(p)) {
+            let prepare = || crate::audio::MovieSound::prepare(
+                &scene, base, first_frame, last_frame, &out,
+                if identify_export { &sound_opened } else { &opened },
+            );
+            if identify_export && crate::audio::may_have_audio(&scene) {
+                let (sound, identity) = export_identity::sound(&scene, base, build_version, prepare)
+                    .context("cannot establish audio export identity").map_err(scene_error)?;
+                let audio = sound.as_ref().map(|_| identity);
+                (sound, audio)
+            } else {
+                (prepare().map_err(scene_error)?, None)
+            }
         } else {
-            None
+            (None, None)
         };
-        // Reject scene/file problems before native adapter, device or encoder work.
-        // The device is opened for what this scene needs. A retained device that provides
-        // it is used as it is. One that does not is replaced, and what was installed on it
-        // goes first: an installation never meets a device other than the one that made it.
+        let export_identity = picture_identity.map(|picture| export_identity::Identity {
+            picture: Some(picture), audio: audio_identity,
+        });
+        if identify_export {
+            opened.files.export.as_ref().context("missing export snapshot")?.seal();
+        }
+        // Retain the device if it covers the scene's needs. A replacement
+        // always discards installations created on the previous device.
         let needs = crate::rt::device_needs(&scene).map_err(scene_error)?;
         let device_reused = previous_renderer.as_ref().is_some_and(|renderer| renderer.provides(needs));
         if !device_reused {
@@ -1041,6 +1202,7 @@ impl Shot {
         let pipeline_timings_before: std::collections::BTreeMap<_, _> = previous_renderer.as_ref().filter(|_| device_reused)
             .map(|r| r.pipeline_timings().into_iter().collect()).unwrap_or_default();
         let shader_creation_start = previous_renderer.as_ref().filter(|_| device_reused).map_or(0, |r| crate::timing::creations(&r.device).len());
+        previous_renderer = previous_renderer.or_else(|| expansion_renderer.map(Arc::new));
         let device_worker = scope.spawn(move || {
             loss.check()?;
             let held = match previous_renderer {
@@ -1054,94 +1216,51 @@ impl Shot {
             Renderer::providing_in(held, needs, loss).map(Arc::new).map_err(setup)
         });
 
+        let loop_still = still_index.filter(|_| !out.iter().any(|p| video_destination(p)));
+        let output_start = loop_still.map_or(first_frame, |i| i as usize);
+        let output_index = |frame: usize| (output_start + frame) as u32;
+        let cancellable_still = reply_pixels.is_some() || reply_ids.is_some() || (loop_still.is_some() && stop.as_ref().is_some_and(|s| s.superseding()));
         // A 2D canvas (composition: {space: "2d"}) renders through the canvas stage.
         if scene.is_canvas() {
+            ensure_usage!(reply_ids.is_none(), "an object_index reply requires a 3D world; the open scene is a 2D canvas");
+            drop(pages);
             return crate::canvas::render(crate::canvas::Request {
                 base: base.to_path_buf(),
-                reply_pixels, sample_window, scene, call, out, outputs, still, first_frame, last_frame, selected, png_depth, exr_codec, raw_colors, display: target, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused,
-                sound, opened, kept: previous_canvas, published_canvas, admission_warnings,
+                reply_pixels, sample_window, scene, call, out, outputs, still: delivery_plan.still, first_frame, last_frame, selected, chunk, output_start, cancellable_still, pipeline_timings_before, png_depth, exr_codec, raw_colors, display: target, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused,
+                sound, opened, kept: previous_canvas, published_canvas, admission_warnings, inputs,
             }, device_worker, &warnings, wall);
         }
         // HDR code values are written in 16 bits, whatever depth was asked for.
         let png_depth = target.png_depth(png_depth);
-        let outputs = resolve_outputs(outputs, &scene.render.aovs);
+        let outputs = Outputs::new(resolve_outputs(outputs, &scene.render.aovs));
         let scene_parse_ms = parse_start.elapsed().as_secs_f64() * 1000.;
         let at = still.as_ref().map(|still| still.time);
         let [w, h] = scene.render.resolution;
         // A trailing separator always names a directory, whatever its extension.
-        let is_video = |path: &PathBuf| video_destination(path);
-        let is_exr = |path: &PathBuf| exr_destination(path);
-        let is_png = |path: &PathBuf| png_destination(path);
-        for path in &out {
-            validate_picture_name(path)?;
-        }
-        let video_paths: Vec<_> = out.iter().filter(|p| is_video(p)).collect();
-        let directory_paths: Vec<_> = out.iter().filter(|p| !is_video(p)).collect();
+        let picture = delivery_plan.picture(&out, &outputs, reply_pixels.is_some() || reply_ids.is_some(), gpu_only, png_depth);
+        let PictureDelivery { ref video_paths, ref directory_paths, frames, still_pass, readback, install_readback } = picture;
         let video = !video_paths.is_empty();
-        let frames = if at.is_some() && !video {
-            1
-        } else {
-            last_frame + 1 - first_frame
-        };
         let in_flight = FRAMES_IN_FLIGHT.min(frames);
         let ring_depth = constants::OUTPUT_RING_DEPTH;
         let ring_entries = (in_flight * ring_depth).min(frames);
-        let still_pass = video && at.is_some() && !directory_paths.is_empty();
         // Loop positions count from the range's first frame; files, sidecars and
         // times use absolute frame indices.
-        let loop_still = still.as_ref().filter(|_| !video);
-        let cancellable_still = reply_pixels.is_some() || (loop_still.is_some() && stop.as_ref().is_some_and(|s| s.superseding()));
-        let output_index = |frame: usize| loop_still.map_or((first_frame + frame) as u32, |still| still.index);
-        let frame_request = |frame: usize| loop_still.map_or_else(
-            || vork_time::Request::Frame(output_index(frame), fps), |still| still.request.clone());
+
+        let frame_request = |frame: usize| delivery_plan.frame_request(frame, video);
         let frame_time = |frame: usize| frame_request(frame).numeric().expect("validated output time");
-        validate_unique_destinations(&out)?;
-        if video {
-            validate_video_options(at.is_some(), !directory_paths.is_empty(), no_write, gpu_only)?;
-        }
         if video {
             i64::try_from(last_frame - first_frame).ok().and_then(|frames| frames.checked_mul(fps.denominator())).context("video timestamp overflow").map_err(scene_error)?;
         }
-        for path in &video_paths {
-            std::fs::create_dir_all(
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )?;
+        for path in &out {
+            let directory = if video_destination(path) || png_destination(path) || exr_destination(path) {
+                path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+            } else { path };
+            std::fs::create_dir_all(directory)?;
         }
-        for path in &directory_paths {
-            if is_png(path) {
-                std::fs::create_dir_all(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-            } else if is_exr(path) {
-                std::fs::create_dir_all(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-            } else {
-                std::fs::create_dir_all(path)?;
-            }
-        }
-        let outputs = Outputs::new(outputs);
-        let readback = outputs.readback(
-            reply_pixels.is_some() || directory_paths.iter().any(|p| !is_exr(p)),
-            directory_paths.iter().any(|p| is_exr(p)),
-            png_depth,
-        );
-        // GPU-only frames and directory-less video read nothing back, except a still pass.
-        let install_readback = if still_pass || !(gpu_only || (video && directory_paths.is_empty()))
-        {
-            readback
-        } else {
-            crate::ReadbackOutputs::default()
-        };
         // A failed recording invalidates the installation, including its retained
         // simulation and image producers. Replay from the admitted source exactly once.
-        let recovery_source = default_denoise.as_ref().map(|_| scene.clone());
+        let default_denoise = scene.render.settings.fallback.is_some();
+        let mut recovery_source = default_denoise.then(|| scene.clone());
         let (renderer, installed, mut encoders, encoder_prepare_ms, encoder_attach_ms, output_run) =
             std::thread::scope(|prepare_scope| -> Result<_> {
                 // Device-independent encoder preparation can begin
@@ -1165,7 +1284,7 @@ impl Shot {
                         Ok((prepared, start.elapsed().as_secs_f64() * 1000.))
                     })
                 });
-                vork_slang::progress::phase("Render: preparing scene, shaders and encoder", 0);
+                vork_slang::progress::phase(vork_slang::progress::Phase::Render("Render: preparing scene, shaders and encoder"), 0);
                 let renderer = match device_worker
                     .join()
                     .map_err(|panic| panicked("device creation worker", panic))
@@ -1194,25 +1313,28 @@ impl Shot {
                             let _revision = revision.enter();
                             let _inputs = crate::programs::session_inputs::enter(compiler_inputs);
                             let _warning_scope = warnings.enter();
-                            let mut plan = install_plan(&renderer, &scene, default_denoise.as_ref(), install_readback, frames == 1, video || gpu_only, frame_request(0), target)?;
-                            plan.options.keep_camera_diagnostics = kept;
-                            // Short standalone path clips can finish before even the Slang front end
-                            // produces a direct-dispatch variant. Use the still's generic pipeline
-                            // policy when the entire clip has only a few million primary samples.
-                            if !kept && frames > 1 && scene.render.settings.integrator.is_path()
-                                && small_path_clip(scene.render.resolution, frames, plan.samples)
-                            {
-                                plan.options.variants = crate::pipelines::VariantCompile::Fallback;
-                                plan.delivery.push_str("|generic-path-clip");
-                            }
+                            let plan = install_plan(&renderer, &scene, install_readback,
+                                frames, video || gpu_only, frame_request(0), target, kept.then(|| pages.unwrap_or_default()), &opened, suppress_camera_cuts)?;
                             if let Some((mut installed, key)) = previous_install.take() {
-                                let changed_view = installed.scene().render.camera != scene.render.camera;
+                                let camera = view.as_ref().map(|_| vork_scene::v2::Node::SESSION_VIEW_NAME)
+                                    .or(scene.render.camera.as_deref());
+                                let changed_view = installed.scene().render.camera.as_deref() != camera;
                                 let diagnostic = plan.options.diagnose_camera.then_some(&plan.options.initial_time);
                                 // Multi-frame variants can also draw a still. Keep the
                                 // multi-frame installation available for the next clip.
-                                if key == plan.delivery && (!plan.options.variants.pinned() || installed.pinned_variants)
-                                    && installed.select_camera(scene.render.camera.as_deref(), diagnostic)
+                                let view_update = match (view.as_ref(), installed.view_node()) {
+                                    (Some(view), Some(index)) => Some(Some((view, index))),
+                                    (None, None) => Some(None),
+                                    _ => None,
+                                };
+                                if let Some(view_update) = view_update
+                                    && key == plan.delivery && (!plan.requires_pinned || installed.pinned_variants)
+                                    && installed.select_camera(camera, diagnostic)
                                     && installed.resize_view(&renderer, &scene)?
+                                    && match view_update {
+                                        Some((view, index)) => installed.set_view(view, index, &renderer.uploads)?,
+                                        None => true,
+                                    }
                                     && installed.set_request_denoise(&renderer, &plan.options.render.as_ref().unwrap_or(&scene.render).settings)? {
                                     installed.warnings.replay();
                                     installed.set_sampling(&renderer, plan.samples, scene.render.settings.seed)
@@ -1222,10 +1344,14 @@ impl Shot {
                                 // Release the stale installation before the new one allocates.
                                 drop(installed);
                             }
-                            plan.options.request_denoise = kept;
-                            plan.options.previous_resources = pages;
-                            plan.options.opened = opened;
-                            install_world(&renderer, Arc::unwrap_or_clone(scene), base, plan.options)
+                            // Only fresh file-range installations can restore their producer
+                            // history. Keep their pre-normalization input after ruling out reuse.
+                            if recovery_source.is_none() && !video && frames > 1 && sample_window.is_none()
+                                && scene.compute_materials().next().is_some()
+                            {
+                                recovery_source = Some(scene.clone());
+                            }
+                            install_requested_world(&renderer, scene, base, plan.options, install_view)
                             .with_context(|| format!("install scene {}", scene_path.display()))
                             .map(|installed| (installed, plan.delivery, false, true))
                         }).expect("start the scene install worker");
@@ -1237,7 +1363,9 @@ impl Shot {
                             prepared.validate_fallback_with_health(frames as u64, Some(&renderer.device), renderer.errors.health()).map_err(device)?;
                         }
                         let output_run = if no_write || gpu_only { None } else {
-                            Some(crate::output_run::OutputRun::begin(&out, selected.clone(), chunk.is_some())?)
+                            Some(crate::output_run::OutputRun::begin(&out, &outputs.0,
+                                selected.clone().unwrap_or(first_frame as u32..=last_frame as u32),
+                                crate::output_run::Selection::of(still_index.is_some(), chunk.is_some()), &inputs)?)
                         };
                         let attach_start = Instant::now();
                         // Attach is the longer branch; keep pipeline creation from contending.
@@ -1260,7 +1388,13 @@ impl Shot {
                         let installed = install
                             .join()
                             .map_err(|panic| panicked("scene install worker", panic))??;
-                        validate_clock_requests(&installed.0,(0..frames).map(&frame_request)
+                        if video || gpu_only || readback.color || readback.color16 || readback.float.color {
+                            installed.0.warn_shutter_copies(&profile.name, shutter_probe_indices(frames).map(&frame_request)
+                                .chain(still.as_ref().filter(|_| still_pass).map(|still| still.request.clone())));
+                        }
+                        installed.0.validate_medium_exposures(delivery_plan.medium_requests(&picture, gpu_only),
+                            installed.0.render().settings.samples, sample_window).map_err(scene_error)?;
+                        validate_simulation_requests(&installed.0, (0..frames).map(&frame_request)
                             .chain(still.as_ref().filter(|_| still_pass).map(|still| still.request.clone()))).map_err(scene_error)?;
                         Ok((installed, encoders, preparation_ms, encoder_attach_ms, output_run))
                     })?;
@@ -1279,14 +1413,21 @@ impl Shot {
                     output_run,
                 ))
             })?;
+        #[cfg(test)]
+        { *renderer.test_compute_fault_frames.lock().unwrap() = test_compute_fault_frames; }
         let (mut installed, mut delivery, install_reused, diagnose_view) = installed;
+        if let Some(path) = &mut installed.path {
+            // Recovery may reinstall generic executables. Select those at the
+            // outset of a recoverable clip as well.
+            path.begin_request(frames == 1 || recovery_source.is_none());
+        }
         let effective = &installed.render().settings;
         let adaptive = installed.path.as_ref().is_some_and(|path| path.adaptive());
         let mut render_settings = world_render_settings(effective, adaptive, [w, h], &profile_record, frames);
         vork_slang::progress::line(format!("render: {}; {}; {} frames",
             profile.name, world_settings_summary(&render_settings), frames));
         let encoder_readback = video.then(|| encoders.iter().any(|e| e.uses_pixel_readback()));
-        let precision = if directory_paths.iter().any(|p| is_exr(p)) {
+        let precision = if directory_paths.iter().any(|p| exr_destination(p)) {
             crate::ReadbackPrecision::Float
         } else {
             crate::ReadbackPrecision::Packed
@@ -1295,14 +1436,14 @@ impl Shot {
         // including the driver's BLAS sizes, before admitting overlapping frames.
         // Admission measures a fresh slot's full cost for overlapping frames.
         let history = installed.ray_history.take().filter(|_| in_flight == 1);
-        let budget_before = (in_flight > 1).then(|| crate::residency::camera_usage_headroom(&renderer.device)).flatten();
+        let budget_before = (in_flight > 1).then(|| crate::residency::gpu_usage_headroom(&renderer.device)).flatten();
         let first_slot = if sample_window.is_some_and(|window| window.first != 0) {
             *progressive_slot.context("previous sample accumulation expired")?
         } else { match history {
             Some(history) => FrameSlot::resume_ray_history(&installed, &renderer, precision, Some(*history)),
             None => installed.create_frame_slot(&renderer, precision),
         }.map_err(device)? };
-        let in_flight = match budget_before.zip(crate::residency::camera_usage_headroom(&renderer.device)) {
+        let in_flight = match budget_before.zip(crate::residency::gpu_usage_headroom(&renderer.device)) {
             Some(((before,_),(after,free))) if after.saturating_sub(before)
                 .saturating_mul((in_flight - 1) as u64) > free => 1,
             _ => in_flight,
@@ -1360,15 +1501,16 @@ impl Shot {
                 .map(|path| {
                     FrameOutputWriter::new(
                         (*path).clone(),
+                        output_run.as_ref().expect("picture output run").sink(path),
                         w,
                         h,
                         outputs.clone(),
-                        is_exr(path),
+                        exr_destination(path),
                         exr_codec,
                         png_depth,
                         ring_entries,
                         still_index.map_or(first_frame, |index| index as usize),
-                        if is_exr(path) {exr_rate} else {(1,1)},
+                        if exr_destination(path) {exr_rate} else {(1,1)},
                         target.display,
                         raw_colors[*path],
                     )
@@ -1380,30 +1522,23 @@ impl Shot {
         if video || gpu_only || readback.color || readback.color16 {
             crate::display_stats::prepare(&renderer);
         }
-        installed.warn_enclosing_lights(&frame_request(0));
+        installed.warn_view_enclosures(&frame_request(0));
         if still_pass && let Some(still) = &still {
-            installed.warn_enclosing_lights(&still.request);
+            installed.warn_view_enclosures(&still.request);
         }
         // Preparation is complete: install's and the frame slots' pipelines all exist, and a cold 3D
         // install has spent seconds in the driver for them. Save them now, in the background, so a
         // render that is killed before it ends does not cost the next process that compile again.
         renderer.save_pipelines_soon();
         let ready_ms = wall.elapsed().as_secs_f64() * 1000.;
-        vork_slang::progress::phase("Rendering frames", frames);
+        vork_slang::progress::phase(vork_slang::progress::Phase::Render("Rendering frames"), frames);
         let loop_start = Instant::now();
         let mut samples = Vec::new();
         let mut metadata_frames = Vec::new();
         let mut camera_frames = Vec::new();
-        let mut still_camera = None;
-        let mut still_exposure = None;
-        let mut still_dropped_light_samples = 0;
-        let mut still_dropped_path_samples = 0;
-        let mut still_invalid_pixels = std::collections::BTreeMap::<String, crate::frame::InvalidPixels>::new();
-        let mut still_invalid_count = 0u64;
+        let mut selected_picture = None;
         let mut invalid_pixel_count = 0u64;
         let mut first_invalid_pixel: Option<(u32, String, [u32; 2])> = None;
-        let mut still_terminated_medium_paths = 0;
-        let mut still_discarded_medium_radiance = 0.;
         let mut frame_exposures = Vec::new();
         let mut warned_camera = false;
         let obstruction = diagnose_view.then(|| installed.obstruction_at(&frame_request(0))).flatten();
@@ -1423,6 +1558,23 @@ impl Shot {
             subsurface_walks += timing.subsurface_walks;
             capped_walks += timing.capped_subsurface_walks;
         };
+
+        let expect_full_coverage = !installed.render().background.transparent()
+            && installed.scene().compositor().is_empty();
+        let mut observe = |p: &crate::FrameReadback, index, request: &vork_time::Request| {
+            stage_totals(&p.timing);
+            let count = p.timing.invalid_pixels.values().map(|pixels| pixels.count).sum::<u64>();
+            invalid_pixel_count += count;
+            if first_invalid_pixel.is_none() {
+                first_invalid_pixel = p.timing.invalid_pixels.iter().find_map(|(view, pixels)|
+                    pixels.coordinates.first().map(|&xy| (index, view.clone(), xy)));
+            }
+            if !warned_camera {
+                warned_camera = crate::mesh_obstruction::warn_frame(p.exposure, index, request, obstruction.as_ref());
+            }
+            warn_incomplete_coverage(p.exposure, p.uncovered_pixels, expect_full_coverage, index);
+            count
+        };
         let mut submit_cpu = vec![None; slots.len()];
         let mut output_release_ms = vec![0.; slots.len()];
         // A video cannot skip a frame; per-frame files can, so the rest of the range renders.
@@ -1436,16 +1588,27 @@ impl Shot {
             if cancellable_still { slot.stop_still = stop.clone(); }
             slot.write_color = video || gpu_only;
         }
-        let mut recovery_source = recovery_source.filter(|_| installed.render().settings.integrator.denoiser().is_some());
+        let producer_times = |installed: &InstalledScene| installed.compute.as_ref().map_or((Default::default(), 0.), |compute| {
+            (compute.simulation_time(), compute.takes.as_ref().map_or(0., |takes| takes.load_ms()))
+        });
+        // Replay time is kept per render request: a reused install starts this
+        // render's own account, and late pairs of earlier renders stay theirs.
+        let load_before = if install_reused {
+            if let Some(compute) = &installed.compute { compute.begin_render_timing(); }
+            producer_times(&installed).1
+        } else { 0. };
+        // Producer time of installs this render replaced, and the share of the
+        // current install's take load total that predates this render.
+        let prior = std::cell::Cell::new((crate::compute::ReplayTime::default(), -load_before));
         let mut recover = |installed: &mut Box<InstalledScene>, slots: &mut [FrameSlot], time: vork_time::Request| -> Result<()> {
             renderer.errors.check()?;
-            let source = recovery_source.take().context("GPU denoiser fallback already used")?;
+            let source = recovery_source.as_ref().context("no admitted source for recovery")?.clone();
             renderer.device.poll(wgpu::PollType::wait_indefinitely())?;
-            let mut plan = install_plan(&renderer, &source, default_denoise.as_ref(), install_readback,
-                frames == 1, video || gpu_only, time, target)?;
-            plan.options.opened = installed.opened.clone();
-            plan.options.request_denoise = kept;
-            plan.options.keep_camera_diagnostics = kept;
+            let mut plan = install_plan(&renderer, &source, install_readback,
+                frames, video || gpu_only, time, target, kept.then(|| installed.static_resources.clone()), &opened, suppress_camera_cuts)?;
+            #[cfg(test)]
+            assert_eq!(plan.delivery.ends_with("|generic-path-clip"), delivery.ends_with("|generic-path-clip"), "recovery changed clip policy");
+            plan.options.reservations = installed.reservations;
             let revision = vork_slang::RevisionFiles::current();
             let inputs = crate::programs::session_inputs::current();
             let replacement = std::thread::scope(|scope| -> Result<_> {
@@ -1453,9 +1616,12 @@ impl Shot {
                     let _revision = revision.enter();
                     let _inputs = crate::programs::session_inputs::enter(inputs);
                     let _warnings = warnings.enter();
-                    install_world(&renderer, Arc::unwrap_or_clone(source), base, plan.options)
+                    install_requested_world(&renderer, source, base, plan.options, install_view)
                 })?.join().map_err(|panic| panicked("fallback install worker", panic))?
             })?;
+            let (replay, load) = producer_times(installed);
+            let (previous_replay, previous_load) = prior.get();
+            prior.set((previous_replay.plus(replay), previous_load + load));
             *installed = replacement;
             delivery = plan.delivery;
             render_settings = world_render_settings(&installed.render().settings, adaptive, [w, h], &profile_record, frames);
@@ -1467,21 +1633,22 @@ impl Shot {
                 let stop = slot.stop_still.clone();
                 installed.refresh_frame_slot(&renderer, slot)?;
                 slot.stop_still = stop;
-                slot.sample_window = sample_window;
             }
             Ok(())
         };
-        let mut can_recover = default_denoise.is_some() && renderer.failed_gpu_denoiser.get().is_none();
+        let mut can_recover = default_denoise && renderer.failed_gpu_denoiser.get().is_none();
         let mut fallback_first_frame = None;
         let mut interrupted = false;
         let rendered = (|| -> Result<_> {
         let mut memory_frames = Vec::new();
         let mut frame = 0;
         let mut next_submit = 0;
+        let mut refused_successors = std::collections::BTreeMap::new();
         let mut redo_started = None;
         while frame < frames {
             let stopping = stop.as_ref().is_some_and(|stop| stop.requested());
             if stopping && frame == next_submit && (frame > 0 || cancellable_still) { interrupted = true; break; }
+            let mut deferred_capture = false;
             let attempt = (|| -> Result<_> {
                 // Deliver the first accepted frame before recording successors:
                 // advancing their simulations can take minutes on the host.
@@ -1489,6 +1656,14 @@ impl Shot {
                 let submit_limit = frame + if samples.is_empty() { 1 } else { in_flight };
                 while next_submit < frames && next_submit < submit_limit {
                     if stopping && next_submit > 0 { break; }
+                    if refused_successors.contains_key(&output_index(next_submit)) {
+                        if frame == next_submit {
+                            let (error, needs_images) = refused_successors.remove(&output_index(frame)).unwrap();
+                            deferred_capture = needs_images;
+                            return Err(error);
+                        }
+                        break;
+                    }
                     let i = next_submit % slots.len();
                     let slot = &mut slots[i];
                     let cpu_start = thread_cpu_ms();
@@ -1506,9 +1681,7 @@ impl Shot {
                         }
                     }
                     output_release_ms[i] = release_start.elapsed().as_secs_f64() * 1000.;
-                    let frame_outputs = if gpu_only || (video && (directory_paths.is_empty() || still_pass)) {
-                        crate::ReadbackOutputs::default()
-                    } else { readback };
+                    let frame_outputs = picture.frame_outputs(gpu_only);
                     if let Err(error) = slot.submit_indexed_outputs(&installed, &renderer, output_index(next_submit), frame_request(next_submit), frame_outputs) {
                         if !can_recover || renderer.failed_gpu_denoiser.get().is_none() { return Err(device(error)); }
                         can_recover = false;
@@ -1518,6 +1691,11 @@ impl Shot {
                         recover(&mut installed, &mut slots, frame_request(frame))?;
                         next_submit = frame;
                         continue;
+                    }
+                    #[cfg(all(test, target_os = "linux"))]
+                    if test_settle_after_first_submit && next_submit == 0 {
+                        renderer.compiler.settle()?;
+                        assert!(installed.path.as_ref().unwrap().published_distinct_surface());
                     }
                     submit_cpu[i] = cpu_elapsed(cpu_start);
                     next_submit += 1;
@@ -1532,13 +1710,34 @@ impl Shot {
             let (p, submission, cpu_start, collect_start) = match attempt {
                 Ok(result) => result,
                 Err(error) => {
-                    // Only an installation whose publications remain valid can
-                    // skip an isolated refusal. Failed retained producers require
-                    // reinstallation, so their queued successors cannot be delivered.
-                    if !video && installed.transients.check_recording().is_ok() && refused.skip(output_index(frame), &error) {
+                    let poisoned = installed.transients.check_recording().is_err();
+                    let has_successor = frame + 1 < frames;
+                    let can_restore = !install_reused && sample_window.is_none() && recovery_source.is_some()
+                        && crate::failure::cause::<crate::frame::LoopExhaustion>(&error).is_some();
+                    if !video && (!poisoned || !has_successor || can_restore)
+                        && refused.skip(output_index(frame), &error)
+                    {
+                        if poisoned && has_successor {
+                            renderer.errors.check()?;
+                            // A fresh compute cursor advances the required simulation and
+                            // frame schedules to the successor, validating their diagnostics.
+                            // Image feedback additionally needs the earlier rendered captures.
+                            let needs_images = installed.requires_previous_images();
+                            recover(&mut installed, &mut slots, frame_request(0))?;
+                            if needs_images {
+                                replay_producers(&renderer, &mut installed, &mut slots,
+                                    (0..=frame).map(|prior| (output_index(prior), frame_request(prior))), install_readback)
+                                    .with_context(|| format!("successor needs the image history refused at frame {}: {error:#}", output_index(frame)))?;
+                            }
+                            next_submit = frame + 1;
+                        } else if deferred_capture && has_successor {
+                            restore_deferred_capture(&renderer, &mut installed, &mut slots,
+                                (output_index(frame), frame_request(frame)), install_readback)?;
+                        }
                         if !still_pass {
                             for writer in &png_outputs { writer.skip(output_index(frame) as usize)?; }
                         }
+                        next_submit = next_submit.max(frame + 1);
                         frame += 1;
                         vork_slang::progress::completed(frame);
                         continue;
@@ -1548,7 +1747,26 @@ impl Shot {
                     // The exposure's own frame keys its shadow requests: a
                     // still at `at` is not loop frame `index(frame)`.
                     let exposure = output_index(frame) as usize;
-                    redos += installed.redo_frame(&renderer, &mut slots, redo.0, exposure).map_err(device)?;
+                    match installed.redo_frame(&renderer, &mut slots, redo.0, exposure) {
+                        Ok(growths) => redos += growths,
+                        Err(error) => {
+                            let Some(rejected) = error.downcast_ref::<crate::frame::RefusedDuringRedo>() else {
+                                return Err(device(error));
+                            };
+                            if video || install_reused || recovery_source.is_none() { return Err(error); }
+                            let demand = installed.reservations.max(rejected.demand);
+                            anyhow::ensure!(demand != installed.reservations, "refused successor left no capacity growth for frame {exposure}");
+                            installed.reservations = demand;
+                            let needs_images = installed.requires_previous_images();
+                            refused_successors.insert(rejected.frame, (error, needs_images));
+                            recover(&mut installed, &mut slots, frame_request(0))?;
+                            if needs_images {
+                                replay_producers(&renderer, &mut installed, &mut slots,
+                                    (0..frame).map(|prior| (output_index(prior), frame_request(prior))), install_readback)?;
+                            }
+                            redos += 1;
+                        }
+                    }
                     next_submit = frame;
                     continue;
                 }
@@ -1556,16 +1774,17 @@ impl Shot {
             if let Some(started) = redo_started.take() { redo_ms += started.elapsed().as_secs_f64() * 1000.; }
             // Collection retired and validated the submission. Discard its output before delivery.
             if cancellable_still && stop.as_ref().is_some_and(|flag| flag.requested()) { interrupted = true; break; }
-            if let Some(sink) = &reply_pixels {
-                sink.set(p.clone().unpack()?.rgba).map_err(|_| anyhow::anyhow!("pixel destination received multiple stills"))?;
+            if reply_pixels.is_some() || reply_ids.is_some() {
+                let unpacked = p.clone().unpack()?;
+                if let Some(sink) = &reply_pixels {
+                    sink.set(unpacked.rgba).map_err(|_| anyhow::anyhow!("pixel destination received multiple stills"))?;
+                }
+                if let Some(sink) = &reply_ids {
+                    sink.set(ReplyIds { ids: unpacked.ids, object_ids: installed.object_ids.clone() })
+                        .map_err(|_| anyhow::anyhow!("object_index destination received multiple stills"))?;
+                }
             }
-            let invalid_count = p.timing.invalid_pixels.values().map(|pixels| pixels.count).sum::<u64>();
-            invalid_pixel_count += invalid_count;
-            stage_totals(&p.timing);
-            if first_invalid_pixel.is_none() {
-                first_invalid_pixel = p.timing.invalid_pixels.iter().find_map(|(view, pixels)|
-                    pixels.coordinates.first().map(|&xy| (output_index(frame), view.clone(), xy)));
-            }
+            let invalid_count = observe(&p, output_index(frame), &frame_request(frame));
             let i = frame % slots.len();
             let slot = &mut slots[i];
             let collect_wall_ms = collect_start.elapsed().as_secs_f64() * 1000.;
@@ -1599,11 +1818,9 @@ impl Shot {
             if samples.is_empty() {
                 first_frame_ms = loop_start.elapsed().as_secs_f64() * 1000.;
             }
-            metadata_frames.push(serde_json::json!({"index":output_index(frame),"time":frame_time(frame),"camera":installed.camera_name_at_request(&frame_request(frame))?,"depth_unit_m":p.camera.depth_unit_m,"terminated_medium_paths":p.timing.terminated_medium_paths,"discarded_medium_radiance":p.timing.discarded_medium_radiance,"dropped_path_samples":p.timing.dropped_path_samples,"dropped_light_samples":p.timing.dropped_light_samples,"invalid_pixel_count":invalid_count,"invalid_pixels":&p.timing.invalid_pixels,"exposure":p.exposure.map(|e|e.json())}));
-            if let Some(e) = p.exposure { frame_exposures.push((output_index(frame) as usize, e)); }
-            if !warned_camera {
-                warned_camera = crate::camera_obstruction::warn_frame(p.exposure, output_index(frame), &frame_request(frame), obstruction.as_ref());
-            }
+            let picture = collected(&installed, &p, output_index(frame), &frame_request(frame), invalid_count)?;
+            if let Some(exposure) = picture.exposure { frame_exposures.push(exposure); }
+            metadata_frames.push(picture.row);
             samples.push(serde_json::json!({"frame":output_index(frame),"time":frame_time(frame),"cpu_thread_ms":cpu_thread_ms,"encode_push_wall_ms":encode_push_ms,"output_release_wall_ms":output_release_ms[i],"encode_pipe_wait_wall_ms":slot.ring.encoder_surfaces.iter().map(|s|s.pipe_wait_ms()).sum::<f64>(),"collect_wall_ms":collect_wall_ms,"cpu_prepare_ms":p.timing.cpu_prepare_ms,"cpu_submit_ms":p.timing.cpu_submit_ms,"cpu_finish_ms":p.timing.cpu_finish_ms,"denoise_wait_ms":p.timing.denoise_wait_ms,"denoise_pack_ms":p.timing.denoise_pack_ms,"denoise_filter_ms":p.timing.denoise_filter_ms,"denoise_upload_ms":p.timing.denoise_upload_ms,"timing_source":p.timing.timing_source,"gpu_ms":p.timing.gpu_work_ms(),"gpu_elapsed_ms":p.timing.gpu_elapsed_ms,"gpu_spans_ms":&p.timing.gpu_spans_ms,"nonfinite":p.timing.nonfinite,"terminated_medium_paths":p.timing.terminated_medium_paths,"discarded_medium_radiance":p.timing.discarded_medium_radiance,"dropped_path_samples":p.timing.dropped_path_samples,"dropped_light_samples":p.timing.dropped_light_samples,"invalid_pixel_count":invalid_count,"invalid_pixels":&p.timing.invalid_pixels,"sample_count":p.timing.sample_count,"variants_pending":p.timing.variants_pending,"path_kernel":p.timing.path_kernel}));
             if !still_pass {
                 for writer in &png_outputs { writer.push(output_index(frame) as usize, p.clone())?; }
@@ -1611,7 +1828,7 @@ impl Shot {
             frame += 1;
             vork_slang::progress::completed(frame);
         }
-        vork_slang::progress::phase("Render: finishing encoders and writing files", 0);
+        vork_slang::progress::output_phase(vork_slang::progress::Phase::Render("Render: finishing encoders and writing files"));
         let finish_start = Instant::now();
         for encoder in &mut encoders {
             encoder.finish_with(|path| {
@@ -1628,48 +1845,25 @@ impl Shot {
             0.
         };
         if still_pass {
-            vork_slang::progress::phase("Rendering selected still", 1);
+            vork_slang::progress::phase(vork_slang::progress::Phase::Render("Rendering selected still"), 1);
             let still = still.as_ref().expect("mixed video and still");
             let still_frame = still.index as usize;
             let pixels = loop {
-                let slot = &mut slots[0];
-                slot.write_color = false;
-                let attempt = slot.submit_indexed_outputs(&installed, &renderer, still.index, still.request.clone(), readback)
-                    .and_then(|()| slot.collect_readback(&renderer)).map_err(device);
-                match attempt {
+                slots[0].write_color = false;
+                match expose_until_accepted(&renderer, &mut installed, &mut slots, 0, still.index,
+                    &still.request, readback, |growths, ms| { redos += growths; redo_ms += ms; }) {
                     Ok(pixels) => break pixels,
-                    Err(error) => {
-                        if can_recover && renderer.failed_gpu_denoiser.get().is_some() {
-                            can_recover = false;
-                            fallback_first_frame = Some(still.index);
-                            recover(&mut installed, &mut slots, still.request.clone())?;
-                            continue;
-                        }
-                        let Some(redo) = error.downcast_ref::<crate::FrameRedo>() else { return Err(error); };
-                        let started = Instant::now();
-                        redos += installed.redo_frame(&renderer, &mut slots, redo.0, still_frame).map_err(device)?;
-                        redo_ms += started.elapsed().as_secs_f64() * 1000.;
+                    Err(_) if can_recover && renderer.failed_gpu_denoiser.get().is_some() => {
+                        can_recover = false;
+                        fallback_first_frame = Some(still.index);
+                        recover(&mut installed, &mut slots, still.request.clone())?;
                     }
+                    Err(error) => return Err(device(error)),
                 }
             };
             vork_slang::progress::completed(1);
-            stage_totals(&pixels.timing);
-            still_dropped_light_samples = pixels.timing.dropped_light_samples;
-            still_dropped_path_samples = pixels.timing.dropped_path_samples;
-            still_invalid_pixels = pixels.timing.invalid_pixels.clone();
-            still_invalid_count = still_invalid_pixels.values().map(|pixels| pixels.count).sum::<u64>();
-            invalid_pixel_count += still_invalid_count;
-            if first_invalid_pixel.is_none() {
-                first_invalid_pixel = still_invalid_pixels.iter().find_map(|(view, pixels)|
-                    pixels.coordinates.first().map(|&xy| (still.index, view.clone(), xy)));
-            }
-            still_terminated_medium_paths = pixels.timing.terminated_medium_paths;
-            still_discarded_medium_radiance = pixels.timing.discarded_medium_radiance;
-            still_exposure = pixels.exposure;
-            if !warned_camera {
-                crate::camera_obstruction::warn_frame(still_exposure, still.index, &still.request, obstruction.as_ref());
-            }
-            still_camera = Some(pixels.camera);
+            let count = observe(&pixels, still.index, &still.request);
+            selected_picture = Some(collected(&installed, &pixels, still.index, &still.request, count)?);
             for writer in &png_outputs {
                 writer.push(still_frame, pixels.clone())?;
             }
@@ -1677,7 +1871,7 @@ impl Shot {
         Ok((encoder_finish_ms, memory_frames))
         })();
         let mut output_result = Ok(());
-        vork_slang::progress::phase("Render: writing files and reports", 0);
+        vork_slang::progress::output_phase(vork_slang::progress::Phase::Render("Render: writing files and reports"));
         for writer in png_outputs {
             let result = writer.finish();
             if output_result.is_ok() { output_result = result; }
@@ -1692,51 +1886,76 @@ impl Shot {
         // marked incomplete, and the exit status reports the refusal.
         refused.finish(frames)?;
         let frames = if interrupted { metadata_frames.len() } else { frames };
-        let mut sidecars = Vec::new();
-        for path in &video_paths {
-            let camera_path = sidecar(path, "camera.json");
-            crate::output_run::write_atomic(
-                &camera_path,
-                &serde_json::to_vec_pretty(&crate::camera::clip(&camera_frames, fps, Some(first_frame))?)?,
-            )?;
-            sidecars.push(camera_path);
+        let mut publication = Publication::default();
+        for path in video_paths {
+            let camera_path = sidecar(path, "camera.json", None);
+            let bytes = serde_json::to_vec_pretty(&crate::camera::clip(&camera_frames, fps, Some(first_frame))?)?;
+            match output_run.as_ref() {
+                Some(run) => run.write_sidecar(&camera_path, &bytes)?,
+                None => crate::output_run::write_atomic(&camera_path, &bytes)?,
+            }
+            publication.sidecars.push(camera_path);
         }
         if outputs.has(Output::Camera) && !no_write && !gpu_only {
-            let frames = still_camera
-                .as_ref()
-                .map(std::slice::from_ref)
+            let frames = selected_picture.as_ref().map(|picture| std::slice::from_ref(&picture.camera))
                 .unwrap_or(&camera_frames);
             let bytes = serde_json::to_vec_pretty(&crate::camera::clip(frames, fps, at.is_none().then_some(first_frame))?)?;
-            for path in &directory_paths {
-                let camera_path = sidecar_path(path, "camera.json", chunk.as_ref());
+            for path in directory_paths {
+                let camera_path = sidecar(path, "camera.json", chunk.as_ref());
                 if let Some(parent) = camera_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                crate::output_run::write_atomic(&camera_path, &bytes)?;
-                sidecars.push(camera_path);
+                output_run.as_ref().expect("picture output run").write_sidecar(&camera_path, &bytes)?;
+                publication.sidecars.push(camera_path);
             }
         }
         if implicit_still && !no_write && !gpu_only {
-            eprintln!("rendered t=0; use --at SECONDS for another time, or a directory for every frame");
+            let _ = writeln!(std::io::stderr(), "rendered t=0; use --at SECONDS for another time, or a directory for every frame");
         }
-        let pipeline_creation_ms: Vec<_> = renderer.pipeline_timings().into_iter().filter_map(|(name, ms)| {
-            let delta = ms - pipeline_timings_before.get(&name).copied().unwrap_or(0.);
-            (delta > 0.).then_some((name, delta))
-        }).collect();
         let stages_end = Instant::now();
-        let mut report = serde_json::json!({"version":4,"device":renderer.adapter_info.name,"backend":format!("{:?}",renderer.adapter_info.backend),"pipeline_cache_supported":renderer.pipeline_cache_supported(),"pipeline_cache_status":renderer.compiler.cache_report().status,"pipeline_cache_input_bytes":renderer.compiler.cache_report().input_bytes,"pipeline_cache_rejection":renderer.compiler.cache_report().rejection,"frames":frames,"frame_start":at.is_none().then_some(first_frame),"still_time":at,"resolution":[w,h],"png_write":!no_write && !gpu_only && !directory_paths.is_empty(),"video_write":video,"output":out,"renderer_pixel_readback":readback.any() && !gpu_only && (reply_pixels.is_some() || !directory_paths.is_empty()),"encoder_pixel_readback":encoder_readback,"encoder_open_ms":encoder_prepare_ms+encoder_attach_ms,"encoder_prepare_ms":encoder_prepare_ms,"encoder_attach_ms":encoder_attach_ms,"encoder_finish_ms":encoder_finish_ms,"scene_parse_ms":scene_parse_ms,"pipeline_ms":installed.pipeline_ms,"pipeline_creation_ms":pipeline_creation_ms,"environment_install_ms":installed.environment_install_ms,"material_bind_ms":installed.material_bind_ms,"asset_decode_ms":installed.asset_decode_ms,"texture_upload_ms":installed.texture_upload_ms,"texture_cache_hits":installed.texture_cache_hits,"first_frame_ms":first_frame_ms,"device_ms":if device_reused { 0. } else { renderer.startup.as_secs_f64()*1000. },"device_stages_ms":if device_reused { serde_json::json!([]) } else { serde_json::json!(renderer.startup_stages_ms) },"geometry_vertex_bytes":installed.geometry_vertex_bytes,"install_ms":installed.install_time.as_secs_f64()*1000.,"ready_ms":ready_ms,"loop_wall_ms":(stages_end-loop_start).as_secs_f64()*1000.,"wall_ms":(stages_end-wall).as_secs_f64()*1000.,"frames_in_flight":in_flight,"transient_bytes":installed.transient_bytes(),"gpu_timing_readback":true,"png_workers":png_workers,"samples":samples});
-        let (stages, pipeline_cache_saves) = crate::timing::stages(&renderer.device, wall, stages_end, crate::timing::StageTotals {
+        let mut report = Publication::report_header(&renderer, &pipeline_timings_before, wall, stages_end, crate::timing::StageTotals {
             setup_ms: ready_ms, first_frame_ms, frames_ms: (stages_end - loop_start).as_secs_f64() * 1000.,
             gpu_spans_ms: constants::GPU_SPANS.iter().zip(gpu_spans_total)
                 .filter_map(|(&name, ms)| Some((name, ms?))).collect(), denoise_busy_ms, denoise_wait_ms,
-        });
-        report["stages"] = stages;
-        report["pipeline_cache_saves"] = serde_json::to_value(pipeline_cache_saves)?;
-        report["pipeline_cache_save_pending"] = renderer.compiler.save_pending().into();
+        }, device_reused,
+            frames, first_frame, at, [w, h], &out, serde_json::json!({
+                "png_write":!no_write && !gpu_only && !directory_paths.is_empty(),
+                "video_write":video,
+                "renderer_pixel_readback":readback.any() && !gpu_only && (reply_pixels.is_some() || reply_ids.is_some() || !directory_paths.is_empty()),
+                "encoder_pixel_readback":encoder_readback,
+                "encoder_open_ms":encoder_prepare_ms+encoder_attach_ms,
+                "encoder_prepare_ms":encoder_prepare_ms,
+                "encoder_attach_ms":encoder_attach_ms,
+                "encoder_finish_ms":encoder_finish_ms,
+                "scene_parse_ms":scene_parse_ms,
+                "pipeline_ms":installed.pipeline_ms,
+                "environment_install_ms":installed.environment_install_ms,
+                "material_bind_ms":installed.material_bind_ms,
+                "asset_decode_ms":installed.asset_decode_ms,
+                "texture_upload_ms":installed.texture_upload_ms,
+                "texture_cache_hits":installed.texture_cache_hits,
+                "device_stages_ms":if device_reused { serde_json::json!([]) } else { serde_json::json!(renderer.startup_stages_ms) },
+                "geometry_vertex_bytes":installed.geometry_vertex_bytes,
+                "install_ms":installed.install_time.as_secs_f64()*1000.,
+                "frames_in_flight":in_flight,
+                "transient_bytes":installed.transient_bytes(),
+                "gpu_timing_readback":true,
+                "png_workers":png_workers,
+                "samples":samples
+            }))?;
+
+        let (replay, load) = producer_times(&installed);
+        let (previous_replay, previous_load) = prior.get();
+        // Null when replay ran without GPU timestamps; zero only when nothing replayed.
+        report["simulation_ms"] = previous_replay.plus(replay).ms().into();
+        if let Some(seconds) = installed.compute.as_ref().and_then(|compute| compute.simulation_clock()) {
+            report["simulation_clock_seconds"] = seconds.into();
+        }
+        report["take_load_ms"] = (previous_load + load).into();
+        report["encoder_backend"] = common_encoder_backend(&encoders).into();
         // Background feature variants that initially drew with a superset fallback.
         report["render_settings"] = render_settings.clone();
         report["shader_creation"] = serde_json::to_value(crate::timing::creations(&renderer.device).into_iter().skip(shader_creation_start).collect::<Vec<_>>())?;
-        report["device_reused"] = device_reused.into();
         report["install_reused"] = install_reused.into();
         report["install_stages_ms"] = if install_reused { serde_json::json!([]) } else { serde_json::to_value(&installed.install_stages_ms)? };
         if install_reused {
@@ -1754,6 +1973,13 @@ impl Shot {
                 report["camera_record_budget_bytes"] =
                     (renderer.camera_memory / constants::CAMERA_RECORD_MEMORY_SHARE).into();
             }
+            if let Some(limit) = wgpu::hal::worker_memory::limit() {
+                report["gpu_memory_budget_bytes"] = limit.into();
+                if let Some((used, free)) = crate::residency::gpu_usage_headroom(&renderer.device) {
+                    report["gpu_memory_used_bytes"] = used.into();
+                    report["gpu_memory_available_bytes"] = free.into();
+                }
+            }
             report["camera_memory_override_lowered"] = renderer.camera_memory_override_lowered.into();
             report["probe_field"] = installed.probes.as_ref().map(|p| p.diagnostics()).into();
             report["compiled_pipeline_count"] = renderer.pipeline_timings().len().into();
@@ -1762,7 +1988,7 @@ impl Shot {
         report["invalid_pixel_count"] = invalid_pixel_count.into();
         if let Some((frame, view, pixel)) = first_invalid_pixel {
             let diagnostic = out.first().filter(|_| output_run.is_some()).map(|path| {
-                let path = sidecar_path(path, "meta.json", chunk.as_ref());
+                let path = sidecar(path, "meta.json", chunk.as_ref());
                 format!("{} frames[].invalid_pixels", path.to_string_lossy().escape_debug())
             }).unwrap_or_else(|| "render report samples[].invalid_pixels".into());
             let witness = format!("first frame {frame} {} ({},{}); see {diagnostic}", view.escape_debug(), pixel[0], pixel[1]);
@@ -1780,66 +2006,39 @@ impl Shot {
         }
         // The profile asked for intent; `settings` records the techniques this
         // device actually ran (automatic choices resolved at install).
-        let metadata = |frames: &[serde_json::Value]| serde_json::json!({
-            "version": 3, "fps": fps, "frames": frames,
-            "object_ids": &*installed.object_ids,
-            "warnings": warnings.snapshot(),
-            "profile": profile_record, "_internal": {"settings": installed.render().settings},
-            "render_settings": render_settings,
-            "denoiser": installed.render().settings.integrator.denoiser().and_then(|_| crate::denoise::device_kind(&renderer)),
-        });
-        let mut exposures = Vec::new();
-        let mut pending_metadata = Vec::new();
+        let simulation_growth = warnings.simulation_growth();
+        if let Some(growth) = &simulation_growth {
+            let _ = writeln!(std::io::stderr(), "INFO [simulation_capacity_grown] {growth}");
+            report["simulation_capacity_grown"] = serde_json::to_value(growth)?;
+        }
         for path in out.iter().filter(|_| output_run.is_some()) {
-            let file_path = |suffix: &str| sidecar_path(path, suffix, chunk.as_ref());
-            let mut frames = if !is_video(path) && still_pass {
-                let still = still.as_ref().expect("mixed video and still");
-                vec![serde_json::json!({"index":still.index,"time":still.time,"camera":installed.camera_name_at_request(&still.request)?,
-                    "depth_unit_m":still_camera.as_ref().unwrap().depth_unit_m,"terminated_medium_paths":still_terminated_medium_paths,"discarded_medium_radiance":still_discarded_medium_radiance,"dropped_path_samples":still_dropped_path_samples,"dropped_light_samples":still_dropped_light_samples,"invalid_pixel_count":still_invalid_count,"invalid_pixels":&still_invalid_pixels,"exposure":still_exposure.map(|e: crate::Exposure|e.json())})]
-            } else { metadata_frames.clone() };
-            let still_rows: Vec<_> = still_exposure.zip(still_index).map(|(e, index)| (index as usize, e)).into_iter().collect();
-            let mut rows = if !is_video(path) && still_pass { &still_rows[..] } else { &frame_exposures[..] };
+            let still = selected_picture.as_ref().filter(|_| !video_destination(path));
+            let mut frames = still.map_or_else(|| metadata_frames.clone(), |picture| vec![picture.row.clone()]);
+            let mut rows = still.map_or(frame_exposures.as_slice(), |picture| picture.exposure.as_slice());
             // Only a destination that writes the display image gets its report: video, or PNG
             // colour. EXR holds scene-linear values; control-only directories hold no colour.
             // The report reads SDR code values (clipping at one, luma); PQ and HLG signals are not those.
-            if target.display.is_hdr() || !(is_video(path) || (!is_exr(path) && outputs.has(Output::Color))) {
+            if target.display.is_hdr() || !(video_destination(path) || (!exr_destination(path) && outputs.has(Output::Color))) {
                 rows = &[];
                 for frame in &mut frames { frame["exposure"] = serde_json::Value::Null; }
             }
-            let meta_path = file_path("meta.json");
-            if let Some(parent) = meta_path.parent() { std::fs::create_dir_all(parent)?; }
-            let mut meta = metadata(&frames);
-            if mp4_destination(path) && let Some(identity) = &export_identity {
-                export_identity::record(&mut meta, identity, path)?;
+            let mut meta = serde_json::json!({
+                "object_ids": &*installed.object_ids, "_internal": {"settings": installed.render().settings},
+                "denoiser": installed.render().settings.integrator.denoiser().and_then(|_| crate::denoise::device_kind(&renderer)),
+            });
+            if let Some(growth) = report.get("simulation_capacity_grown") {
+                meta["simulation_capacity_grown"] = growth.clone();
             }
-            // Every viewed picture's sidecar names the display it is encoded for, sRGB included, as its PNG's
-            // colour chunk or its video stream does.
-            if is_video(path) || (!is_exr(path) && outputs.has(Output::Color)) {
-                meta["output_display"] = serde_json::to_value(target.display)?;
-                if !is_video(path) { meta["output_png_depth"] = if png_depth == crate::PngDepth::Sixteen { 16 } else { 8 }.into(); }
-                if target.display.is_hdr() {
-                    meta["output_peak_luminance"] = target.peak.into();
-                    meta["output_reference_white"] = target.white.into();
-                }
+            let viewed = video_destination(path) || (!exr_destination(path) && outputs.has(Output::Color));
+            if viewed && target.display.is_hdr() {
+                meta["output_peak_luminance"] = target.peak.into();
+                meta["output_reference_white"] = target.white.into();
             }
             if provisional { meta["provisional"] = true.into(); }
-            if let Some(summary) = exposure_summary(rows) {
-                meta["exposure"] = summary.clone();
-                exposures.push(serde_json::json!({"output": path, "exposure": summary}));
-            }
-            pending_metadata.push((meta_path.clone(), serde_json::value_to_vec_pretty(&meta)?));
-            sidecars.push(meta_path);
+            publication.picture_meta(path, chunk.as_ref(), fps, frames, &warnings, &render_settings, meta,
+                export_identity.as_ref(), target, png_depth, viewed, rows)?;
         }
-        report["interrupted"] = interrupted.into();
-        report["warnings"] = serde_json::to_value(warnings.snapshot())?;
-        report["sidecars"] = serde_json::to_value(sidecars)?;
-        report["exposure"] = exposures.into();
-        if let Some(run) = &output_run {
-            write_picture_timings(&out, chunk.as_ref(), &mut report)?;
-            run.complete(&pending_metadata)?;
-        }
-        #[cfg(feature = "frame-profile")]
-        crate::frame_profile::report(&report);
+        publication.finish(&mut report, interrupted, &warnings, &out, chunk.as_ref(), output_run.as_ref())?;
         Ok(RenderedShot {
             report,
             installation: Installation::picture(install_reused),
@@ -1853,12 +2052,20 @@ impl Shot {
     }
 }
 
+/// A shared report can name a backend when every video destination uses it.
+pub(crate) fn common_encoder_backend(encoders: &[Encoder]) -> Option<&str> {
+    let (first, rest) = encoders.split_first()?;
+    let backend = first.backend_name();
+    rest.iter().all(|encoder| encoder.backend_name() == backend).then_some(backend)
+}
+
 /// Publish the same timing receipt for each destination before marking the run complete.
-pub(crate) fn write_picture_timings(out: &[PathBuf], chunk: Option<&std::ops::RangeInclusive<u32>>, report: &mut serde_json::Value) -> Result<()> {
+fn write_picture_timings(run: &crate::output_run::OutputRun, out: &[PathBuf], chunk: Option<&std::ops::RangeInclusive<u32>>, report: &mut serde_json::Value) -> Result<()> {
     let bytes = serde_json::value_to_vec_pretty(report)?;
     let sidecars = report["sidecars"].as_array_mut().expect("picture sidecars");
     for path in out {
-        let timing = write_sidecar(path, "timings.json", chunk, &bytes)?;
+        let timing = sidecar(path, "timings.json", chunk);
+        run.write_sidecar(&timing, &bytes)?;
         sidecars.push(serde_json::json!(timing));
     }
     Ok(())
@@ -1871,6 +2078,13 @@ fn small_path_clip([width, height]: [u32; 2], frames: usize, samples: u32) -> bo
 
 pub(crate) fn world_render_settings(settings: &vork_scene::Settings, adaptive: bool, resolution: [u32; 2], profile: &serde_json::Value, frames: usize) -> serde_json::Value {
     let adaptive = adaptive && crate::passes::path::adaptive_pilot(settings.samples as usize).is_some();
+    let mut profile = profile.clone();
+    if let Some(blocks) = profile.get_mut("blocks") {
+        blocks["sampling"]["samples"] = settings.samples.into();
+        blocks["sampling"]["seed"] = settings.seed.into();
+        blocks["reconstruct"] = if settings.integrator.denoiser().is_some() { "oidn" }
+            else if settings.reconstruct { "film" } else { "none" }.into();
+    }
     serde_json::json!({
         "profile": profile, "samples": settings.samples,
         "adaptive": adaptive, "denoise": settings.integrator.denoiser().is_some(), "seed": settings.seed,
@@ -1889,10 +2103,23 @@ pub(crate) fn world_settings_summary(settings: &serde_json::Value) -> String {
 
 /// The warnings belong to the installation produced here. Delivery planning
 /// and frame work run in the request's own warning scope.
-pub(crate) fn install_world(renderer: &Renderer, scene: Scene, base: &Path, options: crate::InstallOptions) -> Result<Box<InstalledScene>> {
+pub(crate) fn install_world(renderer: &Renderer, scene: Scene, base: &Path, mut options: crate::InstallOptions) -> Result<Box<InstalledScene>> {
+    options.defer_sealed_glass = true;
     let (mut installed, warnings) = crate::warnings::Notices::capture(|| renderer.install_with_options(scene, base, options))?;
     installed.warnings = warnings;
     Ok(Box::new(installed))
+}
+
+fn install_requested_world(renderer: &Renderer, scene: Arc<Scene>, base: &Path,
+    mut options: crate::InstallOptions, view: Option<&View>) -> Result<Box<InstalledScene>> {
+    let scene = match view {
+        Some(view) => view.apply(scene)?,
+        None => scene,
+    };
+    if let Some(render) = &mut options.render {
+        render.camera.clone_from(&scene.render.camera);
+    }
+    install_world(renderer, Arc::unwrap_or_clone(scene), base, options)
 }
 
 /// Everything below the document that an installation depends on, and how to
@@ -1900,23 +2127,23 @@ pub(crate) fn install_world(renderer: &Renderer, scene: Scene, base: &Path, opti
 /// against the retained installation. The shot and worker share this plan so they
 /// cannot drift.
 pub(crate) struct InstallPlan {
+    requires_pinned: bool,
     pub(crate) delivery: String,
     pub(crate) samples: u32,
     pub(crate) options: crate::InstallOptions,
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene, default_denoise: Option<&(String, u32, bool)>,
-    install_readback: crate::ReadbackOutputs, single_frame: bool, gpu_color: bool, initial_time: vork_time::Request,
-    display: crate::output_device::Target) -> Result<InstallPlan> {
-    let render = if let Some((profile, samples, keep_samples)) = default_denoise {
+pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene,
+    install_readback: crate::ReadbackOutputs, frames: usize, gpu_color: bool, initial_time: vork_time::Request,
+    display: crate::output_device::Target, previous_resources: Option<crate::install::StaticResources>,
+    opened: &crate::footage::Opened, suppress_camera_cuts: bool) -> Result<InstallPlan> {
+    let render = if scene.render.settings.fallback.is_some() {
         let mut render = scene.render.clone();
-        crate::denoise::resolve_default(renderer, &mut render.settings, profile, *samples, *keep_samples)?;
+        crate::denoise::resolve_default(renderer, &mut render.settings)?;
         Some(render)
     } else { None };
     let effective = render.as_ref().unwrap_or(&scene.render);
-    let camera_cut = scene.render.camera.is_none() && scene.animation.iter()
-        .flat_map(|layer| layer.tracks.iter().flatten())
-        .any(|track| track.path == ["render", "camera"]);
+    let camera_cut = !suppress_camera_cuts && scene.render.camera.is_none() && has_camera_cuts(scene);
     let start = camera_cut.then_some(&initial_time);
     let settings = &effective.settings;
     let mut denoise_policy = settings.explicit_denoise;
@@ -1934,33 +2161,69 @@ pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene, defau
         identity.settings.reconstruct = false;
         denoise_policy = None;
     }
-    let policy = (denoise_policy, settings.bounded_secondary_compilation, settings.approximate_field_boundaries);
-    let delivery = format!("{policy:?}|{start:?}|{install_readback:?}|{gpu_color}|{display:?}|{}|{}", serde_json::to_string(&identity)?,
+    let policy = (denoise_policy, settings.approximate_field_boundaries);
+    let mut delivery = format!("{policy:?}|{start:?}|{suppress_camera_cuts}|{install_readback:?}|{gpu_color}|{display:?}|{}|{}", serde_json::to_string(&identity)?,
         serde_json::to_string(scene.compositor())?);
-    Ok(InstallPlan { delivery, samples, options: crate::InstallOptions {
-        render, initial_time,
+    let kept = previous_resources.is_some();
+    let variants = if !kept && frames > 1 && settings.integrator.is_path()
+        && small_path_clip(scene.render.resolution, frames, samples)
+    {
+        delivery.push_str("|generic-path-clip");
+        crate::pipelines::VariantCompile::Fallback
+    } else { crate::pipelines::VariantCompile::delivery(frames == 1) };
+    let requires_pinned = variants.pinned();
+    // Kept clips prepare future stages after submission. begin_request pins this delivery.
+    let variants = if requires_pinned && kept {
+        crate::pipelines::VariantCompile::Fallback
+    } else { variants };
+    Ok(InstallPlan { delivery, samples, requires_pinned, options: crate::InstallOptions {
+        render, initial_time, suppress_camera_cuts,
         diagnose_camera: gpu_color || install_readback.color || install_readback.color16 || install_readback.float.color,
         readback: install_readback,
         gpu_color,
         display,
-        variants: crate::pipelines::VariantCompile::delivery(single_frame),
+        variants,
+        previous_resources,
+        opened: opened.clone(),
+        request_denoise: kept,
+        keep_camera_diagnostics: kept,
         ..Default::default()
     } })
 }
 
+fn has_camera_cuts(scene: &Scene) -> bool {
+    scene.animation.iter().flat_map(|layer| layer.tracks.iter().flatten())
+        .any(|track| track.path == ["render", "camera"])
+}
+
 fn effective_scene(mut scene: Arc<Scene>, call: &vork_scene::CallOverrides, defaults: vork_scene::v2::DeliveryDefaults,
-    delivery: Option<[u32; 2]>, audio_only: bool, edited_audio: bool) -> Result<Arc<Scene>> {
-    let effective = defaults.resolve(call, scene.omitted_delivery());
-    if let Some(size) = effective.resolution { set_output_resolution(Arc::make_mut(&mut scene), size); }
-    if let Some(fps) = effective.fps { Arc::make_mut(&mut scene).render.fps = fps; }
-    if effective.resolution.is_some() || effective.fps.is_some() || edited_audio {
-        scene.validate_content(!audio_only).map_err(scene_error)?;
-    }
-    if !audio_only && let Some(size) = delivery {
-        ensure_usage!(size.iter().all(|&v| v > 0), "resolution must be positive");
-        set_output_resolution(Arc::make_mut(&mut scene), size);
+    delivery: Option<[u32; 2]>, audio_only: bool, edited_audio: bool, camera_preflight: bool) -> Result<Arc<Scene>> {
+    let changed = apply_delivery(&mut scene, call, defaults, delivery, audio_only)?;
+    if changed || edited_audio {
+        if !audio_only && (camera_preflight || call.camera.is_some()) {
+            scene.validate_for_session_open().map_err(scene_error)?;
+        } else {
+            scene.validate_content(!audio_only).map_err(scene_error)?;
+        }
     }
     Ok(scene)
+}
+
+fn apply_delivery(scene: &mut Arc<Scene>, call: &vork_scene::CallOverrides, defaults: vork_scene::v2::DeliveryDefaults,
+    delivery: Option<[u32; 2]>, audio_only: bool) -> Result<bool> {
+    let effective = defaults.resolve(call, scene.omitted_delivery());
+    let resolution = delivery.filter(|_| !audio_only).or(effective.resolution);
+    let mut changed = false;
+    if let Some(size) = resolution.filter(|&size| size != scene.render.resolution) {
+        ensure_usage!(size.iter().all(|&v| v > 0), "resolution must be positive");
+        set_output_resolution(Arc::make_mut(scene), size);
+        changed = true;
+    }
+    if let Some(fps) = effective.fps.filter(|&fps| fps != scene.render.fps) {
+        Arc::make_mut(scene).render.fps = fps;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// A delivery size changes pixel density. Preserve the authored coordinate
@@ -1973,25 +2236,62 @@ pub(super) fn set_output_resolution(scene: &mut Scene, resolution: [u32; 2]) {
     scene.render.resolution = resolution;
 }
 
-fn admit_decoded_with_settings(scene: Arc<Scene>, path: &Path, settings: vork_scene::Settings, profile: &str,
-    edit: Option<impl FnOnce(&mut Scene, &Path) -> Result<()>>, identity: crate::InputIdentity, opened: &crate::footage::Opened) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>)> {
-    scene.validate().map_err(|error| scene.authored_error(error))
-        .with_context(|| format!("load scene {}", path.display()))?;
-    admit_validated_with_settings(scene, path, settings, profile, edit, identity, opened)
+struct ResolvedCall {
+    profile: vork_scene::Profile,
+    overrides: vork_scene::CallOverrides,
+    settings: vork_scene::Settings,
 }
 
-/// The input has passed structural validation with its authored settings.
-fn admit_validated_with_settings(mut scene: Arc<Scene>, path: &Path, settings: vork_scene::Settings, profile: &str,
-    edit: Option<impl FnOnce(&mut Scene, &Path) -> Result<()>>, identity: crate::InputIdentity, opened: &crate::footage::Opened) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>)> {
-    if scene.render.settings != settings {
-        Arc::make_mut(&mut scene).apply_settings(settings, profile)
-            .with_context(|| format!("load scene {} with profile {profile}", path.display()))?;
+pub(super) fn load_document(path: &Path, bytes: Option<&[u8]>, erosion: Option<&crate::terrain_erosion::ErosionDevice<'_>>) -> Result<Arc<Scene>> {
+    match bytes {
+        Some(bytes) => crate::decode_scene_document_with_erosion(bytes, path, erosion),
+        None => crate::load_scene_document_with_erosion(path, erosion),
+    }.map(Arc::new).with_context(|| format!("load scene {}", path.display())).map_err(scene_error)
+}
+
+pub(super) fn admit_picture(mut scene: Arc<Scene>, path: &Path, profile: &vork_scene::Profile,
+    settings: vork_scene::Settings, call: &vork_scene::CallOverrides, resolution: Option<[u32; 2]>,
+    edit: Option<SceneEdit>, validated: bool, camera_validated: bool, use_default_camera: bool, identity: crate::InputIdentity,
+    opened: &crate::footage::Opened) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>)> {
+    let base = path.parent().unwrap_or(Path::new("."));
+    let camera = call.camera.as_deref();
+    if edit.is_none() && let Some(name) = crate::camera_program::camera_change(&scene, base, camera, camera_validated)? {
+        Arc::make_mut(&mut scene).render.camera = Some(name.to_owned());
     }
-    crate::admit_scene(scene, path, profile, edit, identity, opened, crate::validate_renderer_support)
+    let changed_settings = scene.render.settings != settings;
+    if changed_settings { Arc::make_mut(&mut scene).render.settings = settings; }
+    let edited = edit.is_some();
+    let changed_delivery = !edited && apply_delivery(&mut scene, call, profile.delivery_defaults(), resolution, false)?;
+    let check_default = use_default_camera && camera.is_none() && !validated && !edited;
+    let edit = edit.map(|edit| move |scene: &mut Scene| {
+        edit(scene)?;
+        crate::camera_program::apply_selection(scene, base, camera)
+    });
+    // Publication already checked these immutable facts. Sources are still inspected below.
+    let check: fn(&Scene) -> Result<()> = if validated && !changed_settings && !changed_delivery {
+        |_| Ok(())
+    } else if check_default {
+        |scene| {
+            crate::validate_revision(scene)?;
+            scene.validate_default_camera()
+        }
+    } else { crate::validate_revision };
+    let (scene, files) = crate::admit_scene(scene, path, edit, identity, opened, check)?;
+    let scene = if edited { effective_scene(scene, call, profile.delivery_defaults(), resolution, false, false, false)? } else { scene };
+    Ok((scene, files))
 }
 
 fn invalid_samples_warning(count: u64, diagnostic: &str) -> Option<String> {
     (count != 0).then(|| format!("{count} pixel{} had non-finite camera/light samples; marked magenta; {diagnostic}", if count == 1 { "" } else { "s" }))
+}
+
+pub(crate) fn warn_incomplete_coverage(exposure: Option<crate::Exposure>, uncovered_pixels: u64, expect_full: bool, frame: u32) {
+    if expect_full && uncovered_pixels != 0 && let Some(exposure) = exposure {
+        let pixels = if uncovered_pixels == 1 { "pixel" } else { "pixels" };
+        crate::warnings::dropped_once("incomplete_picture_coverage",
+            serde_json::json!({"frame": frame, "expected": 1., "coverage": exposure.coverage, "uncovered_pixels": uncovered_pixels}),
+            format!("frame {frame} has {uncovered_pixels} {pixels} below full coverage despite an opaque background"));
+    }
 }
 
 /// An output's exposure over its frames: mean shares and luma, and the worst frame for
@@ -2040,19 +2340,101 @@ mod refusal_tests {
             let scene = Arc::new(Scene::from_json(&serde_json::to_vec(&serde_json::json!({
                 "version": 2, "render": render, "nodes": [{"type": "camera"}]
             }))?)?);
-            let effective = effective_scene(scene.clone(), &Default::default(), defaults, None, false, false)?;
+            let effective = effective_scene(scene.clone(), &Default::default(), defaults, None, false, false, false)?;
             assert_eq!(effective.render.resolution, size);
             assert_eq!(effective.render.fps, vork_scene::Time::integer(fps));
             let call = vork_scene::CallOverrides {
                 resolution: Some([640, 360]), fps: Some(vork_scene::Time::integer(60)), ..Default::default()
             };
-            let effective = effective_scene(scene, &call, defaults, None, false, false)?;
+            let effective = effective_scene(scene, &call, defaults, None, false, false, false)?;
             assert_eq!(effective.render.resolution, [640, 360]);
             assert_eq!(effective.render.fps, vork_scene::Time::integer(60));
         }
         for name in ["std/final", "std/path"] {
             assert_eq!(vork_scene::Profile::load(name)?.delivery_defaults(), Default::default());
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn deferred_refusal_replays_the_published_image_after_redo() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let base = Path::new(".");
+        let scene = crate::test_scene(serde_json::json!({
+            "version":2, "composition":{"space":"3d","compositor":["copy"]},
+            "render":{"camera":"main","resolution":[16,16],"fps":1,"duration":4,"background":"environment",
+                "settings":{"samples":1,"fast_gi":null,"reflections":"environment","denoiser":null}},
+            "images":{"capture":{"render":{"camera":"main","resolution":[16,16],"background":"environment"}}},
+            "programs":{
+                "world":{"source":"struct Inputs {}; float3 environment(EnvironmentContext c,Inputs i){return float3(1.+c.time,0.3,0.4);}"},
+                "copy":{"source":"struct Inputs {Image source;}; float4 composite(CompositeContext c,Inputs i){return compositor_load(i.source,int2(c.uv*c.size));}"}},
+            "materials":{"world":{"program":"world"},"copy":{"program":"copy","inputs":{"source":{"image":"capture"}}}},
+            "nodes":[{"type":"camera","name":"main"},{"type":"light","shape":"environment","material":"world"}]
+        }), base)?;
+        // Sample the retained texture exactly as a pre-capture reader would.
+        let source = r#"
+            [[vk::binding(0,0)]] Texture2D<float4> capture : register(t0);
+            [[vk::binding(1,0)]] RWStructuredBuffer<float4> pixel : register(u1);
+            [shader("compute")][numthreads(1,1,1)] void numerical_test() {pixel[0]=capture.Load(int3(8,8,0));}
+        "#;
+        let mut texture = crate::pipelines::texture_entry(0,wgpu::TextureSampleType::Float {filterable:false},false);
+        texture.visibility = wgpu::ShaderStages::COMPUTE;
+        let pipeline = crate::medium::test_pipeline(&r,source,&Default::default(),&[
+            texture,crate::pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})
+        ],(1,1,1))?;
+        let pixel = crate::init(&r.device,"retained image pixel",&[0u8;16],wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
+        let read_capture = |installed: &InstalledScene| -> Result<Vec<f32>> {
+            let image = installed.graph.views.image_renders().next().context("expected capture")?;
+            let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),
+                entries:&[crate::entry(0,wgpu::BindingResource::TextureView(&image.level_zero)),crate::entry(1,pixel.as_entire_binding())]});
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0,&bind,&[]);
+                pass.dispatch_workgroups(1,1,1);
+            }
+            r.queue.submit([encoder.finish()]);
+            crate::emitter_weights::tests::read(&r,&pixel)
+        };
+        let install = || -> Result<_> {
+            let installed = r.install(scene.clone(),base)?;
+            let slot = installed.create_frame_slot(&r,Default::default())?;
+            Ok((installed,[slot]))
+        };
+        let request = |frame| (frame,vork_time::Request::Frame(frame,scene.render.fps));
+        let outputs = crate::ReadbackOutputs::ALL;
+        let (mut original,mut queued) = install()?;
+        // A resident recording can outlive storage growth on another slot.
+        let mut active = original.create_frame_slot(&r, Default::default())?;
+        let demand = crate::Reservations { dielectric_spill: original.reservations.dielectric_spill + 65536, ..original.reservations };
+        original.redo_frame(&r, std::slice::from_mut(&mut active), demand, 0)?;
+        drop(active);
+        replay_producers(&r,&mut original,&mut queued,[request(0)],outputs)?;
+        assert_eq!(queued[0].reservations, original.reservations, "replay must refresh the resident slot");
+        let before = read_capture(&original)?;
+        let receipt = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label:Some("refused image producer"),size:crate::materials::SHADER_DIAGNOSTICS_BYTES,
+            usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false,
+        });
+        r.queue.write_buffer(&receipt,u64::from(vork_slang::registry::LOOP_SITE_WORD)*4,
+            &vork_slang::registry::LOOP_SITE_GEOMETRIC_TRACE.to_le_bytes());
+        let submission = crate::command_finish::Segments::flush(&r.queue);
+        original.transients.publication_checks.lock().unwrap().push((submission,vec![(crate::graph::PublicationDiagnostic::Shader { height: 1, band_rows: 1 },receipt)]));
+        queued[0].submit_indexed_outputs(&original,&r,1,request(1).1,outputs)?;
+        let demand = crate::Reservations {dielectric_spill:original.reservations.dielectric_spill+65536,..original.reservations};
+        let refused = original.redo_frame(&r,&mut queued,demand,0).expect_err("draining a refused producer must fail");
+        assert_eq!(refused.downcast_ref::<crate::frame::RefusedDuringRedo>().context("expected deferred refusal")?.frame,1);
+
+        let (mut reference,mut slots) = install()?;
+        replay_producers(&r,&mut reference,&mut slots,[request(0),request(1)],outputs)?;
+        let expected = read_capture(&reference)?;
+        assert_ne!(before,expected,"the reader must distinguish the two captures");
+        let (mut replacement,mut slots) = install()?;
+        replay_producers(&r,&mut replacement,&mut slots,[request(0)],outputs)?;
+        restore_deferred_capture(&r,&mut replacement,&mut slots,request(1),outputs)?;
+        assert_eq!(read_capture(&replacement)?,expected);
         Ok(())
     }
 
@@ -2066,7 +2448,7 @@ mod refusal_tests {
             document: Some(br#"{"version":2,"render":{"resolution":[16,16]},"nodes":[{"type":"camera","name":"first"}]}"#.to_vec()),
             out: vec![dir.path().join("frame.png").into()],
             settings: [("camera".into(), serde_json::json!("second"))].into_iter().collect(),
-            edit: Some(|scene, _| {
+            edit: Some(|scene| {
                 let mut second = scene.nodes[0].clone();
                 second.name = "second".into();
                 scene.nodes.push(second);
@@ -2079,6 +2461,54 @@ mod refusal_tests {
     }
 
     #[test]
+    #[cfg(vork_private_tests)] // Reads private scenes/compute-scatter.json.
+    #[ignore = "requires GPU and pinned Slang"]
+    fn range_writes_the_clean_successor_of_a_refused_compute_frame() -> Result<()> {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
+        let destination = tempfile::tempdir()?;
+        let mut scene: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("compute-scatter.json"))?)?;
+        let program = scene["programs"]["advance"].as_object_mut().unwrap();
+        program.remove("file");
+        program.insert("schedule".into(), serde_json::json!("frame"));
+        program.insert("source".into(), serde_json::json!(r#"
+            struct Inputs {};
+            void compute(ComputeContext ctx, Inputs inputs) {
+                uint i = ctx.id.x;
+                scale_store(i, float3(4, 4, 4));
+                if (i == 0) live_store(0, ctx.frame == 3 ? 0 : translation_count);
+            }"#));
+        let reference = tempfile::tempdir()?;
+        let shot = Shot {
+            scene: base.join("compute-scatter.json"),
+            profile: Some(vork_scene::Profile::load("std/path")?),
+            document: Some(serde_json::to_vec(&scene)?),
+            frame_start: Some(0), frame_end: Some(4), resolution: Some([16, 16]),
+            settings: serde_json::from_value(serde_json::json!({"samples":1,"seed":19,"denoise":false}))?,
+            ..Default::default()
+        };
+        Shot { out: vec![reference.path().to_owned().into()], ..shot.clone() }.render()?;
+        let error = Shot {
+            out: vec![destination.path().to_owned().into()],
+            test_compute_fault_frames: vec![2, 4],
+            ..shot
+        }.render().err().expect("the range reports both refused frames");
+        let reason = format!("{error:#}");
+        assert!(reason.contains("2 of 5 frames refused") && reason.contains("2, 4") && reason.contains("geometric_trace"), "{reason}");
+        assert_ne!(image::open(reference.path().join("000001.png"))?.to_rgba8(),
+            image::open(reference.path().join("000003.png"))?.to_rgba8(), "the fixture must expose stale placement");
+        for index in 0..5 {
+            let file = format!("{index:06}.png");
+            let result = destination.path().join(&file);
+            if [2, 4].contains(&index) {
+                assert!(!result.exists());
+            } else {
+                assert_eq!(image::open(result)?.to_rgba8(), image::open(reference.path().join(file))?.to_rgba8(), "frame {index}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn audio_export_validates_the_result_of_a_scene_edit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let destination = dir.path().join("mix.wav");
@@ -2086,7 +2516,7 @@ mod refusal_tests {
             scene: dir.path().join("scene.json"),
             document: Some(br#"{"version":2,"nodes":[]}"#.to_vec()),
             out: vec![destination.clone().into()],
-            edit: Some(|scene, _| { scene.version = 1; Ok(()) }),
+            edit: Some(|scene| { scene.version = 1; Ok(()) }),
             ..Default::default()
         }.render().err().expect("edited scene is invalid");
 
@@ -2120,6 +2550,43 @@ mod refusal_tests {
 #[cfg(test)]
 mod sidecar_tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires Vulkan RT and pinned Slang"]
+    fn kept_clip_adopts_published_surface_only_on_the_next_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut scene: serde_json::Value = serde_json::from_str(include_str!("fixtures/path-callables.json"))?;
+        scene["render"]["duration"] = serde_json::json!(1);
+        let nodes = scene["nodes"].as_array_mut().unwrap();
+        nodes.pop();
+        nodes[0].as_object_mut().unwrap().remove("material");
+        nodes[2].as_object_mut().unwrap().remove("material");
+        let mut session = worker::Worker::new();
+        session.open(worker::Source::Document { document: scene, base: dir.path() })?;
+        let shot = Shot {
+            out: vec![dir.path().join("frames").into()],
+            resolution: Some([16, 16]),
+            profile: Some(vork_scene::Profile::load("std/path")?),
+            settings: serde_json::from_value(serde_json::json!({"samples":1,"denoise":false}))?,
+            frame_start: Some(0),
+            frame_end: Some(2),
+            no_write: true,
+            test_settle_after_first_submit: true,
+            ..Default::default()
+        };
+        for pending in [true, false] {
+            let (receipt, _) = session.render(shot.clone())?;
+            assert_eq!(receipt["deferred_variants"], 1);
+            let frames = receipt["samples"].as_array().unwrap();
+            assert_eq!(frames.len(), 3);
+            for frame in frames {
+                assert_eq!(frame["variants_pending"], pending);
+            }
+        }
+        assert_eq!(session.installs(), 1);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
@@ -2210,6 +2677,26 @@ mod sidecar_tests {
     }
 
     #[test]
+    fn incomplete_coverage_warns_only_when_opacity_is_expected() {
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        let coverage = 1. - 1. / (1920. * 1080.);
+        let incomplete = crate::Exposure { coverage, clipped: None, near_black: 0., mean: 0. };
+        warn_incomplete_coverage(Some(incomplete), 1, false, 0);
+        warn_incomplete_coverage(None, 0, true, 1);
+        warn_incomplete_coverage(Some(crate::Exposure { coverage: 1., ..incomplete }), 0, true, 2);
+        assert!(warnings.snapshot().is_empty());
+
+        warn_incomplete_coverage(Some(incomplete), 1, true, 3);
+        warn_incomplete_coverage(Some(incomplete), 1, true, 4);
+        let warnings = warnings.snapshot();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "incomplete_picture_coverage");
+        assert_eq!(warnings[0].requested, serde_json::json!({"frame": 3, "expected": 1., "coverage": coverage, "uncovered_pixels": 1}));
+        assert_eq!(warnings[0].dropped, "frame 3 has 1 pixel below full coverage despite an opaque background");
+    }
+
+    #[test]
     fn exposure_summary_excludes_empty_frames() {
         let empty = crate::Exposure { coverage: 0., clipped: Some(f64::NAN), near_black: f64::NAN, mean: f64::NAN };
         let covered = crate::Exposure { coverage: 0.5, clipped: Some(0.2), near_black: 0.1, mean: 0.6 };
@@ -2241,15 +2728,15 @@ mod sidecar_tests {
     #[test]
     fn output_formats_have_distinct_sidecars() {
         for suffix in ["camera.json", "meta.json", "timings.json"] {
-            let mp4 = sidecar(Path::new("out/x.mp4"), suffix);
-            let mov = sidecar(Path::new("out/x.mov"), suffix);
-            let exr = sidecar(Path::new("out/x.%06d.exr"), suffix);
+            let mp4 = sidecar(Path::new("out/x.mp4"), suffix, None);
+            let mov = sidecar(Path::new("out/x.mov"), suffix, None);
+            let exr = sidecar(Path::new("out/x.%06d.exr"), suffix, None);
             assert_eq!(mp4, PathBuf::from(format!("out/x.mp4.{suffix}")));
             assert_eq!(mov, PathBuf::from(format!("out/x.mov.{suffix}")));
             assert_eq!(exr, PathBuf::from(format!("out/x.exr.{suffix}")));
-            assert_eq!(sidecar(Path::new("exr/%06d.exr"), suffix), PathBuf::from(format!("exr/{suffix}")));
-            assert_eq!(sidecar(Path::new("shot_%06d.exr"), suffix), PathBuf::from(format!("shot.exr.{suffix}")));
-            assert_eq!(sidecar(Path::new("out/still.png"), suffix), PathBuf::from(format!("out/still.png.{suffix}")));
+            assert_eq!(sidecar(Path::new("exr/%06d.exr"), suffix, None), PathBuf::from(format!("exr/{suffix}")));
+            assert_eq!(sidecar(Path::new("shot_%06d.exr"), suffix, None), PathBuf::from(format!("shot.exr.{suffix}")));
+            assert_eq!(sidecar(Path::new("out/still.png"), suffix, None), PathBuf::from(format!("out/still.png.{suffix}")));
             assert_ne!(mp4, mov);
         }
     }
@@ -2289,26 +2776,23 @@ mod channel_tests {
     }
 }
 
-/// Admission of the finite output request set, before any replay or exposure.
-/// Simulation and shutter consumers need this traversal; ordinary animation
-/// does not get an extra evaluation. Each shutter envelope is derived independently from its
-/// nominal integer identity and existing numeric shutter controls.
-fn validate_clock_requests(scene:&InstalledScene,requests:impl Iterator<Item=vork_time::Request>)->Result<()> {
-    let compute=scene.compute.as_ref().filter(|compute|compute.has_simulation());
+/// Simulation admits its entire shutter envelope because replay can cross
+/// transitions between the recorded samples.
+fn validate_simulation_requests(scene:&InstalledScene,requests:impl Iterator<Item=vork_time::Request>)->Result<()> {
+    let Some(compute) = scene.compute.as_ref().filter(|compute| compute.has_simulation()) else { return Ok(()); };
     let shutter = crate::plan::effective_shutter(&scene.render);
     let animated_shutter = !scene.render.settings.pinhole_instant && scene.animation.has_shutter_animation();
     let has_exposure = animated_shutter || shutter.is_some_and(|m| m.shutter > 0.);
-    if compute.is_none() && !has_exposure {return Ok(())}
     use vork_time::exact::{Germ,decimal,ieee};
     let mut samples=scene.animation.samples();
     let rate=decimal(&scene.render.fps.to_string())?;
     for request in requests {
-        request.numeric()?;
-        if let Some(compute)=compute {compute.validate_request(&request)?;}
-        if scene.render.settings.pinhole_instant { continue; }
+        let time = request.numeric()?;
+        compute.validate_request(&request)?;
+        if !has_exposure { continue; }
         let nominal=request.exact()?;
         let cut=scene.exposure_has_cut(&request)?;
-        if animated_shutter {scene.animation.sample_shutter(request.numeric()?,&mut samples,&scene.render);}
+        if animated_shutter {scene.animation.sample_shutter(time,&mut samples,&scene.render);}
         let shutter=if animated_shutter {samples.render.as_ref().unwrap().motion_blur.as_ref()}else{shutter};
         let span=ieee(shutter.map_or(0.,|s|s.shutter))?/&rate;
         anyhow::ensure!(span>=Default::default(),"animated shutter must be nonnegative");
@@ -2316,22 +2800,33 @@ fn validate_clock_requests(scene:&InstalledScene,requests:impl Iterator<Item=vor
         for position in [decimal("-1/2")?,decimal("1/2")?] {
             let endpoint=nominal.add(&Germ::point((&position+&offset)*&span));
             let endpoint=scene.shutter_request(&nominal,endpoint,cut)?;
-            endpoint.numeric()?;
-            if let Some(compute)=compute {compute.validate_request(&endpoint)?;}
+            compute.validate_request(&endpoint)?;
         }
     }
     Ok(())
 }
 
-/// Check every nominal frame and its shutter endpoints using render's clock admission.
-/// The installed scene's clocks over its whole clip: CPU arithmetic on authored times.
+/// Check the installed scene's clocks across its authored clip.
 pub(crate) fn check_timeline(scene: &InstalledScene) -> Result<()> {
     let frames = clip_frame_count(&scene.render)?;
-    validate_clock_requests(scene, (0..frames).map(|index| vork_time::Request::Frame(index as u32, scene.render.fps))).map_err(scene_error)
+    let requests = || (0..frames).map(|index| vork_time::Request::Frame(index as u32, scene.render.fps));
+    scene.validate_medium_exposures(requests().map(|request| (request, scene.readback)),
+        scene.render.settings.samples, None).map_err(scene_error)?;
+    validate_simulation_requests(scene, requests()).map_err(scene_error)
 }
 
 pub(crate) fn clip_frame_count(render: &vork_scene::Render) -> Result<usize> {
     frame_count(&render.duration, render.fps)
+}
+
+/// Bound the install cost for a long clip while checking both ends and interior motion.
+pub(super) fn shutter_probe_indices(frames: usize) -> impl Iterator<Item = usize> {
+    let last = frames.saturating_sub(1);
+    let steps = last.min(4);
+    (0..=steps).map(move |step| {
+        let divisor = steps.max(1);
+        step * (last / divisor) + step * (last % divisor) / divisor
+    })
 }
 
 fn frame_count(duration: &vork_time::Clock, fps: vork_scene::Time) -> Result<usize> {

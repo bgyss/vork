@@ -162,6 +162,8 @@ struct Shared {
     buffer: wgpu::Buffer,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     raw: Option<ash::vk::Buffer>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    _oidn_charge: Option<wgpu::hal::vulkan::ExternalMemoryCharge>,
     staging: Option<wgpu::Buffer>,
 }
 impl Shared {
@@ -170,11 +172,14 @@ impl Shared {
         let create = |label, usage| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some(label), size: bytes, usage, mapped_at_creation: false,
         });
+        let hal = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }.context("OIDN needs Vulkan")?;
+        let charge = hal.reserve_external("OIDN packed images", bytes)?;
+        drop(hal);
         let oidn = device.buffer(bytes as usize, true)?;
         let buffer = create("OIDN packed images", wgpu::BufferUsages::STORAGE |
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let staging = create("OIDN packed readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        Ok(Self { oidn, buffer, staging: Some(staging), raw: None })
+        Ok(Self { oidn, buffer, staging: Some(staging), raw: None, _oidn_charge: charge })
     }
 
     fn new(r: &Renderer, device: &Arc<Device>, bytes: u64) -> Result<Self> {
@@ -211,6 +216,8 @@ impl Shared {
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let allocation = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(memory_type)
                 .push_next(&mut export).push_next(&mut dedicated);
+            let charge = hal.reserve_external("OIDN shared images", requirements.size)
+                .inspect_err(|_| unsafe { raw.destroy_buffer(buffer, None) })?;
             let memory = match unsafe { raw.allocate_memory(&allocation, None) } {
                 Ok(memory) => memory,
                 Err(error) => { unsafe { raw.destroy_buffer(buffer, None); } return Err(error.into()); }
@@ -248,16 +255,18 @@ impl Shared {
                 Ok(handle) => handle,
                 Err(error) => { unsafe { raw.destroy_buffer(buffer, None); raw.free_memory(memory, None); } return Err(error); }
             };
-            let native = unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, requirements.size) };
+            let native = unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, requirements.size, charge) };
             let owned = unsafe { r.device.create_buffer_from_hal::<wgpu::hal::api::Vulkan>(native, &desc) };
-            Ok(Self { oidn, buffer: owned, raw: Some(buffer), staging: None })
+            Ok(Self { oidn, buffer: owned, raw: Some(buffer), staging: None, _oidn_charge: None })
         }
         #[cfg(target_os = "macos")]
         {
             use objc2_metal::{MTLDevice, MTLResourceOptions};
             let hal = unsafe { r.device.as_hal::<wgpu::hal::api::Metal>() }.context("OIDN needs Metal")?;
+            let admission = hal.admit_memory(desc.label, || bytes)?;
             let native = hal.raw_device().newBufferWithLength_options(bytes as usize,
                 MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeTracked).ok_or_else(|| OutOfMemory("OIDN Metal allocation".into()))?;
+            drop(admission);
             let handle = unsafe { (device.api.shared_metal)(device.handle as Handle, &*native as *const _ as *mut c_void) };
             let oidn = Buffer {engine: device.clone(), handle: handle as usize, bytes: bytes as usize};
             device.check()?;
@@ -293,6 +302,9 @@ impl Shared {
     }
 }
 
+// OIDN_FORMAT_FLOAT3, tightly packed in the shared byte-address buffer.
+const RGB_BYTES: usize = 3 * size_of::<f32>();
+
 pub(super) struct Workspace {
     // Filters refer to shared storage; drop them first.
     filters: Vec<Filter>,
@@ -307,9 +319,9 @@ pub(super) struct Workspace {
 }
 impl Workspace {
     fn new(r: &Renderer, device: &Arc<Device>, size: [u32;2], guides: bool) -> Result<Self> {
-        let bytes = size[0] as u64 * size[1] as u64 * 16;
+        let bytes = size[0] as u64 * size[1] as u64 * RGB_BYTES as u64;
         let shared = Shared::new(r, device, bytes * 3)?;
-        let (usage, headroom) = crate::residency::camera_usage_headroom(&r.device).unwrap_or_else(|| {
+        let (usage, headroom) = crate::residency::gpu_usage_headroom(&r.device).unwrap_or_else(|| {
             // Imported planes bypass Vulkan's allocator report.
             let reserved = r.device.generate_allocator_report().map_or(0, |m| m.total_reserved_bytes);
             (reserved.saturating_add(bytes * 3), r.camera_memory)
@@ -318,7 +330,7 @@ impl Workspace {
         let mut filters = Vec::new();
         let image = |filter: &Filter, name: &CStr, plane: usize| unsafe {
             (device.api.image)(filter.handle, name.as_ptr(), shared.oidn.handle as Handle,
-                3, size[0] as usize, size[1] as usize, plane * bytes as usize, 16, size[0] as usize * 16);
+                3, size[0] as usize, size[1] as usize, plane * bytes as usize, RGB_BYTES, size[0] as usize * RGB_BYTES);
         };
         if guides {
             for (name, plane) in [(c"albedo",1), (c"normal",2)] {
@@ -372,13 +384,13 @@ impl Workspace {
                       upper(bounds[2], width), upper(bounds[3], height)];
         if region == self.region { return Ok(()); }
         let [x,y,right,bottom] = region;
-        let stride = width as usize * 16;
+        let stride = width as usize * RGB_BYTES;
         let plane_size = stride * height as usize;
         for (index, filter) in self.filters.iter().enumerate() {
             let api = &filter.engine.api;
             let image = |name: &CStr, plane: usize| unsafe {
                 (api.image)(filter.handle, name.as_ptr(), self.shared.oidn.handle as Handle, 3,
-                    (right-x) as usize, (bottom-y) as usize, plane*plane_size + y as usize*stride + x as usize*16, 16, stride);
+                    (right-x) as usize, (bottom-y) as usize, plane*plane_size + y as usize*stride + x as usize*RGB_BYTES, RGB_BYTES, stride);
             };
             if index+1 == self.filters.len() {
                 image(c"color",0); image(c"output",0);
@@ -409,18 +421,25 @@ pub(crate) struct Stage {
     unpack: wgpu::ComputePipeline,
 }
 impl Stage {
-    pub(crate) fn new(r: &Renderer) -> Self {
-        let entries = entries();
-        let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("OIDN preparation"),entries:&entries});
-        let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("OIDN preparation"), bind_group_layouts:&[Some(&layout)], immediate_size:0});
-        let pipeline = |compiled: &crate::native::Compiled| {
-            let module=crate::native::shader_module(&r.device, compiled);
-            r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(compiled.name),layout:Some(&pipeline_layout),module:&module,
-                entry_point:Some(compiled.entry),compilation_options:Default::default(),cache:r.compiler.cache()})
-        };
-        let pack=pipeline(&crate::native::DENOISE_PACK);
-        let unpack=pipeline(&crate::native::DENOISE_UNPACK);
-        Self {layout,pack,unpack}
+    pub(crate) fn shared(r: &Renderer) -> Result<Arc<Self>> {
+        crate::pipelines::try_init(&r.pipelines.denoise_io, || {
+            let entries = entries();
+            let label = "OIDN preparation";
+            let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &entries,
+            });
+            let build = |shader: &'static crate::native::Compiled| -> Result<_> {
+                let recipe = crate::pipelines::ComputePipeline::shipped(r, shader, vec![Some(entries.clone())]);
+                let pipeline_layout = recipe.layout(&r.device, label, &[(0, &layout)]);
+                recipe.build(&r.compiler, &pipeline_layout, shader.name, None)
+            };
+            Ok(Arc::new(Self {
+                pack: build(&crate::native::DENOISE_PACK)?,
+                unpack: build(&crate::native::DENOISE_UNPACK)?,
+                layout,
+            }))
+        }).cloned()
     }
     pub(super) fn run(&self, stage: &super::Stage, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         samples: usize, input_scale: f32, timing: &mut Timing, segments: &mut crate::command_finish::Segments) -> Result<()> {
@@ -491,7 +510,7 @@ impl Stage {
         if channel == 0 { encoder.clear_buffer(&workspace.bounds, 0, None); }
         dispatch(encoder,&self.pack);
         if channel == 0 { encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,16); }
-        let plane_bytes = u64::from(count) * 16;
+        let plane_bytes = u64::from(count) * RGB_BYTES as u64;
         // Later spectral passes retain the already filtered normal in OIDN.
         let planes = if !stage.use_guides { 1 } else if channel == 0 { 3 } else { 2 };
         let input_bytes = plane_bytes * planes;
@@ -657,4 +676,18 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn common_setup_shares_gpu_denoise_io() -> Result<()> {
+    let renderer = pollster::block_on(Renderer::create(
+        crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+    ))?;
+    crate::pipelines::warm_common_stages(&renderer)?;
+    let warmed = renderer.pipelines.denoise_io.get().context("setup denoise I/O")?;
+    let created = renderer.compiler.created();
+    assert!(Arc::ptr_eq(&Stage::shared(&renderer)?, warmed));
+    assert_eq!(renderer.compiler.created(), created);
+    renderer.errors.check()
 }

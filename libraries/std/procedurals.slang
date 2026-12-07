@@ -88,41 +88,48 @@ float tex_fractal(float4 p, int dimensions, float detail, float roughness,
     }
     return sum;
 }
-float tex_noise(float3 vector, float scale, float detail, float roughness,
-    float lacunarity, float distortion, bool normalize, NoiseType type,
-    int dimensions, float w, float offset, float gain, float4 seed) {
-    dimensions=clamp(dimensions,1,4);
-    float4 p=float4(vector,w)*scale;
-    if(dimensions==1) p=float4(w*scale,0.,0.,0.);
+public struct NoiseOptions {
+    public float scale = 5.;
+    public float detail = 2.;
+    public float roughness = 0.5;
+    public float lacunarity = 2.;
+    public float distortion = 0.;
+    public bool normalize = true;
+    public NoiseType type = NoiseType.FBM;
+    public int dimensions = 3;
+    public float w = 0.;
+    public float offset = 0.;
+    public float gain = 1.;
+
+    public __init() {}
+}
+float tex_noise(float3 vector, NoiseOptions options, float4 seed) {
+    int dimensions=clamp(options.dimensions,1,4);
+    float4 p=float4(vector,options.w)*options.scale;
+    if(dimensions==1) p=float4(options.w*options.scale,0.,0.,0.);
     if(dimensions==2) p.zw=0.;
     if(dimensions==3) p.w=0.;
     // Channel offsets are independent of spatial scale, including scale zero.
     p+=seed;
-    if(distortion!=0.) {
+    if(options.distortion!=0.) {
         float4 warped=p;
         for(int axis=0;axis<4;axis++) {
             if(axis>=dimensions) break;
-            warped[axis]+=distortion*tex_perlin_nd(p+float4(13.5+axis*19.1,7.2+axis*3.4,19.1+axis*11.2,5.7+axis*8.3),dimensions);
+            warped[axis]+=options.distortion*tex_perlin_nd(p+float4(13.5+axis*19.1,7.2+axis*3.4,19.1+axis*11.2,5.7+axis*8.3),dimensions);
         }
         p=warped;
     }
-    return tex_fractal(p,dimensions,detail,roughness,lacunarity,normalize,type,offset,gain);
+    return tex_fractal(p,dimensions,options.detail,options.roughness,options.lacunarity,options.normalize,options.type,options.offset,options.gain);
 }
 // In 1D, W supplies the coordinate; in 4D it supplies the fourth coordinate.
 // Detail counts layers beyond the base octave; fractional detail blends the last.
-public float noise(float3 vector, float scale=5., float detail=2., float roughness=0.5,
-                   float lacunarity=2., float distortion=0., bool normalize=true,
-                   NoiseType type=NoiseType.FBM, int dimensions=3, float w=0.,
-                   float offset=0., float gain=1.) {
-    return tex_noise(vector,scale,detail,roughness,lacunarity,distortion,normalize,type,dimensions,w,offset,gain,float4(0.));
+public float noise(float3 vector, NoiseOptions options = NoiseOptions()) {
+    return tex_noise(vector, options, float4(0.));
 }
-public float3 noise_color(float3 vector, float scale=5., float detail=2., float roughness=0.5,
-                   float lacunarity=2., float distortion=0., bool normalize=true,
-                   NoiseType type=NoiseType.FBM, int dimensions=3, float w=0.,
-                   float offset=0., float gain=1.) {
-    return float3(tex_noise(vector,scale,detail,roughness,lacunarity,distortion,normalize,type,dimensions,w,offset,gain,float4(0.)),
-        tex_noise(vector,scale,detail,roughness,lacunarity,distortion,normalize,type,dimensions,w,offset,gain,float4(19.1,7.3,41.7,17.1)),
-        tex_noise(vector,scale,detail,roughness,lacunarity,distortion,normalize,type,dimensions,w,offset,gain,float4(73.2,11.8,29.6,53.7)));
+public float3 noise_color(float3 vector, NoiseOptions options = NoiseOptions()) {
+    return float3(noise(vector, options),
+        tex_noise(vector, options, float4(19.1,7.3,41.7,17.1)),
+        tex_noise(vector, options, float4(73.2,11.8,29.6,53.7)));
 }
 public enum VoronoiFeature { F1, F2, Smooth_F1, Distance_To_Edge, N_Sphere_Radius };
 public enum DistanceMetric { Euclidean, Manhattan, Chebychev, Minkowski };
@@ -214,36 +221,50 @@ VoronoiResult tex_voronoi(float4 p,float scale,int dimensions,float randomness,
     }
     return result;
 }
-public VoronoiResult voronoi(float3 vector,float scale=5.,float randomness=1.,
-    VoronoiFeature feature=VoronoiFeature.F1,DistanceMetric metric=DistanceMetric.Euclidean,
-    float smoothness=1.,float exponent=0.5,int dimensions=3,float w=0.,
-    float detail=0.,float roughness=0.5,float lacunarity=2.,bool normalize=false) {
-    dimensions=clamp(dimensions,1,4);float4 p=float4(vector,w)*scale;
-    if(dimensions==1) p=float4(w*scale,0.,0.,0.);
+public struct VoronoiOptions {
+    public float scale = 5.;
+    public float randomness = 1.;
+    public VoronoiFeature feature = VoronoiFeature.F1;
+    public DistanceMetric metric = DistanceMetric.Euclidean;
+    public float smoothness = 1.;
+    public float exponent = 0.5;
+    public int dimensions = 3;
+    public float w = 0.;
+    public float detail = 0.;
+    public float roughness = 0.5;
+    public float lacunarity = 2.;
+    public bool normalize = false;
+
+    public __init() {}
+}
+public VoronoiResult voronoi(float3 vector, VoronoiOptions options = VoronoiOptions()) {
+    int dimensions=clamp(options.dimensions,1,4);float4 p=float4(vector,options.w)*options.scale;
+    if(dimensions==1) p=float4(options.w*options.scale,0.,0.,0.);
     for(int lane=0;lane<4;lane++) {
         int axis=dimensions+lane;
         if(axis>=4) break;
         p[axis]=0.;
     }
-    detail=clamp(detail,0.,15.);roughness=saturate(roughness);
+    float detail=clamp(options.detail,0.,15.);
+    float roughness=saturate(options.roughness);
     VoronoiResult result={};float amplitude=1.,weight=0.,frequency=1.;
     int whole=int(floor(detail));
-    if(int(feature) == int(VoronoiFeature.N_Sphere_Radius)) whole=0;
+    if(int(options.feature) == int(VoronoiFeature.N_Sphere_Radius)) whole=0;
     for(int octave=0;octave<17;octave++) {
         if(octave>whole+1) break;
         float blend=octave==whole+1?frac(detail):1.;
-        if(int(feature) == int(VoronoiFeature.N_Sphere_Radius) && octave>0) break;
+        if(int(options.feature) == int(VoronoiFeature.N_Sphere_Radius) && octave>0) break;
         if(blend==0.) break;
-        VoronoiResult sample=tex_voronoi(p*frequency,scale*frequency,dimensions,saturate(randomness),feature,metric,clamp(smoothness*0.5,0.,0.5),exponent);
+        VoronoiResult sample=tex_voronoi(p*frequency,options.scale*frequency,dimensions,saturate(options.randomness),options.feature,options.metric,clamp(options.smoothness*0.5,0.,0.5),options.exponent);
         float a=amplitude*blend;
         result.distance+=sample.distance*a;result.color+=sample.color*a;
         result.position+=sample.position*a;result.w+=sample.w*a;result.radius+=sample.radius*a;
-        weight+=a;amplitude*=roughness;frequency*=lacunarity;
+        weight+=a;amplitude*=roughness;frequency*=options.lacunarity;
     }
-    if(normalize && weight>0.) {
+    if(options.normalize && weight>0.) {
         // Normalize Euclidean distance to the diagonal of the jitter cell.
-        float maximum=int(metric) == int(DistanceMetric.Manhattan)?float(dimensions):int(metric) == int(DistanceMetric.Chebychev)?1.:
-            int(metric) == int(DistanceMetric.Minkowski)?pow(float(dimensions),1./max(exponent,0.000001)):sqrt(float(dimensions));
+        float maximum=int(options.metric) == int(DistanceMetric.Manhattan)?float(dimensions):int(options.metric) == int(DistanceMetric.Chebychev)?1.:
+            int(options.metric) == int(DistanceMetric.Minkowski)?pow(float(dimensions),1./max(options.exponent,0.000001)):sqrt(float(dimensions));
         result.distance/=weight*maximum;
     }
     // Color/position identify the average feature independently of normalization.
@@ -265,12 +286,21 @@ public WhiteNoiseResult white_noise(float3 vector,int dimensions=3,float w=0.) {
     float4 random=tex_random4(bits);WhiteNoiseResult result;result.value=random.x;result.color=random.xyz;return result;
 }
 public struct GaborResult { public float value; public float phase; public float intensity; };
-public GaborResult gabor(float3 vector,float scale=5.,float frequency=2.,float anisotropy=1.,
-    int dimensions=2,float orientation=0.7853981633974483,float3 direction=float3(1.41421356237,1.41421356237,0.)) {
-    dimensions=dimensions==2?2:3;float3 p=vector*scale;
+public struct GaborOptions {
+    public float scale = 5.;
+    public float frequency = 2.;
+    public float anisotropy = 1.;
+    public int dimensions = 2;
+    public float orientation = 0.7853981633974483;
+    public float3 direction = float3(1.41421356237,1.41421356237,0.);
+
+    public __init() {}
+}
+public GaborResult gabor(float3 vector, GaborOptions options = GaborOptions()) {
+    int dimensions=options.dimensions==2?2:3;float3 p=vector*options.scale;
     if(dimensions==2) p.z=0.;
     int3 cell=int3(floor(p));float3 local=frac(p);float2 sum=0.;
-    float3 axis=dimensions==2?float3(cos(orientation),sin(orientation),0.):direction;
+    float3 axis=dimensions==2?float3(cos(options.orientation),sin(options.orientation),0.):options.direction;
     axis=dot(axis,axis)>0.?normalize(axis):float3(1.,0.,0.);
     // Compact Gaussian-windowed sparse convolution, independent impulse process.
     int ez=dimensions==3?1:0;
@@ -286,9 +316,9 @@ public GaborResult gabor(float3 vector,float scale=5.,float frequency=2.,float a
                 float r2=dot(delta,delta);if(r2>=1.) continue;
                 float3 random_axis=tex_random3(key+int3(73,29,11))*2.-1.;
                 if(dimensions==2) {float angle=random_axis.x*TEX_PI;random_axis=float3(cos(angle),sin(angle),0.);}
-                float3 dir=lerp(random_axis,axis,saturate(anisotropy));
+                float3 dir=lerp(random_axis,axis,saturate(options.anisotropy));
                 dir=dot(dir,dir)>0.?normalize(dir):axis;
-                float phase=2.*TEX_PI*(max(frequency,0.)*dot(dir,delta)+tex_random(key+int3(17,59,83)));
+                float phase=2.*TEX_PI*(max(options.frequency,0.)*dot(dir,delta)+tex_random(key+int3(17,59,83)));
                 float envelope=exp(-TEX_PI*3.*r2)-exp(-TEX_PI*3.);
                 sum+=envelope*float2(cos(phase),sin(phase));
             }
@@ -310,45 +340,82 @@ static const float BLENDER_TEX_PI = 3.14159265358979323846;
 public enum WaveType { Bands, Rings };
 public enum WaveDirection { X, Y, Z, Diagonal };
 public enum WaveProfile { Sin, Saw, Tri };
-public float wave(float3 vector, float scale=5., float distortion=0., float detail=2.,
-    float detail_scale=1., float detail_roughness=0.5, float phase_offset=0.,
-    WaveType type=WaveType.Bands, WaveDirection direction=WaveDirection.X,
-    WaveProfile profile=WaveProfile.Sin) {
-    float3 p=vector*scale; float n;
-    if(int(type) == int(WaveType.Bands)) n=(int(direction) == int(WaveDirection.X)?p.x:int(direction) == int(WaveDirection.Y)?p.y:int(direction) == int(WaveDirection.Z)?p.z:p.x+p.y+p.z)*20.;
-    else n=length(int(direction) == int(WaveDirection.X)?p.yz:int(direction) == int(WaveDirection.Y)?p.xz:p.xy)*20.;
-    if(int(type) == int(WaveType.Rings) && int(direction) == int(WaveDirection.Diagonal)) n=length(p)*20.;
-    n+=phase_offset;
-    if(distortion!=0.) n+=distortion*(noise(p*detail_scale,1.,detail,detail_roughness)*2.-1.);
-    if(int(profile) == int(WaveProfile.Saw)) return frac(n/(2.*BLENDER_TEX_PI));
-    if(int(profile) == int(WaveProfile.Tri)) return abs(frac(n/(2.*BLENDER_TEX_PI)+0.5)*2.-1.);
+public struct WaveOptions {
+    public float scale = 5.;
+    public float distortion = 0.;
+    public float detail = 2.;
+    public float detail_scale = 1.;
+    public float detail_roughness = 0.5;
+    public float phase_offset = 0.;
+    public WaveType type = WaveType.Bands;
+    public WaveDirection direction = WaveDirection.X;
+    public WaveProfile profile = WaveProfile.Sin;
+
+    public __init() {}
+}
+public float wave(float3 vector, WaveOptions options = WaveOptions()) {
+    float3 p=vector*options.scale; float n;
+    if(int(options.type) == int(WaveType.Bands)) n=(int(options.direction) == int(WaveDirection.X)?p.x:int(options.direction) == int(WaveDirection.Y)?p.y:int(options.direction) == int(WaveDirection.Z)?p.z:p.x+p.y+p.z)*20.;
+    else n=length(int(options.direction) == int(WaveDirection.X)?p.yz:int(options.direction) == int(WaveDirection.Y)?p.xz:p.xy)*20.;
+    if(int(options.type) == int(WaveType.Rings) && int(options.direction) == int(WaveDirection.Diagonal)) n=length(p)*20.;
+    n+=options.phase_offset;
+    if(options.distortion!=0.) {
+        NoiseOptions warp = NoiseOptions();
+        warp.scale = 1.;
+        warp.detail = options.detail;
+        warp.roughness = options.detail_roughness;
+        n+=options.distortion*(noise(p*options.detail_scale, warp)*2.-1.);
+    }
+    if(int(options.profile) == int(WaveProfile.Saw)) return frac(n/(2.*BLENDER_TEX_PI));
+    if(int(options.profile) == int(WaveProfile.Tri)) return abs(frac(n/(2.*BLENDER_TEX_PI)+0.5)*2.-1.);
     return 0.5+0.5*sin(n-BLENDER_TEX_PI*0.5);
 }
 public struct BrickResult { public float3 color; public float factor; };
-public BrickResult brick(float3 vector, float3 color1=float3(0.8), float3 color2=float3(0.2),
-    float3 mortar=float3(0.), float scale=5., float mortar_size=0.02, float mortar_smooth=0.,
-    float bias=0., float brick_width=0.5, float row_height=0.25,
-    float offset=0.5, int offset_frequency=2, float squash=1., int squash_frequency=2) {
-    float2 p=vector.xy*scale; float height=max(row_height,0.000001);int row=int(floor(p.y/height));
-    float width=max(brick_width,0.000001);
-    if(squash_frequency>0 && row%squash_frequency==0) width*=max(squash,0.000001);
-    if(offset_frequency>0 && row%offset_frequency==0) p.x+=width*offset;
+public struct BrickOptions {
+    public float3 color1 = float3(0.8);
+    public float3 color2 = float3(0.2);
+    public float3 mortar = float3(0.);
+    public float scale = 5.;
+    public float mortar_size = 0.02;
+    public float mortar_smooth = 0.;
+    public float bias = 0.;
+    public float brick_width = 0.5;
+    public float row_height = 0.25;
+    public float offset = 0.5;
+    public int offset_frequency = 2;
+    public float squash = 1.;
+    public int squash_frequency = 2;
+
+    public __init() {}
+}
+public BrickResult brick(float3 vector, BrickOptions options = BrickOptions()) {
+    float2 p=vector.xy*options.scale; float height=max(options.row_height,0.000001);int row=int(floor(p.y/height));
+    float width=max(options.brick_width,0.000001);
+    if(options.squash_frequency>0 && row%options.squash_frequency==0) width*=max(options.squash,0.000001);
+    if(options.offset_frequency>0 && row%options.offset_frequency==0) p.x+=width*options.offset;
     int column=int(floor(p.x/width));float2 local=float2(p.x-float(column)*width,p.y-float(row)*height);
     float dist=min(min(local.x,width-local.x),min(local.y,height-local.y));
-    float factor=dist<mortar_size?1.:0.;
-    if(mortar_smooth>0. && mortar_size>0.) factor=1.-smoothstep(mortar_size*(1.-mortar_smooth),mortar_size,dist);
+    float factor=dist<options.mortar_size?1.:0.;
+    if(options.mortar_smooth>0. && options.mortar_size>0.) factor=1.-smoothstep(options.mortar_size*(1.-options.mortar_smooth),options.mortar_size,dist);
     BrickResult result;result.factor=factor;
-    result.color=lerp(lerp(color1,color2,saturate(tex_random(int3(column,row,0))+bias)),mortar,factor);return result;
+    result.color=lerp(lerp(options.color1,options.color2,saturate(tex_random(int3(column,row,0))+options.bias)),options.mortar,factor);return result;
 }
 public struct MagicResult { public float3 color; public float factor; };
-public MagicResult magic(float3 vector,float scale=5.,float distortion=1.,int depth=2) {
+public struct MagicOptions {
+    public float scale = 5.;
+    public float distortion = 1.;
+    public int depth = 2;
+
+    public __init() {}
+}
+public MagicResult magic(float3 vector, MagicOptions options = MagicOptions()) {
     // Coupled trigonometric iteration; each pass feeds the next channel.
-    float3 p=vector*scale*5.;
+    float3 p=vector*options.scale*5.;
     float3 v=float3(sin(p.x+p.y+p.z),cos(-p.x+p.y-p.z),-cos(-p.x-p.y+p.z));
     for(int i=0;i<10;i++) {
-        if(i>=depth) break;
+        if(i>=options.depth) break;
         int axis=i%3;
-        v[axis]=sin((v[(axis+1)%3]+v[(axis+2)%3])*distortion);
+        v[axis]=sin((v[(axis+1)%3]+v[(axis+2)%3])*options.distortion);
     }
     MagicResult result;result.color=0.5-0.5*v;result.factor=(result.color.x+result.color.y+result.color.z)/3.;return result;
 }

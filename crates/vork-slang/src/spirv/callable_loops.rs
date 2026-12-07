@@ -2,6 +2,7 @@
 //! static call sites (including copies inherited from a caller), never trips.
 use anyhow::{Context, Result, ensure};
 use spirv::Op;
+mod induction;
 use std::collections::{HashMap, HashSet};
 
 fn qualify_raygen(module: &[u8], digest: &str, entry: &str) -> Result<()> {
@@ -24,7 +25,8 @@ fn qualify_raygen(module: &[u8], digest: &str, entry: &str) -> Result<()> {
         }
         anyhow::bail!("no receipt runner configured");
     };
-    let mut child = Command::new("python3")
+    let python = std::env::var_os("VORK_RECEIPT_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(python)
         .arg(helper)
         .args([digest, entry])
         .stdin(Stdio::piped())
@@ -46,6 +48,9 @@ pub(super) struct Graph {
     types: HashSet<u32>,
     locals: HashSet<u32>,
     constants: HashMap<u32, u32>,
+    composite_ranges: Option<HashMap<u32,(u32,u32)>>,
+    glsl_std: Option<u32>,
+    bool_literals: HashMap<u32,bool>,
     bounds: HashMap<u32, u32>,
     increments: HashMap<u32, u32>,
     comparisons: HashMap<u32, (u32, u32)>,
@@ -74,6 +79,10 @@ struct Block {
 }
 
 impl Graph {
+    pub(super) fn collect_composite_ranges(&mut self) {
+        self.composite_ranges = Some(HashMap::new());
+    }
+
     pub(super) fn instruction(
         &mut self,
         op: Option<Op>,
@@ -149,6 +158,23 @@ impl Graph {
             Some(Op::Constant) if bytes.len() == 16 => {
                 self.constants.insert(arg(2)?, arg(3)?);
                 self.bounds.insert(arg(2)?, arg(3)?);
+            }
+            Some(Op::ConstantTrue | Op::ConstantFalse) if self.composite_ranges.is_some() => {
+                self.bool_literals.insert(arg(2)?, op == Some(Op::ConstantTrue));
+            }
+            Some(Op::ExtInstImport) if self.composite_ranges.is_some() && string(2)? == "GLSL.std.450" => {
+                self.glsl_std = Some(arg(1)?);
+            }
+            Some(Op::ConstantComposite) => {
+                if let Some(ranges) = &mut self.composite_ranges {
+                    let mut range = Some((u32::MAX, 0));
+                    for component in bytes[12..].chunks_exact(4) {
+                        let id = u32::from_le_bytes(component.try_into().unwrap());
+                        let part = self.constants.get(&id).map(|&n| (n,n)).or_else(|| ranges.get(&id).copied());
+                        range = range.zip(part).map(|((lo,hi),(a,b))| (lo.min(a),hi.max(b)));
+                    }
+                    if let Some(value) = range { ranges.insert(arg(2)?,value); }
+                }
             }
             Some(Op::Select) => {
                 if let (Some(x), Some(y)) = (self.bounds.get(&arg(4)?), self.bounds.get(&arg(5)?)) {
@@ -272,6 +298,104 @@ impl Graph {
                 .any(|(phi, step)| phi == counter && self.increments.get(step) == Some(counter))
     }
 
+    /// Find the innermost loop around each native query poll. Removing every
+    /// edge known to require counter < limit must disconnect all back edges.
+    /// This rules out a guarding branch that can be bypassed by a continue.
+    pub(super) fn check_loop_bounds(&self, scope: super::LoopScope) -> Result<usize> {
+        if scope == super::LoopScope::All {
+            let mut checked = 0;
+            let mut seen = HashSet::new();
+            let mut functions: Vec<_> = self.entries.iter().map(|entry| entry.0).collect();
+            while let Some(id) = functions.pop() {
+                if !seen.insert(id) { continue; }
+                let f = self.functions.get(&id).context("missing reachable function")?;
+                let Some(first) = f.first else { continue; };
+                let induction = induction::Induction::new(self, f);
+                let mut reachable: Vec<_> = f.walk(first, HashSet::new())?.into_iter().collect();
+                reachable.sort_unstable();
+                for header in reachable {
+                    let block = &f.blocks[&header];
+                    functions.extend(block.calls.iter().map(|(_,callee)| *callee));
+                    if let Some(merge) = block.merge {
+                        let body = f.loop_members(first, header, merge)?;
+                        ensure!(induction.proves(f, header, &body),
+                            "function %{id} loop %{header} lacks a monotone induction guard on every back edge");
+                        checked += 1;
+                    }
+                }
+            }
+            return Ok(checked);
+        }
+        let mut checked = 0;
+        for f in self.functions.values() {
+            let Some(first) = f.first else { continue };
+            let mut polling = HashSet::new();
+            let mut negations = HashMap::new();
+            let mut unsigned_steps = HashMap::new();
+            for (&label, block) in &f.blocks {
+                let mut words = block.instructions.as_slice();
+                while let Some(&head) = words.first() {
+                    let size = (head >> 16) as usize;
+                    match Op::from_u32(head & 0xffff) {
+                        Some(Op::RayQueryProceedKHR) => { polling.insert(label); }
+                        Some(Op::LogicalNot) => { negations.insert(words[2], words[3]); }
+                        Some(Op::IAdd) if self.integer_widths.get(&words[1]) == Some(&32) => {
+                            for (counter, amount) in [(words[3], words[4]), (words[4], words[3])] {
+                                if let Some(&stride) = self.constants.get(&amount) {
+                                    unsigned_steps.insert(words[2], (counter, stride));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    words = &words[size..];
+                }
+            }
+            if polling.is_empty() { continue; }
+            let mut owners = HashMap::new();
+            let mut regions = HashMap::new();
+            for (&header, block) in &f.blocks {
+                let Some(merge) = block.merge else { continue };
+                let body = f.loop_members(first, header, merge)?;
+                if body.is_disjoint(&polling) { continue; }
+                for &poll in polling.intersection(&body) {
+                    let owner = owners.entry(poll).or_insert((usize::MAX, header));
+                    if body.len() < owner.0 { *owner = (body.len(), header); }
+                }
+                regions.insert(header, body);
+            }
+            for header in owners.values().map(|(_, h)| *h).collect::<HashSet<_>>() {
+                let block = &f.blocks[&header];
+                let proved = block.counters.iter().any(|(counter, next)| {
+                    let Some(&(source, stride)) = unsigned_steps.get(next) else { return false; };
+                    if source != *counter { return false; }
+                    let mut seen = HashSet::new();
+                    let mut pending = vec![header];
+                    while let Some(label) = pending.pop() {
+                        if !regions[&header].contains(&label) || !seen.insert(label) { continue; }
+                        let b = &f.blocks[&label];
+                        let guard = b.condition.and_then(|id| {
+                            let negated = negations.get(&id);
+                            let (left, end) = self.comparisons.get(negated.unwrap_or(&id))?;
+                            let maximum = self.bounds.get(end).copied().unwrap_or(u32::MAX);
+                            crate::counted_loop::strict_unsigned_steps(maximum, stride)?;
+                            (left == counter).then_some(usize::from(negated.is_some()))
+                        });
+                        for (index, &target) in b.edges.iter().enumerate() {
+                            if Some(index) == guard { continue; }
+                            if target == header { return false; }
+                            pending.push(target);
+                        }
+                    }
+                    true
+                });
+                ensure!(proved, "loop %{header} lacks a strict unsigned guard on every back edge");
+                checked += 1;
+            }
+        }
+        Ok(checked)
+    }
+
     pub(super) fn check(&self, module: &[u8]) -> Result<()> {
         if !self
             .functions
@@ -306,11 +430,7 @@ impl Graph {
                 if let Some(merge) = block.merge {
                     // Exclude the merge and blocks reachable without passing
                     // the header (for example, an enclosing loop's continue).
-                    let mut outside = f.walk(first, HashSet::from([label]))?;
-                    outside.remove(&label);
-                    outside.insert(merge);
-                    let body = f.walk(label, outside.clone())?;
-                    let labels: HashSet<_> = body.difference(&outside).copied().collect();
+                    let labels = f.loop_members(first, label, merge)?;
                     if self.can_unroll(f, label) {
                         for member in &labels {
                             for &(offset, _) in &f.blocks[member].calls {
@@ -448,6 +568,14 @@ impl Graph {
 }
 
 impl Function {
+    fn loop_members(&self, first: u32, header: u32, merge: u32) -> Result<HashSet<u32>> {
+        let mut outside = self.walk(first, HashSet::from([header]))?;
+        outside.remove(&header);
+        outside.insert(merge);
+        let reachable = self.walk(header, outside.clone())?;
+        Ok(reachable.difference(&outside).copied().collect())
+    }
+
     // Number blocks by edge order so cloned labels compare independently of
     // their IDs. Preserve exit edges and instruction boundaries.
     fn loop_signature(

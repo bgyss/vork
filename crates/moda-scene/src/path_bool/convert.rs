@@ -163,22 +163,11 @@ pub(crate) fn points_to_subpaths(
                     let to = (end.0, end.1);
                     segments.push((lerp(from, to, 1.0 / 3.0), lerp(from, to, 2.0 / 3.0), end));
                 } else {
-                    let last = beziers.len() - 1;
-                    for (i, b) in beziers.iter().enumerate() {
-                        // The arc parameterization reconstructs its endpoint
-                        // through cos/sin, so the final cubic lands a few ulps
-                        // off `end` while the cursor advances to `end` exactly.
-                        // That hairline gap reads as a self-intersection to the
-                        // solver, so pin the last end point to the real target.
-                        let tip = if i == last {
-                            end
-                        } else {
-                            Coord2(b.end[0], b.end[1])
-                        };
+                    for b in beziers {
                         segments.push((
                             Coord2(b.cp1[0], b.cp1[1]),
                             Coord2(b.cp2[0], b.cp2[1]),
-                            tip,
+                            Coord2(b.end[0], b.end[1]),
                         ));
                     }
                 }

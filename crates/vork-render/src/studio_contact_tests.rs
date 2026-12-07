@@ -9,15 +9,20 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
     let readback = ReadbackOutputs {
         float: FloatOutputs {
             color: true,
+            depth: true,
             ..FloatOutputs::NONE
         },
         ..ReadbackOutputs::default()
     };
-    let render = |fused: bool, strength: f32| -> Result<FrameOutput> {
+    let render = |fused: bool, strength: f32, key_direction: [f32; 3], near_plane: bool| -> Result<FrameOutput> {
         // At column 32 the receiver covers the right half of each pixel.
         // The nearer rectangle lies in the path of the camera-relative key
         // and covers only the right half of column 40. Sample zero misses
-        // both silhouettes at Vulkan's standard 4x sample locations.
+        // both silhouettes. A nearer noncaster fills the other half of column 40.
+        // Sample positions follow Vulkan's standard 4x sample locations.
+        // Binary-exact clip distances put the blocker at device depth zero.
+        let blocker_z = if near_plane { 0.5 } else { 0.65 };
+        let near = if near_plane { 4.5 } else { 1. };
         let mut scene: Scene = vork_scene::v2::from_test_value(json!({
             "version": 2,
             "render": {"resolution": [64,64], "settings": {
@@ -27,9 +32,10 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             "nodes": [
                 {"name":"camera","type":"camera","translation":[0,0,5],
                  "material":{"program":"std/camera","inputs":{
-                     "projection":"ortho","ortho_scale":4,"clip_start":1,"clip_end":10
+                     "projection":"ortho","ortho_scale":4,"clip_start":near,"clip_end":(near+8.)
                  }}},
                 {"name":"receiver","type":"mesh","geometry":"receiver","pass_index":11},
+                {"name":"noncaster","type":"mesh","geometry":"blocker","translation":[-0.03125,0,0.1],"visible_shadow":false},
                 {"name":"blocker","type":"mesh","geometry":"blocker","pass_index":12}
             ],
             "geometry": {
@@ -39,14 +45,14 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             "buffers": {
                 "triangles":{"type":"u32","data":[0,1,2,0,2,3]},
                 "receiver":{"type":"vec3","data":[[0.03125,-1,0],[1.5,-1,0],[1.5,1,0],[0.03125,1,0]]},
-                "blocker":{"type":"vec3","data":[[0.53125,-1,0.65],[0.5625,-1,0.65],[0.5625,1,0.65],[0.53125,1,0.65]]}
+                "blocker":{"type":"vec3","data":[[0.53125,-1,blocker_z],[0.5625,-1,blocker_z],[0.5625,1,blocker_z],[0.53125,1,blocker_z]]}
             }
         }))?;
         scene.render.settings.object_grey = true;
         scene.render.settings.clay_albedo = 0.5;
         scene.render.settings.base_color_emission = true;
         scene.render.settings.studio_clay = Some(vork_scene::v2::profile::StudioRig {
-            key_direction: [1., 0., 0.6],
+            key_direction,
             fill_direction: [0., 0., 1.],
             key_weight: 0.,
             fill_weight: 0.,
@@ -61,22 +67,12 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             InstallOptions {
                 variants: VariantCompile::Inline,
                 test_msaa4: true,
+                test_standalone_controls: !fused,
                 readback,
                 ..Default::default()
             },
         )?;
         assert_eq!(installed.pipelines.raster_samples, 4);
-        if !fused {
-            installed.plan.effects.force_standalone_controls = true;
-            installed
-                .pipelines
-                .ensure_effects(&renderer, installed.plan.effects)?;
-            let views = std::mem::take(&mut installed.graph.views);
-            installed.graph = crate::graph::Graph::new(&installed.plan, true)?;
-            installed.graph.views = views;
-            installed.transients =
-                crate::graph::Transients::new(&installed.graph, &renderer.residency);
-        }
         let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
         assert_eq!(
             slot.view
@@ -88,9 +84,10 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         slot.submit_outputs(&installed, &renderer, 0., readback)?;
         slot.collect(&renderer)
     };
-    let unshadowed = render(false, 0.)?;
-    let standalone = render(false, 1.)?;
-    let fused = render(true, 1.)?;
+    let key = [1., 0., 0.6];
+    let unshadowed = render(false, 0., key, false)?;
+    let standalone = render(false, 1., key, false)?;
+    let fused = render(true, 1., key, false)?;
     let pixel = 32 * 64 + 32;
     let red = |frame: &FrameOutput, pixel: usize| frame.linear_rgba.as_ref().unwrap()[pixel][0];
     let reference = red(&unshadowed, pixel);
@@ -113,5 +110,17 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         fused.linear_rgba.as_ref().unwrap(),
         standalone.linear_rgba.as_ref().unwrap(),
     );
+    // A perfectly tangent key has zero cosine at its centre. Only rays
+    // drawn from a disk with nonzero spread can shadow the receiver.
+    for (description, key, near_plane) in [
+        ("parallel key", [0.22, 0.12, 0.], false),
+        ("near-plane caster", key, true),
+    ] {
+        let lit = render(true, 0., key, near_plane)?;
+        let shadow = render(true, 1., key, near_plane)?;
+        let strongest = (20..44).flat_map(|y| (33..40).map(move |x| y * 64 + x))
+            .map(|i| red(&lit, i) - red(&shadow, i)).fold(0_f32, f32::max);
+        assert!(strongest > 0.001, "{description}: maximum receiver shadow {strongest}");
+    }
     Ok(())
 }

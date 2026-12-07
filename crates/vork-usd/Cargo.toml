@@ -1,0 +1,14 @@
+[package]
+name = "vork-usd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+glam = "0.30"
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { package = "vork-json", path = "../vork-json" }
+tempfile = "3"

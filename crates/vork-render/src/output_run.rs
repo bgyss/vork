@@ -1,7 +1,8 @@
 //! Destination ownership and the incomplete -> complete output transition.
+use crate::png_output::Output;
 use anyhow::{Context, Result};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::Write,
@@ -9,17 +10,62 @@ use std::{
     path::{Path, PathBuf},
 };
 use vork_limits::{EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS};
+use vork_scene::v2::ResourceRead;
 
 /// Completion, camera and timing sidecars, and the completion record's staging name.
 const SIDECARS: [&str; 4] = ["meta.json", "meta.json.pending", "camera.json", "timings.json"];
 
+/// A trailing separator (`frames.v2/`) marks a directory destination.
+pub(crate) fn directory_marked(path: &Path) -> bool {
+    path.as_os_str().to_string_lossy().ends_with(std::path::is_separator)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Destination { Directory, Png, Exr, Video, Audio, Unknown }
+impl Destination {
+    pub(crate) fn of(path: &Path) -> Self {
+        if directory_marked(path) { return Self::Directory; }
+        match path.extension() {
+            None => Self::Directory,
+            Some(e) if e.eq_ignore_ascii_case("png") => Self::Png,
+            Some(e) if e.eq_ignore_ascii_case("exr") => Self::Exr,
+            Some(e) if e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov") => Self::Video,
+            Some(e) if e.eq_ignore_ascii_case("wav") => Self::Audio,
+            _ => Self::Unknown,
+        }
+    }
+}
+/// File sidecars retain the destination name, including its format, without an
+/// EXR frame placeholder: `x.%06d.exr` → `x.exr.meta.json`, `exr/%06d.exr` →
+/// `exr/meta.json` (as a directory destination).
+fn single_file_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let original = path.file_name().unwrap_or_default();
+    let mut name = if let Some((before, after)) = split_field(original) {
+        let bytes = before.as_encoded_bytes();
+        let end = bytes.iter().rposition(|b| !matches!(b, b'.' | b'_' | b'-')).map_or(0, |i| i + 1);
+        // SAFETY: trimming only trailing ASCII bytes preserves an OsStr boundary.
+        let mut name = OsString::from(unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..end]) });
+        name.push(after);
+        name
+    } else {
+        original.to_owned()
+    };
+    let bytes = name.as_encoded_bytes();
+    if bytes.starts_with(b".") && !bytes[1..].contains(&b'.') {
+        name.clear();
+    } else {
+        name.push(".");
+    }
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
 fn frame_directory(path: &Path) -> bool {
-    super::shot::directory_marked(path) || path.extension().is_none()
+    Destination::of(path) == Destination::Directory
 }
 
 /// A destination of numbered frames: a frame directory or an EXR sequence.
 fn sequence(path: &Path) -> bool {
-    frame_directory(path) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+    matches!(Destination::of(path), Destination::Directory | Destination::Exr)
 }
 
 fn selection_name(frames: &RangeInclusive<u32>) -> String {
@@ -34,7 +80,7 @@ fn selection_name(frames: &RangeInclusive<u32>) -> String {
 pub(crate) fn sidecar(path: &Path, suffix: &str, chunk: Option<&RangeInclusive<u32>>) -> PathBuf {
     match chunk.filter(|_| sequence(path)) {
         None if frame_directory(path) => path.join(suffix),
-        None => super::shot::sidecar(path, suffix),
+        None => single_file_sidecar(path, suffix),
         Some(frames) if frame_directory(path) => path.join(format!("{}.{suffix}", selection_name(frames))),
         Some(frames) => {
             let mut name = exr_name(path.file_name().unwrap(), &selection_name(frames));
@@ -70,37 +116,6 @@ fn selection_of(path: &Path, name: &OsStr) -> Option<RangeInclusive<u32>> {
     })
 }
 
-fn remove(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("remove previous output {}", path.display())),
-    }
-}
-
-fn numbered(value: &str) -> bool {
-    value.len() >= OUTPUT_FRAME_DIGITS && value.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn png_suffix(value: &str) -> bool {
-    matches!(
-        value,
-        ".png"
-            | ".depth.png"
-            | ".object_index.png"
-            | ".view_normal.png"
-            | ".motion.png"
-            | ".shadow_catcher.png"
-    ) || value
-        .strip_prefix(".aov.")
-        .and_then(|v| v.strip_suffix(".png"))
-        .is_some_and(|v| {
-            !v.is_empty()
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-}
-
 fn field_index(bytes: &[u8]) -> Option<usize> {
     bytes.windows(EXR_FRAME_FIELD.len()).position(|part| part == EXR_FRAME_FIELD.as_bytes())
 }
@@ -126,47 +141,19 @@ fn exr_name(mut pattern: &OsStr, digits: &str) -> OsString {
     result
 }
 
-pub(crate) fn exr_frame_path(path: &Path, frame: usize) -> PathBuf {
-    path.with_file_name(exr_name(path.file_name().unwrap(), &format!("{frame:0OUTPUT_FRAME_DIGITS$}")))
+pub(crate) fn png_frame_path(path: &Path, frame: usize, suffix: &str) -> PathBuf {
+    if Destination::of(path) == Destination::Png {
+        if suffix == ".png" { return path.to_owned(); }
+        let mut name = path.file_stem().unwrap().to_owned();
+        name.push(suffix);
+        path.with_file_name(name)
+    } else {
+        path.join(format!("{frame:0OUTPUT_FRAME_DIGITS$}{suffix}"))
+    }
 }
 
-fn owns(path: &Path, name: &std::ffi::OsStr, frames: Option<&RangeInclusive<u32>>) -> bool {
-    if super::shot::directory_marked(path) || path.extension().is_none() {
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        let i = name.find('.').unwrap_or(name.len());
-        numbered(&name[..i])
-            && png_suffix(&name[i..])
-            && frames
-                .is_none_or(|frames| name[..i].parse::<u32>().is_ok_and(|n| frames.contains(&n)))
-    } else if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
-    {
-        let pattern = path.file_name().unwrap();
-        let Some((prefix, _)) = split_field(pattern) else { return false };
-        let Some(rest) = name.as_encoded_bytes().strip_prefix(prefix.as_encoded_bytes()) else { return false };
-        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        (OUTPUT_FRAME_DIGITS..=digits).any(|n| {
-            let number = std::str::from_utf8(&rest[..n]).expect("ASCII digits");
-            exr_name(pattern, number) == name
-                && frames.is_none_or(|frames| number.parse::<u32>().is_ok_and(|n| frames.contains(&n)))
-        })
-    } else if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-    {
-        name == path.file_name().unwrap()
-            || name
-                .to_str()
-                .and_then(|name| {
-                    name.strip_prefix(path.file_stem().unwrap().to_string_lossy().as_ref())
-                })
-                .is_some_and(png_suffix)
-    } else {
-        name == path.file_name().unwrap()
-    }
+pub(crate) fn exr_frame_path(path: &Path, frame: usize) -> PathBuf {
+    path.with_file_name(exr_name(path.file_name().unwrap(), &format!("{frame:0OUTPUT_FRAME_DIGITS$}")))
 }
 
 // A namespace is a small regular filename language. EXR placeholders may repeat;
@@ -294,9 +281,9 @@ fn directory(path: &Path) -> &Path {
             .unwrap_or(Path::new("."))
     }
 }
-/// Every filename a run of `path` may write or clear. `frames` is the frames it writes (None:
-/// the whole clip); `chunk` is set when they are a range whose sidecars carry it.
-fn namespace(path: &Path, frames: Option<&RangeInclusive<u32>>, chunk: Option<&RangeInclusive<u32>>) -> Vec<Name> {
+/// Every filename a run of `path` writing `outputs` may write or clear. `frames` is the frames
+/// it writes (None: the whole clip); `chunk` is set when they are a range whose sidecars carry it.
+fn namespace(path: &Path, outputs: &[Output], frames: Option<&RangeInclusive<u32>>, chunk: Option<&RangeInclusive<u32>>) -> Vec<Name> {
     let is_directory = frame_directory(path);
     let selection = frames.filter(|_| sequence(path));
     let chunk = chunk.filter(|_| sequence(path));
@@ -321,42 +308,23 @@ fn namespace(path: &Path, frames: Option<&RangeInclusive<u32>>, chunk: Option<&R
         names.extend(SIDECARS.iter().map(|suffix| { let mut name = stem.clone(); name.push("."); name.push(suffix); Name::new(pattern(name.as_encoded_bytes())) }));
     }
     let mut files = Vec::new();
-    if is_directory
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-    {
+    if is_directory || Destination::of(path) == Destination::Png {
         let stem = if is_directory {
-            let mut color = pattern(EXR_FRAME_FIELD.as_bytes());
-            color.extend(literal(b".png"));
-            files.push(color);
             pattern(EXR_FRAME_FIELD.as_bytes())
         } else {
-            files.push(literal(path.file_name().unwrap().as_encoded_bytes()));
-            literal(path.file_stem().unwrap().to_string_lossy().as_bytes())
+            literal(path.file_stem().unwrap().as_encoded_bytes())
         };
-        for suffix in [
-            ".depth.png",
-            ".object_index.png",
-            ".view_normal.png",
-            ".motion.png",
-            ".shadow_catcher.png",
-        ] {
-            let mut name = stem.clone();
-            name.extend(literal(suffix.as_bytes()));
-            files.push(name);
+        for output in outputs {
+            let Some(suffix) = output.png_suffix() else { continue };
+            if !is_directory && *output == Output::Color {
+                files.push(literal(path.file_name().unwrap().as_encoded_bytes()));
+            } else {
+                let mut name = stem.clone();
+                name.extend(literal(suffix.as_bytes()));
+                files.push(name);
+            }
         }
-        let mut aov = stem;
-        aov.extend(literal(b".aov."));
-        // At least one AOV character, then zero or more.
-        aov.push(Token::Aov);
-        aov.push(Token::AovTail);
-        aov.extend(literal(b".png"));
-        files.push(aov);
-    } else if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
-    {
+    } else if Destination::of(path) == Destination::Exr {
         files.push(pattern(path.file_name().unwrap().as_encoded_bytes()));
     } else {
         files.push(literal(path.file_name().unwrap().as_encoded_bytes()));
@@ -366,134 +334,798 @@ fn namespace(path: &Path, frames: Option<&RangeInclusive<u32>>, chunk: Option<&R
     names
 }
 
-// Private ownership records live beside the public sidecars. Hash the physical
-// basename for a bounded-length lookup key; compare the destination itself
-// byte-for-byte, including the position of every EXR field.
-struct RecordGroup {
-    files: [PathBuf; 4],
-    marker: PathBuf,
-    identity: Vec<u8>,
+/// Every completion record vork writes carries this beside its integer `version`.
+pub(crate) const RECEIPT_SCHEMA: &str = "vork/receipt";
+
+// Ownership. A run writes an exact plan of names for each destination. An
+// occupied name in the plan is replaced only when what is there now is vork's:
+// the named destination always; the completion record when it is vork's record
+// for this destination; anything else (frames, channel siblings, camera, timing)
+// when one of the destination's records lists its current SHA-256 under that
+// exact name. Records are the completion records (`files`, written by their run,
+// and `kept`, carried from the record they replaced) and the journals of runs
+// that never finished. A run journals each digest before publishing the file,
+// moves an occupant aside into its own `.vork-run-*` directory and checks the
+// object it moved before publishing in its place, so nothing is replaced on a
+// decision made earlier. It removes only what it created, and the earlier vork
+// files it displaced and verified (the second half of a replacement).
+
+/// How a planned name may be replaced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// The file the user named: replaced unconditionally.
+    Named,
+    /// The completion record (`meta.json`, a chunk's `FIRST-LAST.meta.json`).
+    Receipt,
+    /// Anything else the run writes: frames, channel siblings, camera, timing.
+    Payload,
 }
 
-impl RecordGroup {
-    fn new(path: &Path, chunk: Option<&RangeInclusive<u32>>) -> Self {
-        let files = SIDECARS.map(|suffix| sidecar(path, suffix, chunk));
-        let basename = files[0].file_name().unwrap().as_encoded_bytes();
-        use sha2::{Digest, Sha256};
-        let key = format!("{:x}", Sha256::digest(basename));
-        let marker = directory(path).join(format!(".vork-record-{key}"));
-        let mut identity = b"vork output record 1\0".to_vec();
-        if !frame_directory(path) {
-            identity.extend(path.file_name().unwrap().as_encoded_bytes());
+/// Which frames a run writes: the whole clip, one still, or a chunk of a sequence
+/// (which names its own sidecars, `sidecar`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Selection { Clip, Still, Chunk }
+
+impl Selection {
+    pub(crate) fn of(still: bool, chunk: bool) -> Self {
+        if still { Self::Still } else if chunk { Self::Chunk } else { Self::Clip }
+    }
+}
+
+fn present(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn occupied(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("{} is in the way: it is not vork's record of this output; move it aside or choose a different output", path.display())
+        .context(crate::failure::FailureKind::Output)
+}
+
+fn foreign_frame(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("{} is in the way: vork did not write it for this output, or it changed since; move it aside or choose a different output", path.display())
+        .context(crate::failure::FailureKind::Output)
+}
+
+/// The identity of the file `path` resolves to (links followed): its volume and file
+/// index. None when nothing is there or it cannot be identified.
+fn file_id(path: &Path) -> Option<(u64, u128)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino().into()))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = fs::File::open(path).ok()?;
+        match vork_media::MediaBinding::from_file(&file, &file.metadata().ok()?) {
+            vork_media::MediaBinding::File { volume, index } => Some((volume, index)),
+            vork_media::MediaBinding::Open(_) => None,
         }
-        identity.push(0);
-        if let Some(range) = chunk {
-            identity.extend(range.start().to_le_bytes());
-            identity.extend(range.end().to_le_bytes());
+    }
+}
+
+/// The files a scene reads, by identity. No file a run writes or replaces may be one
+/// of them, however it is spelt: a link, `..`, another case, a hard link.
+#[derive(Default)]
+pub(crate) struct Inputs(std::collections::HashMap<(u64, u128), PathBuf>);
+
+impl Inputs {
+    /// The files `paths` name, each read as its loader reads it. Every literal path that
+    /// holds a file is an input, whatever its name: `model%d.glb` is a model. A footage
+    /// slot whose name has a frame field adds every frame the pattern names on disk;
+    /// an error when those cannot be listed, since ownership then cannot be decided.
+    pub(crate) fn of(paths: impl IntoIterator<Item = (PathBuf, ResourceRead)>) -> Result<Self> {
+        let mut inputs = Self::default();
+        for (path, read) in paths {
+            if read == ResourceRead::Footage && crate::footage::is_sequence(&path) {
+                for frame in crate::footage::sequence_matches(&path)? {
+                    if let Some(id) = file_id(&frame) { inputs.0.entry(id).or_insert(frame); }
+                }
+            }
+            if let Some(id) = file_id(&path) { inputs.0.entry(id).or_insert(path); }
         }
-        Self { files, marker, identity }
+        Ok(inputs)
     }
 
-    // Identify the destination from its public records after a visible-only copy.
-    fn copied_directory(&self, range: Option<&RangeInclusive<u32>>) -> bool {
-        #[derive(serde::Deserialize)]
-        struct Receipt { output: Vec<PathBuf> }
+    /// The files of the scene at `scene_path`: the document, every file it names, what
+    /// its expansion read, and `admitted`, the files its admission resolved (an asset's
+    /// own buffers and images, a canvas's fonts), when that is known. All but the
+    /// scene's image slots are literal files.
+    pub(crate) fn of_scene<'a>(scene: &vork_scene::Scene, scene_path: &Path, admitted: impl IntoIterator<Item = &'a Path>,
+        sources: &crate::asset_revision::SourceFiles) -> Result<Self> {
+        let base = scene_path.parent().unwrap_or(Path::new(""));
+        let file = |path: PathBuf| (path, ResourceRead::File);
+        Self::of(std::iter::once(file(scene_path.to_owned()))
+            .chain(scene.resource_paths().into_iter().map(|(path, read)| (base.join(path), read)))
+            .chain(scene.expansion_files.keys().cloned().map(file))
+            .chain(admitted.into_iter().map(|path| file(path.to_owned())))
+            .flat_map(|(path, read)| {
+                let authored = sources.authored_name(&path);
+                let alias = (authored != path).then_some((authored, read));
+                std::iter::once((path, read)).chain(alias)
+            }))
+    }
 
-        #[derive(serde::Deserialize)]
-        struct Completion { output_png_depth: Option<u8> }
+    /// The scene input `path` is, if any.
+    pub(crate) fn holds(&self, path: &Path) -> Option<&Path> {
+        self.0.get(&file_id(path)?).map(PathBuf::as_path)
+    }
 
-        fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-            if !path.is_file() { return None; }
-            let file = fs::File::open(path).ok()?;
-            serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    /// Refuse, naming each, any of `paths` that is a scene input.
+    pub(crate) fn refuse(&self, paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<()> {
+        let clashes: Vec<String> = paths.into_iter().filter_map(|path| {
+            let path = path.as_ref();
+            let input = self.holds(path)?;
+            Some(if input == path { format!("{}", path.display()) } else { format!("{} (the scene reads it as {})", path.display(), input.display()) })
+        }).collect();
+        if clashes.is_empty() { return Ok(()); }
+        Err(anyhow::anyhow!("the output would replace {} that the scene reads: {}; choose a different output",
+            if clashes.len() == 1 { "a file" } else { "files" }, clashes.join(", "))
+            .context(crate::failure::FailureKind::Output))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    (text.len() % 2 == 0).then_some(())?;
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Open `path` for reading only if it is a regular file, without following a link.
+fn open_regular(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// The SHA-256 and, when asked, the BLAKE3 of an open file, read from its start.
+fn file_digests(file: &mut fs::File, blake: bool) -> std::io::Result<(String, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        sha.update(&buffer[..n]);
+        if blake { b3.update(&buffer[..n]); }
+    }
+    Ok((format!("{:x}", sha.finalize()), blake.then(|| b3.finalize().to_hex().to_string())))
+}
+
+/// The SHA-256 of the regular file at `path`, as receipts record it.
+fn payload_digest(path: &Path) -> Option<String> {
+    Some(file_digests(&mut open_regular(path)?, false).ok()?.0)
+}
+
+/// The parent directory of `path`, `.` for a bare name.
+fn parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// A destination as its own records name it, relative to the record's directory:
+/// `.` for a frame directory (its records live inside), else its file name.
+fn destination_name(destination: &Path) -> &OsStr {
+    if frame_directory(destination) { OsStr::new(".") } else { destination.file_name().unwrap_or_default() }
+}
+
+/// A native filename as records store it: a JSON string when it is UTF-8, else
+/// `{"hex": …}` of its bytes, so every name survives the round trip exactly.
+fn stored_name(name: &OsStr) -> serde_json::Value {
+    stored(name.as_encoded_bytes())
+}
+
+fn stored(bytes: &[u8]) -> serde_json::Value {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => serde_json::json!({"hex": hex(bytes)}),
+    }
+}
+
+/// The native bytes of a stored name.
+fn stored_bytes(value: &serde_json::Value) -> Option<Vec<u8>> {
+    match value {
+        serde_json::Value::String(text) => Some(text.as_bytes().to_vec()),
+        serde_json::Value::Object(map) if map.len() == 1 => unhex(map.get("hex")?.as_str()?),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct StoredFile { name: serde_json::Value, sha256: String }
+
+/// The fields of a completion record that ownership reads. Every other field is
+/// skipped while parsing without being kept, so a record of any size is read in
+/// memory proportional to the files it lists.
+#[derive(serde::Deserialize)]
+struct Head {
+    schema: Option<String>,
+    #[serde(default)]
+    output: serde_json::Value,
+    payload_sha256: Option<String>,
+    #[serde(default)]
+    files: Vec<StoredFile>,
+    #[serde(default)]
+    kept: Vec<StoredFile>,
+}
+
+fn read_head(file: &fs::File) -> Option<Head> {
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+impl Head {
+    /// Whether this is vork's completion record for `destination`: the receipt schema
+    /// with an `output` entry naming it (native bytes, relative to the record; absolute
+    /// entries are data, never ownership), or a record
+    /// whose `payload_sha256` is the digest of the file now at the destination.
+    fn for_destination(&self, destination: &Path) -> bool {
+        let own = destination_name(destination).as_encoded_bytes();
+        let names = match &self.output {
+            serde_json::Value::Array(names) => names.iter().collect(),
+            name => vec![name],
+        };
+        (self.schema.as_deref() == Some(RECEIPT_SCHEMA)
+            && names.into_iter().any(|name| stored_bytes(name).as_deref() == Some(own)))
+            || self.payload_sha256.as_ref().is_some_and(|digest| payload_digest(destination).as_ref() == Some(digest))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (Vec<u8>, String)> + '_ {
+        self.files.iter().chain(&self.kept).filter_map(|file| Some((stored_bytes(&file.name)?, file.sha256.clone())))
+    }
+}
+
+/// What a destination's records vouch for: each native name in its directory with
+/// the digests vork wrote under it, `sha256:…` (or `blake3:…` from a 0.9.0 ledger).
+#[derive(Default)]
+struct Records(std::collections::HashMap<Vec<u8>, HashSet<String>>);
+
+impl Records {
+    fn add(&mut self, name: Vec<u8>, digest: String) {
+        self.0.entry(name).or_default().insert(digest);
+    }
+}
+
+const RUN_PREFIX: &str = ".vork-run-";
+const JOURNAL: &str = "journal";
+const JOURNAL_HEADER: &str = "vork journal 1";
+/// The 0.9.0 sibling ledger header; its lines are `BLAKE3 HEXNAME`.
+const LEDGER_HEADER: &str = "vork frames 1";
+
+/// The completion records of `destination` in `entries` of its directory: the whole
+/// clip's and, for a sequence, each chunk's.
+fn receipt_names(destination: &Path, names: &[OsString]) -> Vec<PathBuf> {
+    let whole = sidecar(destination, "meta.json", None);
+    let mut receipts = vec![whole.clone()];
+    if sequence(destination) {
+        receipts.extend(names.iter().filter_map(|name| {
+            let frames = selection_of(destination, name)?;
+            let receipt = sidecar(destination, "meta.json", Some(&frames));
+            (receipt.file_name() == Some(name.as_os_str()) && receipt != whole).then_some(receipt)
+        }));
+    }
+    receipts
+}
+
+/// What admission reads from a destination's directory.
+#[derive(Default)]
+struct Loaded {
+    /// Everything the destination's records vouch for.
+    records: Records,
+    /// The entries of the record at the run's own receipt name, which a successful run
+    /// carries into its own.
+    carried: Vec<(Vec<u8>, String)>,
+    /// Each other completion record of the destination with the names its run wrote.
+    others: Vec<(PathBuf, HashSet<Vec<u8>>)>,
+    /// Every name now in the directory.
+    present: HashSet<Vec<u8>>,
+}
+
+/// Read every record of `destination`: its completion records, the journals of its
+/// runs that never finished, and a 0.9.0 sibling ledger.
+fn load_records(destination: &Path, receipt: &Path) -> Result<Loaded> {
+    use std::io::BufRead;
+    let dir = directory(destination);
+    let mut loaded = Loaded::default();
+    let Loaded { records, carried, others, present } = &mut loaded;
+    let mut names = Vec::new();
+    let mut journals = Vec::new();
+    match fs::read_dir(dir) {
+        Ok(entries) => for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes()) && entry.file_type()?.is_dir() {
+                journals.push(entry.path().join(JOURNAL));
+            }
+            present.insert(name.as_encoded_bytes().to_vec());
+            names.push(name);
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(loaded),
+        Err(error) => return Err(error.into()),
+    }
+    for path in receipt_names(destination, &names) {
+        let Some(head) = open_regular(&path).as_ref().and_then(read_head) else { continue };
+        if !head.for_destination(destination) { continue; }
+        if path != receipt {
+            others.push((path.clone(), head.files.iter().filter_map(|file| stored_bytes(&file.name)).collect()));
         }
-        let Some(meta) = read::<Completion>(&self.files[0]) else { return false; };
-        // A PNG still has a named sidecar. Only a PNG directory can have both
-        // this basename and a PNG depth, even when a sibling EXR was rendered.
-        if matches!(meta.output_png_depth, Some(8 | 16)) { return true; }
-        // Control-only directories have no PNG depth. Match the original
-        // destinations by sidecar basename so moving the directory still works.
-        let Some(receipt) = read::<Receipt>(&self.files[3]) else { return false; };
-        let mut directory = false;
-        for path in receipt.output {
-            if sidecar(&path, "meta.json", range).file_name() == self.files[0].file_name() {
-                if !frame_directory(&path) { return false; }
-                directory = true;
+        for (name, digest) in head.entries() {
+            if path == receipt { carried.push((name.clone(), digest.clone())); }
+            records.add(name, format!("sha256:{digest}"));
+        }
+    }
+    let own = hex(destination_name(destination).as_encoded_bytes());
+    for journal in journals {
+        let Some(file) = open_regular(&journal) else { continue };
+        let mut lines = std::io::BufReader::new(file).lines();
+        if !matches!(lines.next(), Some(Ok(header)) if header == format!("{JOURNAL_HEADER} {own}")) { continue; }
+        for line in lines.map_while(Result::ok) {
+            let Some((name, digest)) = line.split_once(' ') else { continue };
+            if let Some(name) = unhex(name).filter(|_| digest.len() == 64) {
+                records.add(name, format!("sha256:{digest}"));
             }
         }
-        directory
     }
-
-    fn register(&self) -> Result<()> {
-        write_atomic(&self.marker, &self.identity)
-    }
-
-    fn owner(&self) -> Result<Option<Vec<u8>>> {
-        match fs::read(&self.marker) {
-            Ok(owner) => Ok(Some(owner)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+    // 0.9.0 recorded a PNG still's depth and AOV siblings in one ledger.
+    if let Some(file) = open_regular(&legacy_ledger(destination)) {
+        let mut lines = std::io::BufReader::new(file).lines();
+        if matches!(lines.next(), Some(Ok(header)) if header == LEDGER_HEADER) {
+            for line in lines.map_while(Result::ok) {
+                let Some((digest, name)) = line.split_once(' ') else { continue };
+                if let Some(name) = unhex(name) { records.add(name, format!("blake3:{digest}")); }
+            }
         }
+    }
+    Ok(loaded)
+}
+
+/// The one sibling ledger a 0.9.0 render of `destination` wrote, read only.
+pub(crate) fn legacy_ledger(destination: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = format!("{:x}", Sha256::digest(if frame_directory(destination) { &[][..] } else { destination.file_name().unwrap().as_encoded_bytes() }));
+    directory(destination).join(format!(".vork-frames-{}", &key[..32]))
+}
+
+/// `names` for a message: all of them when few, else the first and last and a count.
+fn listed(names: &[&Vec<u8>]) -> String {
+    let show = |name: &Vec<u8>| String::from_utf8_lossy(name).into_owned();
+    match names {
+        [] => String::new(),
+        [first, .., last] if names.len() > 3 => format!("{} files, {} to {}", names.len(), show(first), show(last)),
+        _ => names.iter().map(|name| show(name)).collect::<Vec<_>>().join(", "),
     }
 }
 
-fn cleared(path: &Path, frames: Option<&RangeInclusive<u32>>, chunk: Option<&RangeInclusive<u32>>) -> Result<HashSet<PathBuf>> {
-    if !sequence(path) {
-        return Ok(SIDECARS.map(|suffix| sidecar(path, suffix, None)).into());
+/// Every name a run of `path` writes, with how each may be replaced. `frames` are
+/// the frames it writes; `chunk` is set when they are a chunk of a sequence.
+fn plan(path: &Path, outputs: &[Output], frames: &RangeInclusive<u32>, chunk: Option<&RangeInclusive<u32>>) -> Vec<(PathBuf, Role)> {
+    let destination = Destination::of(path);
+    let mut names = vec![(sidecar(path, "meta.json", chunk), Role::Receipt), (sidecar(path, "timings.json", chunk), Role::Payload)];
+    if destination == Destination::Video || (destination != Destination::Audio && outputs.contains(&Output::Camera)) {
+        names.push((sidecar(path, "camera.json", chunk), Role::Payload));
     }
-    let mut groups = HashSet::from([None, chunk.map(|r| (*r.start(), *r.end()))]);
-    for entry in fs::read_dir(directory(path))? {
-        if let Some(other) = selection_of(path, &entry?.file_name())
-            && frames.is_none_or(|own| own.start() <= other.end() && other.start() <= own.end())
+    let role = |file: &Path| if file == path { Role::Named } else { Role::Payload };
+    match destination {
+        Destination::Png => names.extend(outputs.iter().filter_map(Output::png_suffix).map(|suffix| {
+            let file = png_frame_path(path, 0, &suffix);
+            let role = role(&file);
+            (file, role)
+        })),
+        Destination::Directory => for frame in frames.clone() {
+            names.extend(outputs.iter().filter_map(Output::png_suffix)
+                .map(|suffix| (png_frame_path(path, frame as usize, &suffix), Role::Payload)));
+        },
+        Destination::Exr => names.extend(frames.clone().map(|frame| {
+            let file = exr_frame_path(path, frame as usize);
+            let role = role(&file);
+            (file, role)
+        })),
+        _ => names.push((path.to_owned(), Role::Named)),
+    }
+    names
+}
+
+/// The exit status of a test process stopped at a publication step.
+#[cfg(test)]
+const STOPPED: i32 = 86;
+
+/// Tests stop the process at a publication step, as a killed render stops:
+/// `VORK_OUTPUT_EXIT_AT=publish:2` exits right after the second file is published,
+/// `journal:1` after the first journal write, `displace:1` after the first occupant
+/// is moved aside. `VORK_OUTPUT_SWAP_AT=displace:1=BYTES` instead writes BYTES at
+/// the name just vacated, as another program would.
+#[cfg(test)]
+fn crash_point(step: &str, target: &Path) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let count = {
+        let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+        seen.push(step.to_owned());
+        seen.iter().filter(|seen| *seen == step).count()
+    };
+    let at = |variable: &str| std::env::var(variable).ok().and_then(|at| {
+        let (name, rest) = at.split_once(':')?;
+        let (n, value) = rest.split_once('=').unwrap_or((rest, ""));
+        (name == step && n.parse::<usize>().ok()? == count).then(|| value.to_owned())
+    });
+    if at("VORK_OUTPUT_EXIT_AT").is_some() { std::process::exit(STOPPED); }
+    if let Some(bytes) = at("VORK_OUTPUT_SWAP_AT") { fs::write(target, bytes).expect("swap in a foreign file"); }
+}
+#[cfg(not(test))]
+fn crash_point(_: &str, _: &Path) {}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next check of a file moved aside fails as a read error would,
+    /// after writing the given bytes at its name, if any, as another program would.
+    static VERIFY_FAULT: std::cell::RefCell<Option<Option<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn verify_fault(target: &Path) -> std::io::Result<()> {
+    let Some(taken) = VERIFY_FAULT.with(|fault| fault.borrow_mut().take()) else { return Ok(()) };
+    if let Some(bytes) = taken { fs::write(target, bytes).expect("take the name"); }
+    Err(std::io::Error::other("injected read error"))
+}
+#[cfg(not(test))]
+fn verify_fault(_: &Path) -> std::io::Result<()> { Ok(()) }
+
+/// Rename `from` to `to` unless `to` exists. Nothing is removed on failure.
+fn move_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    tempfile::TempPath::try_from_path(from)?.persist_noclobber(to).map_err(|error| {
+        let _ = error.path.keep();
+        error.error
+    })
+}
+
+/// What a run has done for one destination.
+#[derive(Default)]
+struct Progress {
+    /// This run's own directory beside the destination's files, made at its first write.
+    work: Option<PathBuf>,
+    /// This run's journal, `.vork-run-*/journal`.
+    journal: Option<fs::File>,
+    /// Whether the journal is the only record of something on disk: a payload this run
+    /// published, or entries carried from the completion record it is replacing.
+    needed: bool,
+    /// SHA-256 of each file this run published, by native name.
+    published: BTreeMap<Vec<u8>, String>,
+    /// Earlier vork files this run moved aside and verified; removed when it ends.
+    displaced: Vec<PathBuf>,
+    moves: usize,
+    complete: bool,
+}
+
+/// One destination of a run, admitted.
+struct Run {
+    path: PathBuf,
+    dir: PathBuf,
+    receipt: PathBuf,
+    plan: std::collections::HashMap<Vec<u8>, Role>,
+    records: Records,
+    /// The entries of the completion record this run replaces.
+    carried: Vec<(Vec<u8>, String)>,
+    progress: std::sync::Mutex<Progress>,
+}
+
+impl Run {
+    /// Plan `path`, read its records and check every occupied planned name. Refuses,
+    /// naming every file, when any is not vork's; changes nothing on disk.
+    fn admit(path: &Path, outputs: &[Output], frames: &RangeInclusive<u32>, chunk: Option<&RangeInclusive<u32>>, inputs: &Inputs) -> Result<Self> {
+        let planned = plan(path, outputs, frames, chunk);
+        inputs.refuse(planned.iter().map(|(file, _)| file))?;
+        let receipt = sidecar(path, "meta.json", chunk);
+        let Loaded { records, carried, others, present: names } = load_records(path, &receipt)?;
+        let dir = directory(path).to_owned();
+        let mut run = Self {
+            path: path.to_owned(), dir, receipt, records, carried,
+            plan: planned.iter().map(|(file, role)| (file.file_name().unwrap().as_encoded_bytes().to_vec(), *role)).collect(),
+            progress: Default::default(),
+        };
+        // What admission finds only refuses early. Nothing is remembered from it: a file
+        // is replaced only after `place` has read the object it moved aside.
+        let mut refused = Vec::new();
+        for (file, role) in &planned {
+            if *role == Role::Named || present(file)?.is_none() { continue; }
+            let name = file.file_name().unwrap().as_encoded_bytes();
+            let ours = match open_regular(file) {
+                Some(mut opened) => run.vouches(*role, name, &mut opened, &Progress::default())?,
+                None => false,
+            };
+            if !ours { refused.push((file, *role)); }
+        }
+        if let Some(((first, role), rest)) = refused.split_first() {
+            let error = if *role == Role::Receipt { occupied(first) } else { foreign_frame(first) };
+            return Err(if rest.is_empty() { error } else {
+                let others: Vec<_> = rest.iter().map(|(file, _)| file.display().to_string()).collect();
+                error.context(format!("also in the way: {}", others.join(", ")))
+            });
+        }
+        run.warn_about_other_files(&others, &names);
+        Ok(run)
+    }
+
+    /// Warn, before rendering, about vork files this run leaves in place that a reader
+    /// of the folder could take for part of its output. Nothing is changed. This is the
+    /// one place that knows which earlier files a record proves are vork's.
+    fn warn_about_other_files(&self, others: &[(PathBuf, HashSet<Vec<u8>>)], present: &HashSet<Vec<u8>>) {
+        // Files the record this run replaces lists that this run does not write: frames
+        // past a shorter clip's end, channels it no longer writes. Its own record lists
+        // them only under `kept`, so a later run may still replace them.
+        let mut left: Vec<_> = self.carried.iter().map(|(name, _)| name)
+            .filter(|name| !self.plan.contains_key(*name) && present.contains(*name)).collect();
+        left.sort();
+        left.dedup();
+        if !left.is_empty() {
+            crate::warnings::dropped("output_leftovers", serde_json::json!(self.path),
+                format!("{} from an earlier render of {} stay in {} and are not part of this render: {}; \
+                    this render's meta.json lists only what it writes. Delete them if you no longer need them",
+                    if left.len() == 1 { "1 file" } else { "files" }, self.path.display(), self.dir.display(), listed(&left)));
+        }
+        // Another completion record of this destination (the whole clip's, or a chunk's)
+        // that lists files this run replaces stops matching the folder.
+        for (receipt, files) in others {
+            let mut replaced: Vec<_> = self.plan.iter()
+                .filter(|(name, role)| **role != Role::Receipt && files.contains(*name) && present.contains(*name))
+                .map(|(name, _)| name).collect();
+            if replaced.is_empty() { continue; }
+            replaced.sort();
+            crate::warnings::dropped("output_record_stale", serde_json::json!(receipt),
+                format!("this render replaces files that {} lists ({}); that record no longer describes the folder \
+                    (its SHA-256 for them will not match) and {} describes them",
+                    receipt.display(), listed(&replaced), self.receipt.display()));
+        }
+    }
+
+    /// Whether the open file at planned `name` is vork's to replace in role `role`.
+    fn vouches(&self, role: Role, name: &[u8], file: &mut fs::File, progress: &Progress) -> Result<bool> {
+        Ok(match role {
+            Role::Named => true,
+            Role::Receipt => read_head(file).is_some_and(|head| head.for_destination(&self.path)),
+            Role::Payload => {
+                let recorded = self.records.0.get(name);
+                let published = progress.published.get(name);
+                if recorded.is_none() && published.is_none() { return Ok(false); }
+                let blake = recorded.is_some_and(|r| r.iter().any(|d| d.starts_with("blake3:")));
+                let (sha, b3) = file_digests(file, blake)?;
+                published == Some(&sha) || recorded.is_some_and(|r| {
+                    r.contains(&format!("sha256:{sha}")) || b3.is_some_and(|b3| r.contains(&format!("blake3:{b3}")))
+                })
+            }
+        })
+    }
+
+    /// The role of `path` in this run's plan.
+    fn role(&self, path: &Path) -> Option<Role> {
+        (parent(path) == self.dir.as_path()).then(|| self.plan.get(path.file_name()?.as_encoded_bytes()).copied()).flatten()
+    }
+
+    /// This run's own directory, `.vork-run-*` beside the destination's files, with
+    /// its journal, made at the first write.
+    fn work(&self, progress: &mut Progress) -> Result<PathBuf> {
+        if let Some(work) = &progress.work { return Ok(work.clone()); }
+        let work = tempfile::Builder::new().prefix(RUN_PREFIX).tempdir_in(&self.dir)
+            .with_context(|| format!("create vork's working directory in {}", self.dir.display()))?.keep();
+        progress.work = Some(work.clone());
+        let mut journal = fs::OpenOptions::new().write(true).create_new(true).open(work.join(JOURNAL))?;
+        writeln!(journal, "{JOURNAL_HEADER} {}", hex(destination_name(&self.path).as_encoded_bytes()))?;
+        progress.journal = Some(journal);
+        Ok(work)
+    }
+
+    fn stage(&self, path: &Path, write: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<()>) -> Result<tempfile::NamedTempFile> {
+        let work = self.work(&mut self.progress.lock().unwrap_or_else(|error| error.into_inner()))?;
+        let mut staging = tempfile::Builder::new();
+        staging.prefix("stage-");
+        #[cfg(unix)]
         {
-            groups.insert(Some((*other.start(), *other.end())));
+            use std::os::unix::fs::PermissionsExt;
+            staging.permissions(fs::Permissions::from_mode(0o666));
         }
+        let mut file = staging.tempfile_in(&work).with_context(|| format!("stage {}", path.display()))?;
+        write(&mut file)?;
+        Ok(file)
     }
-    let mut paths = HashSet::new();
-    for bounds in groups {
-        let range = bounds.map(|(first, last)| first..=last);
-        let group = RecordGroup::new(path, range.as_ref());
-        if let Some(owner) = group.owner()? {
-            if owner == group.identity {
-                paths.extend(group.files);
-                paths.insert(group.marker);
-            } else if range.as_ref() == chunk {
-                // The filename claim excludes a live writer of these exact
-                // paths. A killed writer may have left only its reservation.
-                if owner.starts_with(b"vork output record 1\0") && group.files.iter().all(|file| matches!(file.try_exists(), Ok(false))) {
-                    paths.insert(group.marker);
-                    continue;
-                }
-                anyhow::bail!("overlapping output namespaces: {}", group.files[0].display());
-            }
-        } else if frame_directory(path) && group.copied_directory(range.as_ref()) {
-            // Keep ownership recoverable if withdrawal stops between unlinks.
-            group.register()?;
-            paths.extend(group.files);
-            paths.insert(group.marker);
-        } else {
-            // Older records do not carry an identity. If one exists, no
-            // spelling test can establish which sequence produced it.
-            for file in group.files {
-                if file.try_exists()? {
-                    anyhow::bail!("overlapping output namespaces: {}", file.display());
-                }
-            }
+
+    /// Publish files of this destination as a set: every one is staged, its digest
+    /// journaled, then each is put in place (`place`), the named file last, so a
+    /// refused sibling leaves the file the user named as it was.
+    fn publish(&self, mut files: Vec<(PathBuf, tempfile::NamedTempFile, String)>) -> Result<()> {
+        let mut roles = Vec::with_capacity(files.len());
+        for (path, _, _) in &files {
+            let role = self.role(path).with_context(|| format!("{} is not among this run's outputs", path.display()))?;
+            anyhow::ensure!(role != Role::Receipt, "{} is published by completing the run", path.display());
+            roles.push(role);
         }
+        let mut order: Vec<_> = (0..files.len()).collect();
+        order.sort_by_key(|&i| roles[i] == Role::Named);
+        let mut taken: Vec<_> = files.drain(..).map(Some).collect();
+        let files: Vec<_> = order.iter().map(|&i| taken[i].take().unwrap()).collect();
+        let roles: Vec<_> = order.iter().map(|&i| roles[i]).collect();
+        let mut progress = self.progress.lock().unwrap_or_else(|error| error.into_inner());
+        let lines: String = files.iter().zip(&roles).filter(|(_, role)| **role == Role::Payload)
+            .map(|((path, _, digest), _)| format!("{} {digest}\n", hex(path.file_name().unwrap().as_encoded_bytes()))).collect();
+        if !lines.is_empty() {
+            // Record before publishing: a published file is never missing from a record.
+            progress.journal.as_mut().expect("an admitted run's journal").write_all(lines.as_bytes())?;
+            crash_point("journal", &self.dir);
+        }
+        for ((path, staged, digest), role) in files.into_iter().zip(roles) {
+            self.place(&mut progress, staged, &path, role)?;
+            progress.needed |= role == Role::Payload;
+            progress.published.insert(path.file_name().unwrap().as_encoded_bytes().to_vec(), digest);
+            crash_point("publish", &path);
+        }
+        Ok(())
     }
-    Ok(paths)
+
+    fn publish_bytes(&self, files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+        let staged = files.into_iter().map(|(path, bytes)| {
+            let staged = self.stage(&path, |file| Ok(file.write_all(&bytes)?))?;
+            Ok((path, staged, sha256(&bytes)))
+        }).collect::<Result<Vec<_>>>()?;
+        self.publish(staged)
+    }
+
+    /// Put `staged` at `target`. The named destination is replaced. Any other name is
+    /// created only if free; an occupant is first moved into this run's directory and
+    /// checked there, so the decision is about the object actually replaced. An
+    /// occupant that is not vork's is moved back, or left in the run's directory and
+    /// named if its name was taken meanwhile; it is never removed.
+    fn place(&self, progress: &mut Progress, staged: tempfile::NamedTempFile, target: &Path, role: Role) -> Result<()> {
+        if role == Role::Named {
+            staged.persist(target).map_err(|error| error.error).with_context(|| format!("publish {}", target.display()))?;
+            return Ok(());
+        }
+        let name = target.file_name().unwrap().as_encoded_bytes();
+        let mut staged = staged;
+        for _ in 0..3 {
+            match staged.persist_noclobber(target) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => staged = error.file,
+                Err(error) => return Err(error.error).with_context(|| format!("publish {}", target.display())),
+            }
+            progress.moves += 1;
+            let aside = self.work(progress)?.join(format!("displaced-{}", progress.moves));
+            match move_noclobber(target, &aside) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| format!("move {} aside to replace it", target.display())),
+            }
+            crash_point("displace", target);
+            // Decided by the content of the object moved aside, never by its metadata:
+            // an edit can keep a file's size, inode and modification time.
+            let ours = match open_regular(&aside) {
+                Some(mut file) => verify_fault(target).map_err(Into::into).and_then(|()| self.vouches(role, name, &mut file, progress)),
+                None => Ok(false),
+            };
+            if let Ok(true) = ours {
+                // The earlier file is removed only once the new one is in its place.
+                return match staged.persist_noclobber(target) {
+                    Ok(_) => Ok(progress.displaced.push(aside)),
+                    Err(error) => Err(error.error).with_context(|| format!(
+                        "publish {}: another file took the name while vork replaced its own; vork's earlier file is kept at {}",
+                        target.display(), aside.display())),
+                };
+            }
+            // Not shown to be vork's, or unreadable: it goes back to its name.
+            return Err(match (ours, move_noclobber(&aside, target)) {
+                (Ok(_), Ok(())) => foreign_frame(target).context("it appeared during the render and is kept"),
+                (Ok(_), Err(_)) => anyhow::anyhow!("a file that appeared at {} during the render is kept at {}", target.display(), aside.display())
+                    .context(crate::failure::FailureKind::Usage),
+                (Err(error), Ok(())) => error.context(format!(
+                    "vork could not read {} to check that it wrote it; the file is kept as it was", target.display())),
+                (Err(error), Err(_)) => error.context(format!(
+                    "vork could not read {} to check that it wrote it, and another file took the name; it is kept at {}",
+                    target.display(), aside.display())),
+            });
+        }
+        anyhow::bail!("{} kept changing while vork published it", target.display())
+    }
+
+    /// Publish this destination's completion record last. It lists under `files` the
+    /// SHA-256 of every file this run published and under `kept` what the record it
+    /// replaces vouched for that this run left in place.
+    fn complete(&self, bytes: &[u8]) -> Result<()> {
+        let serde_json::Value::Object(mut record) = serde_json::from_slice(bytes).context("completion record")? else {
+            anyhow::bail!("a completion record is a JSON object");
+        };
+        let mut files = self.progress.lock().unwrap_or_else(|error| error.into_inner()).published.clone();
+        if Destination::of(&self.path) == Destination::Video {
+            // The encoder publishes a movie itself.
+            let digest = record.get("payload_sha256").and_then(|d| d.as_str()).map(str::to_owned).or_else(|| payload_digest(&self.path));
+            if let Some(digest) = digest { files.insert(self.path.file_name().unwrap().as_encoded_bytes().to_vec(), digest); }
+        }
+        let mut kept = BTreeMap::new();
+        for (name, digest) in &self.carried {
+            if !files.contains_key(name) { kept.insert(name.clone(), digest.clone()); }
+        }
+        let list = |entries: &BTreeMap<Vec<u8>, String>| -> serde_json::Value {
+            entries.iter().map(|(name, digest)| serde_json::json!({"name": stored(name), "sha256": digest})).collect()
+        };
+        record.insert("schema".into(), RECEIPT_SCHEMA.into());
+        if !record.get("version").is_some_and(|v| v.is_i64() || v.is_u64()) { record.insert("version".into(), 1.into()); }
+        record.insert("output".into(), serde_json::json!([stored_name(destination_name(&self.path))]));
+        record.insert("files".into(), list(&files));
+        record.insert("kept".into(), list(&kept));
+        let bytes = serde_json::value_to_vec_pretty(&serde_json::Value::Object(record))?;
+        let staged = self.stage(&self.receipt, |file| Ok(file.write_all(&bytes)?))?;
+        let mut progress = self.progress.lock().unwrap_or_else(|error| error.into_inner());
+        if !kept.is_empty() {
+            // The record about to be replaced is the only other record of these.
+            let lines: String = kept.iter().map(|(name, digest)| format!("{} {digest}\n", hex(name))).collect();
+            progress.journal.as_mut().expect("an admitted run's journal").write_all(lines.as_bytes())?;
+            progress.needed = true;
+            crash_point("journal", &self.dir);
+        }
+        self.place(&mut progress, staged, &self.receipt, Role::Receipt).context("publish output metadata")?;
+        progress.complete = true;
+        crash_point("publish", &self.receipt);
+        Ok(())
+    }
+}
+
+impl Drop for Run {
+    /// Remove what this run made: the earlier files it replaced, its journal once its
+    /// completion record lists everything (or when it vouches for nothing on disk), and its
+    /// directory if that leaves it empty. A foreign file left there stays.
+    fn drop(&mut self) {
+        let progress = self.progress.get_mut().unwrap_or_else(|error| error.into_inner());
+        let Some(work) = &progress.work else { return };
+        progress.journal = None;
+        for aside in &progress.displaced { let _ = fs::remove_file(aside); }
+        if progress.complete || !progress.needed { let _ = fs::remove_file(work.join(JOURNAL)); }
+        let _ = fs::remove_dir(work);
+    }
 }
 
 mod claim;
 use claim::Claim;
 
 pub(crate) struct OutputRun {
+    // A frame writer's `Sink` keeps its run until the writer is done.
+    runs: std::sync::Arc<[Run]>,
     _claims: Vec<Claim>,
-    manifests: Vec<PathBuf>,
-    groups: Vec<RecordGroup>,
+}
+
+/// Where a frame writer publishes one destination's files.
+#[derive(Clone)]
+pub(crate) struct Sink { runs: std::sync::Arc<[Run]>, index: usize }
+
+impl Sink {
+    /// Publish one frame of the destination as a set: a still with its depth, AOV and
+    /// other channel siblings, or one sequence frame's planes.
+    pub(crate) fn write_frames(&self, files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+        self.runs[self.index].publish_bytes(files)
+    }
 }
 
 fn stage(
+    directory: &Path,
     path: &Path,
     write: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<()>,
 ) -> Result<tempfile::NamedTempFile> {
@@ -504,57 +1136,83 @@ fn stage(
         use std::os::unix::fs::PermissionsExt;
         staging.permissions(fs::Permissions::from_mode(0o666));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let mut file = staging
-        .tempfile_in(parent)
+        .tempfile_in(directory)
         .with_context(|| format!("stage {}", path.display()))?;
     write(&mut file)?;
     Ok(file)
 }
 
-fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    file.persist(path)
+/// Write a file outside any output run (no ownership), replacing it atomically.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage(parent(path), path, |file| Ok(file.write_all(bytes)?))?
+        .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("publish {}", path.display()))?;
     Ok(())
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish(stage(path, |file| Ok(file.write_all(bytes)?))?, path)
+/// Publish a content-addressed resource once. An existing regular file can be
+/// reused when it contains the expected bytes, but can never be replaced.
+pub fn publish_immutable(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_immutable_with(path, bytes.len() as u64, blake3::hash(bytes), |file| {
+        Ok(file.write_all(bytes)?)
+    })
 }
 
-pub(crate) fn write_wav(path: &Path, frames: &[vork_audio::Frame]) -> Result<()> {
-    publish(
-        stage(path, |file| vork_audio::write_wav(file.path(), frames))?,
-        path,
-    )
+pub(crate) fn publish_immutable_with(
+    path: &Path,
+    len: u64,
+    expected: blake3::Hash,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    let check = || -> Result<()> {
+        let file = open_regular(path).with_context(|| format!("expected regular sidecar at {}", path.display()))?;
+        let mut digest = blake3::Hasher::new();
+        anyhow::ensure!(file.metadata()?.len() == len
+            && digest.update_reader(file)?.finalize() == expected,
+            "existing sidecar differs at {}", path.display());
+        Ok(())
+    };
+    if present(path)?.is_some() {
+        return check();
+    }
+    fs::create_dir_all(parent(path))?;
+    let mut workspace = tempfile::Builder::new();
+    workspace.prefix(".vork-sidecar-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        workspace.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let work = workspace.tempdir_in(parent(path))?;
+    let file = stage(work.path(), path, |file| {
+        write(file.as_file_mut())?;
+        Ok(file.as_file().sync_all()?)
+    })?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => check(),
+        Err(error) => Err(error.error).with_context(|| format!("publish sidecar {}", path.display())),
+    }
 }
 
 impl OutputRun {
-    /// Called before any encoder attaches or frame writer opens a final path.
-    /// Invalidation is eager, so process termination needs no destructor/handler.
-    /// `frames` limits numbered PNG/EXR cleanup; None replaces the whole clip.
-    /// Completion, camera and timing sidecars always belong to this run alone. `chunk`
-    /// marks `frames` as a range (not a still): a chunk of a sequence names its own
-    /// sidecars (`sidecar`), so disjoint chunks run at once.
-    pub(crate) fn begin(paths: &[PathBuf], frames: Option<RangeInclusive<u32>>, chunk: bool) -> Result<Self> {
-        let chunk = frames.as_ref().filter(|_| chunk);
+    /// Called before any encoder attaches or frame writer opens a final path. Claims
+    /// every name the run writes for each destination against other vork processes,
+    /// then refuses, naming each, any occupied name that is not vork's to replace.
+    /// Removes nothing. `outputs` are the channels written, `frames` the frames.
+    pub(crate) fn begin(paths: &[PathBuf], outputs: &[Output], frames: RangeInclusive<u32>, selection: Selection, inputs: &Inputs) -> Result<Self> {
+        let chunk = (selection == Selection::Chunk).then_some(&frames);
+        let selected = (selection != Selection::Clip).then_some(&frames);
         let directories: Vec<_> = paths
             .iter()
             .map(|path| fs::canonicalize(directory(path)))
             .collect::<std::io::Result<_>>()?;
-        let namespaces: Vec<_> = paths.iter().map(|path| namespace(path, frames.as_ref(), chunk)).collect();
+        let namespaces: Vec<_> = paths.iter().map(|path| namespace(path, outputs, selected, chunk)).collect();
         for i in 0..paths.len() {
             for j in 0..i {
-                if conflicts(
-                    &directories[i],
-                    &namespaces[i],
-                    &directories[j],
-                    &namespaces[j],
-                ) {
+                if conflicts(&directories[i], &namespaces[i], &directories[j], &namespaces[j]) {
                     return Err(anyhow::anyhow!(
                         "overlapping output namespaces: {} and {}",
                         paths[j].display(),
@@ -566,95 +1224,55 @@ impl OutputRun {
         }
         let mut by_directory = std::collections::BTreeMap::<_, Vec<_>>::new();
         for ((directory, path), names) in directories.iter().zip(paths).zip(namespaces) {
-            by_directory
-                .entry(directory)
-                .or_default()
-                .push((path, names));
+            by_directory.entry(directory).or_default().push((path, names));
         }
-        // Claim every destination before invalidating any previous output.
+        // Claim every destination before checking what its names hold.
         let claims = by_directory
             .into_iter()
             .map(|(directory, names)| Claim::acquire(directory, &names))
             .collect::<Result<Vec<_>>>()?;
-        let manifests: Vec<_> = paths
-            .iter()
-            .map(|path| sidecar(path, "meta.json", chunk))
-            .collect();
-        // Serialize ownership checks, withdrawals and registration. Two
-        // disjoint chunks can both withdraw the same older, wider interval.
-        let ordered: std::collections::BTreeSet<_> = directories.iter().collect();
-        let gates = ordered.into_iter().map(|dir| claim::Gate::open(dir)).collect::<std::io::Result<Vec<_>>>()?;
-        let groups: Vec<_> = paths.iter().filter(|p| sequence(p)).map(|p| RecordGroup::new(p, chunk)).collect();
-        let sidecars = paths
-            .iter()
-            .map(|path| cleared(path, frames.as_ref(), chunk))
-            .collect::<Result<Vec<_>>>()?;
-        // Invalidate every completion record before deleting any data.
-        // Keep the identity through the last unlink so an interrupted
-        // withdrawal can still recognize and clear its remaining sidecars.
-        let (markers, files): (Vec<_>, Vec<_>) = sidecars.iter().flatten().partition(|path| {
-            path.extension().is_none()
-        });
-        let (records, others): (Vec<_>, Vec<_>) = files.into_iter()
-            .partition(|path| path.file_name().is_some_and(|name| name.as_encoded_bytes().ends_with(b"meta.json")));
-        for path in records.into_iter().chain(others).chain(markers) {
-            remove(path)?;
-        }
-        for group in &groups {
-            group.register()?;
-        }
-        drop(gates);
-        let run = Self { _claims: claims, manifests, groups };
-        for path in paths {
-            for entry in fs::read_dir(directory(path))? {
-                let entry = entry?;
-                if owns(path, &entry.file_name(), frames.as_ref()) {
-                    remove(&entry.path())?;
-                }
-            }
-        }
-        Ok(run)
+        let runs = paths.iter().map(|path| Run::admit(path, outputs, &frames, chunk, inputs)).collect::<Result<Vec<_>>>()?;
+        Ok(Self { runs: runs.into(), _claims: claims })
     }
 
-    /// All data, camera and diagnostic writes must succeed before this call.
+    fn run(&self, path: &Path) -> Result<&Run> {
+        self.runs.iter().find(|run| run.role(path).is_some())
+            .with_context(|| format!("{} is not among this run's outputs", path.display()))
+    }
+
+    /// Where the frame writer of `destination` publishes.
+    pub(crate) fn sink(&self, destination: &Path) -> Sink {
+        let index = self.runs.iter().position(|run| run.path == destination).expect("an admitted destination");
+        Sink { runs: self.runs.clone(), index }
+    }
+
+    /// Publish a camera or timing sidecar.
+    pub(crate) fn write_sidecar(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.run(path)?.publish_bytes(vec![(path.to_owned(), bytes.to_vec())])
+    }
+
+    pub(crate) fn write_wav(&self, path: &Path, frames: &[vork_audio::Frame]) -> Result<()> {
+        let run = self.run(path)?;
+        let staged = run.stage(path, |file| vork_audio::write_wav(file.path(), frames))?;
+        let digest = payload_digest(staged.path()).with_context(|| format!("read the staged {}", path.display()))?;
+        run.publish(vec![(path.to_owned(), staged, digest)])
+    }
+
+    /// All data, camera and diagnostic writes must succeed before this call. Other
+    /// sidecars in `metadata` publish first, then each completion record (`Run::complete`).
+    /// Files appear one rename at a time and the completion record is the last; while
+    /// a later run of the destination stops partway, this record's digests no longer
+    /// match the files it lists, so it cannot pass for that run's success.
     pub(crate) fn complete(&self, metadata: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-        let staged = metadata
-            .iter()
-            .map(|(path, bytes)| stage(path, |file| Ok(file.write_all(bytes)?)))
-            .collect::<Result<Vec<_>>>()?;
-        for ((path, _), file) in metadata.iter().zip(staged) {
-            if let Err(error) = publish(file, path) {
-                // A later publication failure must not leave an earlier manifest.
-                let cleanup: Vec<_> = self
-                    .manifests
-                    .iter()
-                    .filter_map(|manifest| remove(manifest).err())
-                    .map(|error| format!("{error:#}"))
-                    .collect();
-                return Err(error.context(format!(
-                    "publish output metadata{}",
-                    if cleanup.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; cleanup also failed: {}", cleanup.join("; "))
-                    }
-                )));
-            }
+        for (path, bytes) in metadata {
+            let run = self.run(path)?;
+            if *path != run.receipt { run.publish_bytes(vec![(path.clone(), bytes.clone())])?; }
+        }
+        for (path, bytes) in metadata {
+            let run = self.run(path)?;
+            if *path == run.receipt { run.complete(bytes)?; }
         }
         Ok(())
-    }
-}
-
-impl Drop for OutputRun {
-    fn drop(&mut self) {
-        for group in &self.groups {
-            if let Ok(_gate) = claim::Gate::open(group.marker.parent().unwrap())
-                && group.files.iter().all(|file| !file.is_file())
-                && group.owner().ok().flatten().as_ref() == Some(&group.identity)
-            {
-                let _ = remove(&group.marker);
-            }
-        }
     }
 }
 
@@ -663,19 +1281,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn immutable_sidecar_concurrent_exports_leave_only_the_shared_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.bin");
+        let bytes = b"shared geometry";
+        let both_staged = std::sync::Barrier::new(2);
+        let publish = || publish_immutable_with(&path, bytes.len() as u64, blake3::hash(bytes), |file| {
+            file.write_all(bytes)?;
+            both_staged.wait();
+            Ok(())
+        });
+        std::thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(&publish);
+            let second = scope.spawn(&publish);
+            first.join().unwrap()?;
+            second.join().unwrap()
+        })?;
+        assert_eq!(fs::read(&path)?, bytes);
+        for entry in fs::read_dir(dir.path())? {
+            assert_eq!(entry?.path(), path);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_sidecar_failed_write_leaves_no_partial_texture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("texture.png");
+        let bytes = b"texture data";
+        let result = publish_immutable_with(&path, bytes.len() as u64, blake3::hash(bytes), |file| {
+            file.write_all(&bytes[..3])?;
+            anyhow::bail!("source read failed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "source read failed");
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
+    /// The channels these tests render unless they say otherwise.
+    fn test_outputs() -> Vec<Output> {
+        Output::builtins().chain(["old", "mask", "custom-name"].map(|name| Output::Aov(name.into()))).collect()
+    }
+
+    /// A run of `paths` as the tests describe it: `frames` None is the whole clip
+    /// (frames 0 to 3), else a chunk or a still of those frames.
+    fn begin(paths: &[PathBuf], frames: Option<RangeInclusive<u32>>, chunk: bool) -> Result<OutputRun> {
+        let selection = Selection::of(frames.is_some() && !chunk, chunk);
+        OutputRun::begin(paths, &test_outputs(), frames.unwrap_or(0..=3), selection, &Default::default())
+    }
+
+    fn write_frame(run: &OutputRun, destination: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+        run.sink(destination).write_frames(vec![(path.to_owned(), bytes.to_vec())])
+    }
+
+    /// Every directory a run left beside its files.
+    fn run_directories(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes())).collect()
+    }
+
+    #[test]
+    fn writer_names_belong_to_the_destination() {
+        for path in [Path::new("frames/"), Path::new("still.PNG")] {
+            let names = namespace(path, &test_outputs(), None, None);
+            for output in Output::builtins().chain([Output::Aov("custom-name".into())]) {
+                let file = if let Some(suffix) = output.png_suffix() {
+                    png_frame_path(path, 12, &suffix)
+                } else {
+                    assert_eq!(output, Output::Camera);
+                    sidecar(path, "camera.json", None)
+                };
+                let literal = literal(file.file_name().unwrap().as_encoded_bytes());
+                assert!(names.iter().any(|name| intersects(&name.tokens, &literal)), "{file:?}");
+            }
+        }
+    }
+
+    #[test]
     fn disjoint_patterns_keep_their_own_records() -> Result<()> {
         for live in [false, true] {
             let root = tempfile::tempdir()?;
             let whole = root.path().join("shot_000000-000009_%06d.exr");
-            let run = OutputRun::begin(&[whole], None, false)?;
+            let run = begin(&[whole], None, false)?;
             let meta = root.path().join("shot_000000-000009.exr.meta.json");
             let timing = root.path().join("shot_000000-000009.exr.timings.json");
             fs::write(&timing, b"whole timing")?;
-            run.complete(&[(meta.clone(), b"whole success".to_vec())])?;
+            run.complete(&[(meta.clone(), br#"{"whole":"success"}"#.to_vec())])?;
+            let whole = fs::read(&meta)?;
             let _writer = live.then_some(run);
             let chunk = root.path().join("shot_%06d.exr");
-            let _chunk = OutputRun::begin(&[chunk], Some(2..=3), true)?;
-            assert_eq!(fs::read(meta)?, b"whole success");
+            let _chunk = begin(&[chunk], Some(2..=3), true)?;
+            assert_eq!(fs::read(meta)?, whole);
             assert_eq!(fs::read(timing)?, b"whole timing");
         }
         Ok(())
@@ -686,7 +1382,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         let root = tempfile::tempdir()?;
         let whole = root.path().join("shot_000000-000009_%06d.exr");
-        let _run = OutputRun::begin(&[whole], None, false)?;
+        let _run = begin(&[whole], None, false)?;
         let chunk_manifest = literal(b"shot_000002-000003.exr.meta.json");
         let whole_frame = literal(b"shot_000000-000009_000001.exr");
         let mut versions = HashSet::new();
@@ -713,18 +1409,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn overlapping_native_exr_range_withdraws_the_completed_record() -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
+    fn overlapping_native_exr_range_keeps_the_completed_record() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
         let root = tempfile::tempdir()?;
-        let path = root.path().join(OsStr::from_bytes(b"shot-\xff-%06d.exr"));
+        let mut stem = OsString::from_vec(b"shot-\xff-".to_vec());
+        let probe = root.path().join(&stem);
+        // Probe this volume so filesystems that allow raw bytes still test them.
+        match fs::File::create_new(&probe) {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(&probe)?;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => stem = "shot-λ-".into(),
+            Err(error) => return Err(error.into()),
+        }
+        let mut name = stem.clone();
+        name.push("%06d.exr");
+        let path = root.path().join(name);
         let paths = std::slice::from_ref(&path);
-        let run = OutputRun::begin(paths, Some(0..=9), true)?;
+        let run = begin(paths, Some(0..=9), true)?;
         let manifest = sidecar(&path, "meta.json", Some(&(0..=9)));
-        run.complete(&[(manifest.clone(), b"old success".to_vec())])?;
+        stem.push("000000-000009.exr.meta.json");
+        assert_eq!(manifest, root.path().join(stem));
+        run.complete(&[(manifest.clone(), br#"{"old":"success"}"#.to_vec())])?;
         drop(run);
-        let _rewrite = OutputRun::begin(paths, Some(2..=3), true)?;
-        assert!(!manifest.exists());
-        assert_eq!(manifest.file_name().unwrap().as_bytes(), b"shot-\xff-000000-000009.exr.meta.json");
+        let old = fs::read(&manifest)?;
+        let _rewrite = begin(paths, Some(2..=3), true)?;
+        assert_eq!(fs::read(&manifest)?, old);
         Ok(())
     }
 
@@ -738,10 +1449,10 @@ mod tests {
         serde_json::to_writer(&file, &[tokens])?;
         file.lock_shared()?;
         let path = root.path().join("clip.wav");
-        assert!(OutputRun::begin(std::slice::from_ref(&path), None, false).is_err());
+        assert!(begin(std::slice::from_ref(&path), None, false).is_err());
         file.unlock()?;
         drop(file);
-        let _run = OutputRun::begin(&[path], None, false)?;
+        let _run = begin(&[path], None, false)?;
         Ok(())
     }
 
@@ -750,8 +1461,8 @@ mod tests {
         let path = Path::new("sub-%06d/Take-%06d-copy-%06d.EXR");
         let frame = exr_frame_path(path, 1_000_000);
         assert_eq!(frame, Path::new("sub-%06d/Take-1000000-copy-1000000.EXR"));
-        assert!(owns(path, frame.file_name().unwrap(), Some(&(1_000_000..=1_000_000))));
-        assert!(!owns(path, frame.with_extension("exr").file_name().unwrap(), None));
+        let planned = plan(path, &[Output::Color], &(1_000_000..=1_000_000), None);
+        assert!(planned.iter().any(|(file, role)| *file == frame && *role == Role::Payload));
     }
 
     #[test]
@@ -769,67 +1480,127 @@ mod tests {
                         .map(|suffix| format!("{frame:06}{suffix}")).collect()
                 }
             };
+            let begin = |frames: &RangeInclusive<u32>| begin(std::slice::from_ref(&path), Some(frames.clone()), true);
+            let render = |frames: &RangeInclusive<u32>, bytes: &[u8]| -> Result<()> {
+                let run = begin(frames)?;
+                for frame in frames.clone() {
+                    for name in names(frame) { write_frame(&run, &path, &dir.join(name), bytes)?; }
+                }
+                run.complete(&[(sidecar(&path, "meta.json", Some(frames)), br#"{"version":3}"#.to_vec())])
+            };
             let first = 216..=216;
             let second = 217..=218;
-            // First invocation saves frame 216 and publishes its own completion record.
-            let run = OutputRun::begin(std::slice::from_ref(&path), Some(first.clone()), true)?;
-            for name in names(216) { fs::write(dir.join(name), "first success")?; }
-            run.complete(&[(sidecar(&path, "meta.json", Some(&first)), b"first metadata".to_vec())])?;
-            drop(run);
+            render(&first, b"first success")?;
+            let first_meta = fs::read(sidecar(&path, "meta.json", Some(&first)))?;
+            // Files vork did not write, at names the second invocation would write.
             for frame in [217, 218, 219, 1_000_000] {
                 for name in names(frame) { fs::write(dir.join(name), "old")?; }
             }
             fs::write(dir.join("notes.png"), "unrelated")?;
-            // Records of the whole clip and of an overlapping earlier selection describe frames
-            // the next selection replaces; a disjoint selection's record does not.
-            let overlapping = 218..=219;
-            let disjoint = 300..=301;
-            for frames in [None, Some(&overlapping), Some(&disjoint), Some(&second)] {
-                RecordGroup::new(&path, frames).register()?;
-                for suffix in SIDECARS {
-                    fs::write(sidecar(&path, suffix, frames), "old")?;
-                }
+            let error = format!("{:#}", begin(&second).err().expect("foreign frames are refused"));
+            assert!(error.contains("000217") || error.contains("000218"), "{error}");
+            for frame in [217, 218, 219, 1_000_000] {
+                for name in names(frame) { assert_eq!(fs::read(dir.join(name))?, b"old", "preserve {frame}"); }
             }
-            // A second invocation fails before saving anything. Only its inclusive
-            // interval and the records describing those frames may have been invalidated.
-            let run = OutputRun::begin(std::slice::from_ref(&path), Some(second.clone()), true)?;
-            drop(run);
-            for frame in [217, 218] {
-                for name in names(frame) { assert!(!dir.join(name).exists()); }
-            }
-            for frame in [216, 219, 1_000_000] {
-                for name in names(frame) { assert!(dir.join(name).exists(), "preserve {frame}"); }
-            }
-            assert_eq!(fs::read(dir.join(&names(216)[0]))?, b"first success");
-            assert!(dir.join("notes.png").exists());
-            for suffix in SIDECARS {
-                for frames in [None, Some(&overlapping), Some(&second)] {
-                    assert!(!sidecar(&path, suffix, frames).exists(), "{suffix} {frames:?}");
-                }
-                assert!(sidecar(&path, suffix, Some(&disjoint)).exists());
-            }
-            assert_eq!(fs::read(sidecar(&path, "meta.json", Some(&first)))?, b"first metadata");
-            // Retrying can complete, and publishes only this invocation's record.
-            let run = OutputRun::begin(std::slice::from_ref(&path), Some(second.clone()), true)?;
-            for frame in [217, 218] {
-                for name in names(frame) { fs::write(dir.join(name), "retry success")?; }
-            }
-            run.complete(&[(sidecar(&path, "meta.json", Some(&second)), b"second metadata".to_vec())])?;
-            drop(run);
-            assert_eq!(fs::read(sidecar(&path, "meta.json", Some(&second)))?, b"second metadata");
-            assert_eq!(fs::read(sidecar(&path, "meta.json", Some(&first)))?, b"first metadata");
             for name in names(216) { assert_eq!(fs::read(dir.join(name))?, b"first success"); }
-            // A whole clip replaces every frame, so it clears every selection's records.
-            let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-            drop(run);
-            for frames in [Some(&first), Some(&second), Some(&disjoint)] {
-                for suffix in SIDECARS {
-                    assert!(!sidecar(&path, suffix, frames).exists(), "{suffix} {frames:?}");
-                }
+            assert_eq!(fs::read(dir.join("notes.png"))?, b"unrelated");
+            // Moved aside by hand, the selection renders, and renders again over its own files.
+            for frame in [217, 218] {
+                for name in names(frame) { fs::rename(dir.join(&name), root.join(format!("kept-{name}")))?; }
             }
+            render(&second, b"second success")?;
+            render(&second, b"retry success")?;
+            for name in names(217) { assert_eq!(fs::read(dir.join(name))?, b"retry success"); }
+            for name in names(216) { assert_eq!(fs::read(dir.join(name))?, b"first success"); }
+            assert_eq!(fs::read(sidecar(&path, "meta.json", Some(&first)))?, first_meta);
+            let meta: serde_json::Value = serde_json::from_slice(&fs::read(sidecar(&path, "meta.json", Some(&second)))?)?;
+            assert_eq!(meta["schema"], RECEIPT_SCHEMA);
+            // A frame the user replaced since is refused and kept.
+            let replaced = dir.join(&names(218)[0]);
+            fs::write(&replaced, "user edit")?;
+            assert!(begin(&second).is_err());
+            assert_eq!(fs::read(&replaced)?, b"user edit");
+            fs::remove_file(&replaced)?;
+            // A foreign file at the selection's timing name is refused and kept.
+            let timing = sidecar(&path, "timings.json", Some(&second));
+            fs::write(&timing, r#"{"version":4,"stages":{}}"#)?;
+            assert!(format!("{:#}", begin(&second).err().expect("foreign timing")).contains("timings.json"));
+            assert_eq!(fs::read(&timing)?, br#"{"version":4,"stages":{}}"#);
+            fs::remove_file(&timing)?;
+            // A whole clip of frames 216 to 219 reaches frame 219, which vork did not write.
+            let error = OutputRun::begin(std::slice::from_ref(&path), &test_outputs(), 216..=219, Selection::Clip, &Default::default()).err().expect("foreign frame 219");
+            assert!(format!("{error:#}").contains("000219"), "{error:#}");
+            for name in names(1_000_000) { assert_eq!(fs::read(dir.join(name))?, b"old"); }
             assert!(dir.join("notes.png").exists());
         }
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_replace_only_recorded_content_under_the_exact_name() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("frames/");
+        let dir = directory(&path).to_owned();
+        fs::create_dir_all(&dir)?;
+        let user = root.path().join("notes.txt");
+        fs::write(&user, b"user notes")?;
+        // A link at a run directory's journal name points at a user file: it records nothing.
+        fs::create_dir(dir.join(format!("{RUN_PREFIX}planted")))?;
+        std::os::unix::fs::symlink(&user, dir.join(format!("{RUN_PREFIX}planted")).join(JOURNAL))?;
+        let render = |bytes: &[u8]| -> Result<()> {
+            let run = begin(std::slice::from_ref(&path), Some(0..=1), true)?;
+            for frame in 0..=1 { write_frame(&run, &path, &png_frame_path(&path, frame as usize, ".png"), bytes)?; }
+            run.complete(&[(sidecar(&path, "meta.json", Some(&(0..=1))), b"{}".to_vec())])
+        };
+        render(b"first")?;
+        render(b"second")?;
+        assert_eq!(fs::read(dir.join("000001.png"))?, b"second");
+        assert_eq!(fs::read(&user)?, b"user notes");
+        // A frame another name's record lists is not this name's.
+        fs::write(dir.join("000002.png"), b"second")?;
+        let error = begin(std::slice::from_ref(&path), Some(2..=2), true).err().expect("unrecorded frame refused");
+        assert!(format!("{error:#}").contains("000002.png"), "{error:#}");
+        assert_eq!(fs::read(dir.join("000002.png"))?, b"second");
+        // A differently cased file is another name on this volume: never examined or touched.
+        fs::write(dir.join("000003.PNG"), b"user frame")?;
+        let run = begin(std::slice::from_ref(&path), Some(3..=3), true)?;
+        write_frame(&run, &path, &dir.join("000003.png"), b"frame")?;
+        drop(run);
+        assert_eq!(fs::read(dir.join("000003.PNG"))?, b"user frame");
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_output_must_be_this_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let work = root.path().join("work");
+        fs::create_dir_all(&work)?;
+        let still = work.join("cut.png");
+        let receipt = sidecar(&still, "meta.json", None);
+        let admit = || begin(std::slice::from_ref(&still), None, false);
+        // An absolute path or another name is not this destination: refused and kept.
+        for output in [format!("{:?}", still.display().to_string()), r#""other.png""#.into(), format!("[{:?}]", still.display().to_string())] {
+            let copied = format!(r#"{{"schema":"vork/receipt","version":3,"output":{output}}}"#);
+            fs::write(&receipt, &copied)?;
+            assert!(format!("{:#}", admit().err().expect("foreign receipt refused")).contains("cut.png.meta.json"), "{output}");
+            assert_eq!(fs::read_to_string(&receipt)?, copied);
+        }
+        // Its own name, relative to the receipt, is ours, alone or among other entries.
+        for output in [r#""cut.png""#, r#"["cut.png"]"#, r#"["/elsewhere/cut.png","cut.png"]"#] {
+            fs::write(&receipt, format!(r#"{{"schema":"vork/receipt","version":3,"output":{output}}}"#))?;
+            drop(admit()?);
+        }
+        // A directory destination's receipt lives inside it and refers to it as ".".
+        let frames = work.join("frames/");
+        fs::create_dir_all(&frames)?;
+        let run = begin(std::slice::from_ref(&frames), None, false)?;
+        run.complete(&[(sidecar(&frames, "meta.json", None), br#"{"version":3}"#.to_vec())])?;
+        drop(run);
+        let meta: serde_json::Value = serde_json::from_slice(&fs::read(sidecar(&frames, "meta.json", None))?)?;
+        assert_eq!(meta["output"], serde_json::json!(["."]));
+        drop(begin(std::slice::from_ref(&frames), None, false)?);
         Ok(())
     }
 
@@ -852,7 +1623,8 @@ mod tests {
                 let name = Path::new(selection).file_name().unwrap();
                 assert_eq!(selection_of(path, name), Some(frames.clone()));
                 // A record is never mistaken for a frame of its own sequence.
-                assert!(!owns(path, name, None));
+                let planned = plan(path, &test_outputs(), &frames, None);
+                assert!(planned.iter().all(|(file, role)| file.file_name() != Some(name) || *role == Role::Receipt));
             }
         }
         let repeat = Path::new("repeat-%06d2-%06d.exr");
@@ -870,16 +1642,16 @@ mod tests {
             let one = std::slice::from_ref(&path);
             fs::create_dir_all(directory(&path))?;
             let (front, back) = (0..=9, 10..=19);
-            let a = OutputRun::begin(one, Some(front.clone()), true)?;
-            let b = OutputRun::begin(one, Some(back.clone()), true)?;
+            let a = begin(one, Some(front.clone()), true)?;
+            let b = begin(one, Some(back.clone()), true)?;
             for (frames, case) in [(Some(5..=12), "overlapping"), (Some(19..=19), "one shared frame"), (None, "whole clip")] {
-                let error = OutputRun::begin(one, frames.clone(), frames.is_some()).err().expect(case);
-                assert!(error.to_string().contains("output already in use"), "{case}");
+                let error = begin(one, frames.clone(), frames.is_some()).err().expect(case);
+                assert!(format!("{error:#}").contains("another vork process is writing"), "{case}");
             }
             // A still writes the output's own record, which live chunks clear.
-            let error = OutputRun::begin(one, Some(30..=30), false).err().expect("still beside chunks");
-            assert!(error.to_string().contains("output already in use"));
-            let c = OutputRun::begin(one, Some(20..=20), true)?;
+            let error = begin(one, Some(30..=30), false).err().expect("still beside chunks");
+            assert!(format!("{error:#}").contains("another vork process is writing"));
+            let c = begin(one, Some(20..=20), true)?;
             for (run, frames) in [(&a, &front), (&b, &back)] {
                 run.complete(&[(sidecar(&path, "meta.json", Some(frames)), b"{}".to_vec())])?;
             }
@@ -887,24 +1659,24 @@ mod tests {
             for frames in [&front, &back] {
                 assert!(sidecar(&path, "meta.json", Some(frames)).exists());
             }
-            let whole = OutputRun::begin(one, None, false)?;
-            let error = OutputRun::begin(one, Some(0..=0), true).err().expect("whole clip is live");
-            assert!(error.to_string().contains("output already in use"));
+            let whole = begin(one, None, false)?;
+            let error = begin(one, Some(0..=0), true).err().expect("whole clip is live");
+            assert!(format!("{error:#}").contains("another vork process is writing"));
             whole.complete(&[(sidecar(&path, "meta.json", None), b"{}".to_vec())])?;
             drop(whole);
-            assert!(!sidecar(&path, "meta.json", Some(&front)).exists());
+            assert!(sidecar(&path, "meta.json", Some(&front)).exists());
         }
         Ok(())
     }
 
     #[test]
-    fn overwrite_cleans_only_owned_outputs_and_locks_until_finished() -> Result<()> {
+    fn overwrite_keeps_previous_outputs_and_locks_until_finished() -> Result<()> {
         let root = std::env::temp_dir().join(format!("vork-output-run-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let cases = [
             (
                 root.join("frames"),
-                vec!["000000.png", "9999999.depth.png", "000002.aov.old.png"],
+                vec!["000000.png", "000003.depth.png", "000002.aov.old.png"],
                 vec!["notes.png", "000003.unknown.png"],
             ),
             (
@@ -914,7 +1686,7 @@ mod tests {
             ),
             (
                 root.join("clip-%06d.exr"),
-                vec!["clip-000000.exr", "clip-1000000.exr"],
+                vec!["clip-000000.exr", "clip-000003.exr"],
                 vec!["other-000000.exr"],
             ),
             (
@@ -931,35 +1703,139 @@ mod tests {
                 &root
             };
             fs::create_dir_all(directory)?;
-            for name in owned.iter().chain(&unrelated) {
+            let first = begin(std::slice::from_ref(&path), None, false)?;
+            for name in &owned {
+                write_frame(&first, &path, &directory.join(name), b"old")?;
+            }
+            for name in &unrelated {
                 fs::write(directory.join(name), "old")?;
             }
-            if sequence(&path) { RecordGroup::new(&path, None).register()?; }
-            for suffix in ["meta.json", "camera.json", "timings.json"] {
-                fs::write(sidecar(&path, suffix, None), "old")?;
-            }
-            let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-            let conflict = OutputRun::begin(std::slice::from_ref(&path), None, false)
+            first.complete(&["camera.json", "timings.json", "meta.json"].map(|suffix| (sidecar(&path, suffix, None), br#"{"version":1}"#.to_vec())))?;
+            drop(first);
+            let run = begin(std::slice::from_ref(&path), None, false)?;
+            let conflict = begin(std::slice::from_ref(&path), None, false)
                 .err()
                 .expect("locked output");
-            assert!(conflict.to_string().contains("output already in use"));
+            assert!(format!("{conflict:#}").contains("another vork process is writing"));
+            // Admission removes nothing: this render replaces its own names.
             for suffix in ["meta.json", "camera.json", "timings.json"] {
-                assert!(!sidecar(&path, suffix, None).exists());
+                assert!(sidecar(&path, suffix, None).exists());
             }
-            for name in owned {
-                assert!(!directory.join(name).exists(), "{name}");
+            for name in owned.iter().chain(&unrelated) {
+                assert_eq!(fs::read(directory.join(name))?, b"old", "{name}");
             }
-            for name in unrelated {
-                assert!(directory.join(name).exists(), "{name}");
-            }
-            // Abandoning a run, including abrupt termination, cannot expose old success.
             drop(run);
-            assert!(!sidecar(&path, "meta.json", None).exists());
-            let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-            run.complete(&[(sidecar(&path, "meta.json", None), b"{}".to_vec())])?;
-            assert_eq!(fs::read(sidecar(&path, "meta.json", None))?, b"{}");
+            let run = begin(std::slice::from_ref(&path), None, false)?;
+            for name in &owned {
+                write_frame(&run, &path, &directory.join(name), b"new")?;
+            }
+            run.complete(&[(sidecar(&path, "meta.json", None), br#"{"version":3}"#.to_vec())])?;
+            let meta: serde_json::Value = serde_json::from_slice(&fs::read(sidecar(&path, "meta.json", None))?)?;
+            assert_eq!((meta["schema"].as_str(), meta["version"].as_u64()), (Some(RECEIPT_SCHEMA), Some(3)));
+            for name in &owned {
+                assert_eq!(fs::read(directory.join(name))?, b"new", "{name}");
+            }
+            for name in &unrelated {
+                assert_eq!(fs::read(directory.join(name))?, b"old", "{name}");
+            }
         }
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn still_refuses_unstamped_timing_and_keeps_every_file() -> Result<()> {
+        // Audit 360-2: a file at the timing name that merely names this
+        // destination is not proof of ownership. Refuse; remove nothing.
+        // Movies and WAVs share the rule: a foreign receipt is refused and kept.
+        for name in ["look.png", "clip.mp4", "tone.wav"] {
+            let root = tempfile::tempdir()?;
+            let still = root.path().join(name);
+            let [meta, _, camera, timings] = SIDECARS.map(|suffix| sidecar(&still, suffix, None));
+            let begin = || begin(std::slice::from_ref(&still), None, false);
+            let unrelated = br#"{"version":4,"output":["look.png"],"sidecars":[],"stages":{"note":1}}"#;
+            fs::write(&still, b"previous picture")?;
+            fs::write(&timings, unrelated)?;
+            let error = begin().err().expect("unstamped timing file must be refused");
+            assert!(format!("{error:#}").contains(&format!("{name}.timings.json")));
+            assert_eq!(fs::read(&timings)?, unrelated);
+            assert_eq!(fs::read(&still)?, b"previous picture");
+            fs::remove_file(&timings)?;
+
+            // A foreign file at the receipt name is refused and kept.
+            fs::write(&meta, b"{\"mine\":true}")?;
+            let error = begin().err().expect("foreign receipt must be refused");
+            assert!(format!("{error:#}").contains(&format!("{name}.meta.json")));
+            assert_eq!(fs::read(&meta)?, b"{\"mine\":true}");
+
+            // A markerless 0.8 bundle is refused the same way and kept whole.
+            fs::write(&meta, b"{}")?;
+            fs::write(&camera, b"camera")?;
+            fs::write(&timings, unrelated)?;
+            assert!(begin().is_err());
+            for (path, bytes) in [(&meta, &b"{}"[..]), (&camera, b"camera"), (&timings, unrelated), (&still, b"previous picture")] {
+                assert_eq!(fs::read(path)?, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn still_refuses_foreign_sidecars_before_removing_owned_outputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        let camera = sidecar(&still, "camera.json", None);
+        let receipt = sidecar(&still, "meta.json", None);
+        let scene = br#"{"version":2,"nodes":[]}"#;
+        let begin = || begin(std::slice::from_ref(&still), None, false);
+        let read = |path: &Path| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+
+        // A scene can already have the name of a possible sidecar.
+        fs::write(&camera, scene)?;
+        let error = begin().err().expect("foreign camera sidecar must be refused");
+        assert!(format!("{error:#}").contains("look.png.camera.json"));
+        assert_eq!(fs::read(&camera)?, scene);
+        fs::remove_file(&camera)?;
+
+        let run = begin()?;
+        run.complete(&[
+            (camera.clone(), br#"{"version":2,"generated":true}"#.to_vec()),
+            (receipt.clone(), br#"{"version":3,"completion":1}"#.to_vec()),
+        ])?;
+        drop(run);
+        let completion = fs::read(&receipt)?;
+        assert_eq!(read(&receipt)?["schema"], RECEIPT_SCHEMA);
+        assert_eq!(read(&receipt)?["output"], serde_json::json!(["look.png"]));
+
+        // A user file can take the place of a once-owned sidecar.
+        fs::remove_file(&camera)?;
+        fs::write(&camera, scene)?;
+        fs::write(&still, b"published picture")?;
+        let error = begin().err().expect("replaced sidecar must be refused");
+        assert!(format!("{error:#}").contains("look.png.camera.json"));
+        assert_eq!(fs::read(&camera)?, scene);
+        assert_eq!(fs::read(&receipt)?, completion);
+        assert_eq!(fs::read(&still)?, b"published picture");
+        fs::remove_file(&camera)?;
+
+        // A receipt naming another destination is not this one's.
+        let other = br#"{"schema":"vork/receipt","version":3,"output":["other.png"]}"#;
+        fs::write(&receipt, other)?;
+        assert!(begin().is_err());
+        assert_eq!(fs::read(&receipt)?, other);
+        // A receipt from before the schema field is ours only by its payload digest.
+        let digest = payload_digest(&still).unwrap();
+        fs::write(&receipt, format!(r#"{{"version":3,"payload_sha256":"{}"}}"#, "0".repeat(64)))?;
+        assert!(begin().is_err());
+        fs::write(&receipt, format!(r#"{{"version":3,"payload_sha256":"{digest}"}}"#))?;
+        drop(begin()?);
+        fs::write(&receipt, &completion)?;
+
+        let rerender = begin()?;
+        assert_eq!(fs::read(&receipt)?, completion);
+        assert_eq!(fs::read(&still)?, b"published picture");
+        rerender.complete(&[(receipt.clone(), br#"{"version":3,"completion":2}"#.to_vec())])?;
+        assert_eq!(read(&receipt)?["completion"], 2);
         Ok(())
     }
 
@@ -975,14 +1851,14 @@ mod tests {
             vec![root.join("clip-%06d.exr"), root.join("clip-%06d.exr")],
         ] {
             let sentinel = root.join("000000.png"); fs::write(&sentinel, "live")?;
-            assert!(format!("{:#}", OutputRun::begin(&paths, None, false).err().expect("overlap")).contains("overlapping"));
+            assert!(format!("{:#}", begin(&paths, None, false).err().expect("overlap")).contains("overlapping"));
             assert_eq!(fs::read(&sentinel)?, b"live");
         }
         let nested = root.join("container.png"); fs::create_dir_all(&nested)?;
         fs::write(nested.join("000000.png"), "live")?;
-        assert!(OutputRun::begin(&[nested.clone(), PathBuf::from(format!("{}/", nested.display()))], None, false).is_err());
+        assert!(begin(&[nested.clone(), PathBuf::from(format!("{}/", nested.display()))], None, false).is_err());
         assert_eq!(fs::read(nested.join("000000.png"))?, b"live");
-        let distinct = OutputRun::begin(&[root.join("a.png"),root.join("b.png"),root.join("video.mp4")], None, false)?;
+        let distinct = begin(&[root.join("a.png"),root.join("b.png"),root.join("video.mp4")], None, false)?;
         drop(distinct);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -992,12 +1868,12 @@ mod tests {
     fn overlapping_process_cannot_delete_live_frames() -> Result<()> {
         const CHILD: &str = "VORK_OUTPUT_OVERLAP_CHILD";
         if let Some(root) = std::env::var_os(CHILD) {
-            assert!(OutputRun::begin(&[PathBuf::from(root).join("000000.png")], None, false).is_err());
+            assert!(begin(&[PathBuf::from(root).join("000000.png")], None, false).is_err());
             return Ok(());
         }
         let root = std::env::temp_dir().join(format!("vork-output-process-{}", std::process::id()));
         fs::create_dir_all(&root)?;
-        let run = OutputRun::begin(std::slice::from_ref(&root), None, false)?;
+        let run = begin(std::slice::from_ref(&root), None, false)?;
         fs::write(root.join("000000.png"), "live")?;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "output_run::tests::overlapping_process_cannot_delete_live_frames"])
@@ -1013,8 +1889,8 @@ mod tests {
         use crate::png_output::{CanvasPixels, FrameOutputWriter};
         use std::sync::Arc;
 
-        fn write_still(path: &Path, red: u8) -> Result<()> {
-            let writer = FrameOutputWriter::canvas(path.to_owned(), 1, 1, 1, 0, Default::default());
+        fn write_still(run: &OutputRun, path: &Path, red: u8) -> Result<()> {
+            let writer = FrameOutputWriter::canvas(path.to_owned(), run.sink(path), 1, 1, 1, 0, Default::default());
             let credit = Arc::new(crate::ring::Credit::default());
             let pixels = CanvasPixels::new(vec![red, 0, 0, 255], wgpu::TextureFormat::Rgba8Unorm);
             writer.push_canvas(0, Arc::new(pixels), Arc::new(credit.acquire()))?;
@@ -1026,22 +1902,22 @@ mod tests {
             let root = PathBuf::from(root);
             let first = root.join("key_1.png");
             for path in [&first, &root.join("key_1.depth.png")] {
-                let error = OutputRun::begin(std::slice::from_ref(path), None, false)
+                let error = begin(std::slice::from_ref(path), None, false)
                     .err()
                     .expect("overlapping still");
-                assert!(error.to_string().contains("output already in use"));
+                assert!(format!("{error:#}").contains("another vork process is writing"));
             }
             let second = root.join("key_2.png");
-            let run = OutputRun::begin(std::slice::from_ref(&second), None, false)?;
-            write_still(&second, 128)?;
+            let run = begin(std::slice::from_ref(&second), None, false)?;
+            write_still(&run, &second, 128)?;
             run.complete(&[(sidecar(&second, "meta.json", None), b"{}".to_vec())])?;
             return Ok(());
         }
 
         let root = tempfile::tempdir()?;
         let first = root.path().join("key_1.png");
-        let run = OutputRun::begin(std::slice::from_ref(&first), None, false)?;
-        write_still(&first, 255)?;
+        let run = begin(std::slice::from_ref(&first), None, false)?;
+        write_still(&run, &first, 255)?;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
@@ -1063,7 +1939,7 @@ mod tests {
             3,
             "only the pictures and the second manifest remain"
         );
-        let run = OutputRun::begin(&[first], None, false)?;
+        let run = begin(&[first], None, false)?;
         drop(run);
         Ok(())
     }
@@ -1085,9 +1961,9 @@ mod tests {
             fs::write(root.path().join(name), contents)?;
         }
         let path = root.path().join("still.png");
-        let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-        let error = OutputRun::begin(&[path], None, false).err().expect("live claim");
-        assert!(error.to_string().contains("output already in use"));
+        let run = begin(std::slice::from_ref(&path), None, false)?;
+        let error = begin(&[path], None, false).err().expect("live claim");
+        assert!(format!("{error:#}").contains("another vork process is writing"));
         drop(run);
         assert_eq!(fs::read_dir(root.path())?.count(), files.len());
         for (name, contents) in files {
@@ -1097,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_reaps_claim_from_killed_process() -> Result<()> {
+    fn admission_keeps_claim_from_killed_process() -> Result<()> {
         use std::{
             io::Read,
             process::{Command, Stdio},
@@ -1109,7 +1985,7 @@ mod tests {
         const READY: &str = "claim-ready";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
-            let _run = OutputRun::begin(&[root.join("still.png")], None, false)?;
+            let _run = begin(&[root.join("still.png")], None, false)?;
             fs::File::create(root.join(READY))?;
             std::io::stdin().read(&mut [0])?;
             return Ok(());
@@ -1119,7 +1995,7 @@ mod tests {
         let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "output_run::tests::admission_reaps_claim_from_killed_process",
+                "output_run::tests::admission_keeps_claim_from_killed_process",
             ])
             .env(CHILD, root.path())
             .stdin(Stdio::piped())
@@ -1154,12 +2030,54 @@ mod tests {
         let copied = root.path().join(".vork-output-copy.claim");
         fs::copy(&abandoned, &copied)?;
 
-        let run = OutputRun::begin(&[root.path().join("still.png")], None, false)?;
-        assert!(!abandoned.exists());
-        assert!(!companion.exists());
+        // An unlocked claim is ignored and kept, as is a copy of it.
+        let run = begin(&[root.path().join("still.png")], None, false)?;
+        assert!(abandoned.exists());
+        assert!(companion.exists());
         assert!(copied.exists());
         drop(run);
-        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        assert_eq!(fs::read_dir(root.path())?.count(), 3);
+        Ok(())
+    }
+
+    /// A run killed while it holds its claims leaves them; the next run takes them over
+    /// instead of adding its own, so killed runs do not pile claims up. None is removed.
+    #[test]
+    fn killed_runs_reuse_abandoned_claims() -> Result<()> {
+        use std::{io::Read, process::{Command, Stdio}, thread, time::{Duration, Instant}};
+        const CHILD: &str = "VORK_OUTPUT_KILLED_REUSE_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let _run = begin(&[root.join("still.png")], None, false)?;
+            fs::File::create(root.join("ready"))?;
+            std::io::stdin().read(&mut [0])?;
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let claims = || -> Result<Vec<PathBuf>> {
+            let mut claims: Vec<_> = fs::read_dir(root.path())?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>()?;
+            claims.retain(|path| path.extension().is_some_and(|ext| ext == "claim"));
+            claims.sort();
+            Ok(claims)
+        };
+        for _ in 0..3 {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["--exact", "output_run::tests::killed_runs_reuse_abandoned_claims"])
+                .env(CHILD, root.path()).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+            let marker = root.path().join("ready");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !marker.try_exists()? && child.try_wait()?.is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(marker.try_exists()?, "child did not acquire an output claim");
+            child.kill()?;
+            child.wait()?;
+            fs::remove_file(marker)?;
+            assert_eq!(claims()?.len(), 2, "{:?}", claims()?);
+        }
+        let left = claims()?;
+        drop(begin(&[root.path().join("still.png")], None, false)?);
+        assert_eq!(claims()?, left);
         Ok(())
     }
 
@@ -1167,15 +2085,17 @@ mod tests {
     fn failed_wav_write_leaves_no_partial_file_or_claim() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("sound.wav");
-        let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-        write_wav(&path, &[[0.0, 0.0]])?;
+        let run = begin(std::slice::from_ref(&path), None, false)?;
+        run.write_wav(&path, &[[0.0, 0.0]])?;
         run.complete(&[(sidecar(&path, "meta.json", None), b"{}".to_vec())])?;
         drop(run);
 
-        let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-        assert!(write_wav(&path, &[[f32::NAN, 0.0]]).is_err());
+        let run = begin(std::slice::from_ref(&path), None, false)?;
+        assert!(run.write_wav(&path, &[[f32::NAN, 0.0]]).is_err());
         drop(run);
-        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        // The earlier WAV and its manifest remain.
+        assert!(path.is_file());
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
         Ok(())
     }
 
@@ -1183,31 +2103,29 @@ mod tests {
     fn disjoint_sequences_share_a_folder_until_a_frame_pattern_overlaps() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = |name| root.path().join(name);
-        let front = OutputRun::begin(&[path("front.%06d.exr")], None, false)?;
-        let back = OutputRun::begin(&[path("back.%06d.exr")], None, false)?;
-        let error = OutputRun::begin(&[path("front.%06d0.exr")], None, false)
+        let front = begin(&[path("front.%06d.exr")], None, false)?;
+        let back = begin(&[path("back.%06d.exr")], None, false)?;
+        let error = begin(&[path("front.%06d0.exr")], None, false)
             .err()
             .expect("overlapping EXR patterns");
-        assert!(error.to_string().contains("output already in use"));
-        let png = OutputRun::begin(&[root.path().to_owned()], None, false)?;
+        assert!(format!("{error:#}").contains("another vork process is writing"));
+        let png = begin(&[root.path().to_owned()], None, false)?;
         drop((front, back, png));
+        // Every claim is released and admission wrote nothing.
         assert_eq!(fs::read_dir(root.path())?.count(), 0);
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn native_still_filenames_are_cleaned_when_color_is_deselected() -> Result<()> {
+    fn native_still_filenames_are_kept_when_color_is_deselected() -> Result<()> {
         use std::os::unix::ffi::OsStringExt;
         let root = std::env::temp_dir().join(format!("vork-output-native-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let path = root.join(std::ffi::OsString::from_vec(b"still-\xff.png".to_vec()));
         fs::write(&path, "previous color")?;
-        let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
-        assert!(
-            !path.exists(),
-            "deselected color must not survive a new run"
-        );
+        let run = begin(std::slice::from_ref(&path), None, false)?;
+        assert_eq!(fs::read(&path)?, b"previous color", "a still is never withdrawn");
         drop(run);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -1219,7 +2137,7 @@ mod tests {
             std::env::temp_dir().join(format!("vork-output-invalidate-{}", std::process::id()));
         fs::create_dir_all(root.join("meta.json"))?;
         fs::write(root.join("000000.png"), "previous")?;
-        let error = OutputRun::begin(std::slice::from_ref(&root), None, false)
+        let error = begin(std::slice::from_ref(&root), None, false)
             .err()
             .expect("directory cannot be removed as a manifest");
         assert!(format!("{error:#}").contains("meta.json"));
@@ -1236,7 +2154,7 @@ mod tests {
         for path in &paths {
             fs::create_dir_all(path)?;
         }
-        let run = OutputRun::begin(&paths, None, false)?;
+        let run = begin(&paths, None, false)?;
         let metadata: Vec<_> = paths
             .iter()
             .map(|p| (sidecar(p, "meta.json", None), b"{}".to_vec()))
@@ -1244,12 +2162,627 @@ mod tests {
         // Fail the second rename after the first has succeeded.
         fs::create_dir(&metadata[1].0)?;
         assert!(run.complete(&metadata).is_err());
-        assert!(!metadata[0].0.exists());
+        assert!(metadata[0].0.exists(), "a published manifest is not withdrawn");
         assert!(metadata[1].0.is_dir());
         drop(run);
-        assert_eq!(fs::read_dir(&paths[0])?.count(), 0);
+        // Each folder keeps its manifest name, and nothing else was written.
+        assert_eq!(fs::read_dir(&paths[0])?.count(), 1);
         assert_eq!(fs::read_dir(&paths[1])?.count(), 1);
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// One still's planes, published as the frame writer does.
+    fn publish_planes(run: &OutputRun, still: &Path, planes: &[(&str, &[u8])]) -> Result<()> {
+        run.sink(still).write_frames(planes.iter().map(|(suffix, bytes)| (png_frame_path(still, 0, suffix), bytes.to_vec())).collect())
+    }
+
+    const PLANES: [&str; 3] = [".png", ".depth.png", ".aov.mask.png"];
+
+    fn still_outputs() -> Vec<Output> {
+        vec![Output::Color, Output::Depth, Output::Aov("mask".into())]
+    }
+
+    /// Render the still `look.png` in `root` whose every file carries `generation`.
+    fn render_generation(root: &Path, generation: &str) -> Result<()> {
+        let still = root.join("look.png");
+        let run = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default())?;
+        let bytes: Vec<_> = PLANES.iter().map(|suffix| format!("{generation} {suffix}").into_bytes()).collect();
+        let planes: Vec<_> = PLANES.iter().zip(&bytes).map(|(suffix, bytes)| (*suffix, &bytes[..])).collect();
+        publish_planes(&run, &still, &planes)?;
+        run.write_sidecar(&sidecar(&still, "timings.json", None), format!(r#"{{"version":4,"run":"{generation}"}}"#).as_bytes())?;
+        run.complete(&[(sidecar(&still, "meta.json", None), format!(r#"{{"version":3,"run":"{generation}"}}"#).into_bytes())])
+    }
+
+    fn native(bytes: &[u8]) -> OsString {
+        #[cfg(unix)]
+        { use std::os::unix::ffi::OsStrExt; OsStr::from_bytes(bytes).to_owned() }
+        #[cfg(not(unix))]
+        { std::str::from_utf8(bytes).expect("UTF-8 test name").into() }
+    }
+
+    /// The reader contract: whether every file the receipt lists under `files` holds
+    /// the SHA-256 it records. None when there is no receipt or it lists no files.
+    fn listed_files_match(receipt: &Path) -> Option<bool> {
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(receipt).ok()?).ok()?;
+        let files = record.get("files")?.as_array().filter(|files| !files.is_empty())?;
+        Some(files.iter().all(|file| {
+            let path = parent(receipt).join(native(&stored_bytes(&file["name"]).expect("stored name")));
+            payload_digest(&path).as_deref() == file["sha256"].as_str()
+        }))
+    }
+
+    const CHILD_ROOT: &str = "VORK_OUTPUT_GENERATION_CHILD";
+
+    /// Run `test` again in a child process with `CHILD_ROOT` set to `root` and
+    /// `variable` (a publication step, `crash_point`) set to `step`.
+    fn run_child(test: &str, root: &Path, variable: &str, step: &str) -> Result<std::process::ExitStatus> {
+        Ok(std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--test-threads=1"])
+            .env(CHILD_ROOT, root)
+            .env(variable, step)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?)
+    }
+
+    /// Where a still rerender over an earlier one passes: two occupied planes and the
+    /// timing receipt are each journaled, moved aside and published; the named colour
+    /// last; then the completion record is moved aside and published.
+    const STILL_STEPS: [&str; 11] = ["journal:1", "displace:1", "publish:1", "displace:2", "publish:2", "publish:3",
+        "journal:2", "displace:3", "publish:4", "displace:4", "publish:5"];
+
+    /// Audit 364-1: a still rerender stopped at any step leaves no receipt that
+    /// matches new bytes unless it is the new run's own. A receipt that stayed is told
+    /// apart by its digests; nothing is withdrawn.
+    #[test]
+    fn stopped_still_rerender_leaves_no_receipt_that_matches_new_bytes() -> Result<()> {
+        const TEST: &str = "output_run::tests::stopped_still_rerender_leaves_no_receipt_that_matches_new_bytes";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            return render_generation(Path::new(&root), "new");
+        }
+        let mut states = Vec::new();
+        for step in STILL_STEPS {
+            let root = tempfile::tempdir()?;
+            let still = root.path().join("look.png");
+            render_generation(root.path(), "old")?;
+            let receipt = sidecar(&still, "meta.json", None);
+            let files: Vec<_> = PLANES.iter().map(|suffix| png_frame_path(&still, 0, suffix))
+                .chain([sidecar(&still, "timings.json", None)]).collect();
+            let old: Vec<_> = files.iter().map(fs::read).collect::<std::io::Result<_>>()?;
+            let old_receipt = fs::read(&receipt)?;
+            let completed = listed_files_match(&receipt);
+            let status = run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", step)?;
+            let changed = files.iter().zip(&old).any(|(file, old)| fs::read(file).ok().as_ref() != Some(old));
+            let now = fs::read(&receipt).ok();
+            let state = match &now {
+                None => "none",
+                Some(bytes) if *bytes == old_receipt => "old",
+                Some(_) => "new",
+            };
+            states.push((step, completed, status.code(), changed, state, listed_files_match(&receipt)));
+        }
+        let table = states.iter().map(|(step, completed, code, changed, state, matches)| {
+            format!("{step}: completed {completed:?}; exit {code:?}; files changed {changed}; receipt {state}; matches {matches:?}")
+        }).collect::<Vec<_>>().join("\n");
+        for (step, completed, code, changed, state, matches) in states {
+            assert_eq!(completed, Some(true), "a completed render's receipt lists its files\n{table}");
+            assert_eq!(code, Some(STOPPED), "{step}: the child stops at its step\n{table}");
+            match state {
+                "old" => assert_eq!(matches, Some(!changed), "{step}\n{table}"),
+                "none" => assert_eq!(step, "displace:4", "only the receipt's own replacement leaves none\n{table}"),
+                _ => {
+                    assert_eq!(step, "publish:5", "the completion record is published last\n{table}");
+                    assert_eq!(matches, Some(true), "{table}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Audit 364-2: a rerender stopped at any step never makes the next run refuse
+    /// what it published.
+    #[test]
+    fn stopped_write_never_blocks_the_retry() -> Result<()> {
+        const TEST: &str = "output_run::tests::stopped_write_never_blocks_the_retry";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            return render_generation(Path::new(&root), "new");
+        }
+        for step in STILL_STEPS {
+            let root = tempfile::tempdir()?;
+            render_generation(root.path(), "old")?;
+            let status = run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", step)?;
+            assert_eq!(status.code(), Some(STOPPED), "{step}");
+            render_generation(root.path(), "retry").with_context(|| format!("retry after {step}"))?;
+            let still = root.path().join("look.png");
+            for suffix in PLANES {
+                assert_eq!(fs::read(png_frame_path(&still, 0, suffix))?, format!("retry {suffix}").into_bytes(), "{step}");
+            }
+            assert_eq!(listed_files_match(&sidecar(&still, "meta.json", None)), Some(true), "{step}");
+        }
+        Ok(())
+    }
+
+    /// Audit 366-1: a file put at a planned name after admission is never replaced;
+    /// the sibling set stops and the file the user named stays as it was.
+    #[test]
+    fn a_file_swapped_in_during_the_render_is_kept() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        render_generation(root.path(), "old")?;
+        let run = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default())?;
+        let depth = png_frame_path(&still, 0, ".depth.png");
+        fs::write(&depth, b"user depth")?;
+        let error = publish_planes(&run, &still, &[(".png", b"new colour"), (".depth.png", b"new depth"), (".aov.mask.png", b"new mask")])
+            .err().expect("a swapped-in depth refuses");
+        assert!(format!("{error:#}").contains("look.depth.png"), "{error:#}");
+        drop(run);
+        assert_eq!(fs::read(&depth)?, b"user depth");
+        assert_eq!(fs::read(&still)?, b"old .png");
+        assert!(run_directories(root.path()).is_empty(), "nothing is left aside");
+        // The earlier receipt stays, and no longer matches the depth it lists.
+        let receipt = sidecar(&still, "meta.json", None);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt)?)?["run"], "old");
+        assert_eq!(listed_files_match(&receipt), Some(false));
+        Ok(())
+    }
+
+    /// Audit 366-1: a file that takes a name in the moment between vork moving its own
+    /// earlier file aside and publishing the new one is kept, and the run fails.
+    #[test]
+    fn a_file_that_takes_the_name_while_vork_replaces_its_own_is_kept() -> Result<()> {
+        const TEST: &str = "output_run::tests::a_file_that_takes_the_name_while_vork_replaces_its_own_is_kept";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            return render_generation(Path::new(&root), "new");
+        }
+        let root = tempfile::tempdir()?;
+        render_generation(root.path(), "old")?;
+        let status = run_child(TEST, root.path(), "VORK_OUTPUT_SWAP_AT", "displace:1=intruder")?;
+        assert!(!status.success());
+        let still = root.path().join("look.png");
+        assert_eq!(fs::read(png_frame_path(&still, 0, ".depth.png"))?, b"intruder");
+        assert_eq!(fs::read(&still)?, b"old .png");
+        assert_eq!(listed_files_match(&sidecar(&still, "meta.json", None)), Some(false));
+        Ok(())
+    }
+
+    /// Audit 366-1: a file another program puts, during the render, at a name vork
+    /// admitted as its own is kept, and the run fails naming it.
+    #[test]
+    fn swapped_in_over_vorks_own_file_is_kept() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        render_generation(root.path(), "old")?;
+        let timings = sidecar(&still, "timings.json", None);
+        let run = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default())?;
+        let swapped = root.path().join("notes");
+        fs::write(&swapped, b"user notes")?;
+        fs::rename(&swapped, &timings)?;
+        let error = run.write_sidecar(&timings, br#"{"version":4,"run":"new"}"#).err().expect("a swapped-in file refuses");
+        assert!(format!("{error:#}").contains("look.png.timings.json"), "{error:#}");
+        drop(run);
+        assert_eq!(fs::read(&timings)?, b"user notes");
+        assert!(run_directories(root.path()).is_empty(), "nothing is left aside");
+        Ok(())
+    }
+
+    /// Overwrite `path` in place with `bytes` (its length), keeping its file and its
+    /// modification time, as an editor that preserves timestamps would.
+    fn edit_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
+        let before = fs::metadata(path)?;
+        assert_eq!(before.len(), bytes.len() as u64, "an equal-length edit");
+        let mut file = fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all(bytes)?;
+        file.set_modified(before.modified()?)?;
+        drop(file);
+        let after = fs::metadata(path)?;
+        assert_eq!((after.len(), after.modified()?), (before.len(), before.modified()?));
+        Ok(())
+    }
+
+    /// Audit 391-3: an in-place, equal-length edit of a file admission found to be
+    /// vork's, with its inode, size and modification time kept, is not vork's when the
+    /// run replaces it: the edit is kept and the run fails naming it. A sidecar here; a
+    /// sequence frame in the next test.
+    #[test]
+    fn edited_sidecar_with_its_metadata_kept_is_not_replaced() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        render_generation(root.path(), "old")?;
+        let timings = sidecar(&still, "timings.json", None);
+        let run = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default())?;
+        let id = file_id(&timings);
+        edit_in_place(&timings, br#"{"version":4,"run":"usr"}"#)?;
+        assert_eq!(file_id(&timings), id);
+        let error = run.write_sidecar(&timings, br#"{"version":4,"run":"new"}"#).err().expect("an edited sidecar refuses");
+        assert!(format!("{error:#}").contains("look.png.timings.json"), "{error:#}");
+        drop(run);
+        assert_eq!(fs::read(&timings)?, br#"{"version":4,"run":"usr"}"#);
+        assert!(run_directories(root.path()).is_empty(), "nothing is left aside");
+        Ok(())
+    }
+
+    /// A file moved aside that cannot be read to check it is put back at its name, and
+    /// the read error says so; if another file took the name meanwhile, the error names
+    /// where it is kept. Its bytes are never removed.
+    #[test]
+    fn unreadable_file_moved_aside_goes_back_or_is_named() -> Result<()> {
+        for taken in [None, Some(b"intruder".to_vec())] {
+            let root = tempfile::tempdir()?;
+            let still = root.path().join("look.png");
+            render_generation(root.path(), "old")?;
+            let timings = sidecar(&still, "timings.json", None);
+            let old = fs::read(&timings)?;
+            let run = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default())?;
+            VERIFY_FAULT.with(|fault| *fault.borrow_mut() = Some(taken.clone()));
+            let error = format!("{:#}", run.write_sidecar(&timings, br#"{"version":4,"run":"new"}"#).err().expect("an unreadable file refuses"));
+            assert!(error.contains("injected read error") && error.contains("look.png.timings.json"), "{error}");
+            drop(run);
+            match taken {
+                None => {
+                    assert!(error.contains("kept as it was"), "{error}");
+                    assert_eq!(fs::read(&timings)?, old);
+                    assert!(run_directories(root.path()).is_empty(), "nothing is left aside");
+                }
+                Some(intruder) => {
+                    assert_eq!(fs::read(&timings)?, intruder);
+                    let aside = error.rsplit("kept at ").next().and_then(|rest| rest.split(':').next()).expect("names where it is kept");
+                    assert_eq!(fs::read(aside.trim())?, old, "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edited_frame_with_its_metadata_kept_is_not_replaced() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        render_sequence(root.path(), 0..=2, Selection::Clip, "old")?;
+        let run = OutputRun::begin(std::slice::from_ref(&frames), &[Output::Color], 0..=2, Selection::Clip, &Default::default())?;
+        let frame = png_frame_path(&frames, 1, ".png");
+        edit_in_place(&frame, b"usr 1")?;
+        write_frame(&run, &frames, &png_frame_path(&frames, 0, ".png"), b"new 0")?;
+        let error = write_frame(&run, &frames, &frame, b"new 1").err().expect("an edited frame refuses");
+        assert!(format!("{error:#}").contains("000001.png"), "{error:#}");
+        drop(run);
+        assert_eq!(fs::read(&frame)?, b"usr 1");
+        Ok(())
+    }
+
+    /// A refusal names every file that is not vork's.
+    #[test]
+    fn admission_names_every_foreign_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        for suffix in [".depth.png", ".aov.mask.png"] { fs::write(png_frame_path(&still, 0, suffix), b"user")?; }
+        let error = OutputRun::begin(std::slice::from_ref(&still), &still_outputs(), 0..=0, Selection::Clip, &Default::default()).err().expect("foreign siblings");
+        let error = format!("{error:#}");
+        assert!(error.contains("look.depth.png") && error.contains("look.aov.mask.png"), "{error}");
+        Ok(())
+    }
+
+    /// Render frames 0 to 2 of `root/frames/` (`frames`: which of them) with `generation`.
+    fn render_sequence(root: &Path, frames: RangeInclusive<u32>, selection: Selection, generation: &str) -> Result<()> {
+        let path = root.join("frames/");
+        fs::create_dir_all(&path)?;
+        let run = OutputRun::begin(std::slice::from_ref(&path), &[Output::Color], frames.clone(), selection, &Default::default())?;
+        for frame in frames.clone() {
+            write_frame(&run, &path, &png_frame_path(&path, frame as usize, ".png"), format!("{generation} {frame}").as_bytes())?;
+        }
+        let chunk = (selection == Selection::Chunk).then_some(&frames);
+        run.complete(&[(sidecar(&path, "meta.json", chunk), format!(r#"{{"version":3,"run":"{generation}"}}"#).into_bytes())])
+    }
+
+    /// Audit 366-2: a sequence rerender stopped after some frames, and a later
+    /// overlapping chunk, leave a whole-clip record that fails its digests.
+    #[test]
+    fn mixed_frames_fail_the_whole_clip_record() -> Result<()> {
+        const TEST: &str = "output_run::tests::mixed_frames_fail_the_whole_clip_record";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            return render_sequence(Path::new(&root), 0..=2, Selection::Clip, "new");
+        }
+        let root = tempfile::tempdir()?;
+        let whole = sidecar(&root.path().join("frames/"), "meta.json", None);
+        render_sequence(root.path(), 0..=2, Selection::Clip, "old")?;
+        assert_eq!(listed_files_match(&whole), Some(true));
+        let status = run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", "publish:2")?;
+        assert_eq!(status.code(), Some(STOPPED));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&whole)?)?["run"], "old");
+        assert_eq!(listed_files_match(&whole), Some(false), "frames 0 and 1 are new");
+
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        render_sequence(root.path(), 0..=2, Selection::Clip, "old")?;
+        render_sequence(root.path(), 1..=1, Selection::Chunk, "chunk")?;
+        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", Some(&(1..=1)))), Some(true));
+        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", None)), Some(false), "the chunk replaced frame 1");
+        // Both records vouch for what they wrote: the whole clip renders again.
+        render_sequence(root.path(), 0..=2, Selection::Clip, "again")?;
+        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", None)), Some(true));
+        Ok(())
+    }
+
+    /// The warnings `work` records, by code, with their messages.
+    fn warned(work: impl FnOnce() -> Result<()>) -> Result<Vec<(String, String)>> {
+        let collector = crate::warnings::Collector::default();
+        {
+            let _scope = collector.enter();
+            work()?;
+        }
+        Ok(collector.snapshot().into_iter().map(|warning| (warning.code.to_owned(), warning.dropped)).collect())
+    }
+
+    /// The names a completion record lists under `files`.
+    fn files_of(receipt: &Path) -> Result<Vec<String>> {
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+        Ok(record["files"].as_array().into_iter().flatten().map(|file| file["name"].as_str().unwrap_or("").to_owned()).collect())
+    }
+
+    /// b-export stale-frames: a shorter clip rendered over a longer one leaves the old
+    /// tail in place and changes nothing else; its record lists exactly the frames it
+    /// wrote, and the render warns, naming the tail and how to clear it.
+    #[test]
+    fn a_shorter_rerender_names_the_frames_it_leaves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        render_sequence(root.path(), 0..=5, Selection::Clip, "long")?;
+        let warnings = warned(|| render_sequence(root.path(), 0..=2, Selection::Clip, "short"))?;
+        let left: Vec<_> = warnings.iter().filter(|(code, _)| code == "output_leftovers").collect();
+        assert_eq!(left.len(), 1, "{warnings:?}");
+        assert!(left[0].1.contains("000003.png") && left[0].1.contains("000005.png") && left[0].1.contains("Delete them"), "{}", left[0].1);
+        for frame in 3..=5 {
+            assert_eq!(fs::read(png_frame_path(&frames, frame, ".png"))?, format!("long {frame}").into_bytes());
+        }
+        let whole = sidecar(&frames, "meta.json", None);
+        let mut listed = files_of(&whole)?;
+        listed.retain(|name| name.ends_with(".png"));
+        assert_eq!(listed, ["000000.png", "000001.png", "000002.png"]);
+        assert_eq!(listed_files_match(&whole), Some(true));
+        // The tail stays vork's: the long clip renders again with no refusal and no warning.
+        let again = warned(|| render_sequence(root.path(), 0..=5, Selection::Clip, "long2"))?;
+        assert!(again.iter().all(|(code, _)| code != "output_leftovers"), "{again:?}");
+        // A still that drops a channel names the sibling it leaves.
+        let still = root.path().join("look.png");
+        render_generation(root.path(), "both")?;
+        let warnings = warned(|| {
+            let run = OutputRun::begin(std::slice::from_ref(&still), &[Output::Color], 0..=0, Selection::Clip, &Default::default())?;
+            publish_planes(&run, &still, &[(".png", b"colour")])?;
+            run.complete(&[(sidecar(&still, "meta.json", None), br#"{"version":3}"#.to_vec())])
+        })?;
+        assert!(warnings.iter().any(|(code, message)| code == "output_leftovers" && message.contains("look.depth.png")), "{warnings:?}");
+        Ok(())
+    }
+
+    /// Windows agent QA item 1: a whole clip, then a chunk of it in another profile.
+    /// The chunk warns that the whole clip's record no longer describes the folder, that
+    /// record's digests fail for the replaced frames, and the chunk's record matches.
+    #[test]
+    fn a_chunk_over_a_finished_clip_names_the_record_it_outdates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        let whole = sidecar(&frames, "meta.json", None);
+        render_sequence(root.path(), 0..=7, Selection::Clip, "final")?;
+        let warnings = warned(|| render_sequence(root.path(), 0..=3, Selection::Chunk, "previs"))?;
+        let stale: Vec<_> = warnings.iter().filter(|(code, _)| code == "output_record_stale").collect();
+        assert_eq!(stale.len(), 1, "{warnings:?}");
+        assert!(stale[0].1.contains(&whole.display().to_string()) && stale[0].1.contains("000000.png") && stale[0].1.contains("000003.png"), "{}", stale[0].1);
+        assert_eq!(listed_files_match(&whole), Some(false));
+        let chunk = sidecar(&frames, "meta.json", Some(&(0..=3)));
+        assert_eq!(listed_files_match(&chunk), Some(true));
+        // The other way round: a whole clip over a chunk names the chunk's record.
+        let warnings = warned(|| render_sequence(root.path(), 0..=7, Selection::Clip, "final2"))?;
+        assert!(warnings.iter().any(|(code, message)| code == "output_record_stale" && message.contains(&chunk.display().to_string())), "{warnings:?}");
+        assert_eq!(listed_files_match(&whole), Some(true));
+        assert_eq!(listed_files_match(&chunk), Some(false));
+        Ok(())
+    }
+
+    /// b-export out-overwrites-input: no output name may be a file the scene reads, by
+    /// identity: the named still, a frame a vork record vouches for, a link to the
+    /// input, another spelling of its path. Refused before anything is written.
+    #[test]
+    fn outputs_never_replace_scene_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("tex"))?;
+        let texture = root.path().join("tex/brick.png");
+        fs::write(&texture, b"brick")?;
+        let inputs = Inputs::of([root.path().join("scene.json"), texture.clone()].map(|path| (path, ResourceRead::File)))?;
+        let mut outs = vec![texture.clone(), root.path().join("tex/../tex/brick.png")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&texture, root.path().join("alias.png"))?;
+            outs.push(root.path().join("alias.png"));
+        }
+        for out in outs {
+            let error = OutputRun::begin(std::slice::from_ref(&out), &[Output::Color], 0..=0, Selection::Clip, &inputs).err().expect("refused");
+            let error = format!("{error:#}");
+            assert!(error.contains("output conflict") && error.contains("that the scene reads"), "{error}");
+            assert_eq!(fs::read(&texture)?, b"brick");
+            assert!(run_directories(root.path()).is_empty() && run_directories(&root.path().join("tex")).is_empty());
+        }
+        // A frame of an earlier render the scene now reads as footage, through its
+        // sequence pattern: vork's record vouches for it, and it is still refused.
+        let frames = root.path().join("frames/");
+        render_sequence(root.path(), 0..=2, Selection::Clip, "plate")?;
+        let inputs = Inputs::of([(frames.join("%06d.png"), ResourceRead::Footage)])?;
+        let error = OutputRun::begin(std::slice::from_ref(&frames), &[Output::Color], 0..=2, Selection::Clip, &inputs).err().expect("refused");
+        assert!(format!("{error:#}").contains("000001.png"), "{error:#}");
+        assert_eq!(fs::read(png_frame_path(&frames, 1, ".png"))?, b"plate 1");
+        // Unrelated inputs refuse nothing.
+        let unrelated = Inputs::of([(texture.clone(), ResourceRead::File)])?;
+        render_sequence(root.path(), 0..=2, Selection::Clip, "again")?;
+        drop(OutputRun::begin(std::slice::from_ref(&frames), &[Output::Color], 0..=2, Selection::Clip, &unrelated)?);
+        Ok(())
+    }
+
+    /// Audit 391-2: a literal file whose name has a frame field is an input by that
+    /// name, whatever slot names it; only a footage slot also adds the frames its
+    /// pattern names. A footage pattern whose frames cannot be listed is an error,
+    /// not an empty set.
+    #[test]
+    fn inputs_named_like_sequences_are_literal_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for name in ["model%d.glb", "points%04d.bin", "plate%d.png"] { fs::write(root.path().join(name), name)?; }
+        fs::write(root.path().join("plate7.png"), b"frame")?;
+        fs::write(root.path().join("model7.glb"), b"another model")?;
+        let inputs = Inputs::of([
+            (root.path().join("model%d.glb"), ResourceRead::File),
+            (root.path().join("points%04d.bin"), ResourceRead::File),
+            (root.path().join("plate%d.png"), ResourceRead::Footage),
+        ])?;
+        for held in ["model%d.glb", "points%04d.bin", "plate%d.png", "plate7.png"] {
+            assert!(inputs.holds(&root.path().join(held)).is_some(), "{held}");
+        }
+        assert!(inputs.holds(&root.path().join("model7.glb")).is_none(), "a model slot is not a sequence");
+        let still = root.path().join("model%d.glb");
+        let error = OutputRun::begin(std::slice::from_ref(&root.path().join("plate7.png")), &[Output::Color], 0..=0, Selection::Clip, &inputs).err().expect("refused");
+        assert!(format!("{error:#}").contains("that the scene reads"), "{error:#}");
+        assert_eq!(fs::read(&still)?, b"model%d.glb");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.path().join("locked");
+            fs::create_dir(&locked)?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o300))?;
+            let listed = Inputs::of([(locked.join("%04d.png"), ResourceRead::Footage)]);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+            // Root lists any directory; everyone else is refused the listing.
+            if fs::metadata(&locked).is_ok() && unsafe { libc::geteuid() } != 0 {
+                assert!(listed.is_err(), "an unlistable pattern is an error");
+            }
+            assert!(Inputs::of([(root.path().join("absent/%04d.png"), ResourceRead::Footage)])?.0.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Audit 366-12: a colour-only still never examines or touches a depth image.
+    #[test]
+    fn colour_only_still_keeps_an_unrelated_depth_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("shot.png");
+        let depth = png_frame_path(&still, 0, ".depth.png");
+        fs::write(&depth, b"unrelated depth")?;
+        let run = OutputRun::begin(std::slice::from_ref(&still), &[Output::Color], 0..=0, Selection::Clip, &Default::default())?;
+        publish_planes(&run, &still, &[(".png", b"colour")])?;
+        run.complete(&[(sidecar(&still, "meta.json", None), br#"{"version":3}"#.to_vec())])?;
+        assert_eq!(fs::read(&depth)?, b"unrelated depth");
+        assert_eq!(fs::read(&still)?, b"colour");
+        assert_eq!(listed_files_match(&sidecar(&still, "meta.json", None)), Some(true));
+        Ok(())
+    }
+
+    /// Audit 366-13: an output folder renders again after it is moved, although its
+    /// timing receipt names the old absolute path.
+    #[test]
+    fn a_moved_output_folder_renders_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (before, after) = (root.path().join("before"), root.path().join("after"));
+        fs::create_dir_all(&before)?;
+        let absolute = fs::canonicalize(&before)?;
+        render_generation(&absolute, "old")?;
+        let timing = fs::read_to_string(sidecar(&absolute.join("look.png"), "timings.json", None))?;
+        assert!(timing.contains("old"));
+        fs::rename(&before, &after)?;
+        render_generation(&fs::canonicalize(&after)?, "moved")?;
+        assert_eq!(fs::read(after.join("look.png"))?, b"moved .png");
+        Ok(())
+    }
+
+    /// Audit 366-14: a completion record of any size is read for its ownership fields
+    /// and replaced.
+    #[test]
+    fn a_receipt_over_64_mib_renders_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        render_generation(root.path(), "old")?;
+        let receipt = sidecar(&root.path().join("look.png"), "meta.json", None);
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        record["frames"] = "x".repeat((64 << 20) + 1).into();
+        fs::write(&receipt, serde_json::to_vec(&record)?)?;
+        assert!(fs::metadata(&receipt)?.len() > 64 << 20);
+        render_generation(root.path(), "new")?;
+        assert!(fs::metadata(&receipt)?.len() < 1 << 20);
+        Ok(())
+    }
+
+    /// Audit 366-15: a still with a non-UTF-8 name keeps its camera and timing
+    /// sidecars' ownership across renders.
+    #[cfg(unix)]
+    #[test]
+    fn native_basenames_keep_their_records() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join(native(b"look-\xff.png"));
+        // Volumes that refuse non-UTF-8 names (APFS) cannot hold this case.
+        match fs::File::create_new(&still) {
+            Ok(_) => fs::remove_file(&still)?,
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let render = |generation: &str| -> Result<()> {
+            let run = OutputRun::begin(std::slice::from_ref(&still), &[Output::Color, Output::Camera], 0..=0, Selection::Clip, &Default::default())?;
+            publish_planes(&run, &still, &[(".png", generation.as_bytes())])?;
+            run.write_sidecar(&sidecar(&still, "camera.json", None), generation.as_bytes())?;
+            run.write_sidecar(&sidecar(&still, "timings.json", None), generation.as_bytes())?;
+            run.complete(&[(sidecar(&still, "meta.json", None), br#"{"version":3}"#.to_vec())])
+        };
+        render("first")?;
+        render("second")?;
+        let receipt = sidecar(&still, "meta.json", None);
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        assert_eq!(record["output"][0]["hex"], hex(b"look-\xff.png"));
+        assert_eq!(listed_files_match(&receipt), Some(true));
+        assert_eq!(fs::read(sidecar(&still, "camera.json", None))?, b"second");
+        Ok(())
+    }
+
+    /// Kludge 366-1: successful runs leave their files and records only; admission
+    /// reads the current records, not the history.
+    #[test]
+    fn successful_runs_leave_no_journals() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for generation in ["one", "two", "three"] { render_generation(root.path(), generation)?; }
+        let mut names: Vec<_> = fs::read_dir(root.path())?.map(|entry| Ok(entry?.file_name())).collect::<Result<_>>()?;
+        names.sort();
+        assert_eq!(names, ["look.aov.mask.png", "look.depth.png", "look.png", "look.png.meta.json", "look.png.timings.json"]);
+        Ok(())
+    }
+
+    /// A run that leaves a channel in place carries its record forward, so a later
+    /// run that writes the channel again is not refused.
+    #[test]
+    fn records_of_untouched_channels_carry_forward() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        let receipt = sidecar(&still, "meta.json", None);
+        render_generation(root.path(), "first")?;
+        let run = OutputRun::begin(std::slice::from_ref(&still), &[Output::Color], 0..=0, Selection::Clip, &Default::default())?;
+        publish_planes(&run, &still, &[(".png", b"colour only")])?;
+        run.complete(&[(receipt.clone(), br#"{"version":3}"#.to_vec())])?;
+        drop(run);
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        let kept: Vec<_> = record["kept"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(kept, ["look.aov.mask.png", "look.depth.png", "look.png.timings.json"]);
+        render_generation(root.path(), "third")?;
+        Ok(())
+    }
+
+    /// 0.9.0 recorded a still's siblings in one ledger; it still vouches for them.
+    #[test]
+    fn a_0_9_0_sibling_ledger_vouches_for_its_files() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir()?;
+        let still = root.path().join("look.png");
+        let depth = png_frame_path(&still, 0, ".depth.png");
+        fs::write(&depth, b"0.9.0 depth")?;
+        let key = format!("{:x}", Sha256::digest(b"look.png"));
+        let ledger = root.path().join(format!(".vork-frames-{}", &key[..32]));
+        let begin = || OutputRun::begin(std::slice::from_ref(&still), &[Output::Color, Output::Depth], 0..=0, Selection::Clip, &Default::default());
+        fs::write(&ledger, format!("vork frames 1\n{} {}\n", blake3::hash(b"other"), hex(b"look.depth.png")))?;
+        assert!(begin().is_err());
+        fs::write(&ledger, format!("vork frames 1\n{} {}\n", blake3::hash(b"0.9.0 depth"), hex(b"look.depth.png")))?;
+        let run = begin()?;
+        publish_planes(&run, &still, &[(".png", b"colour"), (".depth.png", b"depth")])?;
+        assert_eq!(fs::read(&depth)?, b"depth");
         Ok(())
     }
 }

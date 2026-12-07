@@ -22,7 +22,15 @@ public uint sample_gcd(uint a,uint b) {
 // The visibility lattice's coprime step for `count` samples.
 public uint sample_lattice_step(uint count) {return sample_coprime(count,uint(round(float(count)*REG_SAMPLE_LATTICE_RATIO)));}
 public uint sample_coprime(uint count,uint start) {
-    var step=max(start,1u);while (sample_gcd(step,count)!=1u) {step+=1u;}return step;
+    if(count==0u) return 1u;
+    let first=max(start,1u);
+    // Any count consecutive integers contain a value congruent to one.
+    // Across uint wrap, one itself is the first coprime after zero.
+    let last=first+min(count,0xffffffffu-first);
+    for(uint step=first;step<last;step++) {
+        if(sample_gcd(step,count)==1u) return step;
+    }
+    return sample_gcd(last,count)==1u ? last : 1u;
 }
 // Residues must be formed before narrowing to uint. Exposure-wide aperture
 // budgets can have products larger than 2^32 even though every index fits uint.

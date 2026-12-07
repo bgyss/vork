@@ -1,0 +1,81 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+)
+
+def Material "Finish"
+{
+    token outputs:surface.connect = </Finish/Surface.outputs:surface>
+    def Shader "Surface"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0, 0, 1)
+        token outputs:surface
+    }
+}
+
+def Xform "Tint"
+{
+    color3f[] primvars:displayColor = [(1, 0, 0), (0, 1, 0)] (
+        interpolation = "constant"
+    )
+    int[] primvars:displayColor:indices = [1]
+    float[] primvars:displayOpacity = [0.25]
+
+    def Cube "Inherited" {}
+    def Mesh "Swatches"
+    {
+        point3f[] points = [(0,0,0), (1,0,0), (1,1,0), (0,1,0), (2,0,0), (2,1,0), (3,0,0), (3,1,0)]
+        int[] faceVertexCounts = [4,4,4]
+        int[] faceVertexIndices = [0,1,2,3, 1,4,5,2, 4,6,7,5]
+        uniform token subdivisionScheme = "bilinear"
+        custom uniform int vork:subdivisionLevel = 2
+        uniform token interpolateBoundary = "edgeOnly"
+        color3f[] primvars:displayColor = [(1,0,0), (0,1,0), (1,1,0)] (
+            interpolation = "uniform"
+        )
+        int[] primvars:displayColor:indices = [1,2,0]
+        float[] primvars:displayOpacity = [0.5, 1, 0.75] (
+            interpolation = "uniform"
+        )
+        int[] primvars:displayOpacity:indices = [2,0,1]
+
+        def GeomSubset "Blue" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [2]
+            rel material:binding = </Finish>
+        }
+    }
+    def Cube "Varying"
+    {
+        color3f[] primvars:displayColor = [(1, 0, 0)] (
+            interpolation = "vertex"
+        )
+        float[] primvars:displayOpacity = [0.5] (
+            interpolation = "faceVarying"
+        )
+    }
+}
+
+def Xform "Template"
+{
+    def Sphere "Shared" {}
+}
+def Xform "RedInstance" (
+    instanceable = true
+    prepend references = </Template>
+)
+{
+    color3f[] primvars:displayColor = [(1, 0, 0)]
+}
+def Xform "BlueInstance" (
+    instanceable = true
+    prepend references = </Template>
+)
+{
+    color3f[] primvars:displayColor = [(0, 0, 1)]
+}

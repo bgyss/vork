@@ -3,7 +3,6 @@ import type { Scene, Node } from './schema.js';
 export type Fragment = Pick<Partial<Scene>, 'nodes'|'geometry'|'buffers'|'programs'|'images'|'materials'>;
 export interface BuildResult {
   added: Partial<Record<keyof Fragment, string[]>>;
-  take?: unknown;
 }
 
 export function resourceName(name: string, local: string): string {

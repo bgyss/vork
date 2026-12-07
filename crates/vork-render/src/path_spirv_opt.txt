@@ -19,7 +19,6 @@
 --eliminate-dead-code-aggressive
 --loop-unroll
 --eliminate-dead-branches
---redundancy-elimination
 --combine-access-chains
 --simplify-instructions
 --scalar-replacement

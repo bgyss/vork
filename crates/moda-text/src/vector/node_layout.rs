@@ -24,10 +24,11 @@ use crate::runs::{
     convert_msdf_runs_to_paragraphs, extract_msdf_runs_by_paragraph, resolve_vector_run_variant,
     MsdfRun, RunKind,
 };
-use crate::types::InlineStyle;
+use crate::types::{FontKey, InlineStyle};
 use crate::vector::cjk::{js_whitespace, segment_text_for_wrap_with};
 use crate::vector::measure::{
-    place_glyphs, style_font_key, style_to_variant, VectorFontStore, VectorMeasurer,
+    place_glyphs, style_font_key, style_to_variant, Instance, VectorFontMiss, VectorFontStore,
+    VectorMeasurer,
 };
 use crate::vector::otjs::ShapeError;
 use crate::vector::script_fallback::{
@@ -209,16 +210,28 @@ pub(crate) enum RunResolution {
     },
 }
 
+fn font_unavailable(variant: &FontKey, miss: VectorFontMiss) -> RunResolution {
+    RunResolution::Fallback {
+        reason: "font-unavailable",
+        family: Some(variant.family.clone()),
+        diag: FallbackDiagnostics {
+            families: vec![variant.family.clone()],
+            detail: Some(format!(
+                "{}; {}",
+                variant_label(variant.weight, &variant.style),
+                miss.detail()
+            )),
+            font_miss: Some(miss),
+        },
+    }
+}
+
 /// What a vector decline needs to be actionable without a canvas join:
 /// Production records carried only the coarse reason and an empty
 /// `families`, so neither the failing weight/style nor the actual cause survived.
 pub(crate) struct FallbackDiagnostics {
-    /// Low-cardinality cause class, safe to group and alert on —
-    /// `font-unavailable:not-vendored`, `coverage`, `unresolved-variant`, …
-    /// Always the coarse `reason`, refined with a sub-class where one exists.
-    pub cause: String,
-    /// Free-text detail: the variant (weight/style) and, for a font miss, the
-    /// credential-free label of the url the manifest lookup missed on.
+    pub font_miss: Option<VectorFontMiss>,
+    /// Free-text detail, including the requested variant (weight/style).
     pub detail: Option<String>,
     /// The families this decline is about, for the report's structured `families`.
     ///
@@ -316,7 +329,7 @@ pub(crate) fn resolve_vector_runs_with(
                 reason: "emoji-run",
                 family: None,
                 diag: FallbackDiagnostics {
-                    cause: "emoji-run".to_string(),
+                    font_miss: None,
                     // Report every text family affected by the node falling back.
                     families: emoji_decline_families(runs),
                     detail: None,
@@ -327,10 +340,22 @@ pub(crate) fn resolve_vector_runs_with(
             .and_then(|fonts| Some((fonts, fonts.families(&run.font_family)?)))
         {
             let text = crate::parser::sanitize_text_keeping(&run.text, true);
-            match fonts.resolve(families, &text, run.font_weight.unwrap_or(400.0), &run.font_style, &run.font_features) {
+            let css_tabs = run.paragraph_tab_stops.as_ref().is_some_and(|stops| stops.is_css());
+            match fonts.resolve(families, &text, run.font_weight.unwrap_or(400.0), &run.font_style, &run.font_features, css_tabs) {
                 Ok(chunks) => {
+                    let instance = Instance {
+                        size_px: Some(run.font_size_px),
+                        variations: &run.font_variations,
+                    };
                     let mut offset = 0;
                     for (range, key) in chunks {
+                        // Coverage uses the indexed source. Verify the selected font
+                        // can also load in the vector store before measuring its run.
+                        if let Err(miss) = store.font_for_variant_result(
+                            catalog, &key.family, key.weight, &key.style, instance,
+                        ) {
+                            return font_unavailable(&key, miss);
+                        }
                         let mut part = run.clone();
                         part.text = text[range].to_owned();
                         let end = offset + part.text.chars().count();
@@ -354,7 +379,7 @@ pub(crate) fn resolve_vector_runs_with(
                     reason: "coverage",
                     family: None,
                     diag: FallbackDiagnostics {
-                        cause: "coverage".into(),
+                        font_miss: None,
                         families: families.to_vec(),
                         detail: Some(detail),
                     },
@@ -367,7 +392,7 @@ pub(crate) fn resolve_vector_runs_with(
                 // JS `run.fontFamily ?? null` — always a string on text runs.
                 family: Some(run.font_family.clone()),
                 diag: FallbackDiagnostics {
-                    cause: "unresolved-variant".to_string(),
+                    font_miss: None,
                     families: vec![run.font_family.clone()],
                     detail: Some(variant_label(
                         run.font_weight.unwrap_or(400.0),
@@ -388,25 +413,7 @@ pub(crate) fn resolve_vector_runs_with(
             Some(run.font_size_px),
         ) {
             Ok(font) => font,
-            Err(miss) => {
-                return RunResolution::Fallback {
-                    reason: "font-unavailable",
-                    family: Some(variant.family.clone()),
-                    diag: FallbackDiagnostics {
-                        // The sub-class is the whole point: it splits
-                        // "the catalog has no TTF here" from "the vendored
-                        // manifest doesn't carry the catalog's url" from "the
-                        // bytes don't parse", which used to be one string.
-                        cause: format!("font-unavailable:{}", miss.class()),
-                        families: vec![variant.family.clone()],
-                        detail: Some(format!(
-                            "{}; {}",
-                            variant_label(variant.weight, &variant.style),
-                            miss.detail()
-                        )),
-                    },
-                };
-            }
+            Err(miss) => return font_unavailable(&variant, miss),
         };
 
         // Soft hyphens stay: break opportunities, hyphenating or not (`crate::hyphenate`); the wrap drops them.
@@ -424,7 +431,7 @@ pub(crate) fn resolve_vector_runs_with(
                 reason: "coverage",
                 family: None,
                 diag: FallbackDiagnostics {
-                    cause: "coverage".to_string(),
+                    font_miss: None,
                     families: vec![variant.family.clone()],
                     detail: Some(format!(
                         "{} {}",

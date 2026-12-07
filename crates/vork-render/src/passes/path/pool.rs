@@ -8,12 +8,17 @@ pub(super) struct StateLayout {
 
 impl StateLayout {
     pub fn region_size(&self) -> u32 {
-        4096.max(2 * self.buckets)
+        super::layout::REGION_BUCKET_MIN_SIZE.max(super::layout::REGION_TABLES * self.buckets)
+    }
+
+    pub fn region_count(&self, slots: u32) -> u32 {
+        slots.div_ceil(self.region_size())
     }
 
     pub fn header_offset(&self, slots: u32) -> u64 {
-        let regions = slots.div_ceil(self.region_size());
-        48 + u64::from(slots) * self.planes + 2 * u64::from(regions) * u64::from(self.buckets)
+        u64::from(super::layout::FIXED_HEADER_WORDS)
+            + u64::from(slots) * self.planes
+            + u64::from(super::layout::REGION_TABLES) * u64::from(self.region_count(slots)) * u64::from(self.buckets)
     }
 
     pub fn output_start(&self, slots: u32) -> u64 {
@@ -31,21 +36,25 @@ impl StateLayout {
     }
 
     pub fn capacity(&self, limit: u32, budget: u64) -> u32 {
-        if self.output_start(limit) <= budget {
-            return limit;
-        }
-        let mut low = 0;
-        let mut high = limit;
-        while low < high {
-            let slots = low + (high - low).div_ceil(2);
-            if self.output_start(slots) <= budget {
-                low = slots;
-            } else {
-                high = slots - 1;
-            }
-        }
-        low
+        capacity_while(limit, |slots| self.output_start(slots) <= budget)
     }
+}
+
+pub(super) fn capacity_while(limit: u32, fits: impl Fn(u32) -> bool) -> u32 {
+    if fits(limit) {
+        return limit;
+    }
+    let mut low = 0;
+    let mut high = limit;
+    while low < high {
+        let slots = low + (high - low).div_ceil(2);
+        if fits(slots) {
+            low = slots;
+        } else {
+            high = slots - 1;
+        }
+    }
+    low
 }
 
 #[cfg(test)]

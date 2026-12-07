@@ -36,14 +36,21 @@ pub(crate) struct Dependencies {
     pub motion: bool,
     pub aovs: bool,
     pub aov_output: bool,
+    pub coverage: bool,
     pub catcher: bool,
     pub images: bool,
 }
 impl Dependencies {
+    /// Clay keeps its centre-lighting policy. Four subpixel visibility rays
+    /// are the minimum for the opt-in matte, independently of the light budget.
+    pub fn visibility_samples(self, settings: &vork_scene::v2::Settings, samples: u32) -> u32 {
+        if self.coverage && settings.center_lighting { samples.max(4) } else { samples }
+    }
+
     pub fn controls(self) -> bool {self.depth || self.ids || self.normals || self.motion}
     pub fn resources(self) -> Vec<&'static str> {
         let mut reads=Vec::new();
-        for (enabled,name) in [(self.beauty,"linear sample accumulation"),(self.depth,"resolved depth"),(self.ids,"resolved IDs"),(self.normals,"resolved normals"),(self.motion,"resolved motion"),(self.aovs,"AOV resolved"),(self.catcher,"catcher radiance sums"),(self.images,"render images")] {
+        for (enabled,name) in [(self.beauty,"linear sample accumulation"),(self.depth,"resolved depth"),(self.ids,"resolved IDs"),(self.normals,"resolved normals"),(self.motion,"resolved motion"),(self.aovs,"AOV resolved"),(self.coverage,"raster coverage"),(self.catcher,"catcher radiance sums"),(self.images,"render images")] {
             if enabled {reads.push(name);}
         }
         reads
@@ -68,6 +75,12 @@ fn dependencies_from<'a>(
             "color" => result.beauty = true,
             "depth" => result.depth = true,
             "object_index" => result.ids = true,
+            "object_index_coverage" => result.coverage = true,
+            c if c.starts_with("coverage_ids:") => result.coverage = true,
+            c if c.starts_with("coverage_aov:") => {
+                result.coverage = true;
+                result.aovs = true;
+            }
             "view_normal" => result.normals = true,
             "motion" => result.motion = true,
             "shadow_catcher" => result.catcher = true,
@@ -78,6 +91,16 @@ fn dependencies_from<'a>(
     });
     result.beauty |= previous;
     (result, last_reader)
+}
+
+pub(crate) fn coverage_reads(programs: &std::collections::HashMap<String,Program>, names: &[CompositeEntry]) -> std::collections::BTreeSet<String> {
+    let mut channels = std::collections::BTreeSet::new();
+    vork_scene::v2::trace_compositor(names, |name| &programs[name].reads, |channel| {
+        if channel == "object_index_coverage" || channel.starts_with("coverage_ids:") || channel.starts_with("coverage_aov:") {
+            channels.insert(channel.to_owned());
+        }
+    });
+    channels
 }
 
 pub(crate) fn image_reads(programs:&std::collections::HashMap<String,Program>, names:&[vork_scene::v2::CompositeEntry]) -> std::collections::BTreeSet<String> {
@@ -92,7 +115,7 @@ fn image_plan<'a>(
         let mut reads = if d.color { vork_scene::v2::sampled_compositor_images(names, proof) } else { Default::default() };
         // Transport can read off-subtree surfaces through seed publications.
         // Keep their bound captures whenever a view consumes scene radiance.
-        if d.beauty || d.controls() || d.aovs || d.catcher {
+        if d.beauty || d.controls() || d.coverage || d.aovs || d.catcher {
             reads.extend(scene.image_reads(if d.beauty || d.aovs || d.catcher {None} else {root}));
         }
         reads
@@ -107,7 +130,7 @@ fn image_plan<'a>(
         d.images=input_reads.iter().any(|name|scene.images.get(name).is_some_and(|i|i.render.is_some()));
         needed.extend(input_reads);
         main.color |= d.color;main.beauty |= d.beauty;main.depth |= d.depth;main.ids |= d.ids;
-        main.normals |= d.normals;main.motion |= d.motion;main.aovs |= d.aovs;main.catcher |= d.catcher;
+        main.normals |= d.normals;main.motion |= d.motion;main.aovs |= d.aovs;main.coverage |= d.coverage;main.catcher |= d.catcher;
     }
     let order:Vec<_>=scene.image_order(None)?.into_iter().filter(|name|needed.contains(name)).collect();
     main.images=!order.is_empty();
@@ -125,6 +148,7 @@ pub(crate) fn output_plan(r: &Renderer, scene: &Scene, base: &Path, options: &In
     let programs = install(r, scene, base, &options.opened)?;
     let (output_dependencies, allocation_dependencies, image_order) =
         output_dependencies(scene, options, |name| &programs[name].reads)?;
+    ensure!(!scene.render.settings.integrator.is_path() || !allocation_dependencies.coverage, "compositor coverage requires raster camera visibility; select std/final or std/previs");
     Ok(OutputPlan { programs, output_dependencies, allocation_dependencies, image_order })
 }
 
@@ -323,7 +347,8 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
         let identity = match serde_json::from_value::<Input>(value.clone())? {
             Input::Texture(v) => format!("image:{}", v.image),
             Input::Step(v) => format!("step:{}", v.step),
-            Input::Aov(v) => format!("aov:{}", v.aov),
+            Input::Aov(v) => v.image_key(),
+            Input::Coverage(v) => v.image_key(),
             Input::Channel(v) => v.channel.token().to_owned(),
             _ => anyhow::bail!("{path}: input {name} must bind an image"),
         };
@@ -363,7 +388,8 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
             Ok(vork_scene::v2::Input::Texture(t)) if scene.images.contains_key(&t.image) => format!("image:{}", t.image),
             Ok(vork_scene::v2::Input::Step(n)) => format!("step:{}", n.step),
             Ok(vork_scene::v2::Input::Channel(c)) => c.channel.token().to_owned(),
-            Ok(vork_scene::v2::Input::Aov(a)) if scene.render.aovs.iter().any(|d| d.name == a.aov) => format!("aov:{}", a.aov),
+            Ok(vork_scene::v2::Input::Aov(a)) if scene.render.aovs.iter().any(|d| d.name == a.aov) => a.image_key(),
+            Ok(vork_scene::v2::Input::Coverage(c)) => c.image_key(),
             _ => anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"image\": images name}}, {{\"channel\": ...}}, {{\"aov\": render.aovs name}}; got {value}"),
         };
         let channel = channel.as_str();
@@ -521,4 +547,25 @@ fn record_images(
         source = output;
     }
     Ok((source, dispatches))
+}
+
+#[cfg(test)]
+mod coverage_plan_tests {
+    use super::*;
+
+    #[test]
+    fn unused_coverage_does_not_request_a_plane_or_subpixel_visibility() {
+        let dead = CompositeReads { previous:false, channels:vec!["object_index_coverage".into()] };
+        let live = CompositeReads { previous:false, channels:vec!["color".into()] };
+        let entries = vec!["dead".into(), "live".into()];
+        let (deps, _) = dependencies_from(&entries, |name| if name=="dead" {&dead} else {&live});
+        let mut settings = vork_scene::v2::Settings::default();
+        settings.center_lighting=true;
+        assert!(!deps.resources().contains(&"raster coverage"));
+        assert_eq!(deps.visibility_samples(&settings,1),1);
+        let (requested, _) = dependencies_from(&entries[..1], |_| &dead);
+        assert!(requested.resources().contains(&"raster coverage"));
+        assert_eq!(requested.visibility_samples(&settings,1),4);
+        assert_eq!(requested.visibility_samples(&settings,16),16);
+    }
 }

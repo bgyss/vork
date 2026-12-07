@@ -33,6 +33,7 @@
 //! remote URLs fall back to geometry coverage until moda-assets (M3c) is
 //! wired through integration.
 
+use std::io::Write as _;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
@@ -829,8 +830,7 @@ impl PlanMasks<'_> {
                     // Production parity: when the standalone texture isn't
                     // available, getOrCreateMask returns null and children
                     // render UNMASKED this frame (:576-583).
-                    eprintln!(
-                        "moda-render: warning: text mask {}: {e} (children render unmasked)",
+                    let _ = writeln!(std::io::stderr(), "moda-render: warning: text mask {}: {e} (children render unmasked)",
                         mask_node.id()
                     );
                     return None;
@@ -4469,7 +4469,7 @@ fn make_coverage_pipeline(
 
     // M5b (docs/productionization.md): env-gated pipeline-compile stats.
     if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-        eprintln!("moda-pipeline-stat: mask-coverage desc=0 msaa={samples} blend=-");
+        let _ = writeln!(std::io::stderr(), "moda-pipeline-stat: mask-coverage desc=0 msaa={samples} blend=-");
     }
     Ok(
         moda_text_draw::device::create_render_pipeline(device, &wgpu::RenderPipelineDescriptor {

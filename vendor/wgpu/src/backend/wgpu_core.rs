@@ -1118,6 +1118,35 @@ impl CoreDevice {
 
     pub(crate) fn is_lost(&self) -> bool { self.context.0.device_is_lost(self.id) }
 
+    pub(crate) fn create_texture_with_memory(
+        &self,
+        desc: &crate::TextureDescriptor<'_>,
+        memory: hal::MemoryFlags,
+    ) -> dispatch::DispatchTexture {
+        let wgt_desc = desc.map_label_and_view_formats(|l| l.map(Borrowed), |v| v.to_vec());
+        let (id, error) = self
+            .context
+            .0
+            .device_create_texture_with_memory(self.id, &wgt_desc, None, memory);
+        if let Some(cause) = error {
+            self.context.handle_error(
+                &self.error_sink,
+                cause,
+                desc.label,
+                "Device::create_texture",
+            );
+        }
+
+        CoreTexture {
+            #[cfg(std)]
+            binding_size: Default::default(),
+            context: self.context.clone(),
+            id,
+            error_sink: Arc::clone(&self.error_sink),
+        }
+        .into()
+    }
+
     pub(crate) fn texture_binding_size(&self, desc: &crate::TextureDescriptor<'_>) -> Option<u64> {
         let desc = desc.map_label_and_view_formats(|l| l.map(Borrowed), |v| v.to_vec());
         self.context.0.device_texture_binding_size(self.id, &desc)
@@ -1719,28 +1748,7 @@ impl dispatch::DeviceInterface for CoreDevice {
     }
 
     fn create_texture(&self, desc: &crate::TextureDescriptor<'_>) -> dispatch::DispatchTexture {
-        let wgt_desc = desc.map_label_and_view_formats(|l| l.map(Borrowed), |v| v.to_vec());
-        let (id, error) = self
-            .context
-            .0
-            .device_create_texture(self.id, &wgt_desc, None);
-        if let Some(cause) = error {
-            self.context.handle_error(
-                &self.error_sink,
-                cause,
-                desc.label,
-                "Device::create_texture",
-            );
-        }
-
-        CoreTexture {
-            #[cfg(std)]
-            binding_size: Default::default(),
-            context: self.context.clone(),
-            id,
-            error_sink: Arc::clone(&self.error_sink),
-        }
-        .into()
+        self.create_texture_with_memory(desc, hal::MemoryFlags::empty())
     }
 
     fn create_external_texture(

@@ -15,3 +15,4 @@ pub(crate) mod ao;
 pub(crate) mod path;
 pub(crate) mod clusters;
 pub(crate) mod decoupled;
+pub(crate) mod coverage;

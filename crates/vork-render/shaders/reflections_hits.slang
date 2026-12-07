@@ -1,3 +1,4 @@
+import loop_bound;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
 import curve_candidate;
@@ -53,7 +54,7 @@ struct ReflectionDispatch {uint4 work;uint4 packet;};
 [[vk::binding(22,0)]] RWStructuredBuffer<float4> reflection_accumulation : register(u12);
 [[vk::binding(23,0)]] StructuredBuffer<float> reflection_emitter_weights : register(t13);
 // Raster geometry buffers ray hits read in place (rt::hit_record, rt::hits_layout).
-#if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+#if (defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)) || defined(VORK_PACKED_SECONDARY_HITS)
 #define ray_hit_buffers staged_hit_buffers
 #elif defined(VORK_METAL)
 [[vk::binding(0,3)]] ParameterBlock<RayHitBuffersTable> ray_hit_buffers : register(VORK_HIT_REGISTER);
@@ -70,34 +71,8 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 #endif
 
 // Sample the physical emitter and its visibility together at reflection hits.
-struct ReflectionHitWorld<P:IProgram> : IHitWorld {
-    float2 sample;
-    float2 footprint;
-    __init(float2 sample,float2 footprint) {
-        this.sample=sample;
-        this.footprint=footprint;
-    }
-    float2 glossy_footprint() {return footprint;}
-    float3 color(HitSurface hit,Response response,float exposure) {
-        return traced_hit_world_color<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,hit,response,exposure,sample,footprint);
-    }
-};
-struct ReflectionShadows<V:IVariant,P:IProgram> : IShadows {
-#ifdef VORK_NATIVE_CURVES
-    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
-        return curve_strand_origin(ray_scene,ReflectionGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
-    }
-#endif
-    override static float glossy_visibility(float3 world,float3 face,float3 error,float3 direction,float2 footprint) {return hit_glossy_visibility<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,face,error,direction,footprint);}
-    static const bool probe_rays=true;
-    static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
-    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
-    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
-    static uint sample_count() {return uint(frame.temporal.y)*max(frame.sampling.w,1u);}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ReflectionGeometry,V>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,position_error,direction,distance,index,count,false);}
-    static const bool subsurface=true;
-    static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(ray_scene,object,world,direction);}
-};
+uint secondary_sample_count() {return uint(frame.temporal.y)*max(frame.sampling.w,1u);}
+#include "secondary_hit_lighting.slang"
 #if defined(VORK_METAL) || defined(VORK_NATIVE_CURVES)
 DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit closest,RayDesc desc,
         uint flags,float2 footprint,uint2 cell,uint index) {
@@ -116,7 +91,8 @@ DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit cl
         query.TraceRayInline(ray_scene,flags,REG_RAY_SPECULAR,desc);
         float2 pending=float2(desc.TMax,0.);
         RayIntersection candidate={};
-        while(pending.x<desc.TMax || query.Proceed()) {
+        for(uint trips=0u;pending.x<desc.TMax || query.Proceed();trips++) {
+            if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_REFLECTION_CROSSING)) return closest;
             let g=ReflectionGeometry(ray_alpha,ray_hit_buffers);
 #ifdef VORK_NATIVE_CURVES
             float t;
@@ -145,10 +121,10 @@ DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit cl
                 let point=dielectric_surface<V,P,ReflectionGeometry>(g,h,desc.Direction,footprint,Lobe(0u,0.));
                 if(point.s.discarded || !material_covers_side<V>(point.v,point.entering)) continue;
                 let opacity=candidate_scalar_opacity(objects[h.object].material_index,point.s.closure.geometry_opacity);
-                if(!reflection_coverage_accepts(opacity,candidate,cell,index,ReflectionShadows<V,P>.sample_count())) continue;
+                if(!reflection_coverage_accepts(opacity,candidate,cell,index,SecondaryShadows<V,P>.sample_count())) continue;
             } else
 #endif
-            if(!reflection_candidate_accepts<P,ReflectionGeometry>(g,ray_alpha,candidate,query.CandidateTriangleFrontFace(),inverse,desc.Direction,footprint,cell,index,ReflectionShadows<V,P>.sample_count())) continue;
+            if(!reflection_candidate_accepts<P,ReflectionGeometry>(g,ray_alpha,candidate,query.CandidateTriangleFrontFace(),inverse,desc.Direction,footprint,cell,index,SecondaryShadows<V,P>.sample_count())) continue;
             closest=h;
             closest_coverage=coverage;
         }
@@ -159,12 +135,13 @@ DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit cl
 // A negative tag marks a proposal without a single reusable endpoint.
 static uint sampled_endpoint;
 struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
-    static float connection_probability() {return ray_alpha[reflection_range.z+1u]>0u ? .5 : 0.;}
+    static float connection_probability() {return V.has_mesh_emitters && ray_alpha[reflection_range.z+1u]>0u ? .5 : 0.;}
     static float emitter_pdf(RayIntersection hit,float3x4 inverse,float3 from) {
         let base=reflection_range.z;let count=ray_alpha[base+1u];
         if(count==0u || ray_alpha[base+3u+hit.instance_index]==0xffffffffu) {return 0.;}
         let geometry=hit_emitter<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics);
-        return emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,geometry.area,from,geometry.point,geometry.face)/float(count);
+        let probability=mesh_probability<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,hit.primitive_index,reflection_emitter_weights,true,from);
+        return probability*emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,geometry.area,from,geometry.point,geometry.face);
     }
     // A separate source connection competes only with emitted radiance. Reflected
     // surface lighting has no source proposal and retains its ordinary weight.
@@ -199,7 +176,8 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
             }
             RayQuery<RAY_FLAG_NONE> query;
             query.TraceRayInline(ray_scene,ties ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_CULL_BACK_FACING_TRIANGLES,REG_RAY_SPECULAR,interval);
-            while(query.Proceed()) {
+            for(uint trips=0u;query.Proceed();trips++) {
+                if(loop_exhausted(trips,ray_query_candidate_allowance(),REG_LOOP_SITE_REFLECTION_TRIANGLE)) return float3(0.);
                 if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
                 let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
                 bool coverage=false;
@@ -212,7 +190,7 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
                         || (candidate.instance_custom_data==closest.object && candidate.primitive_index>=closest.primitive))) continue;
                 }
                 let inverse=query.CandidateWorldToObject3x4();
-                if(!reflection_candidate_accepts<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),inverse,ray,footprint,cell,index,ReflectionShadows<V,P>.sample_count())) continue;
+                if(!reflection_candidate_accepts<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),inverse,ray,footprint,cell,index,SecondaryShadows<V,P>.sample_count())) continue;
                 if(!ties) {query.CommitNonOpaqueTriangleHit();continue;}
                 closest.instance=candidate.instance_index;closest.object=candidate.instance_custom_data;
                 closest.primitive=candidate.primitive_index;closest.barycentrics=candidate.barycentrics;closest.world_to_object=inverse;
@@ -249,31 +227,33 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
         // Non-source instances have no competing proposal. Builtin black
         // emission also needs no MIS geometry; retain conservative program support.
         let builtin=material_records[objects[h.v.object].material_index].tag.x==0u;
-        let light_pdf=(!closest.field && closest.barycentrics.x>=0. && (!builtin || any(h.s.closure.emission_color*h.s.closure.emission_luminance!=float3(0.)))) ? emitter_pdf(hit,inverse,position) : 0.;
+        let light_pdf=(V.has_mesh_emitters && !closest.field && closest.barycentrics.x>=0. && (!builtin || any(h.s.closure.emission_color*h.s.closure.emission_luminance!=float3(0.)))) ? emitter_pdf(hit,inverse,position) : 0.;
         // The hit's diffuse World arrives only along directions that escape
         // the scene, exactly as at GI hits; its glossy World only if the
         // mirror direction escapes.
-        let world=ReflectionHitWorld<P>(
+        let world=SecondaryHitWorld<P>(
             sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),footprint);
-        let radiance=light_hit_radiance<V,ReflectionShadows<V,P>,P,ReflectionHitWorld<P>>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted,false,false,float2(-1.,1.),world);
+        let radiance=light_hit_radiance<V,SecondaryShadows<V,P>,P,SecondaryHitWorld<P>>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted,false,false,float2(-1.,1.),world);
         let mis=pdf/(pdf+light_pdf);
         return (source+transmission*(radiance-emitted+emitted*mis))*receiver.reflected*frame.radiance.w;
     }
     static bool sample_emitter(inout ReflectionSite site,uint2 cell,uint index,float3 incident,out EmitterTriangle selected,out float3 axis,out float mixture_pdf) {
         selected={};axis=float3(0.);mixture_pdf=0.;
+        if(!V.has_mesh_emitters) return false;
         let base=reflection_range.z;let count=ray_alpha[base+1u];
         if(count==0u) {return false;}
-        // Discrete triangle choice and its residual are independent under the
-        // uniform square. The residual and second coordinate sample its area.
-        var u=sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_REFLECTION_EMITTER);
-        let pick=min(uint(u.x*float(count)),count-1u);u.x=u.x*float(count)-float(pick);
-        selected=emitter_mesh_triangle<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,pick);
-        let radius=sqrt(u.x);selected.barycentrics=float2(radius*(1.-u.y),radius*u.y);
+        let selector=float(screen_ray_hash(cell,index,REG_SAMPLING_STREAM_SECONDARY_EMITTER))*REG_RADICAL_INVERSE_SCALE;
+        let square=sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_REFLECTION_EMITTER);
+        let primitiveBits=screen_ray_hash(cell,index,REG_SAMPLING_STREAM_POINT_PRIMITIVE);
+        float2 area;
+        selected=mesh_select<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,float3(selector,square),primitiveBits,reflection_emitter_weights,true,site.position,area);
+        selected.barycentrics=emitter_area_barycentrics(area);
+        if(selected.probability<=0.) return false;
         let inverse=(float3x4)object_normal(selected.object);
         let geometry=hit_emitter<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics);
         axis=normalize(geometry.point-site.position);
         if(dot(axis,site.geometric)<=0.) {return false;}
-        let light_pdf=emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,selected.instance,geometry.area,site.position,geometry.point,geometry.face)/float(count);
+        let light_pdf=selected.probability*emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,selected.instance,geometry.area,site.position,geometry.point,geometry.face);
         if(light_pdf<=0.) {return false;}
         float bsdf_pdf;let response=reflection_bsdf_evaluate(site.bsdf,-incident,axis,bsdf_pdf);
         mixture_pdf=bsdf_pdf;
@@ -297,32 +277,42 @@ void trace_reflection_slots<V:IVariant,P:IProgram>(uint3 gid,uint2 size,bool spa
     var slots=ReflectionSlots(reflection_slots,size,int2(gid.xy),frame,gid.z,reflection_range.x,reflection_range.y,merged,packet.x,packet.z);
     ReflectionSite site;uint index;
     var previous=0xffffffffu;var total=float3(0.);var count=0u;var endpoint=0u;
-    while(slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
-        if(spatial) {
-            let record=slots.layout.record(slots.at);
-            if(record!=previous) {
-                if(count>0u) {reflection_accumulation[previous]=float4(total/float(count),asfloat(endpoint));}
-                previous=record;total=float3(0.);count=0u;endpoint=0u;
-            }
-            sampled_endpoint=0u;
-        } else {total-=reflection_bsdf_environment(site.bsdf);}
-        let incident=-camera_view(site.position,frame);
-        let u=sample_2d_installed(sampling,frame.sampling.x,gid.xy,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_REFLECTION);
-        let shaded=reflection_sample<SurfaceHits<V,P>>(site,gid.xy,index,incident,u,SurfaceHits<V,P>.connection_probability());
-        if(spatial) {
-            total+=shaded/reflection_reconstruction_response(site.receiver.reflected);
-            if(endpoint==0u) {endpoint=sampled_endpoint;}
-            else if(sampled_endpoint!=0u && sampled_endpoint!=endpoint) {endpoint=0xffffffffu;}
-            count++;
-        } else {total+=shaded;}
+    // Each dispatch handles at most one batch per slot. Count batches
+    // separately to keep the trip limit representable for large pools.
+    bool finished=false;
+    for(uint batch=0u;batch<slots.slot_limit && !finished;batch++) {
+        for(uint sample=0u;sample<REG_REFLECTION_BATCH_SAMPLES;sample++) {
+            if(!slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {finished=true;break;}
+            if(sample==0u && REG_LOOP_CENSUS_ENABLED!=0u) loop_exhausted(batch,slots.slot_limit,REG_LOOP_SITE_REFLECTION_TRACE_SAMPLES);
+            if(spatial) {
+                let record=slots.layout.record(slots.at);
+                if(record!=previous) {
+                    if(count>0u) {reflection_accumulation[previous]=float4(total/float(count),asfloat(endpoint));}
+                    previous=record;total=float3(0.);count=0u;endpoint=0u;
+                }
+                sampled_endpoint=0u;
+            } else {total-=reflection_bsdf_environment(site.bsdf);}
+            let incident=-camera_view(site.position,frame);
+            let u=sample_2d_installed(sampling,frame.sampling.x,gid.xy,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_REFLECTION);
+            let shaded=reflection_sample<SurfaceHits<V,P>>(site,gid.xy,index,incident,u,SurfaceHits<V,P>.connection_probability());
+            if(spatial) {
+                total+=shaded/reflection_reconstruction_response(site.receiver.reflected);
+                if(endpoint==0u) {endpoint=sampled_endpoint;}
+                else if(sampled_endpoint!=0u && sampled_endpoint!=endpoint) {endpoint=0xffffffffu;}
+                count++;
+            } else {total+=shaded;}
+        }
+    }
+    if(!finished && slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
+        loop_exhausted(slots.slot_limit,slots.slot_limit,REG_LOOP_SITE_REFLECTION_TRACE_SAMPLES);
     }
     if(spatial) {
         if(count>0u) {reflection_accumulation[previous]=float4(total/float(count),asfloat(endpoint));}
     } else {
         let at=(gid.y*size.x+gid.x)*REG_REFLECTION_CLASSES+gid.z;
         if(reflection_range.x!=0u) {total+=reflection_accumulation[at].rgb;}
-        reflection_accumulation[at]=float4(total,0.);
         if(reflection_range.y>=frame.sampling.w) {output[gid]=float4(total/float(frame.sampling.w),source_tag);}
+        else {reflection_accumulation[at]=float4(total,0.);}
     }
 }
 void gather_reflection_slots(uint3 gid,uint2 size) {
@@ -333,50 +323,63 @@ void gather_reflection_slots(uint3 gid,uint2 size) {
     // Decode each receiver's baseline from the very same BSDF as the trace.
     var slots=ReflectionSlots(reflection_slots,size,int2(gid.xy),frame,gid.z,0u,frame.sampling.w,true,packet.x,packet.z);
     ReflectionSite site;uint index;var previous=0xffffffffu;
-    while(slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
-        let record=layout.record(slots.at);
-        if(record==previous) {continue;}
-        previous=record;
-        let own=reflection_accumulation[record];
-        let endpoint=asuint(own.w);
-        // Spatial tracing fits in one batch, so the first mask contains every
-        // sample that contributed to this slot's mean.
-        let count=float(countbits(reflection_slots[slots.at+REG_VISIBILITY_KEY_WORDS]));
-        let response=reflection_reconstruction_response(site.receiver.reflected);
-        let mass=response*count;
-        var light=own.rgb*mass;
-        if(site.receiver.roughness>.12 && endpoint!=0xffffffffu) {
-            let key=uint2(reflection_slots[slots.at],reflection_slots[slots.at+1u]);
-            for(int stride=1;stride<=int(REG_REFLECTION_GATHER_RADIUS);stride*=2) {
-              for(int y=-1;y<=1;y++) {for(int x=-1;x<=1;x++) {
-                if(x==0 && y==0) {continue;}
-                let q=int2(gid.xy)+stride*int2(x,y);
-                if(any(q<0) || any(q>=int2(size))) {continue;}
-                let other=uint(q.y)*size.x+uint(q.x);
-                // Every in-frame tap of an owned row is resident in the packet halo.
-                // The merge gives each key at most one slot per pixel.
-                for(var at=layout.first(reflection_slots,other);at!=0xffffffffu;at=layout.next(reflection_slots,other,at)) {
-                    if(any(uint2(reflection_slots[at],reflection_slots[at+1u])!=key)) {continue;}
-                    let neighbor=layout.record(at);
-                    let payload=unpackHalf2x16ToFloat(reflection_records[5u][neighbor]);
-                    if(!surface_reflection_traceable(payload) || surface_world_specular(payload.x)!=site.world_specular) {continue;}
-                    let lobe=reflection_response(payload);
-                    let tap_response=reflection_reconstruction_response(lobe.reflected);
-                    if(lobe.roughness<=.12 || abs(lobe.roughness-site.receiver.roughness)>.03
-                        || any(abs(lobe.reflected-site.receiver.reflected)>.15*min(response,tap_response))) {continue;}
-                    let tap_count=float(countbits(reflection_slots[at+REG_VISIBILITY_KEY_WORDS]));
-                    if(tap_count==0.) {continue;}
-                    let tap=reflection_accumulation[neighbor];
-                    let tap_endpoint=asuint(tap.w);
-                    if(tap_endpoint==0xffffffffu || (tap_endpoint!=0u && endpoint!=0u && tap_endpoint!=endpoint)) {continue;}
-                    let normal=decode_octahedron(unpackHalf2x16ToFloat(reflection_records[4u][neighbor]));
-                    let affinity=pow(saturate(dot(normal,site.normal)),32.);
-                    light+=reflection_exchange(own.rgb,tap.rgb,mass,tap_response*tap_count,stride,affinity);
+    // Each dispatch handles at most one batch per slot. Count batches
+    // separately to keep the trip limit representable for large pools.
+    bool finished=false;
+    for(uint batch=0u;batch<slots.slot_limit && !finished;batch++) {
+        for(uint sample=0u;sample<REG_REFLECTION_BATCH_SAMPLES;sample++) {
+            if(!slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {finished=true;break;}
+            if(sample==0u && REG_LOOP_CENSUS_ENABLED!=0u) loop_exhausted(batch,slots.slot_limit,REG_LOOP_SITE_REFLECTION_GATHER_SAMPLES);
+            let record=layout.record(slots.at);
+            if(record==previous) {continue;}
+            previous=record;
+            let own=reflection_accumulation[record];
+            let endpoint=asuint(own.w);
+            // Spatial tracing fits in one batch, so the first mask contains every
+            // sample that contributed to this slot's mean.
+            let count=float(countbits(reflection_slots[slots.at+REG_VISIBILITY_KEY_WORDS]));
+            let response=reflection_reconstruction_response(site.receiver.reflected);
+            let mass=response*count;
+            var light=own.rgb*mass;
+            if(site.receiver.roughness>.12 && endpoint!=0xffffffffu) {
+                let key=uint2(reflection_slots[slots.at],reflection_slots[slots.at+1u]);
+                for(int stride=1;stride<=int(REG_REFLECTION_GATHER_RADIUS);stride*=2) {
+                  for(int y=-1;y<=1;y++) {for(int x=-1;x<=1;x++) {
+                    if(x==0 && y==0) {continue;}
+                    let q=int2(gid.xy)+stride*int2(x,y);
+                    if(any(q<0) || any(q>=int2(size))) {continue;}
+                    let other=uint(q.y)*size.x+uint(q.x);
+                    // Every in-frame tap of an owned row is resident in the packet halo.
+                    // The merge gives each key at most one slot per pixel.
+                    let pool=layout.pool_size(reflection_slots);
+                    let limit=REG_VISIBILITY_SLOTS+pool;
+                    for(uint at=layout.first(reflection_slots,other,pool),visits=0u;at!=0xffffffffu;at=layout.next(reflection_slots,other,at,pool),visits++) {
+                        if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_REFLECTION_NEIGHBOR_SLOTS)) break;
+                        if(any(uint2(reflection_slots[at],reflection_slots[at+1u])!=key)) {continue;}
+                        let neighbor=layout.record(at);
+                        let payload=unpackHalf2x16ToFloat(reflection_records[5u][neighbor]);
+                        if(!surface_reflection_traceable(payload) || surface_world_specular(payload.x)!=site.world_specular) {continue;}
+                        let lobe=reflection_response(payload);
+                        let tap_response=reflection_reconstruction_response(lobe.reflected);
+                        if(lobe.roughness<=.12 || abs(lobe.roughness-site.receiver.roughness)>.03
+                            || any(abs(lobe.reflected-site.receiver.reflected)>.15*min(response,tap_response))) {continue;}
+                        let tap_count=float(countbits(reflection_slots[at+REG_VISIBILITY_KEY_WORDS]));
+                        if(tap_count==0.) {continue;}
+                        let tap=reflection_accumulation[neighbor];
+                        let tap_endpoint=asuint(tap.w);
+                        if(tap_endpoint==0xffffffffu || (tap_endpoint!=0u && endpoint!=0u && tap_endpoint!=endpoint)) {continue;}
+                        let normal=decode_octahedron(unpackHalf2x16ToFloat(reflection_records[4u][neighbor]));
+                        let affinity=pow(saturate(dot(normal,site.normal)),32.);
+                        light+=reflection_exchange(own.rgb,tap.rgb,mass,tap_response*tap_count,stride,affinity);
+                    }
+                  }}
                 }
-              }}
             }
+            sum+=light-reflection_bsdf_environment(site.bsdf)*count;
         }
-        sum+=light-reflection_bsdf_environment(site.bsdf)*count;
+    }
+    if(!finished && slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
+        loop_exhausted(slots.slot_limit,slots.slot_limit,REG_LOOP_SITE_REFLECTION_GATHER_SAMPLES);
     }
     output[gid]=float4(sum/float(frame.sampling.w),1.);
 }

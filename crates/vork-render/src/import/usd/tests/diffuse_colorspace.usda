@@ -1,0 +1,53 @@
+#usda 1.0
+( metersPerUnit = 1 )
+def Mesh "Triangle" ( prepend apiSchemas = ["MaterialBindingAPI"] )
+{
+    rel material:binding = </Declared>
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+}
+def Mesh "Other" ( prepend apiSchemas = ["MaterialBindingAPI"] )
+{
+    rel material:binding = </Undeclared>
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(2, 0, 0), (3, 0, 0), (2, 1, 0)]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+}
+def Material "Declared"
+{
+    token outputs:surface.connect = </Declared/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Declared/Image.outputs:rgb>
+        token outputs:surface
+    }
+    def Shader "Image"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @color.exr@
+        token inputs:sourceColorSpace = "sRGB"
+        float3 outputs:rgb
+    }
+}
+def Material "Undeclared"
+{
+    token outputs:surface.connect = </Undeclared/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Undeclared/Image.outputs:rgb>
+        token outputs:surface
+    }
+    def Shader "Image"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @color.exr@
+        float3 outputs:rgb
+    }
+}

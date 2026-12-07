@@ -1,4 +1,5 @@
 main_vs vertex
 opaque_single_depth_vs vertex
+opaque_depth_fs fragment
 opaque_single_depth_fs fragment
 shadow_vs vertex

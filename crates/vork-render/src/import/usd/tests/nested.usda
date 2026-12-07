@@ -1,0 +1,106 @@
+#usda 1.0
+( metersPerUnit = 1 )
+def PointInstancer "Scatter"
+{
+    rel prototypes = </Scatter/L01>
+    int[] protoIndices = [0, 0]
+    point3f[] positions = [(0, 0, 0), (1, 0, 0)]
+
+    def PointInstancer "L01"
+    {
+        rel prototypes = </Scatter/L02>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (1, 0, 0)]
+    }
+    def PointInstancer "L02"
+    {
+        rel prototypes = </Scatter/L03>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (2, 0, 0)]
+    }
+    def PointInstancer "L03"
+    {
+        rel prototypes = </Scatter/L04>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (4, 0, 0)]
+    }
+    def PointInstancer "L04"
+    {
+        rel prototypes = </Scatter/L05>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (8, 0, 0)]
+    }
+    def PointInstancer "L05"
+    {
+        rel prototypes = </Scatter/L06>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (16, 0, 0)]
+    }
+    def PointInstancer "L06"
+    {
+        rel prototypes = </Scatter/L07>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (32, 0, 0)]
+    }
+    def PointInstancer "L07"
+    {
+        rel prototypes = </Scatter/L08>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (64, 0, 0)]
+    }
+    def PointInstancer "L08"
+    {
+        rel prototypes = </Scatter/L09>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (128, 0, 0)]
+    }
+    def PointInstancer "L09"
+    {
+        rel prototypes = </Scatter/L10>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (256, 0, 0)]
+    }
+    def PointInstancer "L10"
+    {
+        rel prototypes = </Scatter/L11>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (512, 0, 0)]
+    }
+    def PointInstancer "L11"
+    {
+        rel prototypes = </Scatter/L12>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (1024, 0, 0)]
+    }
+    def PointInstancer "L12"
+    {
+        rel prototypes = </Scatter/L13>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (2048, 0, 0)]
+    }
+    def PointInstancer "L13"
+    {
+        rel prototypes = </Scatter/L14>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (4096, 0, 0)]
+    }
+    def PointInstancer "L14"
+    {
+        rel prototypes = </Scatter/L15>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (8192, 0, 0)]
+    }
+    def PointInstancer "L15"
+    {
+        rel prototypes = </Scatter/Triangle>
+        int[] protoIndices = [0, 0]
+        point3f[] positions = [(0, 0, 0), (16384, 0, 0)]
+    }
+    def Mesh "Triangle"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}

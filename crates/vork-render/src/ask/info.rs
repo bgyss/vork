@@ -1,7 +1,6 @@
 use super::evaluation::{CpuScene, Pose};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use vork_scene::v2::BufferType;
 
 impl CpuScene {
     pub fn buffer(&self, name: &str, count: bool, range: Option<[usize; 2]>) -> Result<Value> {
@@ -10,7 +9,7 @@ impl CpuScene {
             "ask: unknown buffer {name:?}"
         );
         ensure!(
-            !crate::compute::writes_buffer(&self.scene, name),
+            !self.scene.writes_buffer(name),
             "not built yet: this answer needs the GPU program writing buffer {name:?}"
         );
         let buffer = self
@@ -27,27 +26,7 @@ impl CpuScene {
             first.checked_add(count).is_some_and(|end| end <= capacity),
             "ask: range exceeds buffer {name:?}; choose a slice within its count"
         );
-        let values = buffer
-            .words
-            .chunks_exact(buffer.width)
-            .skip(first)
-            .take(count)
-            .map(|words| {
-                let words = words
-                    .iter()
-                    .map(|&word| match buffer.element_type {
-                        BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 => json!(word as i32),
-                        BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4 => json!(word),
-                        _ => json!(f32::from_bits(word)),
-                    })
-                    .collect::<Vec<_>>();
-                if buffer.width == 1 {
-                    words.into_iter().next().unwrap()
-                } else {
-                    json!(words)
-                }
-            })
-            .collect::<Vec<_>>();
+        let values = buffer.element_type.rows(&buffer.words[first * buffer.width..(first + count) * buffer.width]);
         Ok(json!(values))
     }
 

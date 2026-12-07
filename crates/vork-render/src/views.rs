@@ -25,6 +25,9 @@ pub(crate) struct ViewDesc {
     pub extent: [u32; 2],
     pub path_budget: crate::raster_budget::Budget,
     pub passes: PassSet,
+    pub outputs: crate::compositor::Dependencies,
+    pub studio_workspace: Option<[u64; 2]>,
+    pub output_resolve: wgpu::ComputePipeline,
     /// Producer views, always earlier in the table. Only image outputs cross views.
     pub reads: Vec<ViewId>,
 }
@@ -63,22 +66,39 @@ impl ViewTable {
                 })
                 .collect()
         };
+        let resolve = pipelines::OutputResolve::for_effects(s.plan.effects);
+        let install_resolve = |outputs: crate::compositor::Dependencies| {
+            // Delivery without scene radiance uses the built-in output layout.
+            if outputs.beauty {
+                s.pipelines.install_output(r, resolve)
+            } else {
+                r.cached_pipelines(s.pipelines.raster_samples).install_output(r, resolve)
+            }
+        };
+        let workspace = |settings: &vork_scene::v2::Settings, outputs: crate::compositor::Dependencies, extent| {
+            (outputs.beauty && settings.studio_contact_enabled())
+                .then(|| crate::passes::resolve::studio_workspace(&r.device.limits(), extent, s.pipelines.raster_samples)).transpose()
+        };
         for (name, render) in order.iter().zip(image_renders) {
             let settings = s.scene.images[name]
                 .render
                 .as_ref()
                 .context("image view has no render source")?;
             let graph = s.scene.images[name].compositor();
-            let reads = dependencies(settings.root.as_deref(), graph, crate::compositor::dependencies(&s.compositor,graph).0, &producers)?;
+            let outputs = crate::compositor::dependencies(&s.compositor, graph).0;
+            let reads = dependencies(settings.root.as_deref(), graph, outputs, &producers)?;
             let id = ViewId(entries.len());
             entries.push(ViewDesc {
                 path_budget: Default::default(),
+                studio_workspace: workspace(&render.settings.settings, outputs, settings.resolution)?,
                 kind: ViewKind::Image {
                     name: name.clone(),
                     render: Box::new(render),
                 },
                 extent: settings.resolution,
                 passes: PassSet::Image,
+                outputs,
+                output_resolve: install_resolve(outputs)?,
                 reads,
             });
             producers.insert(name.clone(), id);
@@ -87,9 +107,12 @@ impl ViewTable {
         let camera = entries.len();
         entries.push(ViewDesc {
                 path_budget: Default::default(),
+            studio_workspace: workspace(&s.render.settings, s.main_outputs, s.render.resolution)?,
             kind: ViewKind::Camera(s.camera),
             extent: s.render.resolution,
             passes: PassSet::Camera,
+            outputs: s.main_outputs,
+            output_resolve: install_resolve(s.main_outputs)?,
             reads: dependencies(s.render.root.as_deref(), &s.render.compositor, s.main_outputs, &producers)?,
         });
         let table = Self {

@@ -189,7 +189,7 @@ impl TextDraw {
         palette_words: usize,
     ) -> Result<(wgpu::TextureView, wgpu::Buffer)> {
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-            eprintln!("canvas bitmap publish {width}x{height}, {palette_words} palette words");
+            let _ = writeln!(std::io::stderr(), "canvas bitmap publish {width}x{height}, {palette_words} palette words");
         }
         let pipeline = self.bitmap_pipeline(gpu, module)?;
         let (_, slot) = text_program_unit(module).context("missing bitmap program slot")?;

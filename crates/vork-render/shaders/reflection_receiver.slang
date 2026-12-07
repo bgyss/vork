@@ -1,3 +1,4 @@
+import loop_bound;
 // Coverage-aware receivers for scene ray reflections.
 import vork_constants;
 import vork_prelude;
@@ -8,7 +9,7 @@ import reflection_bsdf;
 import emitter_mesh_proposal;
 
 uint reflection_guide_at(uint pixel,uint world_class) {
-    return (pixel*REG_REFLECTION_CLASSES+world_class)*REG_VISIBILITY_REFLECTION_GUIDE_WORDS;
+    return pixel*REG_REFLECTION_CLASSES+world_class;
 }
 
 struct ReflectionLobe { float3 reflected; float roughness; };
@@ -19,17 +20,11 @@ ReflectionLobe reflection_response(float2 payload) {
     let reflected=encoded*encoded;let roughness=surface_reflection_roughness(payload.y);
     return ReflectionLobe(reflected,roughness);
 }
-struct ReflectionGuide { float4 position; float3 normal; float coverage; float roughness; };
-ReflectionGuide reflection_guide(StructuredBuffer<uint> guides,uint2 size,int2 pixel,uint world_class) {
-    let at=reflection_guide_at(uint(pixel.y)*size.x+uint(pixel.x),world_class);
-    return ReflectionGuide(asfloat(uint4(guides[at],guides[at+1u],guides[at+2u],guides[at+3u])),
-        decode_octahedron(unpackHalf2x16ToFloat(guides[at+4u])),asfloat(guides[at+5u]),asfloat(guides[at+6u]));
-}
 struct ReflectionSelection { int2 pixel; float source_tag; bool eligible; };
 ReflectionSelection reflection_receiver(StructuredBuffer<uint> guides,uint2 size,uint2 cell,uint world_class) {
     let pixel=min(int2(cell),int2(size)-1);
-    let guide=reflection_guide(guides,size,pixel,world_class);
-    return ReflectionSelection(pixel,1.,guide.position.w<1. && guide.coverage>0.);
+    let coverage=asfloat(guides[reflection_guide_at(uint(pixel.y)*size.x+uint(pixel.x),world_class)]);
+    return ReflectionSelection(pixel,1.,coverage>0.);
 }
 
 // A traced receiver and its geometric ray origin.
@@ -68,6 +63,7 @@ struct ReflectionSlots {
     uint2 size;
     uint dense;
     uint pool;
+    uint slot_limit;
     uint at;
     uint word;
     uint bits;
@@ -85,12 +81,14 @@ struct ReflectionSlots {
         this.pixel=uint(selected.y)*size.x+uint(selected.x);this.selected=selected;this.size=size;this.world_class=world_class;
         // Only opaque single-sample views omit the slot buffer. Transparent
         // views retain all merged receivers even with a single camera sample.
-        dense=0u;pool=0u;if (merged) {pool=slots[layout.head(pixel)];}at=0u;word=layout.masks;bits=0u;
+        dense=0u;pool=0u;slot_limit=1u;
+        if (merged) {pool=slots[layout.head(pixel)];slot_limit=REG_VISIBILITY_SLOTS+layout.pool_size(slots);}at=0u;word=layout.masks;bits=0u;
         site=(ReflectionSite)0;distance=0.;camera=ReflectionCamera(frame);
     }
     [mutating] bool next(StructuredBuffer<uint> slots,StructuredBuffer<uint> records[REG_VISIBILITY_REFLECTION_WORDS],StructuredBuffer<uint> sampling,Frame frame,out ReflectionSite receiver,out uint index) {
         receiver=(ReflectionSite)0;index=0u;
-        for (;;) {
+        for(uint scanned=0u;;scanned++) {
+            for(uint masks=0u;;masks++) {
             if (bits!=0u) {
                 let sample=(word-1u)*32u+firstbitlow(bits);bits&=bits-1u;
                 let at=frame.sampling.z+sample*2u;
@@ -100,14 +98,18 @@ struct ReflectionSlots {
                 index=uint(frame.temporal.x)*frame.sampling.w+sample;return true;
             }
             // A traceable slot's mask words, then the next slot.
-            if (word<last_word) {
+            if(word>=last_word) break;
+            if(loop_exhausted(masks,last_word-first_word,REG_LOOP_SITE_REFLECTION_MASK_SCAN)) return false;
                 bits=1u;if (merged) {bits=slots[at+REG_VISIBILITY_KEY_WORDS+word];}
-                word++;continue;
+                word++;
             }
+            if(dense>=(merged ? REG_VISIBILITY_SLOTS : 1u) && pool==0u) return false;
+            if(loop_exhausted(scanned,slot_limit,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
             if (dense<(merged ? REG_VISIBILITY_SLOTS : 1u)) {
                 at=layout.dense(pixel,dense++);
                 if (merged && slots[at]==0u) {dense=REG_VISIBILITY_SLOTS;continue;}
             } else if (pool!=0u) {
+                if(loop_invalid_index(pool-1u,slot_limit-REG_VISIBILITY_SLOTS,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
                 let entry=layout.entry(pool-1u);at=entry+1u;pool=slots[entry];
             } else {return false;}
             let base=layout.reflection(at,!merged);

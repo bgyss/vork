@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Build the version-matched optional OpenUSD component in a release workspace."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Ubuntu 22.04's system Python
+    import tomli as tomllib
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser()
+parser.add_argument("--work", type=Path, required=True)
+parser.add_argument("--output", type=Path, required=True)
+args = parser.parse_args()
+work = args.work.resolve()
+work.mkdir(parents=True, exist_ok=True)
+args.output.mkdir(parents=True, exist_ok=True)
+with (root / "Cargo.toml").open("rb") as manifest:
+    version = tomllib.load(manifest)["workspace"]["package"]["version"]
+target = {("Linux", "x86_64"): "linux-x64", ("Windows", "AMD64"): "windows-x64",
+          ("Darwin", "arm64"): "darwin-arm64"}[(platform.system(), platform.machine())]
+archive = args.output.resolve() / f"vork-usd-{version}-{target}.tar.gz"
+
+def checkout(name, repo, ref):
+    src = work / name
+    if not (src / ".git").exists():
+        subprocess.run(["git", "init", src], check=True)
+        subprocess.run(["git", "-C", src, "remote", "add", "origin", repo], check=True)
+    subprocess.run(["git", "-C", src, "fetch", "--depth=1", "origin", ref], check=True)
+    subprocess.run(["git", "-C", src, "checkout", "--detach", "FETCH_HEAD"], check=True)
+    return src
+
+usd = checkout("openusd", "https://github.com/PixarAnimationStudios/OpenUSD.git",
+    "363a7c8da8d1937072a5f0989e91faf72eb1fa76")
+# The .usdc reader takes untrusted files: dist/usd/patches carries upstream's crate
+# hardening released after v25.11, then ours. Reapply onto a clean tree so a reused
+# work directory gets exactly this series.
+subprocess.run(["git", "-C", usd, "reset", "--hard", "--quiet"], check=True)
+subprocess.run(["git", "-C", usd, "apply", *sorted((root / "dist/usd/patches").glob("*.patch"))],
+               check=True)
+tbb = checkout("oneTBB", "https://github.com/uxlfoundation/oneTBB.git",
+               "1c4c93fc5398c4a1acb3492c02db4699f3048dea")
+sdk = work / "sdk"
+macos_options = []
+if target == "darwin-arm64":
+    minimum = (root / "dist/macos-minimum.txt").read_text().strip()
+    macos_options = [
+        "-DCMAKE_OSX_ARCHITECTURES=arm64",
+        f"-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names",
+    ]
+
+def build(src, name, options):
+    builder = work / name
+    subprocess.run(["cmake", "-S", src, "-B", builder, f"-DCMAKE_INSTALL_PREFIX={sdk}",
+                    f"-DCMAKE_PREFIX_PATH={sdk}", "-DCMAKE_BUILD_TYPE=Release",
+                    *macos_options, *options], check=True)
+    subprocess.run(["cmake", "--build", builder, "--config", "Release", "--target", "install",
+                    "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "8")], check=True)
+
+build(tbb, "build-tbb", ["-DTBB_TEST=OFF", "-DTBB_EXAMPLES=OFF", "-DCMAKE_INSTALL_LIBDIR=lib"])
+if target == "linux-x64":
+    subprocess.run([root / "dist/usd/package-linux", usd, work/"build-usd", archive, sdk, tbb], check=True)
+else:
+    build(usd, "build-usd", ["-DPXR_ENABLE_PYTHON_SUPPORT=OFF", "-DPXR_PREFER_SAFETY_OVER_SPEED=ON", *[
+        f"-DPXR_BUILD_{name}=OFF" for name in ("IMAGING","USD_IMAGING","TESTS","EXAMPLES",
+        "TUTORIALS","USD_TOOLS","EXEC","USD_VALIDATION")]])
+    subprocess.run([sys.executable, root/"dist/usd/package-sdk.py", sdk, usd, tbb, archive], check=True)

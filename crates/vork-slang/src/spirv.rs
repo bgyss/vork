@@ -19,6 +19,19 @@ pub fn allow_driver_inlining(code: &mut [u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Built-in compute Surface must leave acceleration-structure traversal to ray stages.
+pub fn check_compute_surface(code: &[u8]) -> anyhow::Result<()> {
+    for instruction in instructions(code)? {
+        let instruction = instruction?;
+        anyhow::ensure!(
+            instruction.opcode != ::spirv::Op::RayQueryInitializeKHR as u32,
+            "compute Surface contains OpRayQueryInitializeKHR at byte {}",
+            instruction.offset
+        );
+    }
+    Ok(())
+}
+
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -115,6 +128,30 @@ impl std::fmt::Display for RepeatedCallableLoop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 impl std::error::Error for RepeatedCallableLoop {}
+
+/// Audit candidate loops in instantiated kernels. A single query poll outside
+/// a loop needs no trip counter.
+pub fn check_query_loop_bounds(code: &[u8]) -> anyhow::Result<usize> {
+    check_loop_bounds(code, LoopScope::Queries)
+}
+
+/// Run the same induction proof on every compiled loop in an engine module.
+pub fn check_engine_loop_bounds(code: &[u8]) -> anyhow::Result<usize> {
+    check_loop_bounds(code, LoopScope::All)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopScope { All, Queries }
+
+fn check_loop_bounds(code: &[u8], scope: LoopScope) -> anyhow::Result<usize> {
+    let mut graph = callable_loops::Graph::default();
+    if scope == LoopScope::All { graph.collect_composite_ranges(); }
+    for item in instructions(code)? {
+        let i = item?;
+        graph.instruction(::spirv::Op::from_u32(i.opcode), i.bytes, i.offset)?;
+    }
+    graph.check_loop_bounds(scope)
+}
 
 /// Validate the final driver input, including modules loaded from cache.
 pub fn check_shader_shape(code: &[u8]) -> anyhow::Result<()> {
@@ -262,6 +299,94 @@ mod tests {
     }
 
     #[test]
+    fn compute_surface_rejects_ray_query_instructions() {
+        use ::spirv::Op;
+        let operand = Op::RayQueryInitializeKHR as u32;
+        assert!(check_compute_surface(&encode(&[(Op::Constant, &[1, 2, operand])])).is_ok());
+        let query = encode(&[(Op::RayQueryInitializeKHR, &[1, 2, 3, 4, 5, 6, 7, 8])]);
+        assert!(check_compute_surface(&query).unwrap_err().to_string().contains("OpRayQueryInitializeKHR"));
+    }
+
+    #[test]
+    fn query_loop_rejects_bypassed_guard_and_counter_reset() {
+        use ::spirv::Op::*;
+        let check = |bypass, reset| {
+            let next = if reset { 3 } else { 24 };
+            let incoming = [1, 20, 3, 10, next, 14];
+            let branch = [21, if bypass { 14 } else { 12 }, 15];
+            check_query_loop_bounds(&encode(&[
+                (TypeInt, &[1, 32, 0]), (Constant, &[1, 3, 0]), (Constant, &[1, 4, 1]),
+                (Function, &[80, 5, 0, 81]), (Label, &[10]), (Branch, &[11]),
+                (Label, &[11]), (Phi, &incoming), (LoopMerge, &[15, 14, 0]), (Branch, &[16]),
+                (Label, &[16]), (RayQueryProceedKHR, &[2, 21, 40]), (BranchConditional, &branch),
+                (Label, &[12]), (ULessThan, &[2, 22, 20, 41]), (BranchConditional, &[22, 14, 15]),
+                (Label, &[14]), (IAdd, &[1, 24, 20, 4]), (Branch, &[11]),
+                (Label, &[15]), (Return, &[]), (FunctionEnd, &[]),
+            ]))
+        };
+        assert_eq!(check(false, false).unwrap(), 1);
+        assert!(check(true, false).is_err());
+        assert!(check(false, true).is_err());
+    }
+
+    #[test]
+    fn engine_coverage_checks_wrapping_and_nonzero_initial_scale() {
+        use ::spirv::Op::*;
+        let check = |init, limit, stride, compare, update| {
+            check_engine_loop_bounds(&encode(&[
+                (EntryPoint,&[5,5,0x6e69616d,0]), (TypeInt, &[1,32,0]), (TypeBool,&[2]), (Constant,&[1,3,init]),
+                (Constant,&[1,4,stride]), (Constant,&[1,6,limit]),
+                (Function,&[80,5,0,81]), (Label,&[10]), (Branch,&[11]),
+                (Label,&[11]), (Phi,&[1,20,3,10,24,14]), (LoopMerge,&[15,14,0]),
+                (Branch,&[12]), (Label,&[12]), (compare,&[2,22,20,6]),
+                (BranchConditional,&[22,14,15]), (Label,&[14]), (update,&[1,24,20,4]),
+                (Branch,&[11]), (Label,&[15]), (Return,&[]), (FunctionEnd,&[]),
+            ]))
+        };
+        assert_eq!(check(1,12,2,SLessThan,IMul).unwrap(),1);
+        assert!(check(0,12,2,SLessThan,IMul).is_err());
+        assert!(check(1,i32::MAX as u32,2,SLessThan,IMul).is_err());
+        assert_eq!(check(7,16,2,ULessThanEqual,IAdd).unwrap(),1);
+        assert!(check(7,u32::MAX,2,ULessThan,IAdd).is_err());
+        assert_eq!(check(32,0,1,UGreaterThan,ISub).unwrap(),1);
+        assert_eq!(check(32,0,1,INotEqual,ShiftRightLogical).unwrap(),1);
+        assert_eq!(check(32,0,2,UGreaterThan,UDiv).unwrap(),1);
+        assert!(check(32,0,1,UGreaterThan,UDiv).is_err());
+    }
+
+    #[test]
+    fn engine_coverage_rejects_repacked_vector_as_stride_two_bound() {
+        use ::spirv::Op::*;
+        let code = encode(&[
+            (EntryPoint,&[5,5,0x6e69616d,0]), (TypeInt,&[1,32,0]), (TypeBool,&[2]),
+            (TypeInt,&[30,16,0]), (TypeVector,&[31,30,2]), (Constant,&[30,32,65535]),
+            (ConstantComposite,&[31,33,32,32]), (Constant,&[1,3,0]), (Constant,&[1,4,2]),
+            (Constant,&[1,34,1]), (TypeArray,&[35,31,34]), (ConstantComposite,&[35,36,33]),
+            (TypePointer,&[37,7,35]), (TypePointer,&[38,7,31]),
+            (Function,&[80,5,0,81]), (Label,&[10]), (Variable,&[37,39,7]),
+            (Store,&[39,36]), (AccessChain,&[38,40,39,3]), (Load,&[31,41,40]),
+            (Bitcast,&[1,6,41]), (Branch,&[11]), (Label,&[11]),
+            (Phi,&[1,20,3,10,24,14]), (LoopMerge,&[15,14,0]), (Branch,&[12]),
+            (Label,&[12]), (ULessThan,&[2,22,20,6]), (BranchConditional,&[22,14,15]),
+            (Label,&[14]), (IAdd,&[1,24,20,4]), (Branch,&[11]), (Label,&[15]),
+            (Return,&[]), (FunctionEnd,&[]),
+        ]);
+        assert!(check_engine_loop_bounds(&code).unwrap_err().to_string().contains("monotone induction"));
+    }
+
+    #[test]
+    fn engine_coverage_rejects_a_loop_without_a_query_or_counter() {
+        use ::spirv::Op::*;
+        let code = encode(&[
+            (EntryPoint,&[5,5,0x6e69616d,0]), (Function, &[80, 5, 0, 81]), (Label, &[10]), (Branch, &[11]),
+            (Label, &[11]), (LoopMerge, &[15, 14, 0]), (BranchConditional, &[2, 14, 15]),
+            (Label, &[14]), (Branch, &[11]), (Label, &[15]), (Return, &[]), (FunctionEnd, &[]),
+        ]);
+        assert_eq!(check_query_loop_bounds(&code).unwrap(), 0);
+        assert!(check_engine_loop_bounds(&code).is_err());
+    }
+
+    #[test]
     fn unknown_or_overflowing_member_size_fails_closed() {
         use ::spirv::{Op, StorageClass};
         let storage = StorageClass::IncomingCallableDataKHR as u32;
@@ -279,11 +404,18 @@ mod tests {
     #[test]
     fn raygen_budget_counts_inlined_sites_in_reachable_blocks() {
         use ::spirv::Op::*;
-        let check = |extra: bool| {
-            let mut ir: Vec<(::spirv::Op, &[u32])> = vec![
-                (EntryPoint, &[5313, 1, 97]), (Function, &[80, 1, 0, 81]), (Label, &[10]),
+        let check = |extra: bool, dynamic_payload_access: bool| {
+            let mut ir: Vec<(::spirv::Op, &[u32])> = vec![(EntryPoint, &[5313, 1, 97])];
+            if dynamic_payload_access {
+                ir.extend_from_slice(&[
+                    (TypePointer, &[8, ::spirv::StorageClass::CallableDataKHR as u32, 80]),
+                    (AccessChain, &[8, 6, 5, 4]),
+                ]);
+            }
+            ir.extend_from_slice(&[
+                (Function, &[80, 1, 0, 81]), (Label, &[10]),
                 (FunctionCall, &[80, 20, 2]), (FunctionCall, &[80, 21, 2]),
-            ];
+            ]);
             if extra { ir.push((ExecuteCallableKHR, &[92, 93])); }
             ir.extend_from_slice(&[
                 (Return, &[]), (Label, &[12]), (ExecuteCallableKHR, &[92, 93]),
@@ -294,8 +426,9 @@ mod tests {
             ]);
             check_shader_shape(&encode(&ir))
         };
-        check(false).unwrap();
-        assert!(check(true).unwrap_err().to_string().contains("5 sites"));
+        check(false, false).unwrap();
+        assert!(check(true, false).unwrap_err().to_string().contains("5 sites"));
+        assert!(check(true, true).unwrap_err().to_string().contains("dynamic payload access"));
     }
 
     #[test]

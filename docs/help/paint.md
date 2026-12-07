@@ -1,4 +1,5 @@
 CANVAS PAINT
+For a first motion-graphics clip, see vork help 2d.
 Set fill or stroke to {"material":"cloth"} to shade the covered part of a 2D path or text run.
 An inline material such as {"material":{"program":"bands","inputs":{"cut":0.6}}}
 also works. A plain string selects a CSS paint. Named materials can share a program
@@ -27,7 +28,6 @@ endpoint value (0 or 1). A closed subpath wraps from 1 to 0 at its start.
 c.stroke_uv.y is 0 on the left edge and 1 on the right edge, walking in path direction.
 On fills both components are zero. Use fwidth for antialiased bands inside the shape.
 
-Example: examples/motion-graphics/path-paint/scene.json.
 
 For text, c.position spans the laid-out text in local pixels and c.uv spans its box.
 c.glyph_box is the grapheme ink rectangle (left, top, right, bottom). c.glyph_uv

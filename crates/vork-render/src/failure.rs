@@ -165,8 +165,9 @@ pub fn suggests_setup(error: &anyhow::Error) -> bool {
 /// known to be the scene's: it exits 4 with the device, encoder and setup failures.
 pub fn exit_code(error: &anyhow::Error) -> u8 {
     match kind(error) {
-        Some(FailureKind::Usage) => 2,
+        Some(FailureKind::Usage | FailureKind::Output) => 2,
         Some(FailureKind::Scene) => 3,
+        Some(FailureKind::BufferValue) => 6,
         Some(FailureKind::Device | FailureKind::Setup) => 4,
         None if filesystem(error) => 5,
         None => 4,

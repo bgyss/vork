@@ -1,4 +1,5 @@
 NODES
+For a first motion-graphics clip, see vork help 2d.
 Look up a node field with `vork help field node.font-size`. Type-specific fields
 are flat siblings of `type`; type: node has only common fields.
 `vork help text`, `vork help path`, `vork help mesh`, `vork help camera`, `vork help light` and
@@ -11,20 +12,35 @@ Worlds placed in a canvas use the scene's render.motion_blur and render.aovs and
 A world can use its AOVs in its compositor. The canvas receives the world's color picture.
 Visibility per ray type is ANDed with ancestors. pass_index is inherited; otherwise IDs
 are assigned stably in meta.json (0 = background).
-Assets load .glb, .gltf and .fbx files. FBX animation stack names select clips. In asset.nodes and asset.materials, use:
+extras holds any JSON object for tools, such as their own node IDs. Rendering ignores it;
+read it back with vork ask, and a session open that changes only extras keeps the installation.
+Assets load .glb, .gltf, .fbx and OpenUSD stages (.usd, .usda and .usdc). Install the USD reader with vork setup --usd or vork setup --all. Asset textures may be PNG, JPEG or OpenEXR (any compression; a one-channel map such as roughness reads as grey data). A USD face with no area or a twisted outline is dropped with a warning. USD skeletons, skins, blend shapes and their animation play as the asset clip; joints are named by their skeleton path and joint path, such as /Rig/Skel/Hips/Spine, and blend shapes are morph targets named as in skel:blendShapes. FBX animation stack names select clips. In asset.nodes and asset.materials, use:
 - A full source path such as /Body/Head. Escape literal %, / and # in each name as %25, %2F and %23.
 - A unique leaf name such as Head. An ambiguous name lists its candidate paths.
 - #N for a glTF node or material index, or an FBX source ID.
 - Name#N for same-name siblings. Their full paths include this suffix too.
+USD uses composed prim paths such as /Asset/Links/strap. Numeric-only #N selectors require a format with persistent numeric identities. Guide and proxy meshes supply physics inputs while default and render meshes supply visible surfaces.
+USD meshes draw their control cage by default. Author `custom uniform int vork:subdivisionLevel = 2` on a Catmull–Clark or bilinear mesh to refine it during import.
 For example, a glTF node override can use /Car/Wheel#3. An FBX material named Paint/Red
 can use /Materials/Paint%2FRed. The * material binding sets all slots before specific overrides.
+Set materials on an imported mesh node to change one part of an asset.
+<!-- help-example asset-override -->
+  {"type":"asset","file":"bottle.glb","nodes":{"Cap":{"materials":{"Paint":"blue"}}}}
+<!-- /help-example -->
+Here blue is a scene material. Inline materials work too. The cap uses blue even if
+another node uses the same mesh and Paint slot. Other nodes keep the asset-wide
+binding or the file's material. A node's * binding includes unassigned primitives.
+To change a child mesh, address it by its own node name.
 In the scene, prefix an imported node's unique leaf name with the asset node's name and /,
 for example car/Wheel. FBX leaves keep the escapes above. An unnamed node or repeated
 leaf uses asset/#N, for example car/#73 for FBX source ID 73 or car/#3 for glTF index 3.
 Use the scene name for node queries, targets and focus. Imported tracks take the asset
 and the node key as separate path segments.
+Boolean and bevel operands use the asset node's name and / followed by an override
+key, for example car/Wheel, car/#3, or car//Chassis/Wheel#3 for a full source path.
+Use a closed static mesh. Bake skinning, morphs and animated transforms before modelling.
 Inspect an asset with vork ask (vork help ask).
-Imported joints are not target, focus or attachment addresses.
+Cameras can aim at and focus on imported joints. Parenting to imported joints remains unsupported.
 Keep even unselected glTF nodes acyclic; repair child references at the reported node index
 or re-export.
 

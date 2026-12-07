@@ -675,10 +675,6 @@ fn quadratic_segments_are_degree_elevated() {
     assert!(points.iter().any(|p| matches!(p, PathPoint::Curve { .. })));
 }
 
-/// `arc_to_beziers` rebuilds its endpoint through cos/sin, so the last cubic
-/// lands a few ulps away from the arc's declared end while the path cursor
-/// moves there exactly. The converter must pin that tip, or the hairline gap
-/// reads to flo_curves as a self-intersection.
 #[test]
 fn arc_expansion_is_exactly_continuous() {
     // An arc-heavy "ellipse": four quarter arcs with an odd rotation, so the

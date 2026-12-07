@@ -2,7 +2,6 @@
 """Package each supported platform identically. Does not publish anything."""
 import argparse
 import gzip
-import hashlib
 import json
 import lzma
 from pathlib import Path
@@ -13,22 +12,63 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from build_receipt import read_build_receipt
-from release_platforms import PLATFORMS, WINDOWS
-from shader_bundle import package as package_shaders, verify_archive_seeds
-from release_inventory import RELEASE_MANIFEST, archive_inputs, example_payload, stage_library_inputs
+from build_receipt import digest, read_build_receipt
+from package_native import dependency_manifests, signed_dependencies, verify_native_executables
+from release_platforms import PLATFORMS, WINDOWS, archive_name, compact_name
+from shader_bundle import package_release_shaders as package_shaders, verify_archive_seeds, linux_seed_assets, SEED_INDEX
+from release_payload import stage_archive_payload
 from runtime_platform import check_runtime_platform, macos_manifest
+from vdb_dist import stage_take_io
 
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+def pack_tar_pair(stage, archive, compact):
+    with tarfile.open(archive, 'w:gz') as tar:
+        for path in sorted(stage.iterdir()):
+            tar.add(path, arcname=path.name)
+    # Recompress the gzip's tar stream so both archives hold the same bytes.
+    with gzip.open(archive, 'rb') as source, lzma.open(compact, 'wb', preset=9) as target:
+        shutil.copyfileobj(source, target, 1 << 20)
+    return [archive, compact]
+
+
+def write_checksums(output, archives):
+    sums = output / 'SHA256SUMS'
+    rows = sums.read_text(encoding='utf-8').splitlines() if sums.exists() else []
+    names = {archive.name for archive in archives}
+    rows = [r for r in rows if r.split()[-1] not in names]
+    rows += [f'{digest(archive)}  {archive.name}' for archive in archives]
+    sums.write_text('\n'.join(sorted(rows)) + '\n', encoding='utf-8', newline='\n')
+    for archive in archives:
+        print(f'{archive}: {archive.stat().st_size} bytes')
 
 
 ROOT = Path(__file__).resolve().parents[1]
-p = argparse.ArgumentParser(description=__doc__)
+p = argparse.ArgumentParser(description=__doc__,
+                            epilog='Use archive-macos --help to repackage a staged macOS tree.')
+if sys.argv[1:2] == ['archive-macos']:
+    p = argparse.ArgumentParser(prog=f'{p.prog} archive-macos',
+                                description='Archive a staged macOS release tree after signing.')
+    p.add_argument('tree', type=lambda path: Path(path).resolve())
+    p.add_argument('--output', type=lambda path: Path(path).resolve(), required=True)
+    a = p.parse_args(sys.argv[2:])
+    if not a.tree.is_dir() or a.output.is_relative_to(a.tree):
+        p.error('expected a staged tree and an output directory outside it')
+    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    a.output.mkdir(parents=True, exist_ok=True)
+    platform = 'darwin-arm64'
+    for name, relative in dependency_manifests(platform).items():
+        manifest = a.tree / relative
+        manifest.write_bytes(signed_dependencies(manifest.read_bytes(), a.tree / name))
+    verify_native_executables(a.tree, platform)
+    archive = a.output / archive_name(version, platform)
+    compact = a.output / compact_name(version, platform)
+    write_checksums(a.output, pack_tar_pair(a.tree, archive, compact))
+    sys.exit(0)
+
 p.add_argument('--binary', type=Path, required=True)
 p.add_argument('--platform', choices=PLATFORMS, required=True)
 p.add_argument('--output', type=Path, required=True)
+p.add_argument('--take-io', type=Path, required=True, help='version-matched native take I/O helper archive')
+p.add_argument('--usd', type=Path, help='version-matched optional OpenUSD reader archive')
 p.add_argument('--shader-cache', type=Path, help='Portable bundle from scripts/prepare-shaders; defaults to shaders beside the binary')
 p.add_argument('--slang-toolchain', type=Path, required=True, help='Pinned Slang toolchain directory; its compiler, runtime libraries and notices ship')
 p.add_argument('--oidn-toolchain', type=Path, required=True, help='Pinned OIDN distribution from scripts/install-oidn; its runtime libraries and notices ship')
@@ -45,6 +85,10 @@ if len(reported) < 2 or reported[0] != 'vork' or reported[1] != cargo_version:
 commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
 if reported != ['vork', cargo_version, '(commit', commit + ';', 'API', 'v2)']:
     p.error(f'binary source identity {reported!r} does not match full source commit {commit}')
+if a.usd:
+    name = f'vork-usd-{cargo_version}-{a.platform}.tar.gz'
+    if a.usd.name != name or not a.usd.is_file():
+        p.error(f'expected USD component {name}: {a.usd}')
 windows = a.platform == WINDOWS
 if windows and not (a.msvc_runtime and a.msvc_runtime.is_dir()):
     p.error('windows-x64 needs --msvc-runtime: OIDN imports the VC++ runtime, which ships app-local beside it')
@@ -109,52 +153,7 @@ def copy_selected(source, destination, patterns):
                 shutil.copy2(f, target)
 
 
-# Visual C++ runtime DLL names (the Microsoft.VC14x.CRT redist set). UCRT
-# (api-ms-win-crt-*, ucrtbase) is part of Windows 10 and later and is not shipped.
-VC_RUNTIME = ('vcruntime', 'msvcp', 'concrt', 'vccorlib', 'vcamp', 'vcomp')
-
-
-def pe_imports(path):
-    """DLL names in a PE file's import and delay-import tables."""
-    import struct
-    d = path.read_bytes()
-    pe = struct.unpack_from('<I', d, 0x3c)[0]
-    if d[pe:pe + 4] != b'PE\0\0':
-        p.error(f'{path} is not a PE file')
-    sections, optional_size = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
-    optional = pe + 24
-    directories = optional + (112 if struct.unpack_from('<H', d, optional)[0] == 0x20b else 96)
-    table = [struct.unpack_from('<8sIIII', d, optional + optional_size + i * 40)[1:] for i in range(sections)]
-    def offset(rva):
-        return next(rva - va + raw for size, va, raw_size, raw in table if va <= rva < va + max(size, raw_size))
-    names = []
-    for index, step, field in ((1, 20, 12), (13, 32, 4)):
-        rva = struct.unpack_from('<I', d, directories + index * 8)[0]
-        if not rva:
-            continue
-        entry = offset(rva)
-        while (name := struct.unpack_from('<I', d, entry + field)[0]):
-            start = offset(name)
-            names.append(d[start:d.index(b'\0', start)].decode('ascii'))
-            entry += step
-    return names
-
-
-def ship_vc_runtime(directory):
-    """Copy the VC++ runtime DLLs that this directory's DLLs/EXEs import (transitively) beside them."""
-    pending = sorted(f for f in directory.iterdir() if f.suffix.lower() in ('.dll', '.exe'))
-    present = {f.name.lower() for f in pending}
-    redist = {f.name.lower(): f for f in a.msvc_runtime.glob('*.dll')}
-    while pending:
-        for name in pe_imports(pending.pop()):
-            if not name.lower().startswith(VC_RUNTIME) or name.lower() in present:
-                continue
-            if name.lower() not in redist:
-                p.error(f'{a.msvc_runtime} has no {name}, which {directory.name} imports')
-            shutil.copy2(redist[name.lower()], directory / redist[name.lower()].name)
-            present.add(name.lower())
-            pending.append(directory / redist[name.lower()].name)
-
+from msvc_runtime import ship_vc_runtime
 
 a.output.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(dir=a.output) as tmp:
@@ -175,97 +174,59 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     if not adapter.is_file():
         p.error('Slang filesystem adapter missing beside binary; rebuild the workspace')
     shutil.copy2(adapter, stage / adapter_name)
+    try:
+        stage_take_io(a.take_io, cargo_version, a.platform, stage)
+        verify_native_executables(stage, a.platform)
+    except (OSError, ValueError) as error:
+        p.error(str(error))
     shaders = a.shader_cache or a.binary.resolve().parent / 'shaders'
     if not shaders.is_dir():
         p.error('portable shaders are required: run scripts/prepare-shaders with this binary before packaging')
     package_shaders(stage / ('vork.exe' if windows else 'vork'), shaders, stage / 'shaders')
     expected_seeds = {p.name: digest(p) for p in (stage / 'shaders/pipeline-seeds').glob('*.vorkseed')}
+    seed_assets = []
+    if a.platform == 'linux-x64' and expected_seeds:
+        directory = stage / 'shaders/pipeline-seeds'
+        index = linux_seed_assets(sorted(directory.iterdir()), cargo_version, a.output)
+        (stage / SEED_INDEX).write_bytes(index)
+        seed_assets = [a.output / item['name'] for item in json.loads(index)['seeds'].values()]
+        shutil.rmtree(directory)
+        expected_seeds = {}
     for source, name, patterns in [(a.slang_toolchain, 'slang', SLANG[a.platform]), (a.oidn_toolchain, 'oidn', OIDN[a.platform])]:
         copy_selected(source, stage / name, patterns)
     if windows:
         # vork.exe and Slang are static-CRT; OIDN's DLLs import MSVCP140/VCRUNTIME140.
         # vork loads OIDN with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, so its dependencies resolve here.
         for directory in (stage, stage / 'slang/bin', stage / 'oidn/bin'):
-            ship_vc_runtime(directory)
+            ship_vc_runtime(directory, a.msvc_runtime)
     try:
         check_runtime_platform((f for f in stage.rglob('*') if f.is_file()), a.platform)
     except ValueError as error:
         p.error(str(error))
-    sdk = ROOT / 'packages/ts'
-    if not (sdk / 'dist/index.js').exists():
-        p.error('Build the vendored SDK first: cd packages/ts && npm ci && npm run build')
-    # This manifest also owns release carry-over's shipped source inventory.
-    for entry in archive_inputs():
-        source = ROOT / entry['source']
-        target = stage / entry['destination']
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_dir():
-            shutil.copytree(source, target,
-                            ignore=shutil.ignore_patterns(*entry.get('ignore', [])))
-        else:
-            shutil.copy2(source, target)
     try:
-        library_inputs = stage_library_inputs(stage / ('vork.exe' if windows else 'vork'), ROOT, stage)
-        manifest = stage / RELEASE_MANIFEST
-        release_metadata = json.loads(manifest.read_text(encoding='utf-8'))
-        release_metadata['library_inputs'] = library_inputs
-        manifest.write_text(json.dumps(release_metadata, indent=2) + '\n', encoding='utf-8')
+        stage_archive_payload(stage / ('vork.exe' if windows else 'vork'), ROOT, stage)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         p.error(str(error))
-    # Match the public source payload, never sweep the private checkout or downloads.
-    for relative in example_payload():
-        path = Path(relative)
-        if path.is_absolute() or '..' in path.parts or not (path.parts[0] == 'examples' or path.parts[:2] == ('skills', 'vork')):
-            p.error(f'invalid example payload path: {relative}')
-        source = ROOT / path
-        if source.is_symlink() or not source.is_file():
-            p.error(f'missing or symlink example payload input: {relative}')
-        target = stage / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-    metadata = json.loads((sdk / 'package.json').read_text(encoding='utf-8'))
-    # Archives flatten dist/ into sdk/; keep the canonical public entry points.
-    def archive_exports(value):
-        if isinstance(value, dict):
-            return {key: archive_exports(entry) for key, entry in value.items()}
-        if isinstance(value, list):
-            return [archive_exports(entry) for entry in value]
-        return './' + value[len('./dist/'):] if isinstance(value, str) and value.startswith('./dist/') else value
-    archive_metadata = {key: metadata[key] for key in ('name', 'version', 'type', 'license', 'engines')}
-    archive_metadata['exports'] = archive_exports(metadata['exports'])
-    (stage / 'sdk/package.json').write_text(json.dumps(archive_metadata, indent=2) + '\n', encoding='utf-8')
-    # Separately licensed integrations stay out of release archives.
-    if any('integrations' in f.relative_to(stage).parts for f in stage.rglob('*')):
-        p.error('release archive must not include integrations/')
     if a.platform == 'darwin-arm64':
         (stage / 'macos-runtime.json').write_text(json.dumps(macos_manifest(stage), indent=2) + '\n')
-    archive = a.output / f'vork-{cargo_version}-{a.platform}.{"zip" if windows else "tar.gz"}'
+    archive = a.output / archive_name(cargo_version, a.platform)
     if windows:
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
             for f in sorted(stage.rglob('*')):
                 z.write(f, f.relative_to(stage).as_posix())
+        archives = [archive]
     else:
-        with tarfile.open(archive, 'w:gz') as tar:
-            for f in sorted(stage.iterdir()):
-                tar.add(f, arcname=f.name)
-    archives = [archive]
-    if not windows:
-        # The smaller download for installers that can read xz: the .tar.gz's own tar stream, recompressed,
-        # so both archives hold the same bytes (cut-release refuses a pair whose streams differ).
-        compact = archive.with_name(archive.name.removesuffix('.gz') + '.xz')
-        with gzip.open(archive, 'rb') as source, lzma.open(compact, 'wb', preset=9) as target:
-            shutil.copyfileobj(source, target, 1 << 20)
-        archives.append(compact)
+        archives = pack_tar_pair(stage, archive, a.output / compact_name(cargo_version, a.platform))
         if expected_seeds:
             for path in archives:
                 verify_archive_seeds(path, expected_seeds)
-        else:
+        elif not seed_assets:
             print(f'WARNING: {a.platform} archive has no native pipeline seed', file=sys.stderr)
-    sums = a.output / 'SHA256SUMS'
-    rows = sums.read_text(encoding='utf-8').splitlines() if sums.exists() else []
-    names = {archive.name for archive in archives}
-    rows = [r for r in rows if r.split()[-1] not in names]
-    rows += [f'{digest(archive)}  {archive.name}' for archive in archives]
-    sums.write_text('\n'.join(sorted(rows)) + '\n', encoding='utf-8', newline='\n')
-    for archive in archives:
-        print(f'{archive}: {archive.stat().st_size} bytes')
+    write_checksums(a.output, archives + seed_assets)
+    if a.usd:
+        component = a.output / 'usd'
+        component.mkdir(exist_ok=True)
+        usd = component / a.usd.name
+        if a.usd.resolve() != usd.resolve():
+            shutil.copyfile(a.usd, usd)
+        write_checksums(component, [usd])

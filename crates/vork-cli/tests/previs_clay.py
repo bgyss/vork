@@ -42,14 +42,7 @@ class ClayPictures(unittest.TestCase):
         profile.write_text(json.dumps({
             "version": 1,
             "base": "std/previs",
-            "raster": {
-                "pinhole_instant": True,
-                "max_direct_lights": 4,
-                "scalar_coverage_only": False,
-                "emissive_ray_lighting": False,
-            },
-            "settings": {"seed": 0, "denoise": False},
-            "clay": {"albedo": 0.5, "lighting": "scene"},
+            "fragment": None,
         }))
         return str(profile)
 
@@ -68,6 +61,53 @@ class ClayPictures(unittest.TestCase):
 
     def assert_same(self, first, second, tolerance=1):
         self.assertLessEqual(max(high for _, high in ImageChops.difference(first, second).getextrema()), tolerance)
+
+    def test_custom_material_warning(self):
+        document = scene(program="custom")
+        document["nodes"][0]["material"]["inputs"] = {}
+        document["programs"] = {"custom": {"source": """
+            import vork;
+            struct Inputs {};
+            Closure surface(ShadingContext ctx, Inputs inputs) {
+                return unlit(float3(1., 0., 0.));
+            }
+        """}}
+        document["materials"]["other"] = {"program": "custom"}
+        document["materials"]["unused"] = {"program": "custom"}
+        document["nodes"].extend([
+            {**document["nodes"][1], "name": "repeat", "translation": [-1, 0, 0]},
+            {**document["nodes"][1], "name": "other", "translation": [1, 0, 0],
+             "materials": ["other"]},
+        ])
+        source = self.root / "custom.json"
+        source.write_text(json.dumps(document))
+        profile = self.root / "material.json"
+        profile.write_text(json.dumps({
+            "version": 1, "base": "std/previs", "shading": "material",
+        }))
+        for name, settings, expected in (
+            ("clay", "std/previs", 1), ("material", str(profile), 0)
+        ):
+            with self.subTest(shading=name):
+                output = self.root / f"custom-{name}.png"
+                run = subprocess.run(
+                    [os.environ.get("VORK_BIN", "vork"), "render", str(source),
+                     "--profile", settings, "--at", "0", "--out", str(output)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                receipt = json.loads(output.with_suffix(".png.meta.json").read_text())
+                warnings = [entry for entry in receipt["warnings"]
+                            if entry["code"] == "clay_custom_materials"]
+                self.assertEqual(len(warnings), expected, receipt)
+                self.assertEqual(
+                    run.stderr.count("Clay shading replaced the appearance of custom materials"),
+                    expected, run.stderr,
+                )
+                if expected:
+                    self.assertEqual(warnings[0]["requested"]["materials"], ["other", "subject"])
+                    self.assertIn(warnings[0]["dropped"], run.stderr)
+                    self.assertIn("shading: material", warnings[0]["dropped"])
 
     def test_capture_preserves_clay_and_pinhole(self):
         document = scene({"base_color": [1, 0, 0]})
@@ -141,14 +181,67 @@ class ClayPictures(unittest.TestCase):
         document = scene()
         # Slanted edges cross the visibility lattice at different subpixel phases.
         document["nodes"][-1]["rotation"] = [0, 0, 0.258819, 0.965926]
+        document["render"]["motion_blur"] = {"shutter": 0}
         reference = self.render("closed-shutter", document, at=1)
         document["render"]["motion_blur"] = {"shutter": 1}
         actual = self.render("open-shutter", document, at=1)
         for name in ("open-shutter", "closed-shutter"):
             timings = json.loads((self.root / f"{name}.png.timings.json").read_text())
             self.assertEqual(timings["render_settings"]["samples"], 8)
-            self.assertEqual(timings["samples"][0]["sample_count"], 1, name)
+            self.assertEqual(timings["samples"][0]["sample_count"], 8, name)
         self.assert_same(reference, actual)
+
+    def test_starter_geometry_survives_retention_and_denoising(self):
+        starter = Path(__file__).resolve().parents[3] / "examples" / "first-scene.json"
+        binary = os.environ.get("VORK_BIN", "vork")
+        retained = self.root / "retained.png"
+        retained_denoised = self.root / "retained-denoised.png"
+        denoised = self.root / "denoised.png"
+        requests = [
+            {"op": "open", "scene": str(starter)},
+            {"op": "render", "profile": "std/previs", "out": str(retained),
+             "set": {"resolution": "320x180", "samples": 2}},
+            {"op": "render", "profile": "std/previs", "out": str(retained_denoised),
+             "set": {"resolution": "320x180", "samples": 2, "denoise": True}},
+            {"op": "close"},
+        ]
+        output = subprocess.check_output(
+            [binary, "session"], text=True,
+            input="".join(json.dumps(request) + "\n" for request in requests),
+        )
+        replies = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(len(replies), len(requests))
+        for reply in replies:
+            self.assertTrue(reply["ok"], reply)
+        subprocess.run(
+            [binary, "render", str(starter), "--profile", "std/previs",
+             "--set", "resolution=320x180", "--set", "samples=2",
+             "--set", "denoise=true", "--out", str(denoised)], check=True,
+        )
+        for path in (retained, retained_denoised, denoised):
+            with self.subTest(mode=path.stem), Image.open(path) as image:
+                # The camera targets the sphere. Display dithering can vary a
+                # flat background by two codes across the frame.
+                self.assertGreater(image.getpixel((160, 90))[0] - image.getpixel((0, 0))[0], 12)
+
+    def test_standalone_raster_profiles_draw_starter_sphere(self):
+        starter = Path(__file__).resolve().parents[3] / "examples" / "first-scene.json"
+        for profile in ("previs", "final"):
+            with self.subTest(profile=profile):
+                output = self.root / f"starter-{profile}.png"
+                subprocess.run(
+                    [os.environ.get("VORK_BIN", "vork"), "render", str(starter),
+                     "--profile", f"std/{profile}", "--set", "resolution=320x180",
+                     "--set", "samples=2", "--set", "denoise=false", "--out", str(output)],
+                    check=True,
+                )
+                with Image.open(output) as image:
+                    # The camera targets the sphere. Compare two patches so
+                    # display dithering cannot pass for foreground coverage.
+                    green = image.getchannel("G")
+                    center = green.crop((152, 82, 168, 98))
+                    sky = green.crop((8, 8, 24, 24))
+                    self.assertGreater(sum(center.getdata()) - sum(sky.getdata()), 12 * 256)
 
     def test_uniform_grey_is_independent_of_object_identity(self):
         document = scene()

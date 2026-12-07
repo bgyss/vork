@@ -31,9 +31,7 @@ float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool
             let f=c.specular_color*(unit_fresnel ? 1. : fresnel(cosine,dielectric_ior(c)));
             float3 reflected;
             if (sheet) {
-                var interface_f=float3(fresnel(cosine,dielectric_ior(c)));
-                if (c.thin_film_weight>0. && c.thin_film_thickness>0.) {interface_f=lerp(interface_f,film_dielectric(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness),c.thin_film_weight);}
-                reflected=c.specular_color*(2.*interface_f/(1.+interface_f));
+                reflected=c.specular_color*dielectric_reflectance(c,cosine,true);
             } else {reflected=unit_fresnel ? f : surface_reflection(dielectric,cosine);}
             result+=reflected*(4.*no*light.z*microfacet_visibility(c,view,world_light))/g1;
         }

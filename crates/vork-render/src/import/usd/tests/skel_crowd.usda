@@ -1,0 +1,63 @@
+#usda 1.0
+(
+    endTimeCode = 10
+    metersPerUnit = 1
+    startTimeCode = 0
+    upAxis = "Y"
+)
+
+def PointInstancer "Crowd"
+{
+    point3f[] positions = [(0, 0, 0), (5, 0, 0)]
+    int[] protoIndices = [0, 0]
+    rel prototypes = [</Crowd/Protos/Rig>]
+
+    def Scope "Protos"
+    {
+        def SkelRoot "Rig" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            rel skel:skeleton = </Crowd/Protos/Rig/Skel>
+
+            def Skeleton "Skel" (
+                prepend apiSchemas = ["SkelBindingAPI"]
+            )
+            {
+                uniform matrix4d[] bindTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))]
+                uniform token[] joints = ["Root"]
+                uniform matrix4d[] restTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))]
+                rel skel:animationSource = </Crowd/Protos/Rig/Skel/Anim>
+
+                def SkelAnimation "Anim"
+                {
+                    uniform token[] joints = ["Root"]
+                    quatf[] rotations = [(1, 0, 0, 0)]
+                    half3[] scales = [(1, 1, 1)]
+                    float3[] translations.timeSamples = {
+                        0: [(0, 0, 0)],
+                        10: [(0, 1, 0)],
+                    }
+                }
+            }
+
+            def Mesh "Body" (
+                prepend apiSchemas = ["SkelBindingAPI"]
+            )
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                int[] primvars:skel:jointIndices = [0] (
+                    elementSize = 1
+                    interpolation = "constant"
+                )
+                float[] primvars:skel:jointWeights = [1] (
+                    elementSize = 1
+                    interpolation = "constant"
+                )
+                uniform token subdivisionScheme = "none"
+            }
+        }
+    }
+}

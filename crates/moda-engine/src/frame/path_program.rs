@@ -366,7 +366,7 @@ impl Engine {
                 let mut samplers: Vec<_> = images.iter().map(|s| s.sampler).collect();
                 if samplers.is_empty() { samplers.push(0); }
                 if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                    eprintln!("canvas paint sampler storage bytes={}", samplers.len() * 4);
+                    let _ = writeln!(std::io::stderr(), "canvas paint sampler storage bytes={}", samplers.len() * 4);
                 }
                 p.samplers = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Canvas paint sampler flags"), contents: bytemuck::cast_slice(&samplers),
@@ -603,7 +603,7 @@ impl Engine {
                 continue;
             }
             if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                eprintln!("canvas path pipeline unit {unit}, samples {samples}, blend {blend:?}, stencil {stencil:?}");
+                let _ = writeln!(std::io::stderr(), "canvas path pipeline unit {unit}, samples {samples}, blend {blend:?}, stencil {stencil:?}");
             }
             let pipeline = Self::create_path_pipeline(
                 &self.gpu.device, &p.modules[&unit],

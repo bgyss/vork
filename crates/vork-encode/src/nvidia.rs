@@ -8,7 +8,7 @@ use ash::{
     vk,
 };
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     io::Write,
     os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     process::ChildStdin,
@@ -32,7 +32,7 @@ pub(super) fn is_adapter(device: &wgpu::Device) -> bool {
 }
 
 unsafe extern "C" {
-    fn vork_nv_prepare(error: *mut i32) -> *mut c_void;
+    fn vork_nv_prepare(error: *mut c_char, error_size: usize) -> *mut c_void;
     fn vork_nv_open(
         prepared: *mut c_void,
         fd: i32,
@@ -78,13 +78,14 @@ impl Drop for Native {
 pub(super) struct Prepared(Native);
 impl Prepared {
     pub(super) fn new(loss: &gpu_memory::SessionLoss) -> Result<Self> {
-        let mut error = 0;
         loss.native(|| {
-            let native = unsafe { vork_nv_prepare(&mut error) };
-            ensure!(
-                !native.is_null(),
-                "CUDA driver initialization status {error}"
-            );
+            let mut error = [0; 4096];
+            let native = unsafe { vork_nv_prepare(error.as_mut_ptr(), error.len()) };
+            if native.is_null() {
+                // The buffer starts NUL-filled and the native error writes use snprintf.
+                let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+                anyhow::bail!("{}", detail.replace(['\r', '\n'], " "));
+            }
             Ok(Self(Native(native, loss.clone())))
         })
     }
@@ -230,6 +231,7 @@ impl Session {
             .memory_type_index(memory_type)
             .push_next(&mut export)
             .push_next(&mut dedicated);
+        let charge = hal.reserve_external("NVENC external input", requirements.size)?;
         allocation.memory = health.api(unsafe { device.allocate_memory(&allocate, None) })?;
         health.api(unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) })?;
         // Fully initialize before importing into wgpu (including row padding). Native
@@ -315,7 +317,7 @@ impl Session {
                 );
                 Ok(())
             })?;
-            eprintln!("NVENC copy synchronization: Vulkan timeline → CUDA stream");
+            let _ = writeln!(std::io::stderr(), "NVENC copy synchronization: Vulkan timeline → CUDA stream");
             Some(signal)
         } else {
             None
@@ -338,6 +340,7 @@ impl Session {
                     allocation.memory,
                     0,
                     requirements.size,
+                    charge,
                 ),
                 &wgpu::BufferDescriptor {
                     label: Some("NVENC external input"),
@@ -536,8 +539,7 @@ impl Session {
         let mux_start = std::time::Instant::now();
         ensure!(self.child.wait()?.success(), "NVENC MP4 muxer failed");
         if diagnostics {
-        eprintln!(
-            "nvenc stages: copy_wait_ms={:.3} mux_write_ms={:.3} mux_finish_ms={:.3}",
+        let _ = writeln!(std::io::stderr(), "nvenc stages: copy_wait_ms={:.3} mux_write_ms={:.3} mux_finish_ms={:.3}",
             self.copy_wait_ms,
             self.mux_write_ms,
             mux_start.elapsed().as_secs_f64() * 1000.

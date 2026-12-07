@@ -1,0 +1,44 @@
+{
+  "os": "Linux",
+  "gpu": "NVIDIA L4",
+  "cpu_count": 4,
+  "memory_gib": 32,
+  "seed": 11,
+  "commit": "81ae2b0755bb696fc3e904744b76a103feded023",
+  "binary_sha256": "e4d4e5fb585de30ea7f9e69e874ddee1951e046a6dc9441ee1563c90bfe5e115",
+  "profile": "std/draft",
+  "samples": 4,
+  "denoiser": "OIDN",
+  "shots": {
+    "skim": {
+      "frames": 192,
+      "seconds": {
+        "movie-0": 95.42826487500002,
+        "movie-1": 96.94233324500004,
+        "movie-2": 96.99921638699993,
+        "setup": 243.809479534,
+        "warmup": 166.02968820199996
+      }
+    },
+    "dive": {
+      "frames": 240,
+      "seconds": {
+        "movie-0": 120.43734832000001,
+        "movie-1": 124.71776324900003,
+        "movie-2": 126.82682973200008,
+        "setup": 167.376480019,
+        "warmup": 112.99356037199999
+      }
+    },
+    "reveal": {
+      "frames": 288,
+      "seconds": {
+        "movie-0": 148.838588366,
+        "movie-1": 153.410899782,
+        "movie-2": 154.51266026000008,
+        "setup": 163.218423631,
+        "warmup": 113.9098051
+      }
+    }
+  }
+}

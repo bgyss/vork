@@ -380,7 +380,7 @@ Varying vertex(VertexIn v, uint object) {
 // Fibre capture: shadow-visible objects in the light's linked groups,
 // projected into the retained fibre field (frame.light_vp).
 bool shadow_hidden(uint object) {
-    return (objects[object].metadata.y&REG_RAY_SHADOW)==0u
+    return !casts_shadow(objects[object].metadata.y)
         || (frame.shadow_links.y==0u && !links_intersect(objects[object].metadata.x,frame.shadow_links.x));
 }
 Varying shadow_vertex(VertexIn v, uint object) {

@@ -1,4 +1,5 @@
 //! A render session keeps the diagnostic policy it started with.
+use std::io::Write as _;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
@@ -26,13 +27,13 @@ impl Group {
                     "fog" => Self::Fog as u8,
                     "stages" => Self::Stages as u8,
                     _ => {
-                        eprintln!("unknown VORK_NO_PROOFS group {name:?}");
+                        let _ = writeln!(std::io::stderr(), "unknown VORK_NO_PROOFS group {name:?}");
                         0
                     }
                 };
             }
             if mask != 0 {
-                eprintln!("VORK_NO_PROOFS active={selection}");
+                let _ = writeln!(std::io::stderr(), "VORK_NO_PROOFS active={selection}");
             }
             mask
         });

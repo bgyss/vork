@@ -295,27 +295,46 @@ fn display_program_runs_only_after_final_sample() -> Result<()> {
     Ok(())
 }
 
+// These probes call the same rest filters that the gatherer uses. The
+// count pass is parsed with inert bindings for the untouched traversal.
+const CLOTH_REST_FILTERS: &str = r#"
+    #define CLOTH_SKIP_REFIT
+    #define CLOTH_SKIP_SOLVE
+    #define CLOTH_COUNT_ONLY
+    static const uint SELF_LEAVES=1, CLOTH_FACES=0;
+    static const float SELF_MARGIN=3e-3;
+    uint contact_count_load(uint i) { return 0; }
+    void contact_count_store(uint i, uint count) {}
+    float3 p_load(uint i) { return 0; }
+    float3 old_load(uint i) { return 0; }
+    float3 snapshot_load(uint i) { return 0; }
+    float mass_load(uint i) { return 0; }
+    uint neighbour_offsets_load(uint i) { return 0; }
+    uint neighbours_load(uint i) { return 0; }
+    uint incident_offsets_load(uint i) { return 0; }
+    uint incidents_load(uint i) { return 0; }
+    float3 self_lo_load(uint i) { return 0; }
+    float3 self_hi_load(uint i) { return 0; }
+    uint self_order_load(uint i) { return 0; }
+    uint triangles_load(uint i) { return 0; }
+    #include "sim/soft/closest.slang"
+    #include "sim/soft/self.slang"
+"#;
+
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_rest_edge_filter_keeps_small_crossing_edges_out_of_contacts() -> Result<()> {
     let r = crate::test_renderer()?;
     // Execute the shipped Slang functions, rather than a Rust copy of their
     // arithmetic. Display output is only a compact GPU numeric receipt.
-    let library = include_str!("../../../libraries/cloth/self.slang");
-    let segments = library.split_once("void cloth_segments(").unwrap().1
-        .split_once("void cloth_register(").unwrap().0;
-    let rest_edges = library.split_once("bool cloth_rest_edges(").unwrap().1
-        .split_once("bool cloth_self_boxes(").unwrap().0;
     let source = format!(r#"
-        static const float SELF_MARGIN=3e-3;
-        void cloth_segments({segments}
         float3 rest_position_load(uint i) {{
             if(i==0) return float3(-4e-5,0,0);
             if(i==1) return float3(4e-5,0,0);
             if(i==2) return float3(0,-4e-5,0);
             return float3(0,4e-5,0);
         }}
-        bool cloth_rest_edges({rest_edges}
+        {CLOTH_REST_FILTERS}
         struct Inputs {{}};
         import std.view; ViewResult view(ViewContext ctx, Inputs inputs) {{
             bool ok=cloth_rest_edges(uint4(0,1,2,3),6e-6);
@@ -324,22 +343,22 @@ fn cloth_rest_edge_filter_keeps_small_crossing_edges_out_of_contacts() -> Result
                 float scale=i==0?8e-5:(i==1?1.:100.);
                 float3 p=float3(-.5,0,0)*scale,q=-p;
                 float3 a=float3(0,-.5,0)*scale,b=-a;
-                float s,t;cloth_segments(p,q,a,b,s,t);
+                float s,t;cloth_segments(p,q,a,b,2*SELF_MARGIN,s,t);
                 ok=ok&&abs(s-.5)<1e-5&&abs(t-.5)<1e-5;
                 // Parallel, separated perpendicular and zero-length edges.
                 a=float3(-.5,1,0)*scale;b=float3(.5,1,0)*scale;
-                cloth_segments(p,q,a,b,s,t);
+                cloth_segments(p,q,a,b,2*SELF_MARGIN,s,t);
                 ok=ok&&abs(length(lerp(p,q,s)-lerp(a,b,t))/scale-1)<1e-5;
                 a=float3(0,-.5,1)*scale;b=float3(0,.5,1)*scale;
-                cloth_segments(p,q,a,b,s,t);
+                cloth_segments(p,q,a,b,2*SELF_MARGIN,s,t);
                 ok=ok&&abs(length(lerp(p,q,s)-lerp(a,b,t))/scale-1)<1e-5;
-                cloth_segments(float3(0),float3(0),a,b,s,t);
+                cloth_segments(float3(0),float3(0),a,b,2*SELF_MARGIN,s,t);
                 ok=ok&&s==0&&abs(t-.5)<1e-5;
-                cloth_segments(a,b,float3(0),float3(0),s,t);
+                cloth_segments(a,b,float3(0),float3(0),2*SELF_MARGIN,s,t);
                 ok=ok&&t==0&&abs(s-.5)<1e-5;
-                cloth_segments(float3(0),float3(0),float3(0),float3(0),s,t);
+                cloth_segments(float3(0),float3(0),float3(0),float3(0),2*SELF_MARGIN,s,t);
                 ok=ok&&s==0&&t==0;
-                cloth_segments(float3(0),float3(1e-10,0,0)*scale,a,b,s,t);
+                cloth_segments(float3(0),float3(1e-10,0,0)*scale,a,b,2*SELF_MARGIN,s,t);
                 ok=ok&&s==0&&abs(t-.5)<1e-5;
             }}
             return finish_view(ok?float3(1):float3(0),ctx,1.);
@@ -348,5 +367,56 @@ fn cloth_rest_edge_filter_keeps_small_crossing_edges_out_of_contacts() -> Result
     let result = render(&r, &source, 0.)?;
     assert!(result.rgba.chunks_exact(4).all(|pixel| pixel[..3] == [255; 3]),
         "cloth closest-point/rest-edge numeric receipt failed: {:?}", &result.rgba[..4]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn cloth_rest_filters_agree_with_the_traversal_corner_skip_on_thin_faces() -> Result<()> {
+    let r = crate::test_renderer()?;
+    // Self contact gathers each pair at every vertex it holds. The direct
+    // gatherer drops a vertex-face pair when the face has one rest corner
+    // within margin of the vertex (restClose); the face's other corners reach
+    // the same pair through cloth_rest_vertex_face, so that must agree, or
+    // only one side of the contact exists. Face 0,1,2 is thin enough that
+    // cloth_closest reduces it to its long edge 0-1: vertex 3 lies within
+    // margin of tip 2 but beyond margin of that edge. Face 3,4,5 has every
+    // corner within margin of vertex 2, so vertex 2's traversal skips its leaf.
+    let source = format!(r#"
+        float3 rest_position_load(uint i) {{
+            float3 tip=float3(5e-4,2e-7,0);
+            if(i==0) return float3(0);
+            if(i==1) return float3(1e-3,0,0);
+            if(i==2) return tip;
+            if(i==3) return tip+float3(0,2.9e-6,0);
+            if(i==4) return tip+float3(1e-6,1e-6,0);
+            if(i==5) return tip+float3(-1e-6,1e-6,0);
+            return float3(1);
+        }}
+        {CLOTH_REST_FILTERS}
+        bool corners_within(uint v,uint3 face,float margin) {{
+            float3 p=rest_position_load(v);
+            return length(p-rest_position_load(face.x))<margin&&length(p-rest_position_load(face.y))<margin
+                &&length(p-rest_position_load(face.z))<margin;
+        }}
+        struct Inputs {{}};
+        import std.view; ViewResult view(ViewContext ctx, Inputs inputs) {{
+            float margin=3e-6;float3 bary;
+            float3 a=rest_position_load(0),b=rest_position_load(1),c=rest_position_load(2),v=rest_position_load(3);
+            // The setup: cloth_closest measures vertex 3 beyond margin, its tip within.
+            bool ok=length(v-cloth_closest(v,a,b,c,bary))>margin&&length(v-c)<margin;
+            ok=ok&&corners_within(2,uint3(3,4,5),margin);
+            ok=ok&&cloth_rest_vertex_face(3,uint3(0,1,2),margin);
+            ok=ok&&cloth_rest_vertex_face(2,uint3(3,4,5),margin);
+            ok=ok&&cloth_rest_edges(uint4(0,2,3,4),margin)&&cloth_rest_edges(uint4(1,2,4,5),margin);
+            // Far primitives stay collision partners.
+            ok=ok&&!corners_within(2,uint3(3,4,6),margin)&&!cloth_rest_vertex_face(6,uint3(0,1,2),margin);
+            ok=ok&&!cloth_rest_edges(uint4(0,1,6,6),margin);
+            return finish_view(ok?float3(1):float3(0),ctx,1.);
+        }}
+    "#);
+    let result = render(&r, &source, 0.)?;
+    assert!(result.rgba.chunks_exact(4).all(|pixel| pixel[..3] == [255; 3]),
+        "cloth rest-filter/corner-skip numeric receipt failed: {:?}", &result.rgba[..4]);
     Ok(())
 }

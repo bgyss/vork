@@ -205,18 +205,15 @@ impl Compression {
                 );
             }
 
-            // we need to clone here, because we might have to fallback to the uncompressed data
-            // later (when compressed data is larger than raw data)
-            ZIP16 => zip::compress_bytes(
-                &header.channels,
-                uncompressed_native_endian.clone(),
-                pixel_section,
-            ),
-            ZIP1 => zip::compress_bytes(
-                &header.channels,
-                uncompressed_native_endian.clone(),
-                pixel_section,
-            ),
+            ZIP16 | ZIP1 => {
+                return zip::compress_bytes(
+                    &header.channels,
+                    uncompressed_native_endian,
+                    pixel_section,
+                );
+            }
+
+            // Keep the raw bytes for the fallback when compression would grow the chunk.
             RLE => rle::compress_bytes(
                 &header.channels,
                 uncompressed_native_endian.clone(),
@@ -685,7 +682,7 @@ mod optimize_bytes {
         static SCRATCH_SPACE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     }
 
-    fn with_reused_buffer<F>(length: usize, mut func: F)
+    pub(super) fn with_reused_buffer<F>(length: usize, mut func: F)
     where
         F: FnMut(&mut [u8]),
     {

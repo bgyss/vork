@@ -1,3 +1,4 @@
+import loop_bound;
 // Internal trilinear-cell intersection. Storage, traversal and materials belong
 // to the caller. Corner bit order is x + 2*y + 4*z. The values are finite,
 // threshold-subtracted and scaled by a common positive magnitude by the caller.
@@ -102,7 +103,9 @@ bool implicit_cell_next(ImplicitCell cell,float3 start,float3 end,inout Implicit
         if(roots.vlow==0.) return true;
     }
     float3 direction=end-start;
-    while(roots.interval<=roots.count) {
+    for(uint trips=0u;;trips++) {
+        if(roots.interval>roots.count) break;
+        if(loop_exhausted(trips,REG_IMPLICIT_CELL_INTERVALS,REG_LOOP_SITE_CELL_INTERVAL)) return false;
         float low=roots.low,vlow=roots.vlow;
         float high=roots.interval<roots.count ? roots.stationary[roots.interval] : 1.;
         float vhigh=implicit_value(cell,high==1. ? end : start+high*direction);

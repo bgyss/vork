@@ -5,10 +5,9 @@ use moda_engine::tess::{self, moda_engine_path_types as pt};
 use moda_scene::path_instances::PathInstances;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use vork_limits::{MAX_CANVAS_PACKED_PATHS, MAX_CANVAS_PACKED_VERTICES};
 
 const MIN_RUN: usize = MIN_PACKED_PATHS;
-const MAX_RUN: usize = 1 << 20;
-const MAX_VERTICES: usize = 1 << 20;
 
 #[derive(Default)]
 pub(super) struct Packing {
@@ -113,10 +112,6 @@ impl Packing {
             ..Default::default()
         };
         if nodes.len() < MIN_RUN || page.scale != [1.; 2] || page.offset != [0.; 2] {
-            return packing;
-        }
-        #[cfg(any(test, feature = "packing-oracle"))]
-        if !page.packing {
             return packing;
         }
         let Some(keyed) = &page.keyed else {
@@ -371,7 +366,7 @@ impl<'a> Partitioner<'a> {
     /// the range. Budget exhaustion emits the prefix and carries the already
     /// resolved mesh straight into the next table.
     fn push(&mut self, i: usize, solid: Solid<'_>) {
-        if self.run.indexed.len() == MAX_RUN {
+        if self.run.indexed.len() == MAX_CANVAS_PACKED_PATHS {
             self.emit(i);
         }
         let path = solid.path;
@@ -385,7 +380,7 @@ impl<'a> Partitioner<'a> {
             }
             let geometry = fill_mesh(path);
             let count = geometry.vertex_count as usize;
-            if count == 0 || geometry.fill_dropped.is_some() || count > MAX_VERTICES {
+            if count == 0 || geometry.fill_dropped.is_some() || count > MAX_CANVAS_PACKED_VERTICES {
                 self.rejected = Some(key);
                 self.emit(i);
                 return;
@@ -394,7 +389,7 @@ impl<'a> Partitioner<'a> {
             let index = if let Some(&index) = self.run.meshes.canonical.get(&address) {
                 index
             } else {
-                if self.run.meshes.vertices + count > MAX_VERTICES {
+                if self.run.meshes.vertices + count > MAX_CANVAS_PACKED_VERTICES {
                     self.emit(i);
                     self.vertex_budget_split = true;
                 }

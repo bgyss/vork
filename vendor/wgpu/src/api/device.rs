@@ -19,6 +19,7 @@ use crate::*;
 #[derive(Debug, Clone)]
 pub struct Device {
     pub(crate) inner: dispatch::DispatchDevice,
+    pub(crate) pipeline_observer: Option<Arc<dyn PipelineObserver>>,
 }
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(Device: Send, Sync);
@@ -34,7 +35,24 @@ crate::cmp::impl_eq_ord_hash_proxy!(Device => .inner);
 pub type DeviceDescriptor<'a> = wgt::DeviceDescriptor<Label<'a>>;
 static_assertions::assert_impl_all!(DeviceDescriptor<'_>: Send, Sync);
 
+/// Observe the inputs to pipeline creation on an offline planning device.
+#[doc(hidden)]
+pub trait PipelineObserver: fmt::Debug + Send + Sync {
+    fn shader(&self, module: &ShaderModule, desc: &ShaderModuleDescriptor<'_>, checks: wgt::ShaderRuntimeChecks);
+    fn passthrough(&self, module: &ShaderModule, desc: &ShaderModuleDescriptorPassthrough<'_>);
+    fn group(&self, layout: &BindGroupLayout, desc: &BindGroupLayoutDescriptor<'_>, variable_textures: bool);
+    fn layout(&self, layout: &PipelineLayout, desc: &PipelineLayoutDescriptor<'_>);
+    fn render(&self, desc: &RenderPipelineDescriptor<'_>);
+    fn compute(&self, desc: &ComputePipelineDescriptor<'_>);
+    fn mesh(&self, desc: &MeshPipelineDescriptor<'_>);
+}
+
 impl Device {
+    #[doc(hidden)]
+    pub fn observe_pipeline_creation(&mut self, observer: Arc<dyn PipelineObserver>) {
+        self.pipeline_observer = Some(observer);
+    }
+
     /// Whether native core has invalidated this device. Device loss has its own
     /// callback and does not appear in validation, allocation or internal scopes.
     pub fn is_lost(&self) -> bool {
@@ -154,10 +172,8 @@ impl Device {
     /// </div>
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
-        let module = self
-            .inner
-            .create_shader_module(desc, wgt::ShaderRuntimeChecks::checked());
-        ShaderModule { inner: module, passthrough_code_bytes: 0 }
+        // The ordinary path requests all runtime checks.
+        unsafe { self.create_shader_module_trusted(desc, wgt::ShaderRuntimeChecks::checked()) }
     }
 
     /// Deprecated: Use [`create_shader_module_trusted`][csmt] instead.
@@ -200,6 +216,11 @@ impl Device {
         desc: ShaderModuleDescriptor<'_>,
         runtime_checks: crate::ShaderRuntimeChecks,
     ) -> ShaderModule {
+        if let Some(observer) = &self.pipeline_observer {
+            let module = ShaderModule { inner: self.inner.create_shader_module(desc.clone(), runtime_checks), passthrough_code_bytes: 0 };
+            observer.shader(&module, &desc, runtime_checks);
+            return module;
+        }
         let module = self.inner.create_shader_module(desc, runtime_checks);
         ShaderModule { inner: module, passthrough_code_bytes: 0 }
     }
@@ -221,7 +242,9 @@ impl Device {
             desc.spirv.as_ref().map_or(0, |words| core::mem::size_of_val(words.as_ref()))
         };
         let module = unsafe { self.inner.create_shader_module_passthrough(&desc) };
-        ShaderModule { inner: module, passthrough_code_bytes }
+        let module = ShaderModule { inner: module, passthrough_code_bytes };
+        if let Some(observer) = &self.pipeline_observer { observer.passthrough(&module, &desc); }
+        module
     }
 
     /// Creates an empty [`CommandEncoder`].
@@ -264,7 +287,9 @@ impl Device {
         desc: &BindGroupLayoutDescriptor<'_>,
     ) -> BindGroupLayout {
         let layout = self.inner.create_bind_group_layout(desc);
-        BindGroupLayout { inner: layout }
+        let layout = BindGroupLayout { inner: layout };
+        if let Some(observer) = &self.pipeline_observer { observer.group(&layout, desc, false); }
+        layout
     }
 
     /// Requests allocation sized to the populated trailing texture array on Vulkan.
@@ -274,7 +299,9 @@ impl Device {
     ) -> BindGroupLayout {
         #[cfg(wgpu_core)]
         if let Some(device) = self.inner.as_core_opt() {
-            return BindGroupLayout { inner: device.bind_group_layout_with_allocation(desc, true) };
+            let layout = BindGroupLayout { inner: device.bind_group_layout_with_allocation(desc, true) };
+            if let Some(observer) = &self.pipeline_observer { observer.group(&layout, desc, true); }
+            return layout;
         }
         self.create_bind_group_layout(desc)
     }
@@ -283,12 +310,15 @@ impl Device {
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
         let layout = self.inner.create_pipeline_layout(desc);
-        PipelineLayout { inner: layout }
+        let layout = PipelineLayout { inner: layout };
+        if let Some(observer) = &self.pipeline_observer { observer.layout(&layout, desc); }
+        layout
     }
 
     /// Creates a [`RenderPipeline`].
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+        if let Some(observer) = &self.pipeline_observer { observer.render(desc); }
         let pipeline = self.inner.create_render_pipeline(desc);
         RenderPipeline { inner: pipeline }
     }
@@ -296,6 +326,7 @@ impl Device {
     /// Creates a mesh shader based [`RenderPipeline`].
     #[must_use]
     pub fn create_mesh_pipeline(&self, desc: &MeshPipelineDescriptor<'_>) -> RenderPipeline {
+        if let Some(observer) = &self.pipeline_observer { observer.mesh(desc); }
         let pipeline = self.inner.create_mesh_pipeline(desc);
         RenderPipeline { inner: pipeline }
     }
@@ -303,6 +334,7 @@ impl Device {
     /// Creates a [`ComputePipeline`].
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
+        if let Some(observer) = &self.pipeline_observer { observer.compute(desc); }
         let pipeline = self.inner.create_compute_pipeline(desc);
         ComputePipeline { inner: pipeline }
     }
@@ -331,10 +363,20 @@ impl Device {
     /// `desc` specifies the general format of the texture.
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+        self.create_texture_impl(desc, false)
+    }
+
+    /// Requests an individual memory allocation for a large texture on Vulkan.
+    /// The texture uses the standard allocation policy on other backends.
+    #[must_use]
+    pub fn create_texture_with_dedicated_memory(&self, desc: &TextureDescriptor<'_>) -> Texture {
+        self.create_texture_impl(desc, true)
+    }
+
+    fn create_texture_impl(&self, desc: &TextureDescriptor<'_>, prefer_dedicated: bool) -> Texture {
         #[cfg(std)]
         let admission = crate::optional_allocations::admit(crate::optional_allocations::texture_bytes(desc));
-        let texture = self.inner.create_texture(desc);
-
+        let texture = self.texture_dispatch(desc, prefer_dedicated);
         Texture {
             inner: texture,
             #[cfg(std)]
@@ -345,6 +387,16 @@ impl Device {
                 ..desc.clone()
             },
         }
+    }
+
+    fn texture_dispatch(&self, desc: &TextureDescriptor<'_>, _prefer_dedicated: bool) -> dispatch::DispatchTexture {
+        #[cfg(wgpu_core)]
+        if _prefer_dedicated {
+            if let Some(device) = self.inner.as_core_opt() {
+                return device.create_texture_with_memory(desc, hal::MemoryFlags::PREFER_DEDICATED);
+            }
+        }
+        self.inner.create_texture(desc)
     }
 
     /// Creates a [`Texture`] from a wgpu-hal Texture.

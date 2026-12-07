@@ -1,5 +1,5 @@
 //! Material images keep their file precision: 16-bit integer and float channels
-//! reach shading as half float, 8-bit channels as 8-bit.
+//! reach shading from 16-bit textures, 8-bit channels from 8-bit textures.
 use super::*;
 use serde_json::{Value, json};
 
@@ -144,5 +144,41 @@ fn half_texels_expand_decode_and_clamp() -> Result<()> {
     assert_eq!(texels.iter().map(|t| f16(*t)).collect::<Vec<_>>(), [-2., 3.5, constants::HALF_FLOAT_MAX, 1.]);
     let nan = Data { width: 1, height: 1, format: Format::R32G32B32FLOAT, pixels: [f32::NAN, 0., 0.].iter().flat_map(|v| v.to_ne_bytes()).collect() };
     assert!(materials::half_texels(&nan, false).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn integer16_material_formats_follow_adapter_support() -> Result<()> {
+    use wgpu::{Features, TextureFormat::*, TextureFormatFeatureFlags, TextureUsages};
+
+    let r = crate::test_renderer()?;
+    let base = directory("formats")?;
+    let slots = Default::default();
+    let mut textures = materials::TextureInstaller::new(&r, &slots);
+    image::ImageBuffer::from_pixel(4, 4, image::Luma([12573u16])).save(base.join("r.png"))?;
+    image::ImageBuffer::from_pixel(4, 4, image::LumaA([12573u16, 31380])).save(base.join("rg.png"))?;
+    image::ImageBuffer::from_pixel(4, 4, image::Rgb([12573u16, 31380, 65535])).save(base.join("rgb.png"))?;
+    for (file, unorm, half) in [
+        ("r.png", R16Unorm, R16Float),
+        ("rg.png", Rg16Unorm, Rg16Float),
+        ("rgb.png", Rgba16Unorm, Rgba16Float),
+    ] {
+        let format = r.adapter.get_texture_format_features(unorm);
+        let supported = r.device.features().contains(
+            Features::TEXTURE_FORMAT_16BIT_NORM | Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        ) && format.flags.contains(TextureFormatFeatureFlags::FILTERABLE) && format.allowed_usages.contains(
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT
+        );
+        for srgb in [false, true] {
+            let view = textures.file_image(base.join(file), srgb)?;
+            let actual = view.texture().format();
+            eprintln!("{:?}: {file}, sRGB={srgb}, {actual:?}", r.adapter_info.backend);
+            assert_eq!(actual, if supported && !srgb { unorm } else { half });
+            assert_eq!(view.texture().mip_level_count(), 3);
+        }
+    }
+    r.errors.check()?;
+    std::fs::remove_dir_all(base)?;
     Ok(())
 }

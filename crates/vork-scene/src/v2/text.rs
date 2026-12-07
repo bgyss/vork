@@ -34,7 +34,7 @@ pub struct Run {
     #[schemars(extend("x-source" = "END-STATE-API §7 (content is a string or styled runs)", "x-help-path" = "run.content", "x-help" = "string"))]
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "run.font", "x-help" = "file-path|file-path[]; default the node's"))]
+    #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "run.font", "x-help" = "file-path|file-path[]; default the node's; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/"))]
     pub font: Option<FontFiles>,
     #[serde(rename = "font-size", default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-source" = "CSS font-size", "x-help-path" = "run.font-size", "x-help" = "number; px; default the node's"))]
@@ -69,7 +69,7 @@ fn validate_paint(value: &Paint) -> Result<()> {
     Ok(())
 }
 
-/// `font`: a font file (.ttf/.otf), or a list of files.
+/// `font`: a font file (.ttf/.otf/.ttc/.otc), or a list of files.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FontFiles {
@@ -169,6 +169,35 @@ pub enum WhiteSpace {
     PreLine,
     BreakSpaces,
 }
+impl WhiteSpace {
+    pub fn preserves_spaces(self) -> bool {
+        matches!(self, Self::Pre | Self::PreWrap)
+    }
+}
+
+/// CSS `tab-size`, as a space-advance multiple or a CSS length in px.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TabSize {
+    Spaces(f32),
+    Length(String),
+}
+impl Default for TabSize {
+    fn default() -> Self { Self::Spaces(8.) }
+}
+impl TabSize {
+    pub fn css(&self) -> Option<String> {
+        let value = match self {
+            Self::Spaces(value) => *value,
+            Self::Length(value) => value.trim().strip_suffix("px")?.parse().ok()?,
+        };
+        (value.is_finite() && value >= 0.).then(|| match self {
+            Self::Spaces(_) => value.to_string(),
+            Self::Length(_) => format!("{value}px"),
+        })
+    }
+}
+
 /// CSS `word-break`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -252,7 +281,7 @@ mod paint_tests {
 pub enum TextUnit {
     /// Letters as a reader sees them: Unicode grapheme clusters (UAX #29).
     Glyphs,
-    /// UAX #29 words.
+    /// Whitespace-separated runs with a Unicode letter or number, including attached punctuation.
     Words,
     /// The lines after wrapping.
     Lines,
@@ -338,12 +367,10 @@ pub fn transform_origin(value: &str) -> Result<[(f32, f32); 2]> {
     Ok([(x.1, x.2), (y.1, y.2)])
 }
 
-/// The text a node lays out, after `white-space` (CSS Text 3 §4.1.1), each character with the index of
-/// the run it comes from: `normal` and `nowrap` collapse every run of white space, newlines included, to
-/// one space; `pre-line` collapses spaces and tabs and keeps newlines as line breaks. Spaces at the start
-/// and end of a line are removed. A collapsed space belongs to the run of the first white space it stands
-/// for, across run boundaries as CSS collapses across inline boxes.
+/// Normalize segment breaks and apply CSS white-space collapsing, retaining each character's
+/// run index. A collapsed space belongs to the run of its first character, even across runs.
 pub fn laid_out_runs(content: &Content, white_space: WhiteSpace) -> Vec<(char, usize)> {
+    let preserve = white_space.preserves_spaces();
     let keep_newlines = white_space == WhiteSpace::PreLine;
     let mut out = Vec::new();
     let mut gap: Option<usize> = None;
@@ -355,7 +382,9 @@ pub fn laid_out_runs(content: &Content, white_space: WhiteSpace) -> Vec<(char, u
             previous_cr = c == '\r';
             if crlf { continue; }
             let c = if c == '\r' { '\n' } else { c };
-            if c == '\n' && keep_newlines {
+            if preserve {
+                out.push((c, index));
+            } else if c == '\n' && keep_newlines {
                 out.push(('\n', index));
                 gap = None;
                 line_start = true;
@@ -380,13 +409,23 @@ pub fn laid_out_text(content: &Content, white_space: WhiteSpace) -> String {
     laid_out_runs(content, white_space).into_iter().map(|(c, _)| c).collect()
 }
 
-/// The byte ranges of a text's glyphs (UAX #29 grapheme clusters) or words (UAX #29 words), in order.
-/// Newlines are neither glyphs nor words.
+/// The byte ranges of a text's glyphs or words after white-space processing, in order.
+/// Newlines are neither glyphs nor words. Lines are determined separately after wrapping.
 pub fn unit_ranges(text: &str, unit: TextUnit) -> Vec<std::ops::Range<usize>> {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
     use unicode_segmentation::UnicodeSegmentation;
     match unit {
         TextUnit::Glyphs => text.grapheme_indices(true).filter(|(_, g)| *g != "\n" && *g != "\r\n").map(|(i, g)| i..i + g.len()).collect(),
-        TextUnit::Words => text.unicode_word_indices().map(|(i, w)| i..i + w.len()).collect(),
+        TextUnit::Words => text.split_whitespace()
+            .filter(|word| word.chars().any(|ch| {
+                matches!(ch.general_category_group(), GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number)
+            }))
+            .map(|word| {
+                // Each word is a slice of the original text.
+                let start = word.as_ptr().addr() - text.as_ptr().addr();
+                start..start + word.len()
+            })
+            .collect(),
         TextUnit::Lines => Vec::new(),
     }
 }
@@ -396,10 +435,10 @@ impl Scene {
     /// Validate both authored and sampled text styles before shaping.
     pub fn validate_text(node: &Node, images: &Table<Image>) -> Result<()> {
         let NodeKind::Text { content, font, font_size, font_weight, font_variation_settings: _, font_feature_settings: _, letter_spacing, word_spacing,
-            line_height, white_space, word_break, line_break, width, fill, stroke, stroke_width, .. } = &node.kind else { return Ok(()) };
+            line_height, white_space, tab_size, word_break, line_break, width, fill, stroke, stroke_width, .. } = &node.kind else { return Ok(()) };
         let name = &node.name;
         let check_font = |here: &str, font: &FontFiles, font_size: f32, font_weight: FontWeight, letter_spacing: f32| -> Result<()> {
-            ensure!(!font.files().is_empty(), "{here}: font names no file; give a .ttf or .otf file");
+            ensure!(!font.files().is_empty(), "{here}: font names no file; give a .ttf, .otf, .ttc or .otc file");
             ensure!(font_size.is_finite() && font_size > 0., "{here}: font-size must be a positive number of px");
             use vork_limits::{MAX_FONT_WEIGHT, MIN_FONT_WEIGHT};
             let weight = font_weight.value();
@@ -424,8 +463,9 @@ impl Scene {
         if let LineHeight::Multiple(multiple) = line_height {
             ensure!(multiple.is_finite() && *multiple > 0., "node {name:?}: line-height must be normal or a positive multiple of the font size");
         }
-        ensure!(!matches!(white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces),
-            "node {name:?}: white-space {:?} is not built yet; normal, nowrap and pre-line are", serde_json::to_value(white_space)?.as_str().unwrap_or_default());
+        ensure!(*white_space != WhiteSpace::BreakSpaces,
+            "node {name:?}: white-space \"break-spaces\" is not built yet; normal, nowrap, pre-line, pre and pre-wrap are");
+        ensure!(tab_size.css().is_some(), "node {name:?}: tab-size must be a nonnegative space count or a length in px");
         ensure!(*word_break == WordBreak::Normal, "node {name:?}: word-break other than normal is not built yet");
         ensure!(*line_break == LineBreak::Auto, "node {name:?}: line-break other than auto is not built yet");
         if let Some(width) = width {
@@ -449,6 +489,22 @@ mod whitespace_tests {
     use super::*;
 
     #[test]
+    fn word_tracks_keep_punctuation_inside_whitespace_separated_runs() {
+        let cases: &[(&str, &[&str])] = &[
+            ("world.", &["world."]),
+            ("\"Hello,\" she said.", &["\"Hello,\"", "she", "said."]),
+            ("don't — ... stop", &["don't", "stop"]),
+            ("é\u{a0}—\n「猫」\t(Ⅳ) \u{345}", &["é", "「猫」", "(Ⅳ)"]),
+            ("Write less.\nRemember more.", &["Write", "less.", "Remember", "more."]),
+        ];
+        for &(text, expected) in cases {
+            let words: Vec<_> = unit_ranges(text, TextUnit::Words).into_iter()
+                .map(|range| &text[range]).collect();
+            assert_eq!(words, expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn pre_line_normalizes_crlf_and_lone_cr_across_runs() {
         let text = Content::Text("first\r\nsecond\rthird".into());
         assert_eq!(laid_out_text(&text, WhiteSpace::PreLine), "first\nsecond\nthird");
@@ -461,4 +517,17 @@ mod whitespace_tests {
         assert_eq!(laid_out_text(&runs, WhiteSpace::PreLine), "first\nsecond\nthird");
         assert_eq!(laid_out_runs(&runs, WhiteSpace::PreLine)[5], ('\n', 0));
     }
+
+    #[test]
+    fn preserving_modes_normalize_line_feeds_and_keep_run_boundaries() {
+        let runs = Content::Runs(vec![
+            Run { content: "  A \r".into(), ..Default::default() },
+            Run { content: "\n\t  B  \r".into(), ..Default::default() },
+        ]);
+        for mode in [WhiteSpace::Pre, WhiteSpace::PreWrap] {
+            assert_eq!(laid_out_text(&runs, mode), "  A \n\t  B  \n");
+            assert_eq!(laid_out_runs(&runs, mode)[4..7], [('\n', 0), ('\t', 1), (' ', 1)]);
+        }
+    }
+
 }

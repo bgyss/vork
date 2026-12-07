@@ -1,5 +1,6 @@
 target/
 *.mp4
+!/crates/vork-render/tests/fixtures/small-movie.mp4
 /out/
 __pycache__/
 .DS_Store

@@ -13,17 +13,6 @@ pub(crate) fn is_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("fbx"))
 }
 
-/// A UV fallback shares the source material's override address.
-pub(crate) fn source_slot(material: &gltf::Material) -> Option<usize> {
-    #[derive(serde::Deserialize)]
-    struct Variant {
-        source_slot: usize,
-    }
-    serde_json::from_str::<Variant>(material.extras().as_ref()?.get())
-        .ok()
-        .map(|v| v.source_slot)
-}
-
 fn source_id(element: &ufbx::Element) -> i64 {
     element
         .dom_node
@@ -44,29 +33,57 @@ fn matrix(m: ufbx::Matrix) -> DMat4 {
     ])
 }
 
-fn local_trs(node: &ufbx::Node, world: DMat4) -> (DVec3, glam::DQuat, DVec3) {
+type Trs = (DVec3, glam::DQuat, DVec3);
+
+/// A node's local relative to its emitted parent `world`, as channels, and
+/// the exact local matrix when no channels reconstruct it (local shear the
+/// source's inheritance mode or scale compensation leaves after the emitted
+/// parent). The source's explicit channels are kept when they evaluate to the
+/// same local; otherwise the canonical decomposition, odd parity on X.
+fn local(node: &ufbx::Node, world: DMat4) -> (Trs, Option<DMat4>) {
+    let explicit = || {
+        let trs = node.local_transform;
+        (
+            DVec3::new(trs.scale.x, trs.scale.y, trs.scale.z),
+            glam::DQuat::from_xyzw(trs.rotation.x, trs.rotation.y, trs.rotation.z, trs.rotation.w)
+                .normalize(),
+            DVec3::new(trs.translation.x, trs.translation.y, trs.translation.z),
+        )
+    };
     let exact = matrix(node.node_to_world);
     let local = if world.determinant() != 0. {
         world.inverse() * exact
     } else {
         matrix(node.node_to_parent)
     };
-    if local.determinant() != 0. {
-        let (s, r, t) = local.to_scale_rotation_translation();
-        (s, r.normalize(), t)
-    } else {
-        let trs = node.local_transform;
-        (
-            DVec3::new(trs.scale.x, trs.scale.y, trs.scale.z),
-            glam::DQuat::from_xyzw(
-                trs.rotation.x,
-                trs.rotation.y,
-                trs.rotation.z,
-                trs.rotation.w,
-            ),
-            DVec3::new(trs.translation.x, trs.translation.y, trs.translation.z),
-        )
+    if local.determinant() == 0. {
+        return (explicit(), None);
     }
+    let source = explicit();
+    if reconstructs(source, local) {
+        return (source, None);
+    }
+    let (s, r, t) = local.to_scale_rotation_translation();
+    let canonical = (s, r.normalize(), t);
+    let sheared = !reconstructs(canonical, local);
+    (canonical, sheared.then_some(local))
+}
+
+/// Whether channels evaluate to `local`, each basis column and the
+/// translation measured at its own scale. One tolerance from the largest
+/// entry would let a joint far from its parent pass a unit linear error and
+/// silently drop its scale compensation.
+fn reconstructs((s, r, t): Trs, local: DMat4) -> bool {
+    let rebuilt = DMat4::from_scale_rotation_translation(s, r, t);
+    (0..4).all(|i| {
+        let (a, b) = (rebuilt.col(i).truncate(), local.col(i).truncate());
+        let length = if i == 3 { b.length().max(1.) } else { b.length() };
+        (a - b).abs().max_element() <= 1e-6 * length
+    })
+}
+
+fn local_trs(node: &ufbx::Node, world: DMat4) -> Trs {
+    local(node, world).0
 }
 
 fn loss(file: &Path, path: &str, field: &str, result: &str) {
@@ -78,43 +95,9 @@ fn loss(file: &Path, path: &str, field: &str, result: &str) {
     );
 }
 
-#[derive(Default)]
-struct Geometry {
-    bytes: Vec<u8>,
-    skins: Vec<Value>,
-    views: Vec<Value>,
-    accessors: Vec<Value>,
-    meshes: Vec<Value>,
-}
+use super::geometry::Geometry;
 
 impl Geometry {
-    fn attribute<const N: usize>(
-        &mut self,
-        values: &[[f32; N]],
-        kind: &str,
-        bounds: bool,
-    ) -> usize {
-        let offset = self.bytes.len();
-        let mut lo = [f32::INFINITY; N];
-        let mut hi = [f32::NEG_INFINITY; N];
-        for value in values {
-            for (i, &f) in value.iter().enumerate() {
-                self.bytes.extend(f.to_le_bytes());
-                lo[i] = lo[i].min(f);
-                hi[i] = hi[i].max(f);
-            }
-        }
-        let mut accessor = json!({"bufferView":self.views.len(),"componentType":5126,"type":kind,"count":values.len()});
-        if bounds {
-            accessor["min"] = json!(lo.as_slice());
-            accessor["max"] = json!(hi.as_slice());
-        }
-        self.views
-            .push(json!({"buffer":0,"byteOffset":offset,"byteLength":self.bytes.len()-offset}));
-        self.accessors.push(accessor);
-        self.accessors.len() - 1
-    }
-
     fn mesh(
         &mut self,
         mesh: &ufbx::Mesh,
@@ -334,7 +317,7 @@ pub(super) fn dependencies(
         }
     }
     for path in &paths {
-        if let Err(error) = crate::source_file(path)
+        if let Err(error) = crate::asset_revision::SourceFiles::default().source(path).open_regular()
             && error.kind() != std::io::ErrorKind::NotFound
         {
             loss(
@@ -382,6 +365,7 @@ pub(crate) fn open_resolved(
     let mut cache = HashMap::new();
     let mut subdivided = HashMap::new();
     let mut authored_names = None;
+    let mut sheared_channels = HashMap::new();
     let mut queue = vec![(
         &*scene.root_node,
         String::new(),
@@ -399,9 +383,20 @@ pub(crate) fn open_resolved(
                 segment(&child.element, counts[child.element.name.as_ref()] > 1)
             );
             let exact = matrix(child.node_to_world);
-            let (s, r, t) = local_trs(child, world);
-            let emitted = world * DMat4::from_scale_rotation_translation(s, r, t);
+            let ((s, r, t), sheared) = local(child, world);
+            let emitted = world * sheared.unwrap_or_else(|| DMat4::from_scale_rotation_translation(s, r, t));
             let mut node = json!({"name":path,"extras":{"source_id":source_id(&child.element)},"translation":t.to_array(),"rotation":r.to_array(),"scale":s.to_array()});
+            if let Some(sheared) = sheared {
+                // Carry the local exactly for geometry, skins and children.
+                // Animation and rotation edits of this joint are refused or
+                // reported where they would drop the shear.
+                let object = node.as_object_mut().unwrap();
+                for field in ["translation", "rotation", "scale"] {
+                    object.remove(field);
+                }
+                node["matrix"] = json!(sheared.as_mat4().to_cols_array());
+                sheared_channels.insert(nodes.len(), (s, r, t));
+            }
             let mut attachments = Vec::new();
             for mesh in child.all_attribs.iter().filter_map(|a| ufbx::as_mesh(a)) {
                 if mesh.num_line_faces + mesh.num_point_faces > 0 {
@@ -684,6 +679,29 @@ pub(crate) fn open_resolved(
     }
     deform::bind(&mut geometry, &mut nodes, &scene, &ids, bindings);
     let animations = if animation { deform::animations(&mut geometry, &nodes, &scene, &ids, &morph_sources, file)? } else { Vec::new() };
+    // Transform channels replace a matrix: a joint whose rest local is
+    // sheared but whose transform animates plays its nearest channels, and
+    // says so.
+    for channel in animations.iter().filter_map(|a| a["channels"].as_array()).flatten() {
+        let Some(index) = channel["target"]["node"].as_u64().map(|i| i as usize) else { continue };
+        // Morph weights move vertices, never the node: the matrix stays.
+        if channel["target"]["path"] == "weights" {
+            continue;
+        }
+        if let Some((s, r, t)) = sheared_channels.remove(&index) {
+            let node = nodes[index].as_object_mut().unwrap();
+            node.remove("matrix");
+            node.insert("translation".into(), json!(t.as_vec3().to_array()));
+            node.insert("rotation".into(), json!(r.as_quat().to_array()));
+            node.insert("scale".into(), json!(s.as_vec3().to_array()));
+            loss(
+                file,
+                nodes[index]["name"].as_str().unwrap_or("/"),
+                "transform",
+                "Approximating an animated joint's sheared rest transform with translation, rotation and scale. Bake deformation in the source tool.",
+            );
+        }
+    }
     let mut doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":roots}],"nodes":nodes,
         "animations":animations,"skins":geometry.skins,"images":textures.images,"samplers":textures.samplers,"textures":textures.textures,"materials":materials,"meshes":geometry.meshes,"accessors":geometry.accessors,"bufferViews":geometry.views});
     if !geometry.bytes.is_empty() {
@@ -691,10 +709,12 @@ pub(crate) fn open_resolved(
     }
     let document = gltf::Document::from_json(serde_json::from_value(doc)?)
         .context("lower FBX geometry for asset installation")?;
-    Ok(gltf::Gltf {
+    // The lowered document meets the same rules as a glTF file.
+    super::check_document(gltf::Gltf {
         document,
         blob: Some(geometry.bytes),
     })
+    .context("lower FBX geometry for asset installation")
 }
 
 #[cfg(test)]

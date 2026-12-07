@@ -1,6 +1,0 @@
-{
-  "version": 1,
-  "description": "Path tracing for authored curved propagation segments",
-  "base": "std/path",
-  "settings": {}
-}

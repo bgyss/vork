@@ -13,11 +13,11 @@ import loop_bound;
 struct SceneImplicitGrid<G:IHitGeometry> : IImplicitGrid {
     G g;
     uint descriptor;
+    uint acceleration;
     uint3 dimensions() {return uint3(g.word(descriptor),g.word(descriptor+1u),g.word(descriptor+2u));}
     uint cell_step(uint3 cell) {
         let d=dimensions();let blocks=(d-2u+REG_IMPLICIT_BLOCK)/REG_IMPLICIT_BLOCK;let b=cell/REG_IMPLICIT_BLOCK;
-        let slot=g.word(descriptor+4u+4u*g.word(descriptor+3u));
-        let signs=g.load(slot,b.x+blocks.x*(b.y+blocks.y*b.z));
+        let signs=g.load(acceleration,1u+b.x+blocks.x*(b.y+blocks.y*b.z));
         return signs==1u || signs==2u ? REG_IMPLICIT_BLOCK : 1u;
     }
     float value(uint3 vertex) {
@@ -30,6 +30,17 @@ struct SceneImplicitGrid<G:IHitGeometry> : IImplicitGrid {
         return 0.;
     }
 };
+uint field_visit_limit<G:IHitGeometry>(G g,uint2 fields) {
+    if(fields.y==0u) return 0u;
+    return g.word(fields.x-1u);
+}
+uint field_root_limit<G:IHitGeometry>(G g,uint descriptor) {
+    return g.word(descriptor+5u+4u*g.word(descriptor+3u));
+}
+// Ray-table field descriptors store GI membership immediately after the root limit.
+bool field_gi_occluder<G:IHitGeometry>(G g,uint descriptor) {
+    return g.word(descriptor+6u+4u*g.word(descriptor+3u))!=0u;
+}
 struct FieldHit {bool found;float t;float3 local;float3 normal;float3 shading_normal;};
 #ifdef VORK_FIELD_OUTLINE
 // Bound Slang's graph across visibility, shadows and secondary transport.
@@ -46,8 +57,14 @@ FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,floa
     let inverse=(float3x4)object_normal(object);
     let p=mul(inverse,float4(origin,1.));let d=mul(inverse,float4(direction,0.));
     SceneImplicitGrid<G> grid;grid.g=g;grid.descriptor=descriptor;
-    let root=implicit_grid_hit(grid,0.,p,d,minimum,maximum);
+    grid.acceleration=g.word(descriptor+4u+4u*g.word(descriptor+3u));
+    let strictly_positive=g.load(grid.acceleration,0u)==2u;
+    let root=implicit_grid_hit(grid,0.,p,d,minimum,maximum,strictly_positive);
     FieldHit h={};h.found=root.found && root.valid;h.t=root.distance;h.local=p+d*h.t;
+    if(REG_LOOP_CENSUS_ENABLED!=0u && root.cells_visited>0u) {
+        let dims=grid.dimensions();
+        loop_exhausted(root.cells_visited-1u,dims.x+dims.y+dims.z+2u,REG_LOOP_SITE_FIELD_MARCH);
+    }
     if(root.exhausted) {loop_report(REG_LOOP_SITE_FIELD_MARCH);h.found=false;}
     else if(!root.valid || (root.found && (!all(isfinite(root.gradient)) || all(root.gradient==float3(0.))))) {
         InterlockedMax(shader_errors[0],REG_IMPLICIT_INVALID);InterlockedMin(shader_errors[1],object);h.found=false;

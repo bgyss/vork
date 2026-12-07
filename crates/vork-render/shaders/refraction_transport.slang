@@ -1,3 +1,4 @@
+import loop_bound;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
 #endif
@@ -16,6 +17,7 @@ import hit;
 import emitter_mesh;
 import ray_coverage;
 import hit_lighting;
+import light_connection;
 import openpbr_core;
 import dielectric_scene;
 import path_boundary;
@@ -42,7 +44,11 @@ struct RefractionShadows<V:IVariant,P:IProgram> : IShadows {
     static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
     static uint sample_count() {return RasterShadows<V>.sample_count();}
     static float thickness(uint object,float3 world,float3 direction) {return RasterShadows<V>.thickness(object,world,direction);}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,error,direction,distance,index,count);}
+    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
+        return visibility_by_lobe(world,normal,record,light,direction,distance,error,index,count,fibre).diffuse;
+    }
+    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,error,direction,distance,index,count);}
+    override static bool rough_sheet_direct() {return true;}
 }
 DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 direction,float2 pixel,uint event,uint only_object=0xffffffffu) {
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
@@ -53,7 +59,8 @@ DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 di
     // tie keeps the lower (object, primitive): the same surface every frame.
     // Every triangle is a candidate here, so the choice never depends on order.
     DielectricHit h={};h.t=-1.;
-    while(query.Proceed()) {
+    for(uint trips=0u;query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_REFRACTION_QUERY)) {h.t=-1.;return h;}
         if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) {continue;}
         let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
         if(only_object!=0xffffffffu && candidate.instance_custom_data!=only_object) continue;
@@ -108,9 +115,9 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
     var sampler=path_sampler(seed,sample_index,frame.integrator.z,camera_config.seed);
     // Interface events and skipped hits share one work allowance; both loops
     // leave through return or break when the walk finishes.
-    uint steps=0u;
-    for(;;steps++) {
-        if(loop_exhausted(steps,REG_REFRACTION_WALK_STEPS,REG_LOOP_SITE_REFRACTION_WALK)) {occupancy.clear();return radiance;}
+    uint skipped_hits=0u;
+    for(uint interfaces=0u;;interfaces++) {
+        if(loop_exhausted(interfaces,REG_REFRACTION_WALK_STEPS-skipped_hits,REG_LOOP_SITE_REFRACTION_WALK,skipped_hits)) {occupancy.clear();return radiance;}
         let c=s.closure;
         // The scene-wide proof removes unreachable solid transactions while
         // retaining the same thin-interface BSDF and sampler sequence.
@@ -176,8 +183,9 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
         var origin=surface_ray_origin(v.world,error,geometric,outgoing);
         direction=outgoing;
         let next_event=false_hit ? incoming_event : sample.event;
-        for(;;steps++) {
-            if(loop_exhausted(steps,REG_REFRACTION_WALK_STEPS,REG_LOOP_SITE_REFRACTION_WALK)) {occupancy.clear();return radiance;}
+        let remaining=REG_REFRACTION_WALK_STEPS-skipped_hits-interfaces;
+        for(uint skipped=0u;;skipped++) {
+            if(loop_exhausted(skipped,remaining,REG_LOOP_SITE_REFRACTION_WALK,interfaces+skipped_hits)) {occupancy.clear();return radiance;}
             let hit=refraction_boundary<V,P>(origin,direction,pixel,next_event);
             if(hit.t<0.) {occupancy.clear();return radiance+throughput*refraction_environment(v.object,direction,0.,next_event);}
             sampler.vertex++;let pick=path_scatter(sampler).w;
@@ -193,6 +201,7 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
             boundary=solid_hit ? boundary_descriptor<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),hit,direction,h,tables,pixel) : path_boundary(0xffffffffu,h.s.closure);
             if(P.lit && P.lit_material(h.v)) {radiance+=throughput*emitter_mesh_radiance<V,P>(h)*frame.radiance.w;h.s=lit_surface<V,RefractionShadows<V,P>,P>(h.v,h.entering,h.k,h.s,hit_site(h.v,h.k,h.face,seed,sample_index,true));}
             if(P.lobes) {throughput*=h.s.weight;}
+            skipped_hits+=skipped;
             v=h.v;s=h.s;coordinates=h.k;geometric=h.face;break;
         }
     }

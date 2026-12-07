@@ -1,0 +1,7 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 24
+    endTimeCode = 48
+    subLayers = [@layers/sampled.usda@, @weak.usda@]
+)

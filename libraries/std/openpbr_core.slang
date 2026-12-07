@@ -51,7 +51,7 @@ public float3 reflection_fresnel(float3 base_color, float base_weight, float met
 // individual half-vector. This is the nonreciprocal OpenPBR layering rule.
 public float3 diffuse_brdf(float3 base_color, float base_weight, float metalness, float transmission, float3 directional_reflectance) {
     return (base_weight*base_color)*(1.-metalness)*(1.-transmission)
-        *(float3(1.)-directional_reflectance)/PI;
+        *(float3(1.)-directional_reflectance)/REG_PI;
 }
 // OpenPBR thin-wall SSS: unit diffuse hemispheres split by anisotropy.
 // Radius is absent because the sheet has no interior.
@@ -115,7 +115,7 @@ public float3 coat_darkening(float3 albedo, float roughness, float exit_fresnel,
 public float distribution(float nh,float alpha) {
     let axial=nh*alpha;
     let ratio=alpha/((1.-nh)*(1.+nh)+axial*axial);
-    return ratio*ratio/PI;
+    return ratio*ratio/REG_PI;
 }
 public float distribution(float3 normal,float3 half_vector,float alpha) {
     // The cosine rounds to one long before the cross product loses the
@@ -123,7 +123,7 @@ public float distribution(float3 normal,float3 half_vector,float alpha) {
     let tangent=cross(normal,half_vector);
     let axial=dot(normal,half_vector)*alpha;
     let ratio=alpha/(dot(tangent,tangent)+axial*axial);
-    return ratio*ratio/PI;
+    return ratio*ratio/REG_PI;
 }
 // Height-correlated Smith G2 / (4 No Ni). The raster denominator floor is
 // applied before division so horizon directions remain finite without 0/0.
@@ -146,7 +146,7 @@ public float3 ggx_visible_normal(float3 view,float2 alpha,float2 u) {
     let v=normalize(float3(alpha*view.xy,view.z));
     let length_squared=dot(v.xy,v.xy);
     let t=length_squared>0. ? float3(-v.y,v.x,0.)/sqrt(length_squared) : float3(1.,0.,0.);
-    let b=cross(v,t);let radius=sqrt(u.x);let phi=2.*PI*u.y;
+    let b=cross(v,t);let radius=sqrt(u.x);let phi=2.*REG_PI*u.y;
     let x=radius*cos(phi);
     let y=lerp(sqrt(max(1.-x*x,0.)),radius*sin(phi),.5*(1.+v.z));
     let projected=x*t+y*b+sqrt(max(1.-x*x-y*y,0.))*v;
@@ -166,18 +166,41 @@ public float ggx_visible_reflection(float no,float alpha,float2 u,out float vh) 
     vh=clamp(dot(view,h),0.,1.);
     return ggx_visible_weight(no,light.z,alpha);
 }
-// Bounded visible-normal quadrature of exact-Fresnel directional albedo.
-public float dielectric_directional_albedo(float no, float roughness, float eta, uint samples) {
-    if (eta==1.) {return 0.;}
-    if (roughness==0.) {return select(eta<=0.,1.,fresnel(no,eta));}
+// Integrals under the visible-normal density. Channels hold dielectric
+// reflection, solid deficit and sheet deficit, all in flux measure. The
+// radiance eta^-2 belongs to transport across the boundary, outside E.
+public float3 dielectric_scattering_energy(float no, float roughness, float eta, uint samples) {
+    if (roughness==0.) {return float3(eta<=0. ? 1. : fresnel(no,eta),0.,0.);}
     let a=specular_alpha(roughness);
-    var result=0.;
+    let view=float3(sqrt(max(1.-no*no,0.)),0.,no);
+    var result=float3(0.);
     for (uint i=0u;i<samples;i++) {
         let u=float2((float(i)+.5)/float(samples),float(reversebits(i)>>8u)*UINT_SCALE);
-        float vh;let weight=ggx_visible_reflection(no,a,u,vh);
-        result+=select(eta<=0.,1.,fresnel(vh,eta))*weight;
+        let h=ggx_visible_normal(view,float2(a),u);
+        let reflection=ggx_visible_weight(no,reflect(-view,h).z,a);
+        let f=eta<=0. ? 1. : fresnel(dot(view,h),eta);
+        let sheet_deficit=saturate(1.-reflection);
+        var solid_deficit=f*sheet_deficit;
+        if (f<1.) {
+            let transmitted=refract(-view,h,1./eta);
+            solid_deficit+=(1.-f)*saturate(1.-ggx_visible_weight(no,-transmitted.z,a));
+        }
+        // The sheet mirrors the reflected direction below its plane.
+        // Both Fresnel branches therefore have the same escape weight.
+        result+=float3(f*reflection,eta==1. ? 0. : solid_deficit,sheet_deficit);
     }
     return result/float(samples);
+}
+public float dielectric_average_deficit(float roughness,float eta,bool sheet,uint samples) {
+    var average=0.;
+    for (uint j=0u;j<32u;j++) {
+        let energy=dielectric_scattering_energy(sqrt((float(j)+.5)/32.),roughness,eta,samples);
+        average+=(sheet ? energy.z : energy.y)/32.;
+    }
+    return average;
+}
+public float dielectric_directional_albedo(float no, float roughness, float eta, uint samples) {
+    return dielectric_scattering_energy(no,roughness,eta,samples).x;
 }
 
 // BRDF values (without the incident cosine); raster and transport share these

@@ -1,0 +1,15 @@
+#usda 1.0
+def Xform "Model" (
+    prepend apiSchemas = ["OmniPhysicsDeformableBodyAPI", "PhysicsMassAPI", "MaterialBindingAPI"]
+)
+{
+    float physics:mass = 1
+    rel material:binding:physics = </Model/Soft>
+    rel physxDeformableBody:cookingSourceMesh = </Model/Visual>
+    def Material "Soft" {}
+    def Mesh "Visual" {
+        uniform token purpose = "guide"
+        point3f[] points = [(0,0,0), (1,0,0), (0,1,0)]
+        int3[] omniphysics:restTriVtxIndices = [(0,1,2)]
+    }
+}

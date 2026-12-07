@@ -1,4 +1,5 @@
 import hit_geometry;
+import loop_bound;
 import point_sphere;
 import orthonormal_basis;
 import bsdf_microfacet;
@@ -56,8 +57,10 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
     // triangle without reporting every candidate to the shader. Overlapping
     // meshes and two-sided instances can require the identity-filtered search.
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> nearest;
+    SubsurfaceBoundary result={};result.t=-1.;
     nearest.TraceRayInline(scene,RAY_FLAG_NONE,mask,ray);
-    while (nearest.Proceed()) {
+    for (uint candidates=0u;nearest.Proceed();candidates++) {
+        if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_SUBSURFACE_NEAREST)) return result;
         float t;
         if(nearest.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE
             && words[offset+nearest.CandidateInstanceIndex()]==identity
@@ -65,7 +68,6 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
                 nearest.CandidateObjectRayOrigin(),nearest.CandidateObjectRayDirection(),limit,t))
             nearest.CommitProceduralPrimitiveHit(t);
     }
-    SubsurfaceBoundary result={};result.t=-1.;
     if(nearest.CommittedStatus()==COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
         result.t=nearest.CommittedRayT();result.world=p+d*result.t;
         result.instance=nearest.CommittedInstanceIndex();result.object=nearest.CommittedInstanceID();
@@ -85,7 +87,8 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
     }
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> query;
     query.TraceRayInline(scene,RAY_FLAG_NONE,mask,ray);
-    while (query.Proceed()) {
+    for (uint candidates=0u;query.Proceed();candidates++) {
+        if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_SUBSURFACE_QUERY)) return result;
         if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE && words[offset+query.CandidateInstanceIndex()]==identity) {
             float t;
             if(subsurface_sphere_exit(g,words,remap,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex(),
@@ -151,7 +154,7 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     var sampled_stretch=1.;
     var angular_ratio=1.;
     // Count segments as well as collisions, including steps that round back to p.
-    for (uint step=0u;step<4096u;++step) {
+    for (uint step=0u;step<REG_SUBSURFACE_WALK_ALLOWANCE;++step) {
         float limit;float3 transfer;
         if(!S.segment(p,direction,escaped,previous_distance,limit,transfer)) return result;
         weight*=transfer;

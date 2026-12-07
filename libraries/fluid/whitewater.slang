@@ -61,87 +61,139 @@ uint white_birth_proposal(uint rank) {
  while(lo<hi) {uint mid=lo+(hi-lo)/2u;if(white_source_prefix_load(mid)>rank-base) hi=mid;else lo=mid+1u;}
  return lo;
 }
-void compute(ComputeContext ctx,Inputs inputs) {
- uint id=ctx.id.x;int stage=inputs.stage;
- if(stage==1) {
-  if(id<markers_count) white_normal_store(id,landed_load(id)==0u ? white_normal_at(markers_load(id)) : float3(0.));
-  return;
- }
- // A fixed physical proposal budget is independent of available secondary slots.
- // Potential is in [0,2]. Thinning uniform marker proposals therefore has the
- // same aggregate source rate, including when only a few markers are energetic.
- if(stage==5) {
-  if(id>=white_birth_source_count) return;
-  uint rng=white_hash(id^white_hash(ctx.frame)^white_hash(ctx.seed));
-  uint source=min(uint(white_random(rng)*float(markers_count)),markers_count-1u);
-  float potential=landed_load(source)==0u ? white_potential(source) : 0.;
-  float proposals=ctx.dt*float(markers_count)/white_tau();
-  bool born=white_random(rng)<.5*potential*saturate(proposals-float(id));
-  white_birth_source_store(id,born ? source : 0xffffffffu);
-  white_birth_potential_store(id,potential);return;
- }
- if(stage==6) {
-  if(id>=white_source_blocks_count) return;
-  uint count=0u;for(uint j=id*256u;j<min((id+1u)*256u,white_birth_source_count);j++) {
-   count+=white_birth_source_load(j)!=0xffffffffu ? 1u : 0u;white_source_prefix_store(j,count);
-  }
-  white_source_blocks_store(id,count);return;
- }
- if(stage==7) {
-  if(id!=0u) return;uint prefix=0u;
-  white_emission_store(3u,0xffffffffu);
-  for(uint b=0u;b<white_source_blocks_count;b++) {prefix+=white_source_blocks_load(b);white_source_blocks_store(b,prefix);}
-  return;
- }
- if(stage==3 || stage==10) {
-  if(id>=white_blocks_count) return;
-  uint count=0u;for(uint j=id*256u;j<min((id+1u)*256u,white_position_count);j++) {
-   bool member=stage==10 ? white_kind_load(j)>0u : white_kind_load(j)==0u;
-   if(stage==3 && member && white_generation_load(j)>=(0xfffffffeu-j)/white_position_count) white_emission_atomic_min(3u,j);
-   white_slot_rank_store(j,count);count+=member ? 1u : 0u;
-  }
-  white_blocks_store(id,count);return;
- }
- if(stage==8 || stage==11) {
-  if(id!=0u) return;uint prefix=0u;
-  for(uint b=0u;b<white_blocks_count;b++) {uint count=white_blocks_load(b);white_blocks_store(b,prefix);prefix+=count;}
-  // An exhausted identity rejects point publication through the live-count contract.
-  if(stage==11) white_count_store(0u,white_emission_load(3u)==0xffffffffu ? prefix : 0xffffffffu);
-  else {
-   uint requested=white_source_blocks_load(white_source_blocks_count-1u);
-   uint allocated=white_emission_load(3u)==0xffffffffu ? min(prefix,requested) : 0u;
-   white_emission_store(0u,requested);white_emission_store(1u,allocated);white_emission_store(2u,requested-allocated);
-  }
-  return;
- }
- if(id>=white_position_count) return;
- if(stage==0) {
-  white_position_store(id,DOMAIN_ORIGIN);white_velocity_store(id,float3(0.));
-  white_life_store(id,0.);white_kind_store(id,0u);white_generation_store(id,0u);return;
- }
- if(stage==2) {
-  if(white_life_load(id)>0.) white_advance(id,white_position_load(id),white_velocity_load(id),white_life_load(id),ctx.dt);
-  return;
- }
- if(stage==4) {
-  if(white_kind_load(id)>0u || white_generation_load(id)>=(0xfffffffeu-id)/white_position_count) return;
-  uint rank=white_blocks_load(id/256u)+white_slot_rank_load(id);
-  if(rank>=white_emission_load(1u)) return;
-  uint proposal=white_birth_proposal(rank),source=white_birth_source_load(proposal);
-  float potential=white_birth_potential_load(proposal),tau=white_tau();
-  uint rng=white_hash(proposal^white_hash(ctx.frame)^white_hash(ctx.seed)^0x706f7365u);
-  float3 p=markers_load(source),v=marker_velocity_load(source);
-  float3 axis=length(v)>1e-8 ? normalize(v) : float3(0,1,0);
-  float3 e=normalize(cross(axis,abs(axis.y)<.9 ? float3(0,1,0) : float3(1,0,0))),f=cross(axis,e);
-  float radius=.5*MARKER_SPACING*sqrt(white_random(rng)),angle=6.28318530718*white_random(rng);
-  float3 radial=radius*(cos(angle)*e+sin(angle)*f);
-  p+=radial+ctx.dt*white_random(rng)*v;v+=radial/tau;
-  white_generation_store(id,white_generation_load(id)+1u);
-  white_advance(id,p,v,tau*lerp(20.,80.,saturate(potential)),ctx.dt);return;
- }
- if(stage==12 && white_kind_load(id)>0u) {
-  uint prefix=white_blocks_load(id/256u)+white_slot_rank_load(id);
-  white_draw_position_store(prefix,white_position_load(id));
-  white_draw_id_store(prefix,white_generation_load(id)*white_position_count+id);
- }
+
+void fluid_white_normals(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id<markers_count) white_normal_store(id,landed_load(id)==0u ? white_normal_at(markers_load(id)) : float3(0.));
 }
+
+// A fixed physical proposal budget is independent of available secondary slots.
+// Potential is in [0,2]. Thinning uniform marker proposals therefore has the
+// same aggregate source rate, including when only a few markers are energetic.
+void fluid_white_sources(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_birth_source_count) return;
+    uint rng=white_hash(id^white_hash(ctx.frame)^white_hash(ctx.seed));
+    uint source=min(uint(white_random(rng)*float(markers_count)),markers_count-1u);
+    float potential=landed_load(source)==0u ? white_potential(source) : 0.;
+    float proposals=ctx.dt*float(markers_count)/white_tau();
+    bool born=white_random(rng)<.5*potential*saturate(proposals-float(id));
+    white_birth_source_store(id,born ? source : 0xffffffffu);
+    white_birth_potential_store(id,potential);
+}
+
+void fluid_white_source_prefix(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_source_blocks_count) return;
+    uint count=0u;for(uint j=id*256u;j<min((id+1u)*256u,white_birth_source_count);j++) {
+     count+=white_birth_source_load(j)!=0xffffffffu ? 1u : 0u;white_source_prefix_store(j,count);
+    }
+    white_source_blocks_store(id,count);
+}
+
+void fluid_white_source_scan(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id!=0u) return;uint prefix=0u;
+    white_emission_store(3u,0xffffffffu);
+    for(uint b=0u;b<white_source_blocks_count;b++) {prefix+=white_source_blocks_load(b);white_source_blocks_store(b,prefix);}
+}
+
+void fluid_white_rank_slots<let live:bool>(uint id) {
+    if(id>=white_blocks_count) return;
+    uint count=0u;for(uint j=id*256u;j<min((id+1u)*256u,white_position_count);j++) {
+     bool member=live ? white_kind_load(j)>0u : white_kind_load(j)==0u;
+     if(!live && member && white_generation_load(j)>=(0xfffffffeu-j)/white_position_count) white_emission_atomic_min(3u,j);
+     white_slot_rank_store(j,count);count+=member ? 1u : 0u;
+    }
+    white_blocks_store(id,count);
+}
+
+void fluid_white_free(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    fluid_white_rank_slots<false>(id);
+}
+
+void fluid_white_live(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    fluid_white_rank_slots<true>(id);
+}
+
+uint fluid_white_scan_slots() {
+    uint prefix=0u;
+    for(uint b=0u;b<white_blocks_count;b++) {uint count=white_blocks_load(b);white_blocks_store(b,prefix);prefix+=count;}
+    return prefix;
+}
+
+void fluid_white_free_scan(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id!=0u) return;
+    uint prefix=fluid_white_scan_slots();
+    uint requested=white_source_blocks_load(white_source_blocks_count-1u);
+    uint allocated=white_emission_load(3u)==0xffffffffu ? min(prefix,requested) : 0u;
+    white_emission_store(0u,requested);white_emission_store(1u,allocated);white_emission_store(2u,requested-allocated);
+}
+
+void fluid_white_count(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id!=0u) return;
+    uint prefix=fluid_white_scan_slots();
+    // An exhausted identity rejects point publication through the live-count contract.
+    white_count_store(0u,white_emission_load(3u)==0xffffffffu ? prefix : 0xffffffffu);
+}
+
+void fluid_white_init(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_position_count) return;
+    white_position_store(id,DOMAIN_ORIGIN);white_velocity_store(id,float3(0.));
+    white_life_store(id,0.);white_kind_store(id,0u);white_generation_store(id,0u);
+}
+
+void fluid_white_step(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_position_count) return;
+    if(white_life_load(id)>0.) white_advance(id,white_position_load(id),white_velocity_load(id),white_life_load(id),ctx.dt);
+}
+
+void fluid_white_birth(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_position_count) return;
+    if(white_kind_load(id)>0u || white_generation_load(id)>=(0xfffffffeu-id)/white_position_count) return;
+    uint rank=white_blocks_load(id/256u)+white_slot_rank_load(id);
+    if(rank>=white_emission_load(1u)) return;
+    uint proposal=white_birth_proposal(rank),source=white_birth_source_load(proposal);
+    float potential=white_birth_potential_load(proposal),tau=white_tau();
+    uint rng=white_hash(proposal^white_hash(ctx.frame)^white_hash(ctx.seed)^0x706f7365u);
+    float3 p=markers_load(source),v=marker_velocity_load(source);
+    float3 axis=length(v)>1e-8 ? normalize(v) : float3(0,1,0);
+    float3 e=normalize(cross(axis,abs(axis.y)<.9 ? float3(0,1,0) : float3(1,0,0))),f=cross(axis,e);
+    float radius=.5*MARKER_SPACING*sqrt(white_random(rng)),angle=6.28318530718*white_random(rng);
+    float3 radial=radius*(cos(angle)*e+sin(angle)*f);
+    p+=radial+ctx.dt*white_random(rng)*v;v+=radial/tau;
+    white_generation_store(id,white_generation_load(id)+1u);
+    white_advance(id,p,v,tau*lerp(20.,80.,saturate(potential)),ctx.dt);
+}
+
+void fluid_white_publish(ComputeContext ctx) {
+    uint id=ctx.id.x;
+    if(id>=white_position_count || white_kind_load(id)==0u) return;
+    uint prefix=white_blocks_load(id/256u)+white_slot_rank_load(id);
+    white_draw_position_store(prefix,white_position_load(id));
+    white_draw_id_store(prefix,white_generation_load(id)*white_position_count+id);
+}
+
+// Including this module defines the program's entry (fluid/entry.slang).
+// Stage numbers are the ones wrappers written for 0.4.0 to 0.8.0 select.
+#define FLUID_PASSES(PASS) \
+ PASS(0, fluid_white_init) \
+ PASS(1, fluid_white_normals) \
+ PASS(2, fluid_white_step) \
+ PASS(3, fluid_white_free) \
+ PASS(4, fluid_white_birth) \
+ PASS(5, fluid_white_sources) \
+ PASS(6, fluid_white_source_prefix) \
+ PASS(7, fluid_white_source_scan) \
+ PASS(8, fluid_white_free_scan) \
+ PASS(10, fluid_white_live) \
+ PASS(11, fluid_white_count) \
+ PASS(12, fluid_white_publish)
+#include "fluid/entry.slang"

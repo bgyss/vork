@@ -1,0 +1,3 @@
+
+# Test-only fence-hang trigger created by tests that load the oom-session layer; never commit it.
+inject-wait-hang

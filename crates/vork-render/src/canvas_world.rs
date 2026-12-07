@@ -276,7 +276,7 @@ impl World {
     fn recording(&mut self, renderer: &crate::Renderer) -> Result<Arc<std::sync::Mutex<WorldRecording>>> {
         if let Some(slot) = self.slot.get() { return Ok(slot); }
         let allocated = || renderer.device.generate_allocator_report().map(|r| r.total_allocated_bytes)
-            .or_else(|| crate::residency::camera_usage_headroom(&renderer.device).map(|(used, _)| used)).unwrap_or(0);
+            .or_else(|| crate::residency::gpu_usage_headroom(&renderer.device).map(|(used, _)| used)).unwrap_or(0);
         let history = match self.ray_history.lock().unwrap().take() {
             Some(history) => Some(history),
             None if self.preserve_rays => {
@@ -307,12 +307,12 @@ impl World {
         crate::shot::world_render_settings(&render.settings, adaptive, render.resolution, profile, frames)
     }
 
-    /// The world's viewed picture at `request`, its node's local time: straight alpha, the view's code values
-    /// for sRGB with the world's output dither, unquantized and unclamped (RGBA16F), left on the GPU.
-    pub(crate) fn warn_enclosing_lights(&self, request: &vork_time::Request) {
-        self.scene.warn_enclosing_lights(request);
+    pub(crate) fn warn_view_enclosures(&self, request: &vork_time::Request) {
+        self.scene.warn_view_enclosures(request);
     }
 
+    /// The world's viewed picture at `request`, its node's local time: straight alpha, the view's code values
+    /// for sRGB with the world's output dither, unquantized and unclamped (RGBA16F), left on the GPU.
     pub(crate) fn draw(
         &mut self,
         renderer: &crate::Renderer,
@@ -320,7 +320,7 @@ impl World {
         stop: Option<&std::sync::Arc<dyn crate::shot::StopSignal>>,
         window: Option<crate::shot::SampleWindow>,
     ) -> Result<(wgpu::Texture, crate::frame::FrameTiming)> {
-        self.warn_enclosing_lights(request);
+        self.warn_view_enclosures(request);
         let retained = self.recording(renderer)?;
         self.prefix = None;
         let mut guard = retained.lock().unwrap();
@@ -336,29 +336,14 @@ impl World {
         slot.stop_still = stop.cloned();
         slot.profile = moda_engine::prof::capturing();
         let paused = moda_engine::prof::capturing().then(moda_engine::gpu_profile::pause);
-        let timing = loop {
-            let drawn = slot.submit_outputs(&self.scene, renderer, request.clone(), crate::ReadbackOutputs::default())
-                .and_then(|()| {
-                    let _wait = moda_engine::prof::span("canvas.output.wait_readback");
-                    slot.collect(renderer).map(|output| {
-                        if moda_engine::prof::capturing() {
-                            crate::canvas_timing::record_world_gpu(
-                                output.timing.gpu_work_ms(),
-                                output.timing.gpu_elapsed_ms,
-                            );
-                        }
-                        output.timing
-                    })
-                }).map_err(crate::failure::device);
-            match drawn {
-                Ok(timing) => break timing,
-                Err(error) => {
-                    let Some(redo) = error.downcast_ref::<crate::FrameRedo>() else { return Err(error) };
-                    let demand = redo.0;
-                    self.scene.redo_frame(renderer, std::slice::from_mut(slot), demand, 0).map_err(crate::failure::device)?;
-                }
-            }
-        };
+        let timing = crate::shot::retry_exposure(renderer, &mut self.scene, std::slice::from_mut(slot), 0, 0, |scene, slot| {
+            slot.submit_outputs(scene, renderer, request.clone(), crate::ReadbackOutputs::default())?;
+            let _wait = moda_engine::prof::span("canvas.output.wait_readback");
+            slot.collect_readback(renderer)
+        }, |_, _| {}).map_err(crate::failure::device)?.timing;
+        if moda_engine::prof::capturing() {
+            crate::canvas_timing::record_world_gpu(timing.gpu_work_ms(), timing.gpu_elapsed_ms);
+        }
         drop(paused);
         if stop.is_some_and(|signal| signal.requested()) {
             slot.advance_ring();
@@ -506,7 +491,7 @@ mod tests {
         document["materials"]["cutout"]["inputs"]["geometry_opacity"] = 1.into();
         let scene = |doc| -> Result<vork_scene::Scene> {
             let mut scene: vork_scene::Scene = vork_scene::v2::from_test_value(doc)?;
-            scene.render.settings = vork_scene::Settings::for_strategy(vork_scene::ProfileStrategy::Path, Default::default());
+            scene.render.settings = vork_scene::Settings::for_test_profile("std/path", Default::default());
             scene.render.settings.samples = 4;
             Ok(scene)
         };

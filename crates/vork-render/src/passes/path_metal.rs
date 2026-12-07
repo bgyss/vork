@@ -23,6 +23,15 @@ fn buffer(parameter:&str) -> Option<(&str,&str,u32)> {
     Some((ty,name,slot.strip_suffix(')')?.parse().ok()?))
 }
 
+// Metal's module compiler reads the leading pragmas when choosing its
+// floating-point library. Keep them in front of any assembly directives.
+fn with_assembly_prefix(source: &str, assembly: &str) -> String {
+    let preamble_end = source.split_inclusive('\n').take_while(|line| line.starts_with("#pragma"))
+        .map(str::len).sum();
+    let (preamble, body) = source.split_at(preamble_end);
+    format!("{preamble}{assembly}{body}")
+}
+
 pub(crate) fn caller(source:&str, has_callables:bool) -> Result<String> {
     caller_with_dispatch(source, has_callables, None)
 }
@@ -38,7 +47,8 @@ fn caller_with_dispatch(source: &str, has_callables: bool, direct: Option<&str>)
         let (signature, body) = entry.split_once(")\n{").context("malformed Metal stage entry")?;
         let parameters: Vec<_> = signature.split(", ").filter(|&p| p != table_arg).collect();
         ensure!(parameters.len() < signature.split(", ").count(), "missing Metal table binding");
-        return Ok(format!("#define vork_metal_call(slot, value, resources) (value)\n{before}[[kernel]] void path_raygen({})\n{{{}",
+        let before = with_assembly_prefix(before, "#define vork_metal_call(slot, value, resources) (value)\n");
+        return Ok(format!("{before}[[kernel]] void path_raygen({})\n{{{}",
             parameters.join(", "), body.replace("= vork_table_args_1;", "= nullptr;")));
     }
     let mut code=source.to_owned();
@@ -134,7 +144,8 @@ pub(crate) fn filtered_caller(source: &str, evaluator: &str, (textures,samplers)
         } else { line.to_owned() }
     }).collect::<Vec<_>>().join("\n");
     let wrapper = include_str!("closest_candidate.metal");
-    Ok(format!("{includes}{prefix}[[kernel]] void path_raygen({signature})\n{{\n{setup}{body}\nnamespace vork_coverage {{\n{filter}\n{wrapper}\n{filter_setup}[&]() {{ {filter_body} }}();\nreturn words[0]!=0;\n}}\n}}"))
+    let prefix = with_assembly_prefix(&prefix, &includes);
+    Ok(format!("{prefix}[[kernel]] void path_raygen({signature})\n{{\n{setup}{body}\nnamespace vork_coverage {{\n{filter}\n{wrapper}\n{filter_setup}[&]() {{ {filter_body} }}();\nreturn words[0]!=0;\n}}\n}}"))
 }
 
 pub(crate) fn material(source:&str,name:&str) -> Result<String> {
@@ -205,43 +216,90 @@ fn specialized(code: &[super::StageCode]) -> Result<String> {
         writeln!(cases, "case {slot}: {namespace}::evaluate(&value,&d->bindings); break;")?;
     }
     writeln!(dispatch, "template<typename T> T vork_metal_call(uint slot,T value,thread VorkDispatch* d) {{ switch(slot) {{ {cases} }} return value; }}")?;
-    let mut stage = caller_with_dispatch(std::str::from_utf8(&code[0].bytes)?, true, Some(&dispatch))?;
-    // The native compiler selects its math library from the leading pragmas.
-    let preamble_end = stage.split_inclusive('\n').take_while(|line| line.starts_with("#pragma"))
-        .map(str::len).sum();
+    let stage = caller_with_dispatch(std::str::from_utf8(&code[0].bytes)?, true, Some(&dispatch))?;
     let headers = includes.into_iter().map(|line| format!("{line}\n")).collect::<String>();
-    stage.insert_str(preamble_end, &headers);
-    Ok(stage)
+    Ok(with_assembly_prefix(&stage, &headers))
 }
 
 #[cfg(target_os="macos")]
-pub(super) fn pipeline(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32,code:&[super::StageCode],capacity:(u32,u32), specialize:bool)->Result<crate::graph::TraceVariant> {
-    pipeline_with_table(r, layout, mode, code, capacity, specialize, code.len() > 1)
+pub(super) fn pipeline(r:&crate::Renderer, layout:&wgpu::PipelineLayout,scene:&crate::slang_forward::SlangScene,mode:u32,code:&[super::StageCode],capacity:(u32,u32), specialize:bool)->Result<crate::graph::TraceVariant> {
+    let plan = super::metal_caller_plan(mode, code.len() > 1);
+    pipeline_with_table(r, layout, mode, code, capacity, specialize, plan.table, super::metal_coverage_required(scene, mode))
 }
 
 #[cfg(target_os="macos")]
-pub(super) fn warm_pipeline(r: &crate::Renderer, layout: &wgpu::PipelineLayout, mode: u32,
+pub(super) fn warm_pipeline(r: &crate::Renderer, layout: &wgpu::PipelineLayout, scene: &crate::slang_forward::SlangScene, mode: u32,
     code: &[super::StageCode], capacity: (u32, u32)) -> Result<()> {
-    pipeline(r, layout, mode, code, capacity, false)?;
+    let filtered = super::metal_coverage_required(scene, mode);
+    visit_warm_callers(mode, code, filtered, |code, table| {
+        pipeline_with_table(r, layout, mode, code, capacity, false, table, filtered).map(drop)
+    })
+}
+
+fn visit_warm_callers(mode: u32, code: &[super::StageCode], filtered: bool,
+    mut visit: impl FnMut(&[super::StageCode], bool) -> Result<()>,
+) -> Result<()> {
+    let plan = super::metal_caller_plan(mode, code.len() > 1);
+    visit(code, plan.table)?;
     let source = std::str::from_utf8(&code[0].bytes)?;
-    if source.contains("vork_metal_call(") && !source.contains("vork_filtered_intersect(") {
+    if plan.warm_alternate && source.contains("vork_metal_call(") && !filtered {
         // The base caller has two native forms. A first scene can attach its
         // functions to the linkable form without recompiling the caller.
-        pipeline_with_table(r, layout, mode, &code[..1], capacity, false, code.len() == 1)?;
+        visit(&code[..1], !plan.table)?;
     }
     Ok(())
 }
 
 #[cfg(target_os="macos")]
-fn pipeline_with_table(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32,code:&[super::StageCode],capacity:(u32,u32), specialize:bool, table:bool)->Result<crate::graph::TraceVariant> {
-        let source=std::str::from_utf8(&code[0].bytes)?;
-        let driver_start = std::env::var_os("VORK_TRACE_OPEN").map(|_| std::time::Instant::now());
-        let (caller, units) = if source.contains("vork_filtered_intersect(") {
+pub(super) fn warm_construction(scene: &crate::slang_forward::SlangScene, mode: u32, code: &[super::StageCode], capacity: (u32, u32)) -> Result<Vec<String>> {
+    let mut forms = Vec::new();
+    let filtered = super::metal_coverage_required(scene, mode);
+    visit_warm_callers(mode, code, filtered, |units, table| {
+        let StageSources { caller, functions } = stage_sources(std::str::from_utf8(&units[0].bytes)?, units, capacity, table, filtered)?;
+        use wgpu::hal::metal::StageTables;
+        let tables = StageTables::new("path_raygen", functions.as_deref());
+        let descriptor = tables.archive_descriptor();
+        let caller = blake3::hash(caller.as_bytes()).to_hex().to_string();
+        let functions = functions.map(|units| units.into_iter().map(|(name, source)| {
+            (name, blake3::hash(source.as_bytes()).to_hex().to_string())
+        }).collect::<Vec<_>>());
+        forms.push(blake3::hash(&serde_json::to_vec(&(caller, functions, descriptor, "path_raygen", super::GROUP_WIDTH))?).to_hex().to_string());
+        Ok(())
+    })?;
+    Ok(forms)
+}
+
+struct StageSources {
+    caller: String,
+    functions: Option<Vec<(String, String)>>,
+}
+
+// Build exactly the caller and ordered visible functions passed to Metal.
+// An empty table and a caller with no table have distinct descriptors.
+fn stage_sources(source: &str, code: &[super::StageCode], capacity: (u32,u32), table: bool, filtered: bool) -> Result<StageSources> {
+        let (caller, units) = if filtered {
             let filter=code.get(1).context("missing closest intersection function")?;
             (filtered_caller(source,std::str::from_utf8(&filter.bytes)?,capacity)?, &code[0..0])
         } else {
             (caller(source, table)?, &code[1..])
         };
+        let functions = if table && source.contains("vork_metal_call(") && !filtered {
+            let mut materials=Vec::new();
+            for unit in units {
+                let name=format!("material_{}",unit.digest.to_hex());
+                let native=material(std::str::from_utf8(&unit.bytes)?, &name)?;
+                materials.push((name,native));
+            }
+            Some(materials)
+        } else { None };
+        Ok(StageSources { caller, functions })
+}
+
+#[cfg(target_os="macos")]
+fn pipeline_with_table(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32,code:&[super::StageCode],capacity:(u32,u32), specialize:bool, table:bool, filtered:bool)->Result<crate::graph::TraceVariant> {
+        let source=std::str::from_utf8(&code[0].bytes)?;
+        let driver_start = std::env::var_os("VORK_TRACE_OPEN").map(|_| std::time::Instant::now());
+        let StageSources { caller, functions } = stage_sources(source, code, capacity, table, filtered)?;
         #[cfg(all(test, feature = "macci-capture"))]
         let capture = crate::macci_capture::directory();
         let label = "path stage";
@@ -250,21 +308,16 @@ fn pipeline_with_table(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32
         #[cfg(all(test, feature = "macci-capture"))]
         let label = capture_label.as_deref().unwrap_or(label);
         let module=crate::native::module(&r.device,label,None,Some(&caller),(super::GROUP_WIDTH,1,1));
-        if !code[0].fixed || (source.contains("vork_filtered_intersect(") && !code[1].fixed) {
+        if !code[0].fixed || (filtered && !code[1].fixed) {
             crate::setup_audit::scene_dependent(&r.device, &module);
         }
         let stage_label = crate::setup_audit::enabled().then(|| if code[0].sensor_stage_53 { "path stage 53 with sensor".to_string() } else { format!("path stage {mode}") });
-        let create = || r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let compiler = r.metal_path_compiler();
+        let create = || compiler.compute(&wgpu::ComputePipelineDescriptor {
             label:Some(stage_label.as_deref().unwrap_or("path stage")), layout:Some(layout), module:&module, entry_point:Some("path_raygen"),
-            compilation_options:Default::default(),cache:r.compiler.cache()
+            compilation_options:Default::default(),cache:compiler.cache()
         });
-        let pipeline = if table && source.contains("vork_metal_call(") && !source.contains("vork_filtered_intersect(") {
-            let mut materials=Vec::new();
-            for unit in units {
-                let name=format!("material_{}",unit.digest.to_hex());
-                let native=material(std::str::from_utf8(&unit.bytes)?, &name)?;
-                materials.push((name,native));
-            }
+        let pipeline = if let Some(materials) = functions {
             #[cfg(all(test, feature = "macci-capture"))]
             if let Some(directory) = &capture {
                 crate::macci_capture::path_materials(directory, &materials)?;
@@ -276,12 +329,13 @@ fn pipeline_with_table(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32
             unsafe {r.device.as_hal::<wgpu::hal::api::Metal>()}.unwrap().with_stage_materials(materials, create)
         } else { create() };
         if let Some(start) = driver_start {
-            eprintln!("Metal stage {mode} pipeline and materials {:.3}s", start.elapsed().as_secs_f64());
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(),
+                format_args!("Metal stage {mode} pipeline and materials {:.3}s\n", start.elapsed().as_secs_f64()));
         }
-        if specialize && super::specializes_stage(mode, code) && source.contains("vork_metal_call(") {
+        if specialize && super::specializes_stage(mode, code.len().saturating_sub(1), 64) && source.contains("vork_metal_call(") {
             let code = code.to_vec();
             let layout = layout.clone();
-            return Ok(crate::pipelines::Drawn::after_first_submit(pipeline, &r.compiler, mode, move |worker, _permit| {
+            return Ok(crate::pipelines::Drawn::after_first_submit(pipeline, compiler, mode, move |worker, _permit| {
                 let source = specialized(&code)?;
                 worker.background_path_stage(&layout, &source, super::GROUP_WIDTH)
             }));
@@ -320,14 +374,16 @@ impl Indirect {
         let group_width = super::GROUP_WIDTH;
         let group_row = wgpu::Limits::default().max_compute_workgroups_per_dimension
             .min(d.limits().max_compute_workgroups_per_dimension);
+        let dispatch_vector = std::mem::offset_of!(super::PathUniform, metal_dispatch) / 16;
+        let prefix_vectors = dispatch_vector + 1;
         let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("path indirect dimensions"),
             source: wgpu::ShaderSource::Wgsl(format!(r#"
                 @group(0) @binding(0) var<storage,read> state: array<u32>;
                 @group(0) @binding(1) var<storage,read_write> args: array<u32,3>;
-                @group(0) @binding(2) var<uniform> settings: array<vec4<u32>,13>;
+                @group(0) @binding(2) var<uniform> settings: array<vec4<u32>,{prefix_vectors}>;
                 @compute @workgroup_size(1) fn main() {{
-                    let items = state[settings[12].x];
+                    let items = state[settings[{dispatch_vector}].x];
                     let groups = items / {group_width}u + u32(items % {group_width}u != 0u);
                     args[0] = min(groups, {group_row}u);
                     args[1] = max(1u, groups / {group_row}u + u32(groups % {group_row}u != 0u));
@@ -363,7 +419,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fused_medium_preserves_leading_math_pragmas() -> Result<()> {
+    fn metal_coverage_linking_uses_the_installed_traversal() -> Result<()> {
+        let mut scene = crate::slang_forward::SlangScene::default();
+        let mode = super::super::CLOSEST_STAGE;
+        let source = "// vork_filtered_intersect( is an unused spelling";
+        let code = [super::super::StageCode::from(source.as_bytes().to_vec())];
+        let filtered = super::super::metal_coverage_required(&scene, mode);
+        assert_eq!(stage_sources(source, &code, (1, 1), false, filtered)?.caller, source);
+
+        scene.native_triangle_closest = true;
+        scene.closest_filter_programs.insert(0);
+        assert!(super::super::metal_coverage_required(&scene, mode));
+        assert!(!super::super::metal_coverage_required(&scene, 0));
+        let error = stage_sources("", &code, (1, 1), false, true)
+            .err().context("filtered caller without a coverage evaluator was accepted")?;
+        assert_eq!(error.to_string(), "missing closest intersection function");
+        Ok(())
+    }
+
+    #[test]
+    fn medium_callers_preserve_leading_math_pragmas() -> Result<()> {
         use super::super::StageCode;
         let math = "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n";
         let stage = format!("{math}{}", r#"#include <metal_stdlib>
@@ -381,6 +456,12 @@ using namespace metal;
 {
     *value = 1;
 }"#;
+        let standalone = caller(&stage, false)?;
+        assert!(standalone.starts_with(&format!("{math}#define vork_metal_call(")));
+        assert!(caller(&stage, true)?.starts_with(math));
+        #[cfg(target_os = "macos")]
+        assert!(wgpu::hal::metal::passthrough_safe_math(&standalone));
+
         let code = [StageCode::from(stage.into_bytes()), StageCode::from(material.as_bytes().to_vec())];
         let source = specialized(&code)?;
         assert!(source.starts_with(&format!("{math}#include <metal_raytracing>\n")));
@@ -511,6 +592,7 @@ struct KernelContext_0
             let variant = pipeline(
                 &r,
                 &layout,
+                &crate::slang_forward::SlangScene::default(),
                 0,
                 &[stage.into_bytes().into(), unit.clone()],
                 (1, 1),

@@ -11,7 +11,9 @@ import variant;
 // Frisvad/Duff orthonormal frame, independent of receiver shading.
 float3 ies_bracket(StructuredBuffer<uint> words,uint base,uint count,float angle) {
     var low=0u;var high=count;
-    while(low<high) {let middle=(low+high)/2u;if(asfloat(words[base+middle])<angle){low=middle+1u;}else{high=middle;}}
+    // The half-open interval loses at least half its entries each comparison.
+    for(uint comparisons=0u; comparisons<REG_U32_SEARCH_STEPS && low<high; comparisons++) {
+        let middle=low+(high-low)/2u;if(asfloat(words[base+middle])<angle){low=middle+1u;}else{high=middle;}}
     let hi=min(low,count-1u);let lo=hi>0u ? hi-1u : 0u;
     let a=asfloat(words[base+lo]);let b=asfloat(words[base+hi]);
     return float3(float(lo),float(hi),hi==lo ? 0. : saturate((angle-a)/(b-a)));
@@ -64,6 +66,186 @@ float emitter_window(LightValues l,float3 world,float3 direction) {
     return value;
 }
 
+// Spread rectangles and ellipses. A receiver at height z sees emitter points
+// whose offset from its projection onto the emitter is within the beam radius
+// z tan(h). Footprint coordinates are metres along the emitter axes relative to
+// that projection, so a narrow beam keeps its radius at any distance from the
+// emitter centre; directions are formed from the offset, never by subtracting
+// two world points.
+struct SpreadFrame {
+    float3 u;float3 v;float3 forward;
+    // Receiver projection and half size, in emitter coordinates.
+    float2 beam;float2 extent;
+    float z;float radius;bool ellipse;
+};
+SpreadFrame spread_frame(LightValues l,float3 world) {
+    SpreadFrame f;
+    f.u=normalize(l.emitter_u.xyz);f.v=normalize(l.emitter_v.xyz);f.forward=normalize(l.direction.xyz);
+    let relative=world-l.position.xyz;
+    f.beam=float2(dot(relative,f.u),dot(relative,f.v));
+    f.extent=.5*float2(length(l.emitter_u.xyz),length(l.emitter_v.xyz));
+    f.z=dot(relative,f.forward);
+    f.radius=max(0.,f.z*l.emitter_v.w);
+    f.ellipse=l.emitter_u.w!=0.;
+    return f;
+}
+bool spread_covers(SpreadFrame f,float2 offset) {
+    let point=f.beam+offset;
+    return f.ellipse ? dot(point/f.extent,point/f.extent)<=1. : all(abs(point)<=f.extent);
+}
+float spread_emitter_area(SpreadFrame f) {return 4.*f.extent.x*f.extent.y*(f.ellipse ? .25*REG_PI : 1.);}
+float3 spread_offset_vector(SpreadFrame f,float2 offset) {return offset.x*f.u+offset.y*f.v-f.z*f.forward;}
+
+// The smallest cover of the footprint: its clipped bounding box, the beam disk,
+// or a whole ellipse. Samples outside the physical ellipse or beam have zero
+// contribution and are never redrawn. The cover is centrally symmetric about
+// `offset`, so reflecting a point through it keeps the proposal density.
+struct SpreadRegion { float2 offset; float2 size; float area; bool disk; };
+SpreadRegion spread_region(SpreadFrame f) {
+    SpreadRegion region={};
+    let lo=max(-f.extent-f.beam,-f.radius);
+    let hi=min(f.extent-f.beam,f.radius);
+    if(any(hi<=lo)) return region;
+    region.offset=.5*(lo+hi);
+    region.size=hi-lo;
+    region.area=region.size.x*region.size.y;
+    let circle=REG_PI*f.radius*f.radius;
+    if(circle<region.area) {
+        region.disk=true;region.offset=0.;region.size=2.*f.radius;region.area=circle;
+    }
+    if(f.ellipse) {
+        let area=REG_PI*f.extent.x*f.extent.y;
+        if(area<region.area) {region.disk=true;region.offset=-f.beam;region.size=2.*f.extent;region.area=area;}
+    }
+    return region;
+}
+// Whether any emitter point lies in the beam's bounding box, including the
+// zero-radius parallel beam.
+bool spread_reaches(SpreadFrame f) {
+    return f.z>0. && all(max(-f.extent-f.beam,-f.radius)<=min(f.extent-f.beam,f.radius));
+}
+float2 spread_region_point(SpreadRegion region,float2 u) {
+    let local=region.disk ? .5*sqrt(u.x)*float2(cos(REG_TAU*u.y),sin(REG_TAU*u.y)) : u-.5;
+    return region.offset+region.size*local;
+}
+
+// Beam profile relative to the unspread emitter: (tan h - tan a)/(tan h - h)
+// at angle a from the axis, which integrates against the cosine to pi and so
+// preserves power. projection.w holds tan h/(tan h - h).
+float spread_edge(LightValues l,float3 outgoing) {
+    let cosine=dot(outgoing,l.direction.xyz);
+    if(cosine<=0.) return 0.;
+    return max(0.,1.-length(cross(outgoing,l.direction.xyz))/(cosine*l.emitter_v.w));
+}
+
+// Radiance and region density of the emitter point at `offset`.
+EmitterEvaluation spread_eval_offset<V:IVariant>(LightValues l,float3 world,SpreadFrame f,SpreadRegion region,float2 offset,StructuredBuffer<uint> words) {
+    EmitterEvaluation result={};
+    if(region.area<=0. || f.radius<=0.) return result;
+    let local=2.*(offset-region.offset)/region.size;
+    if(region.disk ? dot(local,local)>1. : any(abs(local)>1.)) return result;
+    let rho=length(offset);
+    let edge=1.-rho/f.radius;
+    let distance=length(float2(f.z,rho));
+    let direction=spread_offset_vector(f,offset)/distance;
+    result.distance=distance;
+    result.pdf=distance*distance*distance/(region.area*f.z);
+    if(!(edge>0.) || !spread_covers(f,offset)) return result;
+    result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words)*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))
+        *emitter_window(l,world,direction);
+    return result;
+}
+EmitterEvaluation spread_eval_li<V:IVariant>(LightValues l,float3 world,float3 direction,StructuredBuffer<uint> words) {
+    EmitterEvaluation result={};
+    // A parallel beam is a delta in direction: it has no density to replay.
+    if(l.emitter_v.w<0.) return result;
+    let f=spread_frame(l,world);
+    let cosine=-dot(direction,f.forward);
+    if(cosine<=0. || f.z<=0.) return result;
+    // Tangential components directly, without the cancellation of a cross product.
+    let offset=f.z*float2(dot(direction,f.u),dot(direction,f.v))/cosine;
+    return spread_eval_offset<V>(l,world,f,spread_region(f),offset,words);
+}
+
+// Irradiance weight of a spread footprint for a plane parallel to the emitter:
+// the beam profile integrated over the footprint's solid angle with that
+// plane's cosine. In tangent-plane coordinates t = offset/z this is
+// W = integral of (1 - |t|/tan h)/(1 + |t|^2)^2 d^2t over the emitter. A whole
+// beam gives pi (tan h - h)/tan h, so projection.w W = pi at every spread.
+// Chords along v are integrated in closed form; Gauss-Legendre sums them over
+// the angle atan(x) in two panels split at the beam axis, where the chord
+// integral has its x^2 log|x| term.
+float spread_chord(float x,float y,float tangent) {
+    // Antiderivative along y of (1 - sqrt(x^2+y^2)/tan h)/(1+x^2+y^2)^2.
+    let a=1.+x*x;
+    let b=sqrt(a);
+    let q=length(float2(x,y));
+    let w=q>0. ? abs(y)/q : 0.;
+    let flat=y/(2.*a*(a+y*y))+atan(y/b)/(2.*a*b);
+    // x^2 log((b+w)/(b-w)), without the cancellation in b-w = x^2(1+q^2)/(q^2(b+w)).
+    let logarithm=x!=0. ? x*x*(2.*log(b+w)+2.*log(q)-log(1.+q*q)-2.*log(abs(x))) : 0.;
+    let cone=y*q/(2.*a*(1.+q*q))+sign(y)*logarithm/(4.*a*b);
+    return flat-cone/tangent;
+}
+// Four-point Gauss-Legendre abscissae (positive half) and weights.
+static const float spread_nodes[2]={.3399810436,.8611363116};
+static const float spread_weights[2]={.6521451549,.3478548451};
+float spread_footprint_weight(SpreadFrame f,float tangent) {
+    if(!(tangent>0.) || !(f.z>0.)) return 0.;
+    var beam=f.beam/f.z;
+    var extent=f.extent/f.z;
+    // Integrate across the nearest edge. Subtracting chord primitives near
+    // the tip of a grazing beam loses its small positive mass in f32.
+    if(abs(beam.y)-extent.y>abs(beam.x)-extent.x && abs(beam.y)>extent.y) {
+        beam=beam.yx;extent=extent.yx;
+    }
+    let y=max(0.,abs(beam.y)-extent.y);
+    let reach=sqrt(max(0.,(tangent-y)*(tangent+y)));
+    let lo=max(-reach,-extent.x-beam.x);
+    let hi=min(reach,extent.x-beam.x);
+    if(hi<=lo || abs(beam.y)>=extent.y+tangent) return 0.;
+    let a=atan(lo);
+    let c=atan(hi);
+    let b=lo<0. && hi>0. ? 0. : .5*(a+c);
+    var sum=0.;
+    [unroll] for(uint k=0u;k<8u;k++) {
+        let first=k<4u;
+        let from=first ? a : b;
+        let to=first ? b : c;
+        let node=(k&3u)<2u ? -spread_nodes[k&1u] : spread_nodes[k&1u];
+        let theta=.5*(from+to)+.5*(to-from)*node;
+        let x=tan(theta);
+        let s=sqrt(max(0.,tangent*tangent-x*x));
+        var half_height=extent.y;
+        if(f.ellipse) {let u=(beam.x+x)/extent.x;half_height*=sqrt(max(0.,1.-u*u));}
+        let bottom=clamp(-half_height-beam.y,-s,s);
+        let top=clamp(half_height-beam.y,-s,s);
+        let secant2=1.+x*x;
+        sum+=spread_weights[k&1u]*.5*(to-from)*secant2*(spread_chord(x,top,tangent)-spread_chord(x,bottom,tangent));
+    }
+    return max(0.,sum);
+}
+
+// Photon emission from a point on a spread area light. The beam's own cone is
+// sampled when it is the tighter proposal: tangent offsets t within tan h with
+// density proportional to the profile 1 - |t|/tan h. The ratio returned is the
+// emitted density cos(a) profile/pi over the proposal's solid-angle density,
+// cos^4(a) tan^2(h) projection/3, which tends to one as the beam narrows.
+float3 spread_cone_direction(LightValues l,float2 u,out float ratio) {
+    let tangent=l.emitter_v.w;
+    // Inverse of the radial cumulative 3x^2-2x^3.
+    let x=.5-sin(asin(1.-2.*u.x)/3.);
+    let t=tangent*x*float2(cos(REG_TAU*u.y),sin(REG_TAU*u.y));
+    let cosine=rsqrt(1.+dot(t,t));
+    ratio=cosine*cosine*cosine*cosine*tangent*tangent*l.projection.w/3.;
+    return normalize(normalize(l.direction.xyz)+t.x*normalize(l.emitter_u.xyz)+t.y*normalize(l.emitter_v.xyz));
+}
+float spread_cone_solid_angle(LightValues l) {
+    let t2=l.emitter_v.w*l.emitter_v.w;
+    // 2 pi (1 - cos h) without cancellation.
+    return REG_TAU*t2/(1.+t2+sqrt(1.+t2));
+}
+
 // The sampled direction to a light: area-uniform planes, solid-angle-uniform
 // spheres and solar caps, with the corresponding first-emitter distance.
 float3 emitter_cone_direction(float3 axis, float one_minus_cosine, float u, float v) {
@@ -92,6 +274,42 @@ float3 emitter_direction(LightValues l, float3 world, float2 u, out float distan
     }
     return axis;
 }
+// Photon emission direction from `origin` on a rectangle lamp: toward the
+// caustic aperture's cap, over the cosine hemisphere (`disk` is its concentric
+// sample), or within a spread beam's own cone when that is the tightest. A
+// parallel beam leaves along the normal. `ratio` is the emitted density,
+// cos(a) times the beam profile over pi, divided by the proposal's density.
+float3 area_photon_direction(LightValues lamp,float3 origin,float4 aperture,float2 uv,float2 disk,out float ratio) {
+    let normal=normalize(lamp.direction.xyz);
+    ratio=1.;
+#ifndef VORK_NO_AREA_SPREAD
+    if(lamp.emitter_v.w<0.) return normal;
+#endif
+    let delta=aperture.xyz-origin;
+    let distance2=dot(delta,delta);
+    let aimed=distance2>aperture.w*aperture.w;
+    var cap=1.;
+    if(aimed) {
+        let sin2=aperture.w*aperture.w/distance2;
+        cap=sin2/(1.+sqrt(max(0.,1.-sin2)));
+    }
+#ifndef VORK_NO_AREA_SPREAD
+    // Above tan(h)=sqrt(3), the tangent proposal has a larger peak
+    // importance weight than cosine sampling (projection.w).
+    if(lamp.emitter_v.w>0. && lamp.emitter_v.w*lamp.emitter_v.w<=3. && spread_cone_solid_angle(lamp)<REG_TAU*cap) return spread_cone_direction(lamp,uv,ratio);
+#endif
+    float3 direction;
+    if(aimed) {
+        direction=emitter_cone_direction(delta*rsqrt(distance2),cap,uv.x,uv.y);
+        ratio=2.*cap*max(0.,dot(normal,direction));
+    } else {
+        direction=basis_direction(normal,float3(disk,sqrt(max(0.,1.-dot(disk,disk)))));
+    }
+#ifndef VORK_NO_AREA_SPREAD
+    if(lamp.emitter_v.w>0.) ratio*=lamp.projection.w*spread_edge(lamp,direction);
+#endif
+    return direction;
+}
 // A light's conditional solid-angle PDF and emitted radiance. The virtual
 // rectangle/ellipse is shared with raster LTC; points/spots are physical
 // emitting spheres and suns have uniform radiance over their angular cap.
@@ -112,7 +330,12 @@ int emitter_side(LightValues l,float3 world,float3 normal) {
     }
     return center>extent ? 1 : (center < -extent ? -1 : 0);
 }
-bool emitter_delta(LightValues l) {return l.position.w!=3. && l.params.y==0.;}
+bool emitter_delta(LightValues l) {
+#ifndef VORK_NO_AREA_SPREAD
+    if(l.position.w==3. && l.emitter_v.w<0.) return true;
+#endif
+    return l.position.w!=3. && l.params.y==0.;
+}
 EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float3 direction, StructuredBuffer<uint> words) {
     EmitterEvaluation result={};if (emitter_delta(l)) {return result;}
     if (l.position.w==0.) {
@@ -137,6 +360,9 @@ EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float
         result.radiance*=emitter_window(l,world,direction)*emitter_profile<V>(l,-direction,words);
         result.distance=along-sqrt(discriminant);return result;
     }
+#ifndef VORK_NO_AREA_SPREAD
+    if(l.emitter_v.w!=0.) return spread_eval_li<V>(l,world,direction,words);
+#endif
     let center=l.position.xyz-world;
     if(dot(l.direction.xyz,-center)<=0.) {return result;}
     let u=l.emitter_u.xyz*.5;let v=l.emitter_v.xyz*.5;

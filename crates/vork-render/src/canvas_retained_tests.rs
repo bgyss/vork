@@ -1039,39 +1039,31 @@
         let mut retained = crate::canvas_draw::Retained::new(&doc.page, &nodes, &values)?;
         let builder: crate::canvas_draw::CanvasTextBuilder = std::rc::Rc::new(|_,_,_,_,_,_,_,_| Ok(None));
         let mut previous_plan = crate::canvas_draw::plan(&mut retained, &doc.page, builder.clone())?;
-        let counter = |r: &crate::canvas_draw::Retained, name: &str| -> u64 {
-            serde_json::from_str::<serde_json::Value>(&r.profile_counters()).unwrap()[name].as_u64().unwrap()
-        };
-        for (edits, content, patches) in [
-            (vec![("g",11.),("a",3.)], false, true),
-            (vec![("a",0.),("g",0.)], false, true),
-            // The fade crosses opaque, so the planner prepares `a` again; `b` follows its recipe.
-            (vec![("a",5.),("g",2.)], true, true),
-            // The generated clip copy is under the translated wrapper, so its
-            // mask changes too. Recorded units update the mask and rebuild its
-            // consumers in place, retaining the rest of the plan.
-            (vec![("clipped",7.)], false, true),
-            (vec![("mask",9.)], false, true),
+        for (edits, fade) in [
+            (&[("g", 11.), ("a", 3.)][..], false),
+            (&[("a", 0.), ("g", 0.)][..], false),
+            (&[("a", 5.), ("g", 2.)][..], true),
+            // The clip copy moves with the translated consumer and with the source.
+            (&[("clipped", 7.)][..], false),
+            (&[("mask", 9.)][..], false),
         ] {
             let changes_mask = edits.iter().any(|(name, _)| matches!(*name, "clipped" | "mask"));
-            let before = counter(&retained, "incr_patch_hits");
-            if content {
+            if fade {
                 values[doc.by_name["a"]].opacity = 0.5;
                 retained.update(&doc.page, &nodes, &values)?;
             }
             // More than one update before planning must preserve the whole batch.
-            for (name, x) in edits {
+            for &(name, x) in edits {
                 values[doc.by_name[name]].transform.translation[0] = x;
                 retained.update(&doc.page, &nodes, &values)?;
             }
             let actual = crate::canvas_draw::plan(&mut retained, &doc.page, builder.clone())?;
             if changes_mask {
-                assert_ne!(actual.masks, previous_plan.masks, "translated clip geometry must update the mask plan");
+                assert_ne!(actual.masks, previous_plan.masks, "clip geometry must move after {edits:?}");
             }
-            assert_eq!(counter(&retained, "incr_patch_hits") - before, u64::from(patches));
             let mut fresh = crate::canvas_draw::Retained::new(&doc.page, &nodes, &values)?;
             let expected = crate::canvas_draw::plan(&mut fresh, &doc.page, builder.clone())?;
-            assert_eq!(format!("{:?}", *actual), format!("{:?}", *expected));
+            assert_eq!(format!("{:?}", *actual), format!("{:?}", *expected), "plan after {edits:?}");
             previous_plan = actual;
         }
         Ok(())

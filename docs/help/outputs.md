@@ -1,4 +1,5 @@
 OUTPUTS
+For a first motion-graphics clip, see vork help 2d.
 Use --out shot.png for a still, a directory for PNG frames, or --out 'frames/%06d.exr' for EXR frames.
 Use .mp4 for opaque video or .mov to keep alpha. Repeat --out for multiple destinations.
 --channels selects data such as depth, normals and motion for every destination.
@@ -33,6 +34,10 @@ and one filtered camera ray otherwise, at nominal frame time. Depth is measured
 in metres along the view axis for calibrated cameras and along the generated ray otherwise.
 --exr-codec none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (default zip; pxr24/dwa are lossy).
 Timings: OUT/timings.json for directories; OUT.timings.json for files, beside meta.json.
+For a world render, simulation_ms sums replay GPU time: 0 when nothing replayed,
+null when the GPU could not time part of the replay.
+take_load_ms measures host time opening take indexes and reading and staging
+the requested samples. These times overlap other render timings.
 meta.json records effective profile, samples, adaptive, denoise and seed in render_settings.
 
 shadow_catcher follows Cycles: catcher material light with CG / without CG, including
@@ -44,16 +49,16 @@ film, opaque black on opaque film. Channel selection never changes combined.
 
 meta.json is version 3: frame times are numeric evaluation seconds; fps is a
 number or rational string. camera.json remains version 2.
-Before writing, a run invalidates its own completion, camera and timing sidecars and
-those of frames it replaces: a chunk clears the whole clip's and overlapping chunks';
-a still clears chunks' holding its frame; a whole clip clears every chunk's.
-Once writing starts, ranges and --at remove selected PNG/EXR frames and channels even if the run fails;
-a canvas refused before writing leaves old outputs untouched. Frames outside the selection stay.
-Whole clips remove all owned frames/channels,
-including trailing frames.
-Unrelated files survive, including beside native non-UTF-8 outputs.
+A render removes no file. The output you name is replaced. Every other name it
+writes is checked before rendering and again as it is replaced: meta.json only
+when it is vork's receipt for this output, and any other file (frame, depth, AOV,
+camera.json, timings.json) only when a vork record lists its current SHA-256.
+Anything else refuses the render, naming the files: move them aside or choose
+another output. Every other file stays, including frames, chunk records and sidecars of
+earlier runs beyond this run's selection, and the leftovers of a failed run.
+Trust a file only when a meta.json lists it in files with a matching SHA-256.
 The rule: renders share a folder unless two would write the same frame, channel or
-sidecar, which is refused ("output already in use"); a --frame-start/--frame-end chunk
+sidecar, which is refused ("another vork process is writing"); a --frame-start/--frame-end chunk
 of a frame folder or EXR sequence writes only its own frames and FIRST-LAST sidecars,
 so disjoint chunks of one clip render at once into one sequence.
 Files appear after each is written. Require success and the run's fresh meta.json

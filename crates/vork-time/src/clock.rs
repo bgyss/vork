@@ -118,13 +118,7 @@ impl Serialize for Clock {
 }
 impl<'de> Deserialize<'de> for Clock {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let text = match value {
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::String(s) if s.contains('/') => s,
-            _ => return Err(serde::de::Error::custom("clock must be numeric seconds or a rational string")),
-        };
-        text.parse().map_err(serde::de::Error::custom)
+        crate::number_or_rational(deserializer, "clock must be numeric seconds or a rational string")?.parse().map_err(serde::de::Error::custom)
     }
 }
 impl schemars::JsonSchema for Clock {

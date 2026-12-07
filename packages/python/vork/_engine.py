@@ -32,7 +32,7 @@ def engine():
             executable = _npm_engine(executable)
     try:
         result = subprocess.run([executable, '--version'], capture_output=True,
-                                text=True, timeout=30, check=False)
+                                text=True, encoding='utf-8', timeout=30, check=False)
     except FileNotFoundError:
         raise _missing(executable) from None
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -97,6 +97,8 @@ def _missing(executable):
 
 def run_engine(args, **kwargs):
     executable = engine()
+    if kwargs.get('text'):
+        kwargs.setdefault('encoding', 'utf-8')
     try:
         return subprocess.run([executable, *args], **kwargs)
     except FileNotFoundError:

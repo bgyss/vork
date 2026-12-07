@@ -4,6 +4,7 @@
 // K/S = (1-R_infinity)^2/(2 R_infinity). R+T <= 1, including white slabs.
 // Kubelka, JOSA 38 (1948), doi:10.1364/JOSA.38.000448.
 import vork_constants;
+import loop_bound;
 import closure;
 import openpbr_core;
 import dielectric_interface;
@@ -49,7 +50,8 @@ float subsurface_exit(RaytracingAccelerationStructure scene,uint object,float3 w
     RayDesc ray;ray.Origin=world;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(scene,RAY_FLAG_NONE,0xffu,ray);
-    while(query.Proceed()) {
+    for(uint candidates=0u;query.Proceed();candidates++) {
+        if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_RASTER_SUBSURFACE)) return -1.;
         if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE && query.CandidateInstanceID()==object
             && !query.CandidateTriangleFrontFace() && query.CandidateTriangleRayT()>0.) {query.CommitNonOpaqueTriangleHit();}
     }

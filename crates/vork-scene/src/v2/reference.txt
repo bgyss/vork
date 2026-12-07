@@ -29,7 +29,37 @@ composition.space: 2d|3d; omitted: 3d; default 3d; JSON shape: "2d"|"3d"
 composition.view: material-name|inline material; local default: worlds std/agx, canvases std/standard; never inherited; JSON shape: string|Material object
 composition.viewBox: [min-x,min-y,width,height]|null; the canvas's own coordinates, placed in render.resolution; null = render.resolution px; unsupported on a canvas inside a canvas; JSON shape: [number, number, number, number]|null
 compositor.resolution: [width,height] pixels or positive output scale; floor, minimum 1; null = output; last image resampled to output; JSON shape: [integer, integer]|number|null
-geometry.attributes: {name: buffer-name|inline buffer}; POSITION required (glTF names and types; COLOR_n: linear vec3/vec4, alpha defaults to 1); implicit: exactly one f32 dense grid, zero threshold; custom f32/vec2/vec3/vec4 bind to material inputs; JSON shape: {name: string|Buffer object}
+geo/terrain.cliffs: Use true for default cliff refinement, false to disable it, or an object to tune it. Omit to disable. (default omitted)
+geo/terrain.cliffs.joints: Two intersecting joint families. Omit to generate orientations and spacing by bed. (default omitted)
+geo/terrain.cliffs.joints[].spacing: Positive distance between parallel joint traces, measured perpendicular to them in metres. (required)
+geo/terrain.cliffs.joints[].strike: Joint trace angle in radians measured from +X toward +Z. (required)
+geo/terrain.cliffs.retreat: Fraction of the fitted cliff block retreat to apply, from 0 to 1. (default 1.0)
+geo/terrain.cliffs.seed: Nonnegative integer seed for the cliff block pattern. (default 0)
+geo/terrain.erode: Hydraulic and thermal erosion settings. Omit to skip erosion. (default omitted)
+geo/terrain.erode.rain: Nonnegative rain depth per step in metres. Zero runs thermal erosion only. (required)
+geo/terrain.erode.repose: Thermal angle of repose in radians, greater than zero and less than π/2. (default 0.5934119456780721)
+geo/terrain.erode.steps: Number of erosion steps. Zero skips erosion. (required)
+geo/terrain.height: Rectangular grid of heights in metres, at least 2 × 2, with rows along Z and columns along X. (required)
+geo/terrain.height_mask: Heights in metres at which the smooth height mask is zero and one. Omit to skip the mask. (default omitted)
+geo/terrain.name: Name prefix for the generated mesh. Use a nonblank name without `.` or `/`. (required)
+geo/terrain.noise: Seeded simplex noise added to the sampled heights. Omit for no added noise. (default omitted)
+geo/terrain.noise.amplitude: Amplitude of the simplex noise in metres. (required)
+geo/terrain.noise.seed: Nonnegative integer seed for the noise pattern. (default 0)
+geo/terrain.noise.wavelength: Positive spatial wavelength of the noise in metres. (required)
+geo/terrain.origin: X/Z position of the first height sample, in metres. (default [0.0,0.0])
+geo/terrain.slope_mask: Inclinations in radians at which the smooth slope mask is zero and one. Omit to skip the mask. (default omitted)
+geo/terrain.spacing: Positive distance between adjacent samples along either axis, in metres. (required)
+geo/terrain.strata: Repeating rock beds with their erodibility and datum. Omit for homogeneous rock. (default omitted)
+geo/terrain.strata.beds: One or more beds in order from the datum upward. The sequence repeats. (required)
+geo/terrain.strata.beds[].erodibility: Positive relative erodibility. Values below 1 describe harder rock. (required)
+geo/terrain.strata.beds[].thickness: Positive bed thickness in metres. (required)
+geo/terrain.strata.datum: Height of the reference bed boundary in metres, before dip and warp. (default 0.0)
+geo/terrain.strata.dip: X/Z gradients of bed height in metres of rise per metre of horizontal distance. (default [0.0,0.0])
+geo/terrain.strata.warp: Simplex noise applied to the bed datum. Omit for no warp. (default omitted)
+geo/terrain.strata.warp.amplitude: Amplitude of the simplex noise in metres. (required)
+geo/terrain.strata.warp.seed: Nonnegative integer seed for the noise pattern. (default 0)
+geo/terrain.strata.warp.wavelength: Positive spatial wavelength of the noise in metres. (required)
+geometry.attributes: {name: buffer-name|inline buffer}; mesh POSITION required (glTF names and types; COLOR_n: linear vec3/vec4, alpha defaults to 1); volume: named f32/vec3 grids, dense dims span local [-1,1]³; bind the grid buffers to medium inputs with {grid: buffer-name}; implicit: exactly one f32 dense grid, zero threshold; custom f32/vec2/vec3/vec4 bind to material inputs; JSON shape: {name: string|Buffer object}
 geometry.basis: centripetal (default)|linear; centreline interpolation for curves; JSON shape: "centripetal"|"linear"|null
 geometry.count: one-element u32 buffer|null; points only; overflow rejects the exposure; JSON shape: string|Buffer object|null
 geometry.crease_edge: {vertices:[u32,u32],crease:number}[]; OpenSubdiv sharpness, 0 smooth, ≥10 sharp; JSON shape: EdgeCrease object[]
@@ -48,15 +78,22 @@ geometry.morphs: {name:{POSITION,NORMAL?}}; default {}; JSON shape: {name: Morph
 geometry.morphs.NORMAL: buffer-name|inline buffer|null; JSON shape: string|Buffer object|null
 geometry.morphs.POSITION: vec3-buffer-name|inline buffer; JSON shape: string|Buffer object
 geometry.output: named take output; JSON shape: string|null
+geometry.point_shape: sphere (default)|disc; points only; disc: open circular sheet, diameter widths, front faces attributes.NORMAL (required, one finite nonzero local vec3 per row, normalized); UVs span the disc; JSON shape: "sphere"|"disc"|null
 geometry.status: {buffer,message}|null; one u32, zero succeeds, nonzero rejects output with message and value; producer keeps failure sticky until reset; JSON shape: GeometryStatus object|null
 geometry.status.buffer: one-element u32 buffer-name|inline buffer; zero succeeds, nonzero rejects the exposure; JSON shape: string|Buffer object
 geometry.status.message: nonempty failure message including producer identity and remedy; reported u32 value appended; JSON shape: string
 geometry.subdivision: {subdivision_type?,render_levels?,use_limit_surface?}|null; Blender Subdivision Surface; one material range; JSON shape: SubdivisionSurface object|null
-geometry.subdivision.render_levels: u32; refinement iterations; allocation checked against device limits; default 2; JSON shape: integer
+geometry.subdivision.render_levels: u32; refinement iterations; refinement checked against host memory and mesh index limits, device draws also check GPU buffer limits; default 2; JSON shape: integer
 geometry.subdivision.subdivision_type: catmull_clark|simple; default catmull_clark; JSON shape: "catmull_clark"|"simple"
 geometry.subdivision.use_limit_surface: bool; default true; JSON shape: boolean
 geometry.take: file path; play a published take on the node resource clock; JSON shape: string|null
-geometry.topology: triangles|points|curves|implicit; points render as spheres; default triangles; JSON shape: "triangles"|"points"|"curves"|"implicit"
+geometry.tile_grid: builder-generated directory for 8 by 8 by 8 cell tiles from one committed simulation arena; JSON shape: TileGrid object|null
+geometry.tile_grid.ambient_kelvin: optional positive ambient temperature in kelvin for excess-temperature channels; JSON shape: number|null
+geometry.tile_grid.count: single-u32 demand buffer containing the committed tile count; JSON shape: string
+geometry.tile_grid.dimensions: positive x, y, z cell counts; JSON shape: [integer, integer, integer]
+geometry.tile_grid.domain_size: solver domain extent in metres along each grid axis, for world-space velocity channels; JSON shape: [number, number, number]|null
+geometry.tile_grid.keys: u32 tile key buffer in the publication arena; JSON shape: string
+geometry.topology: triangles|points|curves|volume|implicit; points render as spheres or point_shape discs; volume requires nonempty attributes mapping field names to dense or VDB grids; default triangles; JSON shape: "triangles"|"points"|"curves"|"volume"|"implicit"
 geometry.widths: f32 buffer; diameter per point; curves and points; required; JSON shape: string|Buffer object|null
 image.color_space: sRGB|Display P3|Linear Rec.709|Linear Rec.2020|ACEScg|Non-Color|null; omitted/null: embedded colour description, else hdr/exr/ies linear Rec.709 and other files sRGB; default null; JSON shape: "sRGB"|"Linear Rec.709"|"Linear Rec.2020"|"ACEScg"|"Display P3"|"Non-Color"|null
 image.composition: {compositor}|null; a rendered image's image graph; requires render; JSON shape: ImageComposition object|null
@@ -86,18 +123,21 @@ node.size (light): number; only rectangle or ellipse lights; rectangle full side
 node.size_y (light): number|null; only rectangle or ellipse lights; second side/diameter; omitted = size (square/disk); JSON shape: number|null
 node.spot_blend (light): number; 0..1; default 0.15; JSON shape: number
 node.spot_size (light): number; full cone angle; default 0.7853982; JSON shape: number
+node.spread (light): full emission angle in radians for rectangle and ellipse lights; narrowing preserves power and softens the edge; default 3.1415927; JSON shape: number
 node.temperature (light): number|null; K; multiplies color; not environment; JSON shape: number|null
 material.aov.aov: render.aovs name; JSON shape: string
+material.aov.resolve: coverage; raster compositor scalar mask integrated over camera visibility samples; JSON shape: "coverage"|null
 material.attribute.attribute: string; geometry or instance attribute name; colour values are linear Rec.709 (no sRGB decoding); JSON shape: string
 material.attribute.channel: r|g|b|a|rgb; omitted: r scalar, rgb colour, exact for vectors; JSON shape: "r"|"g"|"b"|"a"|"rgb"|null
 material.attribute.factor: number|vector; omitted = 1; JSON shape: number|number[]|null
 material.buffer.buffer: buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored; JSON shape: string|Buffer object
-material.channel.channel: color|depth|view_normal|object_index|motion|shadow_catcher; compositor programs; JSON shape: "color"|"depth"|"view_normal"|"object_index"|"motion"|"shadow_catcher"
+material.channel.channel: color|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher; compositor programs; JSON shape: "color"|"depth"|"view_normal"|"object_index"|"object_index_coverage"|"motion"|"shadow_catcher"
+material.coverage.object_index: array of object IDs selected before the four-rank cutoff; ID 0 selects background; JSON shape: integer[]
 material.double_sided: bool; false culls back faces; default true; JSON shape: boolean
 material.extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted; JSON shape: number|null
 material.geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time; JSON shape: string
 material.grid.grid: buffer-name|inline buffer; buffer with a grid; JSON shape: string|Buffer object
-material.inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|BufferBinding object|GeometryBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|ChannelBinding object|StepBinding object|string}
+material.inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|BufferBinding object|GeometryBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|CoverageBinding object|ChannelBinding object|StepBinding object|string}
 material.inputs (std/openpbr): OpenPBR Surface; accepted inputs: base_weight base_color base_metalness specular_weight specular_color specular_roughness specular_roughness_anisotropy specular_ior transmission_weight transmission_color transmission_depth subsurface_weight subsurface_color subsurface_radius subsurface_radius_scale subsurface_scatter_anisotropy coat_weight coat_color coat_roughness coat_roughness_anisotropy coat_ior coat_darkening fuzz_weight fuzz_color fuzz_roughness emission_luminance emission_color thin_film_weight thin_film_thickness thin_film_ior geometry_opacity geometry_thin_walled geometry_normal geometry_tangent geometry_coat_normal geometry_coat_tangent transmission_dispersion_scale transmission_dispersion_abbe_number alpha_cutoff base_diffuse_roughness transmission_scatter transmission_scatter_anisotropy
 material.inputs.alpha_cutoff: number; Negative disables threshold; otherwise geometry_opacity >= alpha_cutoff produces 1, else 0; range [-1,1]; units dimensionless; constant|texture|attribute; animatable; default -1
 material.inputs.base_color: color3; Base reflection albedo (dielectric); F0 colour at normal incidence (metal); range [0,1] per channel; units dimensionless; constant|texture|attribute; animatable; default (0.8, 0.8, 0.8)
@@ -161,6 +201,7 @@ node.file (asset): file-path; JSON shape: string
 node.materials (asset): Imported material bindings (named or inline). See vork help nodes.; default {}; JSON shape: {name: string|Material object}
 node.nodes (asset): Imported node overrides. See vork help nodes.; default {}; JSON shape: {name: AssetNodeOverrides object}
 node.nodes.<name>.light_link_tags (asset): string[]|null; replaces inherited tags; JSON shape: string[]|null
+node.nodes.<name>.materials (asset): Material bindings on this imported mesh node. They take precedence over asset.materials.; JSON shape: {name: string|Material object}
 node.nodes.<name>.pass_index (asset): u32|null; 1..65535; object ID; JSON shape: integer|null
 node.audio: {file,gain}|null; file relative to scene; gain defaults to 1 and scales source plus children; active mutes, visible does not; node time controls playback and pitch; JSON shape: Audio object|null
 node.audio.file: file-path|null; mono/stereo; relative to scene; omitted = movie soundtracks and children; JSON shape: string|null
@@ -171,12 +212,13 @@ node.composition: composition|null; 2d: a canvas, its children painted to one pi
 node.content (text): string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines; JSON shape: string|Run object[]
 node.d (path): string; SVG path data, px; "none" or empty paints nothing; default none; JSON shape: string
 node.direction (text): ltr|rtl; default ltr; JSON shape: "ltr"|"rtl"
+node.extras: object|null; free-form JSON for tools, such as their own IDs; rendering ignores it; read back with ask field nodes.NAME.extras; a session open that changes only extras keeps the installation (reuse: reused); JSON shape: object|null
 node.fill (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}; default #000; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
 node.fill (text): "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}; default #000; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
 node.fill-opacity (path): number; 0..1; default 1; JSON shape: number
 node.fill-rule (path): nonzero|evenodd; default nonzero; JSON shape: "nonzero"|"evenodd"
 node.filter: string|null; 2D; blur(), brightness(), contrast(), drop-shadow(), grayscale(), hue-rotate(), invert(), opacity(), saturate(), sepia(); nonzero lengths require px; blur length is the Gaussian standard deviation before transforms; JSON shape: string|null
-node.font (text): file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family; JSON shape: string|string[]
+node.font (text): file-path|file-path[]; scene-relative .ttf/.otf/.ttc/.otc; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family; JSON shape: string|string[]
 node.font-feature-settings (text): string; default normal; JSON shape: string
 node.font-size (text): number; px; default 16; JSON shape: number
 node.font-style (text): normal|italic|oblique; default normal; JSON shape: "normal"|"italic"|"oblique"
@@ -195,7 +237,10 @@ node.geometry (mesh): geometry-name|inline geometry; JSON shape: string|Geometry
 node.instances (mesh): instances|null; JSON shape: Instances object|null
 node.instances.attributes (mesh): equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs; default {}; JSON shape: {name: string|Buffer object}
 node.instances.count (mesh): one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure; JSON shape: string|Buffer object|null
+node.instances.generation (mesh): pinned take generation; JSON shape: string|null
 node.instances.ids (mesh): u32 identity buffer; one unique ID per live row; omitted matches by row; JSON shape: string|Buffer object|null
+node.instances.output (mesh): producer node name in the take; JSON shape: string|null
+node.instances.take (mesh): native take path; play rigid poses on the node resource clock; JSON shape: string|null
 node.materials (mesh): (material-name|inline material)[]; empty = default std/openpbr with roughness 0.3; default []; JSON shape: (string|Material object)[]
 node.morph_weights (mesh): {name:number}; default {}; JSON shape: {name: number}
 node.skin (mesh): skin|null; JSON shape: Skin object|null
@@ -203,10 +248,12 @@ node.skin.inverse_bind_matrices (mesh): mat4-buffer-name|inline buffer; JSON sha
 node.skin.joints (mesh): node-name[]; JSON shape: string[]
 node.mix-blend-mode: normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity; default normal; JSON shape: "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"color-dodge"|"color-burn"|"hard-light"|"soft-light"|"difference"|"exclusion"|"hue"|"saturation"|"color"|"luminosity"
 node.name: string; globally unique, including imported nodes; default ""; JSON shape: string
+node.instances (node): instances|null; fixed TRANSLATION, ROTATION and SCALE buffers place a static 3D subtree; JSON shape: Instances object|null
 node.opacity: number; 2D; 0..1; the node's picture, children included, placed once; default 1; JSON shape: number
 node.paint-order (path): string; normal, or the layers to paint first out of fill, stroke, markers ("stroke" puts the stroke under the fill); default normal; JSON shape: string
 node.pass_index: u32|null; 1..65535; object ID; JSON shape: integer|null
 node.pathLength (path): number|null; the author's total length of d; dash lengths and offset scale by computed/pathLength; JSON shape: number|null
+node.rig: ordered IK records; target and optional pole are scene nodes; JSON shape: Rig object[]
 node.rotation: [x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ); default [0,0,0,1]; JSON shape: [number, number, number, number]|object
 node.scale: [x,y,z]; any zero world-scale component hides geometry, including children; default [1,1,1]; JSON shape: [number, number, number]
 node.stroke (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}; default none; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
@@ -219,6 +266,7 @@ node.stroke-miterlimit (path): number; at least 1; default 4; JSON shape: number
 node.stroke-opacity (path): number; 0..1; default 1; JSON shape: number
 node.stroke-width (path): number; px; 0 paints nothing; default 1; JSON shape: number
 node.stroke-width (text): number; px; default 1; JSON shape: number
+node.tab-size (text): nonnegative number of space advances or a CSS px length; applies in pre and pre-wrap; default 8; JSON shape: number|string
 node.target: node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation; JSON shape: string|[number, number, number]|null
 node.text-align (text): start|end|left|right|center|justify; default start; JSON shape: "start"|"end"|"left"|"right"|"center"|"justify"
 node.time: {start,offset,duration,speed,loop}|null; node-owned animation/media clock; time-reading programs, conflicting movie clocks and scene-time tracks inside retimed compositions refuse; null inherits parent/active-window clock; JSON shape: NodeClock object|null
@@ -234,7 +282,7 @@ node.visible_diffuse: bool; default true; JSON shape: boolean
 node.visible_glossy: bool; default true; JSON shape: boolean
 node.visible_shadow: bool; lights must stay true (a light without shadows: shadowed_by []); default true; JSON shape: boolean
 node.visible_transmission: bool; object visibility to transmission rays; lights must stay true; default true; JSON shape: boolean
-node.white-space (text): normal|nowrap|pre-line; pre, pre-wrap and break-spaces are not built; default normal; JSON shape: "normal"|"nowrap"|"pre"|"pre-wrap"|"pre-line"|"break-spaces"
+node.white-space (text): normal|nowrap|pre-line|pre|pre-wrap; pre and pre-wrap preserve spaces, tabs and line breaks; default normal; JSON shape: "normal"|"nowrap"|"pre"|"pre-wrap"|"pre-line"|"break-spaces"
 node.width (text): number|null; px; lines wrap and align in it; null = no wrapping; JSON shape: number|null
 node.word-break (text): normal; the others are not built; default normal; JSON shape: "normal"|"break-all"|"keep-all"|"break-word"
 node.word-spacing (text): number; px; only 0 is built; default 0; JSON shape: number
@@ -246,13 +294,12 @@ output.reference_white: positive cd/m², at most peak_luminance; omitted: SDR 10
 paint.fit: contain = fit inside; cover = fill and crop; fill = stretch; none = natural size; all centred; null or omitted = natural size from the box's top-left with image.wrap_s and image.wrap_t; JSON shape: "contain"|"cover"|"fill"|"none"|null
 paint.image: image-name; still, movie or frame sequence; clipped by the shape; JSON shape: string
 paint.material: material-name|inline material; path or text fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA; JSON shape: string|Material object
-profile.base: std/previs|std/final|std/path; JSON shape: "std/previs"|"std/final"|"std/path"
-profile.description: string; default ""; JSON shape: string
-profile.settings: Settings; seed, samples and denoise only; default {}; JSON shape: Settings object
-profile.version: u32; JSON shape: integer
+profile.base: library name or relative file path; JSON shape: string
 program.dispatch: item count or [x,y,z] threads; install/init dt=0; frame schedule frame 0 dt=0; simulation ticks use fixed dt; JSON shape: integer|[integer, integer, integer]|null
 program.file: file-path; XOR source; Slang module, import vork; JSON shape: string|null
+program.program: named compute source, e.g. sim/smoke_advect; XOR file or source; JSON shape: string|null
 program.schedule: install|frame|simulation; frame uses output FPS; simulation uses scene.simulation pass order; each material instance dispatches with its inputs; JSON shape: "frame"|"install"|"simulation"|null
+program.sim_callback: smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder; JSON shape: "smoke_source"|"smoke_modifier"|"smoke_force"|"rigid_force"|null
 program.source: Slang source; XOR file; import vork; JSON shape: string|null
 program.source_origin: virtual filename|null; inline source only; resolves local imports; JSON shape: string|null
 render.aovs: [{name,type:value|color}]; output with --channels all or aov:<name>; default []; JSON shape: Aov object[]
@@ -269,7 +316,7 @@ render.resolution: uvec2; default [1920,1080]; JSON shape: [integer, integer]
 render.root: node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene; default null; JSON shape: string|null
 run.content: string; JSON shape: string
 run.fill: "none"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's; JSON shape: "none"|string|ImagePaint object|MaterialPaint object|null
-run.font: file-path|file-path[]; default the node's; JSON shape: string|string[]|null
+run.font: file-path|file-path[]; default the node's; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; JSON shape: string|string[]|null
 run.font-feature-settings: string; default the node's; JSON shape: string|null
 run.font-size: number; px; default the node's; JSON shape: number|null
 run.font-style: normal|italic|oblique; default the node's; JSON shape: "normal"|"italic"|"oblique"|null
@@ -291,12 +338,17 @@ scene.propagation: {program,bounds}|null; authored straight ray segments inside 
 scene.render: render; default {}; JSON shape: Render object
 scene.simulation: simulation|null; fixed-clock ordered retained compute; JSON shape: Simulation object|null
 scene.version: 2; JSON shape: 2
-settings.denoise: bool; optional OIDN on/off; off retains profile reconstruction; defaults: std/final true, std/path true, std/previs false; custom profile files false; JSON shape: boolean
+settings.denoise: bool; optional OIDN on/off; off retains profile reconstruction; defaults: std/final true, std/path true, std/previs false; custom profiles inherit their base; JSON shape: boolean
 settings.samples: u32; 1..4096; more samples means cleaner and slower; JSON shape: integer
 settings.seed: u32; deterministic sampling seed; default 0; JSON shape: integer
 simulation.dt: number|rational string; positive finite seconds; fixed tick independent of output FPS; inputs sample left endpoints; JSON shape: number|string
 simulation.init: program-name[]; ordered initialization passes; schedule simulation; JSON shape: string[]
+simulation.repeats: ordered disjoint ranges in steps; start inclusive, end exclusive; 1 to 32 iterations, or up to 255 with until; JSON shape: SimulationRepeat object[]
+simulation.repeats.grow: count names a single-u32 state buffer; buffers lists one-dimensional state buffers scaled together on tick retry; shortest length sets initial row capacity; JSON shape: GrowableBuffers object|null
+simulation.repeats.substeps: fixed three-u32 state buffer for whole-tick retry; the solver raises word zero above one for a shorter substep; words one and two are its index and count; JSON shape: string|null
+simulation.repeats.until: optional {buffer, equals}. Stop when a sweep leaves the named one-word u32 buffer equal to the given value. Later sweeps must be no-ops because replay may run one extra sweep; JSON shape: RepeatUntil object|null
 simulation.seed: u32; independent of image sampling seed; JSON shape: integer
+simulation.solvers: [{library, options}]; written by vork sim rigid; its expanded resources and passes are read-only: admission rebuilds them from options and refuses any difference; change a solver by re-running vork sim rigid; JSON shape: SolverRecord object[]
 simulation.state: buffer-name[]; complete typed persistent and scratch state; exclusive schedule ownership; JSON shape: string[]
 simulation.steps: program-name[]; ordered tick passes with storage barriers; schedule simulation; JSON shape: string[]
 simulation.t0: number|rational string; seconds; initialized state S0; requests before t0 hold S0; JSON shape: number|string
@@ -344,6 +396,7 @@ std/openpbr.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotrop
 std/openpbr.transmission_weight: number; Mix weight between translucent base and opaque base slabs; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible
 animation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter
+animation.track.path words: zero-based whitespace-separated runs containing a Unicode letter or number after white-space processing, including attached punctuation.
 animation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre
 coordinates: glTF right-handed Y-up; cameras look along local -Z
 image.render restrictions: shared parent pose; aperture sampling is renderer-selected; geometry_opacity/alpha_cutoff/geometry_normal/environment image inputs unsupported
@@ -371,10 +424,11 @@ paths: scene-relative
 structure: install-time; non-keyable
 normal maps: tangent-space; +Y
 colour: linear Rec.709
-node [type="node"]: {"type":"node", …}; flat sibling fields: none; no variant wrapper
+node.words (text): animation target only; zero-based whitespace-separated runs containing a Unicode letter or number after white-space processing, including attached punctuation. Use ["nodes","TITLE","words",0,"opacity"]. Use glyphs for standalone punctuation. See vork help 2d.
+node [type="node"]: {"type":"node", …}; flat sibling fields: instances; no variant wrapper
 node [type="mesh"]: {"type":"mesh", …}; flat sibling fields: geometry, instances, materials, morph_weights, skin; no variant wrapper
 node [type="asset"]: {"type":"asset", …}; flat sibling fields: file, materials, nodes; no variant wrapper
 node [type="camera"]: {"type":"camera", …}; flat sibling fields: focus_object, material; no variant wrapper
-node [type="light"]: {"type":"light", …}; flat sibling fields: angle, color, energy, illuminates, image, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, temperature; no variant wrapper
-node [type="text"]: {"type":"text", …}; flat sibling fields: content, direction, fill, font, font-feature-settings, font-size, font-style, font-variation-settings, font-weight, letter-spacing, line-break, line-height, stroke, stroke-width, text-align, white-space, width, word-break, word-spacing; no variant wrapper
+node [type="light"]: {"type":"light", …}; flat sibling fields: angle, color, energy, illuminates, image, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, spread, temperature; no variant wrapper
+node [type="text"]: {"type":"text", …}; flat sibling fields: content, direction, fill, font, font-feature-settings, font-size, font-style, font-variation-settings, font-weight, letter-spacing, line-break, line-height, stroke, stroke-width, tab-size, text-align, white-space, width, word-break, word-spacing; no variant wrapper
 node [type="path"]: {"type":"path", …}; flat sibling fields: d, fill, fill-opacity, fill-rule, paint-order, pathLength, stroke, stroke-dasharray, stroke-dashoffset, stroke-linecap, stroke-linejoin, stroke-miterlimit, stroke-opacity, stroke-width; no variant wrapper

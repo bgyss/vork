@@ -1,0 +1,292 @@
+sdf: Check every count in a crate file against the bytes left before allocating
+
+A count read from a .usdc file sized its allocation before any element was
+read: one changed byte in a list op's item count made the reader
+value-initialize a 584 GB vector.  Every count that sizes an allocation
+(vectors, arrays, lookup tables, time sample values, tokens, strings,
+fields, field sets, paths, specs, compressed and uncompressed section
+sizes) is now checked first against the bytes the file has left, using
+the fewest bytes one element can be coded in (LZ4 expands at most 255:1;
+compressed ints take at least two bits each).  Table of contents sections
+must lie inside the file.  Failures throw SdfReadOutOfBoundsError like any
+other read past the end.
+---
+
+diff --git a/pxr/usd/sdf/crateFile.cpp b/pxr/usd/sdf/crateFile.cpp
+index a8b9508518..5dea3728c9 100644
+--- a/pxr/usd/sdf/crateFile.cpp
++++ b/pxr/usd/sdf/crateFile.cpp
+@@ -242,6 +242,40 @@ struct _IsBitwiseReadWrite {
+         GfIsGfQuat<T>::value ||
+         std::is_base_of<Index, T>::value;
+ };
++
++// The fewest file bytes one Read<T>() consumes.  A count read from the file is
++// checked against this before it sizes an allocation of T (see
++// CrateFile::_Reader::DemandItems).
++template <class T>
++constexpr size_t _MinEncodedSize() {
++    if constexpr (_IsBitwiseReadWrite<T>::value) {
++        return sizeof(T);
++    }
++    else if constexpr (std::is_same_v<T, std::string> ||
++                       std::is_same_v<T, TfToken> ||
++                       std::is_same_v<T, SdfPath> ||
++                       std::is_same_v<T, SdfAssetPath> ||
++                       std::is_same_v<T, SdfPathExpression>) {
++        return sizeof(uint32_t); // A string, token or path index.
++    }
++    else if constexpr (std::is_same_v<T, SdfTimeCode>) {
++        return sizeof(double);
++    }
++    else if constexpr (std::is_same_v<T, SdfLayerOffset>) {
++        return 2 * sizeof(double);
++    }
++    else if constexpr (std::is_same_v<T, VtValue>) {
++        return sizeof(uint64_t); // A ValueRep.
++    }
++    else {
++        return 1;
++    }
++}
++
++// TfFastCompression is LZ4, which writes at most 255 output bytes per input
++// byte (a match grows by at most 255 bytes per extra length byte).  Data that
++// decompresses to n bytes therefore occupies at least n / 255 bytes of the file.
++constexpr uint64_t _MaxCompressionRatio = 255;
+ } // Sdf_CrateFile
+ 
+ namespace {
+@@ -1138,6 +1172,7 @@ class CrateFile::_Reader
+     template <class T>
+     vector<T> _Read(vector<T> *) {
+         auto sz = Read<uint64_t>();
++        DemandItems<T>(sz);
+         vector<T> vec(sz);
+         ReadContiguous(vec.data(), sz);
+         return vec;
+@@ -1360,6 +1395,12 @@ public:
+             // jump over that uint64_t and store the start of the reps.  Then we
+             // seek forward past the reps to continue.
+             auto numValues = Read<uint64_t>();
++            DemandItems(numValues, sizeof(ValueRep));
++            if (numValues != ret.times.Get().size()) {
++                PXR_TF_THROW(SdfReadOutOfBoundsError, TfStringPrintf(
++                    "Time samples claim %" PRIu64 " values for %zu times",
++                    numValues, ret.times.Get().size()));
++            }
+             ret.valuesFileOffset = src.Tell();
+             
+             // Now move past the reps to continue.
+@@ -1397,6 +1438,34 @@ public:
+             std::for_each(values, values + sz, [this](T &v) { v = Read<T>(); });
+         }
+     }
++
++    // Every count read from the file is checked against the bytes the file
++    // has left before it sizes an allocation.  Otherwise one corrupt count
++    // allocates and value-initializes up to 2^64 elements before the first
++    // element is read and found missing.  These throw SdfReadOutOfBoundsError,
++    // like any other read past the end, so a corrupt file fails to open (or a
++    // corrupt value reads as empty) instead of exhausting memory.
++
++    // `count` items stored as at least `minBytesEach` bytes each.
++    void DemandItems(uint64_t count, size_t minBytesEach) {
++        src.DemandAvailable(
++            count > std::numeric_limits<size_t>::max() / minBytesEach ?
++            std::numeric_limits<size_t>::max() : count * minBytesEach);
++    }
++    template <class T>
++    void DemandItems(uint64_t count) {
++        DemandItems(count, _MinEncodedSize<T>());
++    }
++    // Data stored TfFastCompression-compressed that decompresses to
++    // `uncompressedBytes`.
++    void DemandCompressed(uint64_t uncompressedBytes) {
++        src.DemandAvailable(uncompressedBytes / _MaxCompressionRatio);
++    }
++    // `count` integers stored by Sdf_IntegerCompression: each takes at least a
++    // two-bit code before compression.
++    void DemandCompressedInts(uint64_t count) {
++        DemandCompressed(count / 4);
++    }
+     
+     CrateFile const *crate;
+     ByteStream src;
+@@ -2054,10 +2123,11 @@ _ReadUncompressedArray(
+     // The reader's bytestream does not support zero-copy, or the element type
+     // is not bitwise identical in memory and on disk, so just read the contents
+     // into memory.
+-    out->resize(
+-        ver < CrateFile::Version(0,7,0) ?
++    uint64_t size = ver < CrateFile::Version(0,7,0) ?
+         reader.template Read<uint32_t>() :
+-        reader.template Read<uint64_t>());
++        reader.template Read<uint64_t>();
++    reader.template DemandItems<T>(size);
++    out->resize(size);
+     reader.ReadContiguous(out->data(), out->size());
+ }
+ 
+@@ -2078,6 +2148,7 @@ _ReadUncompressedArray(
+     uint64_t size = (ver < CrateFile::Version(0,7,0)) ?
+         reader.template Read<uint32_t>() :
+         reader.template Read<uint64_t>();
++    reader.template DemandItems<T>(size);
+ 
+     // Reject sizes that would overflow size_t when multiplied by sizeof(T).
+     // Without this, the numBytes computation below wraps and the downstream
+@@ -2203,9 +2274,15 @@ _ReadPossiblyCompressedArray(
+     }
+     else {
+         // Read total elements.
+-        out->resize(ver < CrateFile::Version(0,7,0) ?
+-                    reader.template Read<uint32_t>() :
+-                    reader.template Read<uint64_t>());
++        uint64_t size = ver < CrateFile::Version(0,7,0) ?
++            reader.template Read<uint32_t>() :
++            reader.template Read<uint64_t>();
++        if (size < MinCompressedArraySize) {
++            reader.template DemandItems<T>(size);
++        } else {
++            reader.DemandCompressedInts(size);
++        }
++        out->resize(size);
+         if (out->size() < MinCompressedArraySize) {
+             reader.ReadContiguous(out->data(), out->size());
+         } else {
+@@ -2229,9 +2306,15 @@ _ReadPossiblyCompressedArray(
+         return;
+     }
+ 
+-    out->resize(ver < CrateFile::Version(0,7,0) ?
+-                reader.template Read<uint32_t>() :
+-                reader.template Read<uint64_t>());
++    uint64_t size = ver < CrateFile::Version(0,7,0) ?
++        reader.template Read<uint32_t>() :
++        reader.template Read<uint64_t>();
++    if (size < MinCompressedArraySize) {
++        reader.template DemandItems<T>(size);
++    } else {
++        reader.DemandCompressedInts(size);
++    }
++    out->resize(size);
+     auto odata = out->data();
+     auto osize = out->size();
+ 
+@@ -2251,6 +2334,7 @@ _ReadPossiblyCompressedArray(
+     } else if (code == 't') {
+         // Lookup table & indexes.
+         auto lutSize = reader.template Read<uint32_t>();
++        reader.template DemandItems<T>(lutSize);
+         vector<T> lut(lutSize);
+         reader.ReadContiguous(lut.data(), lut.size());
+         vector<uint32_t> indexes(osize);
+@@ -3417,6 +3501,18 @@ CrateFile::_ReadStructuralSections(Reader reader, int64_t fileSize)
+     try{
+         _boot = _ReadBootStrap(reader.src, fileSize);
+         if (m.IsClean()) _toc = _ReadTOC(reader, _boot);
++        if (m.IsClean()) {
++            for (_Section const &sec: _toc.sections) {
++                if (sec.start < 0 || sec.size < 0 || sec.start > fileSize ||
++                    sec.size > fileSize - sec.start) {
++                    PXR_TF_THROW(SdfReadOutOfBoundsError, TfStringPrintf(
++                        "Section '%.*s' (%" PRId64 " bytes at offset %" PRId64
++                        ") lies outside the file (%" PRId64 " bytes)",
++                        int(_SectionNameMaxLength), sec.name,
++                        sec.size, sec.start, fileSize));
++                }
++            }
++        }
+         if (m.IsClean()) _PrefetchStructuralSections(reader);
+         if (m.IsClean()) _ReadTokens(reader);
+         if (m.IsClean()) _ReadStrings(reader);
+@@ -3554,6 +3650,7 @@ CrateFile::_ReadFieldSets(Reader reader)
+         } else {
+             // Compressed fieldSets in 0.4.0.
+             auto numFieldSets = reader.template Read<uint64_t>();
++            reader.DemandCompressedInts(numFieldSets);
+             _fieldSets.resize(numFieldSets);
+             vector<uint32_t> tmp(numFieldSets);
+             _ReadCompressedInts(reader, tmp.data(), numFieldSets);
+@@ -3582,6 +3679,9 @@ CrateFile::_ReadFields(Reader reader)
+         } else {
+             // Compressed fields in 0.4.0.
+             auto numFields = reader.template Read<uint64_t>();
++            // Token indexes, then one compressed 8-byte value rep per field.
++            reader.DemandCompressedInts(numFields);
++            reader.DemandCompressed(numFields * sizeof(uint64_t));
+             _fields.resize(numFields);
+             vector<uint32_t> tmp(numFields);
+             _ReadCompressedInts(reader, tmp.data(), tmp.size());
+@@ -3591,6 +3691,7 @@ CrateFile::_ReadFields(Reader reader)
+ 
+             // Compressed value reps.
+             uint64_t repsSize = reader.template Read<uint64_t>();
++            reader.DemandItems(repsSize, 1);
+             std::unique_ptr<char[]> compBuffer(new char[repsSize]);
+             reader.ReadContiguous(compBuffer.get(), repsSize);
+             vector<uint64_t> repsData;
+@@ -3623,6 +3724,7 @@ CrateFile::_ReadSpecs(Reader reader)
+         } else {
+             // Version 0.4.0 specs are compressed
+             auto numSpecs = reader.template Read<uint64_t>();
++            reader.DemandCompressedInts(numSpecs);
+             _specs.resize(numSpecs);
+ 
+             // Create temporary space for decompressing.
+@@ -3746,6 +3848,7 @@ CrateFile::_ReadTokens(Reader reader)
+         // to make tokens out of it.  This is a pessimization vs mmap, from
+         // which we can just construct from the chars directly.
+         auto tokensNumBytes = reader.template Read<uint64_t>();
++        reader.DemandItems(tokensNumBytes, 1);
+         chars.reset(new char[tokensNumBytes]);
+         charsEnd = chars.get() + tokensNumBytes;
+         reader.ReadContiguous(chars.get(), tokensNumBytes);
+@@ -3753,6 +3856,12 @@ CrateFile::_ReadTokens(Reader reader)
+         // Compressed token data.
+         uint64_t uncompressedSize = reader.template Read<uint64_t>();
+         uint64_t compressedSize = reader.template Read<uint64_t>();
++        reader.DemandItems(compressedSize, 1);
++        if (uncompressedSize / _MaxCompressionRatio > compressedSize) {
++            PXR_TF_THROW(SdfReadOutOfBoundsError, TfStringPrintf(
++                "Tokens section claims %" PRIu64 " bytes compressed into %"
++                PRIu64, uncompressedSize, compressedSize));
++        }
+         chars.reset(new char[uncompressedSize]);
+         charsEnd = chars.get() + uncompressedSize;
+         RawDataPtr compressed(new char[compressedSize]);
+@@ -3776,6 +3885,11 @@ CrateFile::_ReadTokens(Reader reader)
+ 
+     // Now we read that many null-terminated strings into _tokens.
+     char const *p = chars.get();
++    if (numTokens > uint64_t(charsEnd - p)) {
++        PXR_TF_THROW(SdfReadOutOfBoundsError, TfStringPrintf(
++            "Crate file claims %" PRIu64 " tokens in %td bytes",
++            numTokens, charsEnd - p));
++    }
+     _tokens.clear();
+     _tokens.resize(numTokens);
+ 
+@@ -3813,8 +3927,11 @@ CrateFile::_ReadPaths(Reader reader)
+ 
+     reader.Seek(pathsSection->start);
+ 
+-    // Read # of paths, and fill the _paths vector with empty paths.
+-    _paths.resize(reader.template Read<uint64_t>());
++    // Read # of paths, and fill the _paths vector with empty paths.  Every
++    // version codes each path in at least as many bytes as a compressed int.
++    auto numPaths = reader.template Read<uint64_t>();
++    reader.DemandCompressedInts(numPaths);
++    _paths.resize(numPaths);
+     std::fill(_paths.begin(), _paths.end(), SdfPath());
+ 
+     WorkDispatcher dispatcher;
+@@ -3915,6 +4032,7 @@ CrateFile::_ReadCompressedPaths(Reader reader,
+ 
+     // Read number of encoded paths.
+     size_t numPaths = reader.template Read<uint64_t>();
++    reader.DemandCompressedInts(numPaths);
+ 
+     _CompressedIntsReader cr;
+ 

@@ -7,6 +7,7 @@ pub(super) mod orientation;
 use orientation::orient;
 use crate::moda;
 use anyhow::{Context, Result, ensure};
+use glam::DVec2;
 use lyon_path::{
     Path,
     geom::LineSegment,
@@ -64,7 +65,7 @@ pub fn input_help() -> String {
     format!(
         "std/text.name: string; default {name}; standalone prefix only.\n\
 std/text.body: string; required; text to lay out.\n\
-std/text.font: string; required; TrueType/OpenType file.\n\
+std/text.font: string; required; TrueType/OpenType file such as bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/.\n\
 std/text.size: number; default {size}; metres per font em; > 0.\n\
 std/text.extrude: number; default {extrude}; metres; half-depth; >= 0.\n\
 std/text.bevel_depth: number; default {bevel}; metres; >= 0.\n\
@@ -100,27 +101,6 @@ fn default_align_x() -> String {
 }
 fn default_align_y() -> String {
     Options::default().align_y
-}
-#[cfg(test)]
-struct Outline(lyon_path::path::Builder);
-#[cfg(test)]
-impl ttf_parser::OutlineBuilder for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.begin(point(x, y));
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(point(x, y));
-    }
-    fn quad_to(&mut self, x: f32, y: f32, ex: f32, ey: f32) {
-        self.0.quadratic_bezier_to(point(x, y), point(ex, ey));
-    }
-    fn curve_to(&mut self, x: f32, y: f32, x2: f32, y2: f32, ex: f32, ey: f32) {
-        self.0
-            .cubic_bezier_to(point(x, y), point(x2, y2), point(ex, ey));
-    }
-    fn close(&mut self) {
-        self.0.end(true);
-    }
 }
 #[derive(Default)]
 pub(crate) struct Mesh {
@@ -159,22 +139,6 @@ impl Mesh {
             self.i.extend([a, c, b]);
         }
     }
-}
-pub(crate) fn contains(contour: &[Point], p: Point) -> bool {
-    let mut inside = false;
-    for (a, b) in contour
-        .iter()
-        .zip(contour.iter().cycle().skip(1))
-        .take(contour.len())
-    {
-        if (a.y > p.y) != (b.y > p.y) {
-            let side = orient(*a, *b, p);
-            if side != 0 && (side > 0) == (b.y > a.y) {
-                inside = !inside;
-            }
-        }
-    }
-    inside
 }
 /// Drop repeated and collinear points: those within `threshold` of the segment joining
 /// their neighbours, until none remain.
@@ -314,14 +278,17 @@ fn validate_options(o: &Options) -> Result<()> {
 }
 pub(crate) fn evaluate(argument: &str, observed: &dyn Fn(&std::path::Path, &[u8]) -> Result<()>) -> Result<String> {
     let options: Options = serde_json::from_str(argument)?;
-    let metadata = std::fs::metadata(&options.font)
-        .with_context(|| format!("read font {}; restore the font file or correct its path", options.font))?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            format!("font {} is not a regular file; restore a readable font file or correct its path", options.font)).into());
-    }
-    let bytes =
-        vork_inputs::bytes(&options.font).with_context(|| format!("read font {}", options.font))?;
+    let bytes = if let Some(inputs) = vork_inputs::ExportBytes::current() {
+        inputs.read_regular(std::path::Path::new(&options.font))
+    } else {
+        let metadata = std::fs::metadata(&options.font)
+            .with_context(|| format!("read font {}; restore the font file or correct its path", options.font))?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                format!("font {} is not a regular file; restore a readable font file or correct its path", options.font)).into());
+        }
+        vork_inputs::bytes(&options.font)
+    }.with_context(|| format!("read font {}", options.font))?;
     observed(std::path::Path::new(&options.font), &bytes)?;
     let label = options.font.clone();
     Ok(serde_json::to_string(&geometry(options, &label, &bytes)?)?)
@@ -355,7 +322,7 @@ fn hosted(label: &str, bytes: &[u8]) -> Result<std::rc::Rc<Hosted>> {
     }) {
         return Ok(hosted);
     }
-    let host = moda::host(&[vec![moda::Face { label: label.into(), bytes: bytes.to_vec() }]])?;
+    let host = moda::host(vec![vec![moda::Face { label: label.into(), bytes: bytes.to_vec() }]])?;
     let store = host.vector_font_store_lenient();
     let hosted = std::rc::Rc::new(Hosted { host, store, degraded: Default::default(), font_bytes: bytes.len() });
     HOSTS.with(|hosts| {
@@ -393,10 +360,12 @@ fn lines_of(layout: &Value) -> Vec<Line> {
         })
         .collect()
 }
-/// The text's glyph outlines as closed contours in font units (x right, y down from the node's top-left),
-/// aligned in the box (the widest line), with its lines.
+/// Closed contours grouped by glyph, in font units (x right, y down).
+type GlyphOutline = Vec<Vec<Point>>;
+
+/// The laid-out text, aligned in the box of its widest line.
 struct Laid {
-    contours: Vec<Vec<Point>>,
+    glyphs: Vec<GlyphOutline>,
     lines: Vec<Line>,
     box_width: f64,
 }
@@ -415,7 +384,7 @@ fn vector_laid(o: &Options, label: &str, hosted: &Hosted, style: &str, upem: f64
     let Some(runs) = moda_text::vector::extract::extract_vector_text_runs(&spec, &hosted.store, &hosted.host.catalog) else {
         return Ok(None);
     };
-    let mut contours = Vec::new();
+    let mut glyphs = Vec::new();
     for run in &runs {
         let variations = moda_text::font_variations::parse_font_variation_settings(&run.font_variations);
         let instance = moda_text::vector::measure::Instance { size_px: Some(run.font_size_px), variations: &variations };
@@ -429,16 +398,14 @@ fn vector_laid(o: &Options, label: &str, hosted: &Hosted, style: &str, upem: f64
                 .glyph_em_contours(glyph.glyph_id)
                 .map_err(|error| anyhow::anyhow!("font {label}: glyph {}: {}", glyph.glyph_id, error.message()))?;
             let baseline = run.baseline_y_px - glyph.y_offset_px;
-            for ring in rings.iter() {
-                contours.push(
-                    ring.iter()
-                        .map(|[x, y]| point((glyph.x_px + x * run.font_size_px) as f32, (baseline + y * run.font_size_px) as f32))
-                        .collect(),
-                );
-            }
+            glyphs.push(rings.iter().map(|ring| {
+                ring.iter()
+                    .map(|[x, y]| point((glyph.x_px + x * run.font_size_px) as f32, (baseline + y * run.font_size_px) as f32))
+                    .collect()
+            }).collect());
         }
     }
-    Ok(Some(Laid { contours, lines: lines_of(&layout), box_width }))
+    Ok(Some(Laid { glyphs, lines: lines_of(&layout), box_width }))
 }
 /// Moda's degraded tier, the lane that shapes what the vector lane declines (right-to-left and bidi text,
 /// Arabic joining, Indic and Southeast Asian clusters): the same paragraphs laid out and shaped by it, each
@@ -469,7 +436,7 @@ fn degraded_laid(o: &Options, hosted: &Hosted, style: &str, upem: f64) -> Result
         "right" => box_width - line.width - line.start,
         _ => -line.start,
     };
-    let mut contours = Vec::new();
+    let mut glyphs = Vec::new();
     for glyph in &outlines {
         let Some(line) = lines.iter().min_by(|a, b| {
             (a.baseline - f64::from(glyph.pen[1])).abs().total_cmp(&(b.baseline - f64::from(glyph.pen[1])).abs())
@@ -504,6 +471,7 @@ fn degraded_laid(o: &Options, hosted: &Hosted, style: &str, upem: f64) -> Result
             builder.end(true);
         }
         use lyon_path::iterator::PathIterator;
+        let mut contours = Vec::new();
         let mut ring = Vec::new();
         // A quarter of a font unit, five times the distance at which points merge (`geometry`).
         for event in builder.build().iter().flattened(0.25) {
@@ -514,12 +482,13 @@ fn degraded_laid(o: &Options, hosted: &Hosted, style: &str, upem: f64) -> Result
                 _ => {}
             }
         }
+        glyphs.push(contours);
     }
     for line in &mut lines {
         let dx = shift(line);
         *line = Line { top: line.top * k, height: line.height * k, baseline: line.baseline * k, start: (line.start + dx) * k, width: line.width * k };
     }
-    Ok(Laid { contours, lines, box_width: box_width * k })
+    Ok(Laid { glyphs, lines, box_width: box_width * k })
 }
 /// One paragraph per line of `body`, styled with `style`.
 fn paragraphs(body: &str, style: &str) -> String {
@@ -538,10 +507,6 @@ fn geometry(o: Options, label: &str, bytes: &[u8]) -> Result<Value> {
     // Moda lays out in px: at one px per font unit its numbers are the font's own.
     let upem = f64::from(face.units_per_em());
     let scale = o.size / upem as f32;
-    // Lyon's absolute fill tolerance also joins vertices within half of it of an edge.
-    // Keep that well below one font unit at any size, and remove the points it would
-    // join from the contours too, so caps and walls share exactly one outline.
-    let merge = scale * 0.05;
     let hosted = hosted(label, bytes)?;
     // One paragraph per line. CSS line-height 1 puts the lines one size apart (Blender Text's
     // space_line 1); the box is the widest line, so text-align places each line within it.
@@ -573,99 +538,444 @@ fn geometry(o: Options, label: &str, bytes: &[u8]) -> Result<Value> {
         "bottom" => bottom,
         _ => first.baseline,
     };
-    let mut contours = Vec::<Vec<Point>>::new();
-    for ring in &laid.contours {
-        let mut contour: Vec<Point> = ring
+    let mesh = mesh_outlines(&o, &laid.glyphs, scale, [origin_x, origin_y])?;
+    ensure!(!mesh.i.is_empty(), "text has no outlined glyphs");
+    Ok(mesh.fragment(&o.name))
+}
+
+fn mesh_outlines(
+    o: &Options,
+    glyphs: &[GlyphOutline],
+    scale: f32,
+    [origin_x, origin_y]: [f64; 2],
+) -> Result<Mesh> {
+    use moda_engine::solid::outline::nonzero_shapes;
+
+    // Work in font units so the cleanup tolerances stay independent of text size.
+    const MERGE: f32 = 0.05;
+    let mut filled_glyphs = glyphs.iter().filter_map(|glyph| {
+        let contours = glyph
             .iter()
-            .map(|p| point((f64::from(p.x) - origin_x) as f32 * scale, (origin_y - f64::from(p.y)) as f32 * scale))
-            .collect();
-        simplify(&mut contour, merge);
-        if contour.len() >= 3 {
-            contours.push(contour);
+            .filter_map(|ring| {
+                let mut ring = ring.iter().map(|p| point(p.x, -p.y)).collect::<Vec<_>>();
+                simplify(&mut ring, MERGE);
+                (ring.len() >= 3)
+                    .then(|| ring.iter().map(|p| p.to_array().map(f64::from)).collect())
+            })
+            .collect::<Vec<_>>();
+        let shapes = nonzero_shapes(&contours, true);
+        (!shapes.is_empty()).then_some(shapes)
+    });
+    let mut shapes = filled_glyphs.next().unwrap_or_default();
+    if let Some(second) = filled_glyphs.next() {
+        // Every glyph is now oriented with positive winding in its interior.
+        // Union the placed glyphs too, since shaped glyphs can overlap each other.
+        let contours = shapes
+            .into_iter()
+            .chain(second)
+            .chain(filled_glyphs.flatten())
+            .flatten()
+            .collect::<Vec<_>>();
+        shapes = nonzero_shapes(&contours, true);
+    }
+    // Isolated contacts in 2D become shared vertical edges with four faces in
+    // 3D. Give each contact a small filled neighbourhood before triangulation.
+    // Retaining collinear split points above exposes vertex-on-edge contacts too.
+    let mut seen = std::collections::HashSet::new();
+    let mut bridged = std::collections::HashSet::new();
+    let mut bridges = Vec::new();
+    let r = f64::from(MERGE);
+    for &[x, y] in shapes.iter().flatten().flatten() {
+        let key = [x, y].map(|v| (v + 0.).to_bits());
+        if !seen.insert(key) && bridged.insert(key) {
+            bridges.push(vec![
+                [x - r, y - r],
+                [x + r, y - r],
+                [x + r, y + r],
+                [x - r, y + r],
+            ]);
         }
     }
-    ensure!(!contours.is_empty(), "text has no outlined glyphs");
-    // Non-zero winding preserves counters and overlapping glyph outlines.
-    let caps = fill(&contours, 2. * merge).context("tessellate font outlines")?;
-    let mut mesh = Mesh::default();
+    if !bridges.is_empty() {
+        bridges.extend(shapes.into_iter().flatten());
+        shapes = nonzero_shapes(&bridges, false);
+    }
+    let shapes = shapes
+        .into_iter()
+        .map(|shape| {
+            shape
+                .into_iter()
+                .enumerate()
+                .map(|(i, ring)| {
+                    let mut ring = ring
+                        .into_iter()
+                        .map(|[x, y]| {
+                            point(
+                                ((x - origin_x) * f64::from(scale)) as f32 + 0.,
+                                ((y + origin_y) * f64::from(scale)) as f32 + 0.,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if (orientation::area_sign(&ring) > 0) != (i == 0) {
+                        ring.reverse();
+                    }
+                    ring
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let depth = o.extrude + o.bevel_depth;
-    for sign in if depth > 0. { vec![1., -1.] } else { vec![1.] } {
-        let base = mesh.p.len() as u32;
+    ensure!(
+        depth.is_finite(),
+        "text extrusion and bevel sum must be finite"
+    );
+    let radii = bevel_radii(&shapes, o.bevel_depth);
+    let mut mesh = Mesh::default();
+    for (contours, radius) in shapes.iter().zip(radii) {
+        mesh_shape(
+            contours,
+            scale * MERGE,
+            depth,
+            radius,
+            o.bevel_resolution.max(1),
+            &mut mesh,
+        )?;
+    }
+    Ok(mesh)
+}
+
+fn double(p: Point) -> DVec2 {
+    DVec2::new(f64::from(p.x), f64::from(p.y))
+}
+
+/// Unit outward normal and in-plane displacement per unit bevel radius at a corner.
+fn wall_frame(prev: Point, at: Point, next: Point) -> (DVec2, DVec2) {
+    let a = (double(at) - double(prev)).normalize();
+    let b = (double(next) - double(at)).normalize();
+    let normal = -(a + b).perp().normalize();
+    let miter = normal / normal.dot(-b.perp());
+    (normal, miter)
+}
+
+fn frames(contour: &[Point]) -> impl Iterator<Item = (DVec2, DVec2)> + Clone + '_ {
+    (0..contour.len()).map(|i| {
+        wall_frame(
+            contour[(i + contour.len() - 1) % contour.len()],
+            contour[i],
+            contour[(i + 1) % contour.len()],
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: DVec2,
+    hi: DVec2,
+}
+
+impl Bounds {
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.lo.cmple(other.hi).all() && other.lo.cmple(self.hi).all()
+    }
+}
+
+struct BevelEdge {
+    id: usize,
+    shape: usize,
+    ends: [DVec2; 2],
+    velocity: [DVec2; 2],
+    radius: f64,
+    swept: Bounds,
+    subtree: Bounds,
+}
+
+impl BevelEdge {
+    fn new(id: usize, shape: usize, ends: [DVec2; 2], velocity: [DVec2; 2], radius: f64) -> Self {
+        let [a, b] = ends;
+        let [u, v] = velocity;
+        let c = a + radius * u;
+        let d = b + radius * v;
+        let swept = Bounds {
+            lo: a.min(b).min(c).min(d),
+            hi: a.max(b).max(c).max(d),
+        };
+        Self {
+            id,
+            shape,
+            ends,
+            velocity,
+            radius,
+            swept,
+            subtree: swept,
+        }
+    }
+
+    /// The swept edge is a convex quadrilateral before the edge collapses.
+    /// Its separating axes stay fixed because its two rim edges are parallel.
+    /// Each projection grows monotonically as the sweep radius increases, so
+    /// first contact is when the last separating axis closes.
+    fn contact_radius(&self, other: &Self) -> f64 {
+        let origin = self.ends[0];
+        let axes = [
+            (self.ends[1] - origin).perp(),
+            (other.ends[1] - other.ends[0]).perp(),
+            self.velocity[0].perp(),
+            self.velocity[1].perp(),
+            other.velocity[0].perp(),
+            other.velocity[1].perp(),
+            // Also separate collinear segments when a sweep has zero width.
+            DVec2::X,
+            DVec2::Y,
+        ];
+        let mut contact: f64 = 0.;
+        for axis in axes {
+            let projected = |edge: &Self| {
+                let [a, b] = edge.ends.map(|p| (p - origin).dot(axis));
+                let [u, v] = edge.velocity.map(|v| v.dot(axis));
+                [(a, u), (b, v)]
+            };
+            let a = projected(self);
+            let b = projected(other);
+            let separates = |a: [(f64, f64); 2], ra, b: [(f64, f64); 2], rb| {
+                let max = a.map(|(p, v)| p + ra * v.max(0.));
+                let min = b.map(|(p, v)| p + rb * v.min(0.));
+                f64::max(max[0], max[1]) < f64::min(min[0], min[1])
+            };
+            if separates(a, self.radius, b, other.radius) || separates(b, other.radius, a, self.radius) {
+                return f64::INFINITY;
+            }
+            contact = contact
+                .max(projection_contact(a, b))
+                .max(projection_contact(b, a));
+        }
+        contact
+    }
+}
+
+/// First radius at which the rightmost point of A can reach the leftmost of B.
+fn projection_contact(a: [(f64, f64); 2], b: [(f64, f64); 2]) -> f64 {
+    let mut contact = f64::INFINITY;
+    for (p, u) in a {
+        for (q, v) in b {
+            if p >= q {
+                return 0.;
+            }
+            let closing = u.max(0.) - v.min(0.);
+            if closing > 0. {
+                contact = contact.min((q - p) / closing);
+            }
+        }
+    }
+    contact
+}
+
+/// Store a balanced bounding-box hierarchy in median order in the edge slice.
+fn index_bevel_edges(edges: &mut [BevelEdge]) {
+    let Some(bounds) = edges.iter().map(|e| e.swept).reduce(Bounds::union) else {
+        return;
+    };
+    let size = bounds.hi - bounds.lo;
+    let axis = usize::from(size.y > size.x);
+    let center = |e: &BevelEdge| e.swept.lo[axis] + e.swept.hi[axis];
+    let (left, mid, right) = edges.select_nth_unstable_by(edges.len() / 2, |a, b| {
+        center(a).total_cmp(&center(b))
+    });
+    mid.subtree = bounds;
+    index_bevel_edges(left);
+    index_bevel_edges(right);
+}
+
+fn visit_bevel_overlaps(edges: &[BevelEdge], query: &BevelEdge, visit: &mut impl FnMut(&BevelEdge)) {
+    let (left, tail) = edges.split_at(edges.len() / 2);
+    let Some((mid, right)) = tail.split_first() else {
+        return;
+    };
+    if !query.swept.overlaps(mid.subtree) {
+        return;
+    }
+    if mid.id > query.id && query.swept.overlaps(mid.swept) {
+        visit(mid);
+    }
+    visit_bevel_overlaps(left, query, visit);
+    visit_bevel_overlaps(right, query, visit);
+}
+
+fn bevel_radii(shapes: &[Vec<Vec<Point>>], requested: f32) -> Vec<f32> {
+    if requested == 0. {
+        return vec![0.; shapes.len()];
+    }
+
+    let mut limits = vec![f64::from(requested); shapes.len()];
+    let mut indexed = Vec::new();
+    let mut edges = Vec::new();
+    for (shape, contours) in shapes.iter().enumerate() {
+        for ring in contours {
+            let corners = ring.iter().copied().map(double).zip(frames(ring).map(|(_, m)| m));
+            for ((a, u), (b, v)) in corners.clone().zip(corners.cycle().skip(1)) {
+                let length = (b - a).length();
+                let shrink = (u - v).dot((b - a) / length);
+                if shrink > 0. {
+                    limits[shape] = limits[shape].min(0.99 * length / shrink);
+                }
+                edges.push(([a, b], [u, v]));
+            }
+        }
+        let start = indexed.len();
+        indexed.extend(edges.drain(..).enumerate().map(|(i, (ends, velocity))| {
+            BevelEdge::new(start + i, shape, ends, velocity, limits[shape])
+        }));
+    }
+    index_bevel_edges(&mut indexed);
+    for edge in &indexed {
+        visit_bevel_overlaps(&indexed, edge, &mut |other| {
+            if edge.ends.iter().any(|p| other.ends.contains(p)) {
+                return;
+            }
+            // Different components can be at different offsets at the same
+            // height. Keep their entire sweeps disjoint.
+            let limit = 0.99 * edge.contact_radius(other);
+            for shape in [edge.shape, other.shape] {
+                limits[shape] = limits[shape].min(limit);
+            }
+        });
+    }
+    limits.into_iter().map(|r| r as f32).collect()
+}
+
+fn mesh_shape(
+    contours: &[Vec<Point>],
+    merge: f32,
+    depth: f32,
+    radius: f32,
+    steps: u32,
+    mesh: &mut Mesh,
+) -> Result<()> {
+    let (lo, hi) = contours[0].iter().fold(
+        (
+            point(f32::INFINITY, f32::INFINITY),
+            point(f32::NEG_INFINITY, f32::NEG_INFINITY),
+        ),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    let extent = f64::from((hi - lo).x.max((hi - lo).y));
+    let caps = crate::extrude::fill_cap(contours, 2. * merge.max(f32::from_bits(2)), extent)
+        .context("tessellate font outlines")?;
+    let cap_base = mesh.p.len() as u32;
+    let cap_len = caps.vertices.len() as u32;
+    let cap_signs = [1., -1.];
+    for (side, &sign) in cap_signs
+        .iter()
+        .take(if depth > 0. { 2 } else { 1 })
+        .enumerate()
+    {
+        let base = cap_base + side as u32 * cap_len;
         for p in &caps.vertices {
             mesh.vertex([p.x, p.y, sign * depth], [0., 0., sign]);
         }
         for tri in caps.indices.chunks_exact(3) {
-            let (b, c) = if sign > 0. { (tri[1], tri[2]) } else { (tri[2], tri[1]) };
+            let (b, c) = if sign > 0. {
+                (tri[1], tri[2])
+            } else {
+                (tri[2], tri[1])
+            };
             mesh.i.extend([base + tri[0], base + b, base + c]);
         }
     }
-    if depth > 0. {
-        for contour in &contours {
-            let hole = contours
-                .iter()
-                .filter(|other| !std::ptr::eq(*other, contour) && contains(other, contour[0]))
-                .count()
-                % 2
-                == 1;
-            let sign = if (orientation::area_sign(contour) > 0) != hole { 1. } else { -1. };
-            let normals: Vec<_> = (0..contour.len())
-                .map(|i| {
-                    let prev = contour[(i + contour.len() - 1) % contour.len()];
-                    let at = contour[i];
-                    let next = contour[(i + 1) % contour.len()];
-                    let a = (at - prev).normalize();
-                    let b = (next - at).normalize();
-                    let n = lyon_path::math::vector((a.y + b.y) * sign, -(a.x + b.x) * sign)
-                        .normalize();
-                    let edge = lyon_path::math::vector(b.y * sign, -b.x * sign);
-                    (n, 1. / n.dot(edge).max(0.1))
-                })
-                .collect();
-            let steps = o.bevel_resolution.max(1);
-            let mut rings = Vec::new();
-            if o.bevel_depth > 0. {
-                for k in 0..=steps {
-                    let angle = k as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-                    rings.push((
-                        o.bevel_depth * angle.sin(),
-                        o.extrude + o.bevel_depth * angle.cos(),
-                        angle.sin(),
-                        angle.cos(),
-                    ));
+    if depth == 0. {
+        return Ok(());
+    }
+
+    let extrude = depth - radius;
+    let mut rings = Vec::new();
+    if radius > 0. {
+        // Cap vertices already carry the correct normals and UVs at the ends
+        // of the bevel. The rows here exclude those two rims.
+        for sign in [1., -1.] {
+            for k in 1..=steps {
+                let k = if sign > 0. { k } else { steps + 1 - k };
+                if sign < 0. && k == steps && extrude == 0. {
+                    continue;
                 }
-                for k in (0..=steps).rev() {
-                    let angle = k as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-                    rings.push((
-                        o.bevel_depth * angle.sin(),
-                        -o.extrude - o.bevel_depth * angle.cos(),
-                        angle.sin(),
-                        -angle.cos(),
-                    ));
-                }
-            } else {
-                rings.extend([(0., o.extrude, 1., 0.), (0., -o.extrude, 1., 0.)]);
+                let (sin, cos) = if k == steps {
+                    (1., 0.)
+                } else {
+                    (k as f32 / steps as f32 * std::f32::consts::FRAC_PI_2).sin_cos()
+                };
+                rings.push((
+                    radius * sin,
+                    sign * (extrude + radius * cos),
+                    sin,
+                    sign * cos,
+                ));
             }
-            let base = mesh.p.len() as u32;
-            let count = contour.len() as u32;
-            for &(offset, z, nxy, nz) in &rings {
-                for (p, (n, miter)) in contour.iter().zip(&normals) {
-                    mesh.vertex(
-                        [p.x + n.x * offset * miter, p.y + n.y * offset * miter, z],
-                        [n.x * nxy, n.y * nxy, nz],
-                    );
-                }
-            }
-            for ring in 0..rings.len() - 1 {
-                for i in 0..count {
-                    let a = base + ring as u32 * count + i;
-                    let b = base + ring as u32 * count + (i + 1) % count;
-                    mesh.tri(a, b, b + count);
-                    mesh.tri(a, b + count, a + count);
-                }
+        }
+        rings.dedup_by_key(|r| (r.0, r.1));
+    } else {
+        rings.extend([(0., extrude, 1., 0.), (0., -extrude, 1., 0.)]);
+    }
+    let point_key = |p: Point| p.to_array().map(|v| (v + 0.).to_bits());
+    let cap_indices = if radius > 0. {
+        caps.vertices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (point_key(p), i as u32))
+            .collect::<std::collections::HashMap<_, _>>()
+    } else {
+        Default::default()
+    };
+    for contour in contours {
+        let normals = frames(contour).collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        if radius > 0. {
+            rows.push(
+                contour
+                    .iter()
+                    .map(|&p| cap_base + cap_indices[&point_key(p)])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for &(offset, z, nxy, nz) in &rings {
+            rows.push(
+                contour
+                    .iter()
+                    .zip(&normals)
+                    .map(|(p, (n, miter))| {
+                        mesh.vertex(
+                            [
+                                (f64::from(p.x) + miter.x * f64::from(offset)) as f32,
+                                (f64::from(p.y) + miter.y * f64::from(offset)) as f32,
+                                z,
+                            ],
+                            [n.x as f32 * nxy, n.y as f32 * nxy, nz],
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        if radius > 0. {
+            rows.push(
+                contour
+                    .iter()
+                    .map(|&p| cap_base + cap_len + cap_indices[&point_key(p)])
+                    .collect(),
+            );
+        }
+        for rows in rows.windows(2) {
+            for i in 0..contour.len() {
+                let j = (i + 1) % contour.len();
+                let [a, b, c, d] = [rows[0][i], rows[0][j], rows[1][j], rows[1][i]];
+                mesh.i.extend([a, c, b, a, d, c]);
             }
         }
     }
-    Ok(mesh.fragment(&o.name))
+    Ok(())
 }
 impl Mesh {
     /// The std geometry fragment: `{name}_position`, `_normal`, `_TEXCOORD_0` and `_indices`.
@@ -682,7 +992,6 @@ impl Mesh {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lyon_path::{PathEvent, iterator::PathIterator};
     const FONT: &[u8] = include_bytes!("../tests/fonts/LiberationSans-Regular.ttf");
     fn text(o: Options) -> Result<Value> {
         geometry(o, "LiberationSans-Regular.ttf", FONT)
@@ -707,8 +1016,7 @@ pub(crate) mod tests {
 
     #[test]
     fn complex_scripts_are_shaped_by_the_degraded_tier() {
-        // Arabic joins: the shaped word is narrower than its letters set apart. (Joined letters overlap where they
-        // connect, so, as with any overlapping outlines, walls stand inside the caps: the mesh is not closed.)
+        // Arabic joins: the shaped word is narrower than its letters set apart.
         let arabic = include_bytes!("../tests/fonts/NotoSansArabic-Regular.ttf");
         let width = |body: &str| {
             let g = geometry(Options { body: body.into(), extrude: 0.01, ..Options::default() }, "NotoSansArabic-Regular.ttf", arabic).unwrap();
@@ -719,7 +1027,19 @@ pub(crate) mod tests {
         let apart = width("س ل ا م");
         assert!(joined > 0.3 && joined < apart, "{joined} {apart}");
         // align_x centres the line's advance on the origin.
-        let g = geometry(Options { body: "سلام".into(), align_x: "center".into(), ..Options::default() }, "NotoSansArabic-Regular.ttf", arabic).unwrap();
+        let g = geometry(
+            Options {
+                body: "سَلام".into(),
+                align_x: "center".into(),
+                extrude: 0.01,
+                bevel_depth: 0.0004,
+                ..Options::default()
+            },
+            "NotoSansArabic-Regular.ttf",
+            arabic,
+        )
+        .unwrap();
+        watertight(&g, "text").unwrap();
         let x: Vec<f32> = points(&g).iter().map(|p| p[0]).collect();
         let (left, right) = (x.iter().copied().fold(f32::INFINITY, f32::min), x.iter().copied().fold(f32::NEG_INFINITY, f32::max));
         assert!((left + right).abs() < 0.1 * (right - left), "{left} {right}");
@@ -894,56 +1214,219 @@ pub(crate) mod tests {
         }
         Ok(())
     }
-    /// Whether a glyph's outline crosses itself: the nonzero cap then unions the overlap,
-    /// and walls remain inside it.
-    fn overlapping(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> bool {
-        let mut outline = Outline(Path::builder());
-        if face.outline_glyph(glyph, &mut outline).is_none() {
-            return false;
-        }
-        let mut segments = Vec::new();
-        for event in outline.0.build().iter().flattened(1.) {
-            match event {
-                PathEvent::Line { from, to } => segments.push(LineSegment { from, to }),
-                PathEvent::End { last, first, .. } => segments.push(LineSegment {
-                    from: last,
-                    to: first,
-                }),
-                _ => {}
-            }
-        }
-        segments.iter().enumerate().any(|(i, s)| {
-            segments[i + 1..]
-                .iter()
-                .any(|t| s.to != t.from && s.from != t.to && s.intersects(t))
-        })
-    }
     #[test]
-    fn extruded_glyphs_are_closed_and_outward() {
-        let face = ttf_parser::Face::parse(FONT, 0).unwrap();
-        let mut failures = Vec::new();
-        let mut checked = 0;
-        for c in (' '..='\u{ffff}').filter(|c| !c.is_control()) {
-            let Some(glyph) = face.glyph_index(c) else {
-                continue;
+    fn outlined_text_resolves_overlaps_and_point_contacts_before_meshing() {
+        let ring = |points: &[[f32; 2]]| points.iter().map(|&[x, y]| point(x, -y)).collect();
+        let square = |x, y| ring(&[[x, y], [x + 5., y], [x + 5., y + 5.], [x, y + 5.]]);
+        let options = Options {
+            extrude: 0.03,
+            ..Options::default()
+        };
+        let cases = [
+            vec![square(0., 0.), square(3., 2.)],
+            vec![square(0., 0.), square(5., 5.)],
+            vec![square(0., 0.), ring(&[[5., 2.5], [7., 1.], [7., 4.]])],
+        ];
+        for rings in cases {
+            let mesh = mesh_outlines(&options, &[rings], 0.02, [0.; 2]).unwrap();
+            assert_boolean_solid(mesh).unwrap();
+        }
+    }
+
+    #[test]
+    fn bevel_rims_are_joined_with_and_without_straight_walls() {
+        let ring = vec![
+            point(0., 0.),
+            point(10., 0.),
+            point(10., 10.),
+            point(0., 10.),
+        ];
+        for extrude in [0., 0.03] {
+            let options = Options {
+                extrude,
+                bevel_depth: 0.01,
+                ..Options::default()
             };
-            if glyph.0 == 0 || overlapping(&face, glyph) {
-                continue;
-            }
-            match closed(&c.to_string(), 0.) {
-                // Text Moda's vector lane declines (complex scripts, lone marks) is refused, not built.
-                Err(e) if e.contains("declined") => {}
-                Err(e) if !e.contains("no outlined glyphs") => failures.push(format!("{c:?}: {e}")),
-                _ => checked += 1,
+            let mesh = mesh_outlines(&options, &[vec![ring.clone()]], 0.02, [0.; 2]).unwrap();
+            assert_boolean_solid(mesh).unwrap();
+        }
+    }
+
+    fn square_outline(x: f32, y: f32, size: f32) -> Vec<Point> {
+        vec![
+            point(x, -y),
+            point(x + size, -y),
+            point(x + size, -y - size),
+            point(x, -y - size),
+        ]
+    }
+
+    #[test]
+    fn a_small_convex_mark_and_large_letter_keep_the_requested_bevel() {
+        let glyphs = [
+            vec![square_outline(0., 0., 1.)],
+            vec![square_outline(40., 0., 20.)],
+        ];
+        let options = Options { extrude: 0.03, bevel_depth: 0.06, ..Options::default() };
+        let mesh = mesh_outlines(&options, &glyphs, 0.02, [0.; 2]).unwrap();
+        let expected = [-0.06_f32, 1.26];
+        let actual = mesh.p.iter().map(|p| p[0]).fold(
+            [f32::INFINITY, f32::NEG_INFINITY],
+            |[lo, hi], x| [lo.min(x), hi.max(x)],
+        );
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+        }
+        assert_boolean_solid(mesh).unwrap();
+    }
+
+    #[test]
+    fn a_tight_counter_does_not_limit_separate_lines() {
+        let mut hole = square_outline(4.5, 4.5, 1.);
+        hole.reverse();
+        let mut glyphs = vec![vec![square_outline(0., 0., 10.), hole]];
+        for row in 1..=8 {
+            for col in 0..24 {
+                glyphs.push(vec![square_outline(30. * col as f32, 30. * row as f32, 10.)]);
             }
         }
-        assert!(checked > 2000, "{checked} glyphs");
-        let ascii: String = (' '..='~').collect();
-        for bevel in [0., 0.0004] {
-            if let Err(e) = closed(&format!("{ascii}\n{ascii}"), bevel) {
-                failures.push(format!("ASCII, bevel {bevel}: {e}"));
+        let options = Options { extrude: 0.03, bevel_depth: 0.06, ..Options::default() };
+        let mesh = mesh_outlines(&options, &glyphs, 0.02, [0.; 2]).unwrap();
+        let widest = |min_y: f32, max_y: f32| {
+            mesh.p.iter()
+                .filter(|p| p[1] >= min_y && p[1] <= max_y)
+                .map(|p| p[0])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert!((widest(-0.1, 0.3) - 0.2099).abs() < 1e-6);
+        assert!((widest(4.7, 5.1) - 14.06).abs() < 1e-6);
+        assert_boolean_solid(mesh).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_bevel_preserves_counters_and_disjoint_letters() {
+        let square = |x, y, size| {
+            vec![
+                point(x, y),
+                point(x + size, y),
+                point(x + size, y + size),
+                point(x, y + size),
+            ]
+        };
+        let mut hole = square(2., 2., 6.);
+        hole.reverse();
+        let glyphs = [vec![square(0., 0., 10.), hole], vec![square(11., 0., 10.)]];
+        let options = Options {
+            extrude: 0.03,
+            bevel_depth: 0.1,
+            ..Options::default()
+        };
+        let mesh = mesh_outlines(&options, &glyphs, 0.02, [0.; 2]).unwrap();
+        assert_boolean_solid(mesh).unwrap();
+    }
+
+    #[test]
+    fn every_fixture_glyph_is_a_boolean_solid() {
+        use moda_text::vector::otjs::OtjsFont;
+        use std::sync::Arc;
+
+        let fixtures: [(&str, &[u8], &[(&str, f32)]); 6] = [
+            ("Liberation Sans", FONT, &[]),
+            (
+                "Michroma",
+                include_bytes!("../tests/fonts/text-manifold/Michroma-Regular.ttf"),
+                &[],
+            ),
+            (
+                "Syncopate Regular",
+                include_bytes!("../tests/fonts/text-manifold/Syncopate-Regular.ttf"),
+                &[],
+            ),
+            (
+                "Syncopate Bold",
+                include_bytes!("../tests/fonts/text-manifold/Syncopate-Bold.ttf"),
+                &[],
+            ),
+            (
+                "Fraunces",
+                include_bytes!("../tests/fonts/text-manifold/Fraunces-Latin.ttf"),
+                &[("wght", 900.), ("SOFT", 100.)],
+            ),
+            (
+                "Lobster subset",
+                include_bytes!("../tests/fonts/text-manifold/VorkScriptFixture-Regular.ttf"),
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, bytes, axes) in fixtures {
+            let axes = axes
+                .iter()
+                .map(|&(tag, value)| (tag.to_owned(), value))
+                .collect::<Vec<_>>();
+            let face = ttf_parser::Face::parse(bytes, 0).unwrap();
+            let font = OtjsFont::parse_instance(&Arc::new(bytes.to_vec()), &axes).unwrap();
+            let upem = f32::from(face.units_per_em());
+            let options = Options {
+                extrude: 0.03,
+                ..Options::default()
+            };
+            let mut checked = 0;
+            for glyph in 0..face.number_of_glyphs() {
+                let rings = font.glyph_em_contours(u32::from(glyph)).unwrap();
+                if rings.is_empty() {
+                    continue;
+                }
+                let rings = rings
+                    .iter()
+                    .map(|ring| {
+                        ring.iter()
+                            .map(|&[x, y]| point(x as f32 * upem, y as f32 * upem))
+                            .collect()
+                    })
+                    .collect::<Vec<_>>();
+                let result = mesh_outlines(&options, &[rings], 0.1 / upem, [0.; 2])
+                    .and_then(assert_boolean_solid);
+                checked += 1;
+                if let Err(error) = result {
+                    failures.push(format!("{name}, glyph {glyph}: {error:#}"));
+                }
             }
+            assert!(checked > 100, "{name}: only {checked} outlined glyphs");
+            eprintln!("{name}: {checked} outlined glyphs");
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    fn assert_boolean_solid(mesh: Mesh) -> Result<()> {
+        let faces = mesh
+            .i
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect::<Vec<_>>();
+        let normal = crate::modelling::Channel {
+            width: 3,
+            values: mesh.n.iter().map(|&[x, y, z]| [x, y, z, 0.]).collect(),
+        };
+        let solid = crate::modelling::Mesh {
+            positions: mesh.p,
+            vertex_ids: vec![],
+            slots: vec![0; faces.len()],
+            faces,
+            slot_count: 1,
+            channels: [("NORMAL".into(), normal)].into(),
+            missing: Default::default(),
+        }
+        .solid()?;
+        ensure!(solid.volume() > 0., "glyph must enclose positive volume");
+        Ok(())
+    }
+
+    #[test]
+    fn extruded_ascii_is_closed_and_outward() {
+        let ascii: String = (' '..='~').collect();
+        for bevel in [0., 0.0004] {
+            closed(&format!("{ascii}\n{ascii}"), bevel).unwrap();
+        }
     }
 }

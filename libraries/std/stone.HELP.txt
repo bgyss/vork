@@ -1,0 +1,5 @@
+std/stone adds mineral grains, irregular veins and relief to rock meshes.
+The mineral pattern moves and rotates with each instance. Lichen grows
+in world-space patches and favors upward-facing surfaces.
+tint reads a linear RGB attribute. For an instance column named _TINT, use
+"inputs":{"tint":{"attribute":"_TINT"}}.

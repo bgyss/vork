@@ -63,7 +63,7 @@ impl Adapter {
         async move {
             device
                 .await
-                .map(|(device, queue)| (Device { inner: device }, Queue { inner: queue, #[cfg(std)] pending_reservations: Default::default() }))
+                .map(|(device, queue)| (Device { inner: device, pipeline_observer: None }, Queue { inner: queue, #[cfg(std)] pending_reservations: Default::default() }))
         }
     }
 
@@ -89,6 +89,7 @@ impl Adapter {
         Ok((
             Device {
                 inner: device.into(),
+                pipeline_observer: None,
             },
             Queue {
                 inner: queue.into(),

@@ -44,6 +44,9 @@ pub struct Node {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.name", "x-help" = "string; globally unique, including imported nodes"))]
     pub name: String,
+    #[serde(skip)]
+    #[schemars(skip)]
+    session_view: bool,
     /// glTF node TRS, written directly on the node (`translation`, `rotation`, `scale`).
     #[serde(default, flatten)]
     pub transform: Transform,
@@ -119,11 +122,20 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("x-source" = "vork (node-owned animation)", "x-help-path" = "node.animation", "x-help" = "layer[]; tracks on this node's clock in content seconds; paths start here; a property has one owner; the clock cannot key itself"))]
     pub animation: Vec<NodeLayer>,
+    /// Ordered positional IK constraints evaluated after animation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-help-path" = "node.rig", "x-help" = "ordered IK records; target and optional pole are scene nodes"))]
+    pub rig: Vec<Rig>,
     /// `{space: "2d"}`: a canvas whose children paint to one picture; `{space: "3d"}`, in a canvas: a closed
     /// 3D world rendered to one picture and placed in the canvas (END-STATE-API §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-source" = "END-STATE-API §7", "x-help-path" = "node.composition", "x-help" = "composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent"))]
     pub composition: Option<Composition>,
+    /// Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
+    /// so serializing the typed scene (its identity and every session comparison) leaves it out.
+    #[serde(default, skip_serializing)]
+    #[schemars(extend("x-source" = "glTF 2.0 extras", "x-help-path" = "node.extras", "x-help" = "object|null; free-form JSON for tools, such as their own IDs; rendering ignores it; read back with ask field nodes.NAME.extras; a session open that changes only extras keeps the installation (reuse: reused)"))]
+    pub extras: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(flatten)]
     pub kind: NodeKind,
 }
@@ -135,9 +147,31 @@ impl Clone for Node {
 }
 
 impl Node {
+    /// Internal camera and material identities cannot match authored names.
+    #[doc(hidden)]
+    pub const SESSION_VIEW_NAME: &str = "/~view";
+    #[doc(hidden)]
+    pub const SESSION_VIEW_MATERIAL: &str = "__vork_view";
+
+    #[doc(hidden)]
+    pub fn session_view(transform: Transform) -> Result<Self, serde_json::Error> {
+        let mut node: Self = serde_json::from_value(serde_json::json!({
+            "type": "camera", "name": Self::SESSION_VIEW_NAME, "material": Self::SESSION_VIEW_MATERIAL
+        }))?;
+        node.transform = transform;
+        node.session_view = true;
+        Ok(node)
+    }
+
+    #[doc(hidden)]
+    pub fn is_session_view(&self) -> bool {
+        self.session_view && self.name == Self::SESSION_VIEW_NAME
+    }
+
     pub(super) fn clone_with(&self, children: Vec<Node>, animation: Vec<NodeLayer>) -> Self {
         Self {
             name: self.name.clone(),
+            session_view: self.session_view,
             transform: self.transform.clone(),
             target: self.target.clone(),
             children,
@@ -157,7 +191,9 @@ impl Node {
             active: self.active.clone(),
             time: self.time.clone(),
             animation,
+            rig: self.rig.clone(),
             composition: self.composition.clone(),
+            extras: self.extras.clone(),
             kind: self.kind.clone(),
         }
     }
@@ -280,7 +316,12 @@ impl Default for Visibility {
 #[schemars(extend("x-help-path" = "node", "x-help-extra" = "node.type: node|mesh|asset|camera|light|text|path; default \"node\"\nasset (glTF cameras): addressed as <asset>/<node-name|#index>"))]
 pub enum NodeKind {
     #[schemars(title = "TransformNode")]
-    Node {},
+    Node {
+        /// Fixed placement columns for a 3D subtree. Each row is applied before the children's local transforms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-help-path" = "node.node.instances", "x-help" = "instances|null; fixed TRANSLATION, ROTATION and SCALE buffers place a static 3D subtree"))]
+        instances: Option<Instances>,
+    },
     #[schemars(title = "MeshNode")]
     Mesh {
         #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.mesh.geometry", "x-help" = "geometry-name|inline geometry"))]
@@ -345,6 +386,9 @@ pub enum NodeKind {
         #[serde(default = "constants::spot_blend")]
         #[schemars(extend("x-source" = "Blender 5.2.1 SpotLight.spot_blend", "x-help-path" = "light.spot_blend", "x-help" = "number; 0..1"))]
         spot_blend: f32,
+        #[serde(default = "constants::area_spread")]
+        #[schemars(extend("x-source" = "Blender AreaLight.spread", "x-help-path" = "light.spread", "x-help" = "full emission angle in radians for rectangle and ellipse lights; narrowing preserves power and softens the edge"))]
+        spread: f32,
         #[serde(default = "constants::area_dimension")]
         #[schemars(extend("x-source" = "Blender 5.2.1 AreaLight.size (Add Light default)", "x-help-path" = "light.size", "x-help" = "number; only rectangle or ellipse lights; rectangle full side, ellipse diameter; size_y sets the second axis"))]
         size: f32,
@@ -372,7 +416,7 @@ pub enum NodeKind {
     Text {
         #[schemars(extend("x-source" = "END-STATE-API §7 (content)", "x-help-path" = "node.content (text)", "x-help" = "string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines"))]
         content: Content,
-        #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "node.font (text)", "x-help" = "file-path|file-path[]; .ttf/.otf; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family"))]
+        #[schemars(extend("x-source" = "END-STATE-API §7 (a font file or a list of files)", "x-help-path" = "node.font (text)", "x-help" = "file-path|file-path[]; scene-relative .ttf/.otf/.ttc/.otc; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; a list tries families in first-appearance order for each text cluster; font-weight and font-style select a face within each family"))]
         font: FontFiles,
         #[serde(rename = "font-size", default = "text::font_size")]
         #[schemars(extend("default" = 16.0, "x-source" = "CSS font-size", "x-help-path" = "node.font-size (text)", "x-help" = "number; px"))]
@@ -405,8 +449,11 @@ pub enum NodeKind {
         #[schemars(extend("x-source" = "CSS direction", "x-help-path" = "node.direction (text)", "x-help" = "ltr|rtl"))]
         direction: Direction,
         #[serde(rename = "white-space", default)]
-        #[schemars(extend("x-source" = "CSS white-space", "x-help-path" = "node.white-space (text)", "x-help" = "normal|nowrap|pre-line; pre, pre-wrap and break-spaces are not built"))]
+        #[schemars(extend("x-source" = "CSS white-space", "x-help-path" = "node.white-space (text)", "x-help" = "normal|nowrap|pre-line|pre|pre-wrap; pre and pre-wrap preserve spaces, tabs and line breaks"))]
         white_space: WhiteSpace,
+        #[serde(rename = "tab-size", default)]
+        #[schemars(extend("default" = 8, "x-source" = "CSS tab-size", "x-help-path" = "node.tab-size (text)", "x-help" = "nonnegative number of space advances or a CSS px length; applies in pre and pre-wrap"))]
+        tab_size: TabSize,
         #[serde(rename = "word-break", default)]
         #[schemars(extend("x-source" = "CSS word-break", "x-help-path" = "node.word-break (text)", "x-help" = "normal; the others are not built"))]
         word_break: WordBreak,
@@ -478,6 +525,9 @@ pub enum NodeKind {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-help-extra" = "node.asset.nodes.<name>.visible: bool; default true\nnode.asset.nodes.<name>.visible_camera: bool; default true\nnode.asset.nodes.<name>.visible_shadow: bool; default true\nnode.asset.nodes.<name>.visible_diffuse: bool; default true\nnode.asset.nodes.<name>.visible_glossy: bool; default true\nnode.asset.nodes.<name>.visible_transmission: bool; default true"))]
 pub struct AssetNodeOverrides {
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    #[schemars(with = "Table<NameOr<Material>>", extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.materials", "x-help" = "Material bindings on this imported mesh node. They take precedence over asset.materials."))]
+    pub materials: Table<String>,
     #[serde(default, flatten)]
     pub visibility: Option<Visibility>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.light_link_tags", "x-help" = "string[]|null; replaces inherited tags"))]
@@ -485,6 +535,12 @@ pub struct AssetNodeOverrides {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.pass_index", "x-help" = format!("u32|null; {MIN_OBJECT_ID}..{MAX_OBJECT_ID}; object ID")))]
     pub pass_index: Option<u32>,
 }
+impl AssetNodeOverrides {
+    pub fn material_names<'a>(materials: &'a Table<String>, nodes: &'a Table<Self>) -> impl Iterator<Item = &'a String> {
+        materials.values().chain(nodes.values().flat_map(|node| node.materials.values()))
+    }
+}
+
 /// Aiming references a node origin or a fixed point in world coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -594,13 +650,13 @@ macro_rules! style_fields {
             "mask" => $access!($node.mask, node),
             _ => match &$($borrow)* $node.kind {
                 NodeKind::Text { content, font, font_size, font_weight, font_style, font_variation_settings, font_feature_settings,
-                    letter_spacing, word_spacing, line_height, text_align, direction, white_space, word_break, line_break, width,
+                    letter_spacing, word_spacing, line_height, text_align, direction, white_space, tab_size, word_break, line_break, width,
                     fill, stroke, stroke_width } => kind_style_fields!($field, $access;
                     "content" => content, "font" => font, "font-size" => font_size, "font-weight" => font_weight,
                     "font-style" => font_style, "font-variation-settings" => font_variation_settings,
                     "font-feature-settings" => font_feature_settings, "letter-spacing" => letter_spacing,
                     "word-spacing" => word_spacing, "line-height" => line_height, "text-align" => text_align,
-                    "direction" => direction, "white-space" => white_space, "word-break" => word_break,
+                    "direction" => direction, "white-space" => white_space, "tab-size" => tab_size, "word-break" => word_break,
                     "line-break" => line_break, "width" => width, "fill" => fill, "stroke" => stroke,
                     "stroke-width" => stroke_width,
                 ),
@@ -668,6 +724,7 @@ impl Node {
     pub fn without_children(&self) -> Self {
         Self {
             name: self.name.clone(),
+            session_view: self.session_view,
             transform: self.transform.clone(),
             target: self.target.clone(),
             children: Vec::new(),
@@ -686,7 +743,9 @@ impl Node {
             active: self.active.clone(),
             time: self.time.clone(),
             animation: self.animation.clone(),
+            rig: self.rig.clone(),
             composition: self.composition.clone(),
+            extras: self.extras.clone(),
             kind: self.kind.clone(),
         }
     }
@@ -823,8 +882,8 @@ mod visibility_tests {
     #[test]
     fn omitted_type_is_a_strict_group_node() {
         let node: Node = crate::v2::from_test_value(serde_json::json!({"name":"group","children":[{}]})).unwrap();
-        assert!(matches!(node.kind, NodeKind::Node {}));
-        assert!(matches!(node.children[0].kind, NodeKind::Node {}));
+        assert!(matches!(node.kind, NodeKind::Node { instances: None }));
+        assert!(matches!(node.children[0].kind, NodeKind::Node { instances: None }));
         for value in [serde_json::json!({"geometry":"g"}), serde_json::json!({"lens":50}),
             serde_json::json!({"energy":10}), serde_json::json!({"file":"a.glb"}),
             serde_json::json!({"typo":true}), serde_json::json!({"type":"meshh"}),
@@ -833,7 +892,7 @@ mod visibility_tests {
         }
         assert_eq!(serde_json::to_value(node).unwrap()["type"], "node");
         let scene = Scene::from_json(br#"{"version":2,"nodes":[{"name":"group","children":[{"type":"camera","name":"camera"}]}]}"#).unwrap();
-        assert!(matches!(scene.nodes[0].kind, NodeKind::Node {}));
+        assert!(matches!(scene.nodes[0].kind, NodeKind::Node { instances: None }));
     }
 
     #[test]

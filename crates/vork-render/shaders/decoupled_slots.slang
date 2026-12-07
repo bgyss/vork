@@ -38,17 +38,17 @@ public struct SlotLayout {
     public uint diffusion(uint at) {return record(at)*REG_VISIBILITY_DIFFUSION_WORDS;}
     public uint reflection(uint at,bool direct) {return record(at,direct);}
     // Every consumer follows the same dense/pool list and empty-slot rule.
-    public uint first(StructuredBuffer<uint> slots, uint pixel) {
+    public uint first(StructuredBuffer<uint> slots, uint pixel,uint pool=0xffffffffu) {
         let at=dense(pixel,0u);
         if (slots[at]!=0u) {return at;}
-        let e=slots[head(pixel)];return select(e==0u,0xffffffffu,entry(e-1u)+1u);
+        let e=slots[head(pixel)];return e>pool ? 0xfffffffeu : select(e==0u,0xffffffffu,entry(e-1u)+1u);
     }
-    public uint next(StructuredBuffer<uint> slots, uint pixel, uint at) {
+    public uint next(StructuredBuffer<uint> slots, uint pixel, uint at,uint pool=0xffffffffu) {
         let end=dense(pixel,REG_VISIBILITY_SLOTS);
         if (at<end-stride) {let following=at+stride;if (slots[following]!=0u) {return following;}}
         var e=0u;
         if (at<end) {e=slots[head(pixel)];} else {e=slots[at-1u];}
-        return select(e==0u,0xffffffffu,entry(e-1u)+1u);
+        return e>pool ? 0xfffffffeu : select(e==0u,0xffffffffu,entry(e-1u)+1u);
     }
     // Dense slot `slot` of `pixel`: its key, then its masks.
     public uint local(uint pixel) {return pixel-first_pixel;}
@@ -56,7 +56,9 @@ public struct SlotLayout {
     // The word holding `pixel`'s first overflow entry + 1 (0: none).
     public uint head(uint pixel) {return pixels*REG_VISIBILITY_SLOTS*stride+local(pixel);}
     // Pool entry `index`: the next entry + 1, then a key and its masks.
-    public uint entry(uint index) {return pixels*(REG_VISIBILITY_SLOTS*stride+1u)+index*(1u+stride);}
+    public uint pool_word() {return pixels*(REG_VISIBILITY_SLOTS*stride+1u);}
+    public uint pool_size(StructuredBuffer<uint> slots) {return slots[pool_word()];}
+    public uint entry(uint index) {return pool_word()+1u+index*(1u+stride);}
 }
 // The transparent fragment lists (decoupled_visibility.slang transparent_fragments_fs):
 // a header (allocations, the frame's demand once full, capacity, width, height),

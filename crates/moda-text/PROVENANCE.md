@@ -85,3 +85,6 @@ available under MIT).
 - Cleanup audit C removes tests ignored for absent, unported Moda font/oracle fixtures.
   Removed capability: running those fixture-specific regressions from this checkout; no text
   layout or drawing capability changes. Vertical, ruby and text-on-path support stays intact.
+
+- `src/catalog.rs`, `src/host.rs`, `src/vector/measure.rs`, and `src/wrap.rs`: removed uncalled
+  fallback selection, emoji miss recording, manifest checks, PDF font byte access and a wrap helper.

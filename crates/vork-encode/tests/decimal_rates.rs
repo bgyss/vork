@@ -172,10 +172,11 @@ fn round_trip_rates(rates: &[(&str, &str)], native: bool) -> anyhow::Result<()> 
     .err()
     .expect("unrepresentable clock must refuse");
     println!("BB034 original value refuses: {error:#}");
-    assert_eq!(
-        error.to_string(),
-        "MP4 cannot represent fps 112941179638503/20000000000000; use fps \"1113587715/197197819\""
-    );
+    let message = error.to_string();
+    assert!(message.starts_with(
+        "MP4 cannot represent fps 112941179638503/20000000000000 (numerator limit 2147483647, denominator limit "
+    ), "{message}");
+    assert!(message.ends_with("; use fps \"1113587715/197197819\""), "{message}");
     assert_eq!(std::fs::read(&path)?, b"preserve existing output");
     if std::env::var_os("VORK_DECIMAL_RATE_OUTPUT").is_none() {
         std::fs::remove_dir_all(root)?;

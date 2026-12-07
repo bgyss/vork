@@ -10,7 +10,7 @@ float grain(float2 cell) {
     return frac((p.x + p.y) * p.z);
 }
 
-// Value and two partial derivatives of world-space soil noise.
+// Value and two partial derivatives in the sampled plane.
 float3 earth(float2 p) {
     float2 cell = floor(p);
     float2 f = frac(p);
@@ -25,26 +25,35 @@ float3 earth(float2 p) {
                   lerp(c - a, e - b, t.x) * d.y);
 }
 
+// Sample the three planes and lift each derivative into world XYZ before
+// blending. The caller projects the result into the surface tangent plane.
+float4 soil_detail(float3 p, float3 weights, float frequency, float offset) {
+    float3 along_x = earth(p.zy * frequency + (offset + 31.7));
+    float3 along_y = earth(p.xz * frequency + offset);
+    float3 along_z = earth(p.xy * frequency + (offset + 63.2));
+    return weights.x * float4(along_x.x, 0, along_x.z, along_x.y)
+         + weights.y * float4(along_y.x, along_y.y, 0, along_y.z)
+         + weights.z * float4(along_z.x, along_z.y, along_z.z, 0);
+}
+
 Closure surface(ShadingContext context, Inputs inputs) {
     Closure material = {};
     float3 p = context.POSITION;
     float3 n = normalize(context.NORMAL);
     float exposed = 1 - smoothstep(0.58, 0.94, n.y);
-    float3 rock_u = float3(0.081, -0.014, 0.051);
-    float3 rock_v = float3(0.018, 0.112, -0.062);
-    float2 rock_uv = float2(dot(p, rock_u), dot(p, rock_v));
-    float3 outcrop = earth(rock_uv);
-    float3 fracture = earth(rock_uv * float2(1.55, 2.4) + 22.3);
-    float3 gradient = exposed * (0.31 * (outcrop.y * rock_u + outcrop.z * rock_v)
-        + 0.14 * (fracture.y * 1.55 * rock_u + fracture.z * 2.4 * rock_v));
-    float contrast = exposed * (0.24 * (outcrop.x - 0.5) + 0.14 * (fracture.x - 0.5));
-    float3 patches = earth(p.xz * 0.68 + 7.3);
-    float3 grains = earth(p.xz * 4.1 + 16.8);
-    float3 fines = earth(p.xz * 17.4 + 2.6);
-    float2 relief = (0.045 * patches.yz + 0.14 * grains.yz + 0.114 * fines.yz);
-    gradient += float3(relief.x, 0, relief.y);
-    contrast += (0.47 * (patches.x - 0.5) + 0.45 * (grains.x - 0.5)
-                + 0.17 * (fines.x - 0.5));
+    float3 weights = n * n;
+    float4 patches = soil_detail(p, weights, 0.68, 7.3);
+    float4 grains = soil_detail(p, weights, 4.1, 16.8);
+    float4 fines = soil_detail(p, weights, 17.4, 2.6);
+    float3 gradient = 0.045 * patches.yzw + 0.14 * grains.yzw + 0.114 * fines.yzw;
+    float contrast = 0.47 * (patches.x - 0.5) + 0.45 * (grains.x - 0.5)
+                   + 0.17 * (fines.x - 0.5);
+    if (exposed > 0) {
+        float4 outcrop = soil_detail(p, weights, 0.10, 0);
+        float4 fracture = soil_detail(p, weights, 0.22, 22.3);
+        gradient += exposed * (0.031 * outcrop.yzw + 0.031 * fracture.yzw);
+        contrast += exposed * (0.24 * (outcrop.x - 0.5) + 0.14 * (fracture.x - 0.5));
+    }
     float3 tangent_gradient = gradient - n * dot(n, gradient);
     material.geometry_normal = normalize(n - tangent_gradient);
     material.base_color = read_attribute(inputs.tint, context).value * (1 + contrast);

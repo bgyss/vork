@@ -53,6 +53,13 @@ impl ClosedInputIdentity {
     }
 }
 impl InputIdentity {
+    /// Content fingerprints of compiler-read external files. Generated binding
+    /// modules live in the compiler workspace and have no external receipt.
+    pub fn loaded_files(&self) -> impl Iterator<Item = (&Path, &[u8])> {
+        self.observations.iter().filter(|(query, _)| query.op == 0)
+            .filter_map(|(query, bytes)| Some((query.path.as_path(), bytes.as_deref()?)))
+    }
+
     pub fn closed(&self, roots: &[PathBuf]) -> Option<ClosedInputIdentity> {
         if !self.supplied_only { return None; }
         let mut missing = Vec::new();
@@ -132,6 +139,9 @@ struct ModuleSource {
 }
 impl ModuleSource {
     fn capture(path: &Path) -> Result<Self> {
+        if let Some(files) = vork_inputs::ExportBytes::current() {
+            return Ok(Self { bytes: files.read(path)?, reads: None });
+        }
         if !filesystem::RevisionFiles::current().is_live() {
             return Ok(Self { bytes: filesystem::RevisionFiles::read(path)?.into(), reads: None });
         }
@@ -220,6 +230,8 @@ impl InstalledInputs {
         }
         Ok(())
     }
+    pub fn sources_sealed(&self) -> bool { self.sealed_sources }
+
     /// Close the source set before a chunk renders. Compiler receipts recorded
     /// later must agree with these bytes and cannot introduce new source reads.
     pub fn seal_sources(&mut self) -> impl Iterator<Item = (&Path, blake3::Hash)> {
@@ -259,7 +271,7 @@ fn current_observations(observations: &filesystem::Observations, sources: Option
             *parents.entry(parent).or_insert(0usize) += 1;
         }
     }
-    let missing = |parent: &Path| filesystem::RevisionFiles::current().is_live() && fs::metadata(parent)
+    let missing = |parent: &Path| vork_inputs::ExportBytes::current().is_none() && filesystem::RevisionFiles::current().is_live() && fs::metadata(parent)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let absent: std::collections::BTreeSet<_> = parents.into_iter()
         .filter_map(|(parent, count)| (count >= 8 && missing(parent)).then_some(parent)).collect();
@@ -362,6 +374,7 @@ fn missing_dependencies(work: &Path, diagnostics: &str, observations: &filesyste
         } else {
             header.strip_prefix("error[E00001]: cannot open file '")?.strip_suffix("'")?
         };
+        if let Some(message) = file.strip_suffix(".slang").and_then(vork_scene::libraries::removed_module) { return Some(message); }
         let spelling = PathBuf::from(file.replace('\\', "/"));
         let paths: BTreeSet<_> = observations.iter()
             .filter(|(query, value)| value.is_none() && matches!(query.op, 0 | 2)
@@ -428,10 +441,15 @@ pub(super) fn capture_unit_command(
             return Err(MissingDependency(message).into());
         }
         // Successful identity checks skip AST dumps. Recover the declarations only
-        // when a failed member lookup needs the compiler's supported-name list.
-        if diagnostics.contains("error[E30027]") && !command.get_args().any(|arg| arg == "-dump-ast") {
+        // when a failed member lookup needs the compiler's supported-name list,
+        // or a redefinition needs to know which file defined compute first.
+        if (diagnostics.contains("error[E30027]") || diagnostics.contains("error[E30201]"))
+            && !command.get_args().any(|arg| arg == "-dump-ast") {
             command.arg("-dump-ast");
             filesystem::compile(command, None)?;
+        }
+        if let Some(message) = enums::compute_beside_fluid_module(&work.0)? {
+            bail!("{message}");
         }
         if let Some(message) = enums::missing_members(&work.0, &diagnostics)? {
             bail!("Slang identity: {message}");
@@ -472,6 +490,9 @@ impl Admitted<'_> {
         if let Some((name, source)) = self.compiler.stage_module {
             write!(policy, ":{name}:{}", blake3::hash(source.as_bytes())).unwrap();
         }
+        if let Some(module) = &self.compiler.callback_module {
+            write!(policy, ":sim:{}", blake3::hash(module.as_bytes())).unwrap();
+        }
         policy
     }
     pub fn portable_input_policy(&self) -> String {
@@ -499,14 +520,7 @@ impl Compiler {
         self.input_roots(&include_paths(origin))
     }
     pub fn with_identity(&self, identity: &InputIdentity) -> Self {
-        Self {
-            executable: self.executable.clone(),
-            installation: self.installation.clone(),
-            expected: Some(identity.clone()),
-            captured: self.captured.clone(),
-            stage_module: self.stage_module,
-            surface_bindings: self.surface_bindings.clone(),
-        }
+        Self { expected: Some(identity.clone()), ..self.clone() }
     }
     /// The current exact receipt associated with a caller's normalized proof key.
     pub fn input_identity(&self) -> Option<&InputIdentity> {
@@ -517,14 +531,7 @@ impl Compiler {
     /// passes or before publication fail rather than caching mismatched output.
     pub fn capture_inputs<T>(&self, build: impl FnOnce(&Compiler) -> Result<T>) -> Result<(T, InputIdentity)> {
         let captured = std::sync::Arc::new(Mutex::new(None));
-        let compiler = Self {
-            executable: self.executable.clone(),
-            installation: self.installation.clone(),
-            expected: self.expected.clone(),
-            captured: Some(captured.clone()),
-            stage_module: self.stage_module,
-            surface_bindings: self.surface_bindings.clone(),
-        };
+        let compiler = Self { captured: Some(captured.clone()), ..self.clone() };
         let result = build(&compiler)?;
         let receipt = captured.lock().unwrap().take().context("proof did not capture Slang inputs")?;
         ensure!(receipt.current(), "Slang inputs changed during compilation; retry the command");
@@ -803,6 +810,7 @@ impl Compiler {
         }
         let constants = renderer_registry::generate(true);
         let mut modules: Vec<_> = program_modules(&root, &constants).collect();
+        if let Some(module) = &self.callback_module { modules.push(("sim_callback", module)); }
         let program=if bindings.is_empty() {program_text(source,origin)} else {compute::compute_source(source)};
         let program=if bindings.is_empty() {program} else {format!("import vork;\n{bindings}\n{program}")};
         modules.push(("program", &program));
@@ -824,19 +832,12 @@ impl Compiler {
             include_strings.first().filter(|_| !bindings.is_empty()).map(Path::new),
             &BTreeMap::new(),
         ).map_err(|error| if bindings.is_empty() {error} else {
-            compute::compute_error(error, origin, bindings)
+            self.compute_error(error, origin, bindings)
         })?;
         let expected = prepared.receipt();
         Ok(PreparedProgram {
             stable_program_origin: !bindings.is_empty(),
-            compiler: Compiler {
-                executable: self.executable.clone(),
-                installation: self.installation.clone(),
-                expected: Some(expected),
-                captured: self.captured.clone(),
-                stage_module: self.stage_module,
-            surface_bindings: self.surface_bindings.clone(),
-            },
+            compiler: Compiler { expected: Some(expected), ..self.clone() },
             prepared,
         })
     }

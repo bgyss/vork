@@ -1,0 +1,1 @@
+struct Inputs {}; void compute(ComputeContext c,Inputs i){uint k=c.id.x;uint4 id=boundary_ids_load(k);float4 w=boundary_weights_load(k);boundary_store(k,w.x*p_load(id.x)+w.y*p_load(id.y)+w.z*p_load(id.z)+w.w*p_load(id.w));}

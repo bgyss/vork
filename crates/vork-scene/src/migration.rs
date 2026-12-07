@@ -3,6 +3,7 @@
 
 /// Removed/renamed spelling and its exact message template.
 pub const REFUSALS: &[(&str, &str)] = &[
+    ("smoke", "Use sim/smoke. Port smoke_source injection to source, a full smoke update to modifier, and smoke_force to force."),
     ("instances.attributes.id", "instances.attributes.id was removed; use instances.ids for instance identity; see vork help upgrade"),
     ("curve.catmull_rom", "curve basis catmull_rom was renamed to centripetal; see vork help upgrade"),
     ("profile./fps", "profile fps was removed; use render.fps or --set fps; see vork help upgrade"),
@@ -41,6 +42,8 @@ pub const REFUSALS: &[(&str, &str)] = &[
     ("post/white_balance | post.white_balance", "{name} was removed; std.white_balance is a library, not a program: write a composite program that imports it and returns white_balance(color, inputs); see `vork help upgrade`"),
     ("std/particles | std.particles", "{name} was removed; use fluid.particles; see `vork help upgrade`"),
     ("std/display | std.display", "{name} was removed; use std.view: finish_view(srgb, ctx, gamma); see `vork help upgrade`"),
+    ("fluid.compute_after_include", "line {line} defines compute, which the fluid module it includes already defines ({module}); \
+                 only an unreleased vork.fluid.build wrote this form. Regenerate the scene with vork.fluid.build"),
 ];
 
 /// Substitute caller-supplied values in one pass: authored names cannot introduce placeholders.

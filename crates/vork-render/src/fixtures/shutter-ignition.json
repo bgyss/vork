@@ -1,0 +1,190 @@
+{
+  "version": 2,
+  "render": {
+    "resolution": [
+      40,
+      40
+    ],
+    "fps": 8,
+    "duration": 1,
+    "motion_blur": {
+      "shutter": 1,
+      "position": "start"
+    }
+  },
+  "composition": {
+    "space": "3d",
+    "view": {
+      "program": "std/agx"
+    }
+  },
+  "buffers": {
+    "heat": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "soot": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ],
+      "data": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "wind": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ],
+      "data": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  "programs": {
+    "fire": {
+      "source": "import std.grid;\nstruct Inputs {\n    FloatGrid density;\n    FloatGrid temperature;\n    float extinction = 1.6;\n    float3 emission = float3(18.,4.,.35);\n};\nMediumCoefficients medium(MediumContext ctx, Inputs i) {\n    float d = max(sample_grid(i.density,ctx.position),0.);\n    float h = sample_grid(i.temperature,ctx.position);\n    MediumCoefficients m = {};\n    m.absorption = (i.extinction*.25)*d;\n    m.scattering = (i.extinction*.75)*d;\n    m.anisotropy = .15;\n    m.emission = h>500. ? i.emission : float3(0.);\n    return m;\n}\n"
+    },
+    "ignite": {
+      "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { heat_store(c.id.x, c.id.x % 4 == 0 ? 1700. : 0.); wind_store(c.id.x,float3(.4,0,0)); }",
+      "dispatch": 4,
+      "schedule": "simulation"
+    },
+    "cold": {
+      "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { heat_store(c.id.x,0.); wind_store(c.id.x,float3(.4,0,0)); }",
+      "dispatch": 4,
+      "schedule": "simulation"
+    }
+  },
+  "geometry": {
+    "box": {
+      "topology": "volume",
+      "attributes": {
+        "temperature": "heat",
+        "density": "soot",
+        "velocity": "wind"
+      }
+    }
+  },
+  "materials": {
+    "fire": {
+      "program": "fire",
+      "inputs": {
+        "density": {
+          "grid": "soot"
+        },
+        "temperature": {
+          "grid": "heat"
+        }
+      }
+    },
+    "ignite": {
+      "program": "ignite",
+      "inputs": {
+        "heat": {
+          "buffer": "heat"
+        },
+        "wind": {
+          "buffer": "wind"
+        }
+      }
+    },
+    "cold": {
+      "program": "cold",
+      "inputs": {
+        "heat": {
+          "buffer": "heat"
+        },
+        "wind": {
+          "buffer": "wind"
+        }
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "fire"
+      ]
+    },
+    {
+      "type": "camera",
+      "translation": [
+        0,
+        0,
+        5
+      ],
+      "target": [
+        0,
+        0,
+        0
+      ],
+      "material": {
+        "program": "std/camera",
+        "inputs": {
+          "projection": "ortho",
+          "ortho_scale": 3
+        }
+      }
+    },
+    {
+      "type": "light",
+      "shape": "environment",
+      "energy": 0
+    }
+  ],
+  "simulation": {
+    "t0": 0,
+    "dt": 0.125,
+    "seed": 3,
+    "state": [
+      "heat",
+      "wind"
+    ],
+    "init": [
+      "cold"
+    ],
+    "steps": [
+      "ignite"
+    ]
+  }
+}

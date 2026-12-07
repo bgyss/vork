@@ -1,3 +1,4 @@
+import loop_bound;
 // Sparse retained irradiance field: canonical bricks of L1 total irradiance
 // (local transport plus distant visibility) and octahedral depth moments.
 // The metadata buffer stores one header followed by a sorted brick directory.
@@ -42,14 +43,17 @@ public struct TotalDiffuseIrradianceRecord {
 #ifndef VORK_PROBE_BINDING
 #define VORK_PROBE_BINDING 0
 #endif
+#ifndef VORK_PROBE_GROUP
+#define VORK_PROBE_GROUP 2
+#endif
 #ifdef VORK_PROBE_IRRADIANCE_REGISTER
-[[vk::binding(VORK_PROBE_BINDING,2)]] public StructuredBuffer<TotalDiffuseIrradianceRecord> probe_irradiance : register(VORK_PROBE_IRRADIANCE_REGISTER);
-[[vk::binding(VORK_PROBE_BINDING+1,2)]] public StructuredBuffer<float2> probe_visibility : register(VORK_PROBE_VISIBILITY_REGISTER);
-[[vk::binding(VORK_PROBE_BINDING+2,2)]] public RWStructuredBuffer<ProbeGrid> probe_grid_data : register(VORK_PROBE_GRID_REGISTER);
+[[vk::binding(VORK_PROBE_BINDING,VORK_PROBE_GROUP)]] public StructuredBuffer<TotalDiffuseIrradianceRecord> probe_irradiance : register(VORK_PROBE_IRRADIANCE_REGISTER);
+[[vk::binding(VORK_PROBE_BINDING+1,VORK_PROBE_GROUP)]] public StructuredBuffer<float2> probe_visibility : register(VORK_PROBE_VISIBILITY_REGISTER);
+[[vk::binding(VORK_PROBE_BINDING+2,VORK_PROBE_GROUP)]] public RWStructuredBuffer<ProbeGrid> probe_grid_data : register(VORK_PROBE_GRID_REGISTER);
 #else
-[[vk::binding(VORK_PROBE_BINDING,2)]] public StructuredBuffer<TotalDiffuseIrradianceRecord> probe_irradiance;
-[[vk::binding(VORK_PROBE_BINDING+1,2)]] public StructuredBuffer<float2> probe_visibility;
-[[vk::binding(VORK_PROBE_BINDING+2,2)]] public RWStructuredBuffer<ProbeGrid> probe_grid_data;
+[[vk::binding(VORK_PROBE_BINDING,VORK_PROBE_GROUP)]] public StructuredBuffer<TotalDiffuseIrradianceRecord> probe_irradiance;
+[[vk::binding(VORK_PROBE_BINDING+1,VORK_PROBE_GROUP)]] public StructuredBuffer<float2> probe_visibility;
+[[vk::binding(VORK_PROBE_BINDING+2,VORK_PROBE_GROUP)]] public RWStructuredBuffer<ProbeGrid> probe_grid_data;
 #endif
 public ProbeGrid probe_grid() {return probe_grid_data[0];}
 // Readers without an installed volume bind a zeroed grid; an installed volume
@@ -90,27 +94,33 @@ bool probe_key_less(int3 a,int3 b) {return a.x<b.x || (a.x==b.x && (a.y<b.y || (
 // Finest complete resident stencil wins. Sparse holes at a finer level are
 // not owners: continue to coarser support rather than returning black.
 uint probe_brick(float3 world,float3 normal,float3 view) {
-    [loop] for(uint level=0u;level<=probe_grid().field.w;level++) {
+    let last=probe_grid().field.w;
+    [loop] for(uint level=0u;;level++) {
         let p=world+(normal*probe_grid().bias.x+view*probe_grid().bias.y)*exp2(float(level));
         let key=probe_brick_key(p,level);uint lo=0u;uint hi=probe_grid().field.x;
-        [loop] while(lo<hi) {
+        [loop] for(uint comparisons=0u;;comparisons++) {
+            if(!(lo<hi)) break;
+            if(loop_exhausted(comparisons,REG_U32_SEARCH_STEPS,REG_LOOP_SITE_PROBE_BRICK_SEARCH)) return 0xffffffffu;
             let mid=lo+(hi-lo)/2u;let g=probe_grid_data[mid+1u];
             let other=asint(g.visibility_policy.xyz);
             if(g.field.w<level || (g.field.w==level && probe_key_less(other,key))) {lo=mid+1u;} else {hi=mid;}
         }
-        if(lo>=probe_grid().field.x) {continue;}
-        let g=probe_grid_data[lo+1u];
-        if(g.field.w!=level || any(asint(g.visibility_policy.xyz)!=key)) {continue;}
-        if(g.field.x!=0u || (probe_grid().field.w==0u && probe_grid().visibility_policy.z==0u)) {return lo;}
-        let res=int3(g.counts.xyz);
-        let base=clamp(int3(floor(probe_local_vector(p-g.origin.xyz)/g.spacing.xyz)),int3(0),max(res-2,int3(0)));
-        var complete=true;
-        for(uint i=0u;i<8u;i++) {
-            let q=min(base+int3(int(i&1u),int((i>>1u)&1u),int((i>>2u)&1u)),res-1);
-            let local=uint(q.x)+g.counts.x*(uint(q.y)+g.counts.y*uint(q.z));
-            complete=complete && probe_grid_data[g.field.y+local/4u].field[local%4u]!=0xffffffffu;
+        if(lo<probe_grid().field.x) {
+            let g=probe_grid_data[lo+1u];
+            if(g.field.w==level && all(asint(g.visibility_policy.xyz)==key)) {
+                if(g.field.x!=0u || (probe_grid().field.w==0u && probe_grid().visibility_policy.z==0u)) {return lo;}
+                let res=int3(g.counts.xyz);
+                let base=clamp(int3(floor(probe_local_vector(p-g.origin.xyz)/g.spacing.xyz)),int3(0),max(res-2,int3(0)));
+                var complete=true;
+                for(uint i=0u;i<8u;i++) {
+                    let q=min(base+int3(int(i&1u),int((i>>1u)&1u),int((i>>2u)&1u)),res-1);
+                    let local=uint(q.x)+g.counts.x*(uint(q.y)+g.counts.y*uint(q.z));
+                    complete=complete && probe_grid_data[g.field.y+local/4u].field[local%4u]!=0xffffffffu;
+                }
+                if(complete) {return lo;}
+            }
         }
-        if(complete) {return lo;}
+        if(level>=last) break;
     }
     return 0xffffffffu;
 }

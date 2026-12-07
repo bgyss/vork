@@ -3,10 +3,23 @@ use anyhow::{Result, ensure};
 use vork_scene::v2;
 
 pub(crate) fn names(scene: &v2::Scene) -> Result<Vec<String>> {
+    // Clay normalization can replace a mesh binding while leaving the original
+    // material in the document. Only geometry consumers contribute to its
+    // installed layout, including custom coverage, displacement and AOV stages.
+    let clay_bindings = scene.render.settings.object_grey
+        .then(|| crate::programs::mesh_material_names(scene));
     let names: std::collections::BTreeSet<_> = scene
         .materials
-        .values()
-        .flat_map(|m| m.inputs.values())
+        .iter()
+        .filter(|(name, _)| clay_bindings.as_ref().is_none_or(|used| used.contains(*name)))
+        .flat_map(|(_, material)| {
+            let clay_table = clay_bindings.is_some()
+                && material.implementation() == v2::MaterialImplementation::OpenPbr;
+            material.inputs.iter().filter_map(move |(input, value)| {
+                (!clay_table || crate::materials::openpbr_input_in_clay(input))
+                    .then_some(value)
+            })
+        })
         .filter_map(|value| value.attribute_binding().map(|binding| binding.attribute.clone()))
         .collect();
     Ok(names.into_iter().collect())

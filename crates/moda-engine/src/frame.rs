@@ -12,6 +12,7 @@
 //! All pipeline state (blend/depth/vertex layouts) comes from the extraction
 //! manifest — never hand-coded (DECISION §1.3).
 
+use std::io::Write as _;
 #[cfg(test)]
 mod instance_plan_tests;
 mod path_instances;
@@ -9568,8 +9569,7 @@ impl Engine {
         // Every cache miss here = one real create_render_pipeline — the data
         // the ~12-hot-pipeline prewarm list is derived from.
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-            eprintln!(
-                "moda-pipeline-stat: {module_id} desc={desc_index} msaa={sample_count} stencil={stencil:?} blend={}",
+            let _ = writeln!(std::io::stderr(), "moda-pipeline-stat: {module_id} desc={desc_index} msaa={sample_count} stencil={stencil:?} blend={}",
                 blend.manifest_key()
             );
         }
@@ -10289,7 +10289,7 @@ impl Engine {
         // their original extent. Filters always sample an exact-size image.
         let compact = (physical != extent && pages.iter().any(|p| !p.output.individual())).then(|| {
             let output = texture(extent, self.frame_format, 1, usage | wgpu::TextureUsages::COPY_DST);
-            encoder.copy_texture_to_texture(target.as_image_copy(), output.as_image_copy(), extent);
+            crate::scratch::copy_layers(&mut encoder, &target, &output, extent);
             output
         });
         let view = self.scratch.view(compact.as_ref().unwrap_or(&target));
@@ -10941,12 +10941,18 @@ impl Engine {
                         // independently and apply the same admission rule at every dependency level.
                         let dependent = coverage.is_some() || (needs_page && !page.solid());
                         if dependent && !publish.is_empty() { break; }
-                        let repeat = match group.filters.blur {
-                            Some(crate::seams::BlurFilter::Uniform { radius_px })
-                                if crate::layer_blur::translation::eligible(group) =>
-                                source_key.map(|k| (k, radius_px.to_bits(), page.clip)),
-                            _ => None,
-                        };
+                        // Source identity includes the subpixel phase and the effective clip.
+                        // Only share filters whose outputs depend solely on these pixels and
+                        // the filter parameters below. Other chains take their ordinary path.
+                        let repeat = source_key.filter(|_| crate::layer_blur::translation::eligible(group))
+                            .and_then(|source| match (group.filters.blur, group.filters.drop_shadows.as_slice()) {
+                                (Some(crate::seams::BlurFilter::Uniform { radius_px }), []) =>
+                                    Some((source, radius_px.to_bits(), None)),
+                                (None, [pass]) if group.filters.shadows_alone && pass.ellipse.is_none() =>
+                                    Some((source, pass.radius_px.to_bits(), Some((pass.color.map(f32::to_bits),
+                                        pass.offset_px.map(f32::to_bits), pass.show_behind, pass.center)))),
+                                _ => None,
+                            });
                         let mut draws = Vec::new();
                         let result = match repeat.as_ref().and_then(|k| blurred_sources.get(k)) {
                             Some(result) => FilterSurface::clone(result),
@@ -11053,7 +11059,7 @@ impl Engine {
                         cached_sources.retain(|(_, source)| source.failure().is_none());
                         publish.retain(|(_, result, group, node)| {
                             if let Some(error) = result.failure() {
-                                eprintln!("layer-blur capture failed for node '{node}' ({}x{}): {error:#} — node skipped this frame",
+                                let _ = writeln!(std::io::stderr(), "layer-blur capture failed for node '{node}' ({}x{}): {error:#} — node skipped this frame",
                                     group.width_px, group.height_px);
                                 false
                             } else { true }
@@ -15355,6 +15361,53 @@ mod tests {
             assert_eq!(crate::seams::TextQuadBatch::padded_box([0.5; 4], pad)[2].to_bits(), expected);
             assert_eq!(*bytemuck::from_bytes::<u32>(&read.get_mapped_range(..)), expected);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn packed_paths_keep_paint_order_across_depth_bands() -> Result<()> {
+        use moda_scene::{path_instances::PathInstances, value::json};
+
+        let mut scene = Scene::load_owned(json!({
+            "nodes":[
+                {"id":"run","type":"path"},
+                {"id":"top","type":"path","closed":true,
+                 "points":[{"type":"move","x":4,"y":0},{"type":"line","x":8,"y":0},
+                           {"type":"line","x":8,"y":8},{"type":"line","x":4,"y":8}],
+                 "fills":[{"id":"f","paint":{"type":"linear","start":{"x":4,"y":0},"end":{"x":8,"y":0},
+                     "stops":[{"offset":0,"color":"#0000ff"},{"offset":1,"color":"#0000ff"}]}}]}
+            ],
+            "pages":[{"id":"page","width":12,"height":8,"nodeIds":["run","top"]}]
+        }))?;
+        let run = PathInstances::new(
+            vec![[0., 0.], [6., 0.], [0., 8.], [0., 8.], [6., 0.], [6., 8.]],
+            vec![[0, 6]],
+            vec![[1., 0., 0., 1.], [0., 1., 0., 1.]],
+            vec![[0, 0, 0, 0], [2_f32.to_bits(), 0, 0, 1]],
+            [0., 0., 8., 8.],
+            None,
+        );
+        scene.set_path_instances(scene.row_of("run").unwrap(), run);
+
+        let engine = Engine::new(gpu("packed paths at a depth-band boundary"))?;
+        let opts = present_test_options(4);
+        // First the ordinary gradient crosses the boundary, then the second
+        // instance crosses it. Starting in the next band exercises layer order
+        // there too, with no offscreen filler paths to build or draw.
+        let boundary = depth::MAX_RENDER_Z;
+        for start in [boundary - 2, boundary - 1, boundary] {
+            let (plan, _, _, _) = build_coverage_plan_inner(
+                &scene, 0, &opts, None, None, None, start, None, None, None, None, None,
+            )?;
+            let rgba = engine.render_plan(&plan)?;
+            for (x, expected) in [(1, [255, 0, 0]), (3, [0, 255, 0]), (5, [0, 0, 255])] {
+                let offset = (4 * 12 + x) * 4;
+                let actual = &rgba[offset..offset + 3];
+                assert!(actual.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 3),
+                    "start {start}, pixel ({x}, 4) was {actual:?}, expected {expected:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import loop_bound;
 #ifndef VORK_MEDIUM_WORLD_ONLY
 #define VORK_MEDIUM_WORLD_ONLY 0
 #endif
@@ -108,7 +109,10 @@ public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,
     if(end_offset==0u) {return volume_convex_boundary(root,origin,direction,after,limit);}
     var nearest=REG_FP32_MAX;var winding=0.;
     var node=root;let end=base+(spheres ? medium_word(root+3u) : end_offset);
-    while(node<end) {
+    let max_nodes=(end-root)/REG_MEDIUM_BVH_WORDS;
+    for(uint trips=0u;;trips++) {
+        if(node>=end) break;
+        if(loop_exhausted(trips,max_nodes,REG_LOOP_SITE_MEDIUM_BVH)) return float2(limit,0.);
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_boundary_step()) {return float2(limit,0.);}
 #endif

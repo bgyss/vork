@@ -1,3 +1,4 @@
+import loop_bound;
 #ifdef VORK_PATH_SAMPLING_CONTEXT
 // Separable Blackman–Harris inverse CDF, prepared once on the host.
 float path_filter_offset(float u) {
@@ -16,8 +17,10 @@ float path_filter_offset(float u) {
 // uniform in the square where the proposal is evaluated.
 float path_filter_quantile(float offset) {
     uint lo=0u,hi=REG_PATH_FILTER_INTERVALS;
-    while(hi-lo>1u) {
-        let mid=(lo+hi)/2u;
+    for(uint comparisons=0u;;comparisons++) {
+        if(!(hi-lo>1u)) break;
+        if(loop_exhausted(comparisons,REG_U32_SEARCH_STEPS,REG_LOOP_SITE_FILTER_SEARCH)) return 0.;
+        let mid=lo+(hi-lo)/2u;
         if(asfloat(path_words[path_settings.limits.y+mid])<offset) lo=mid;
         else hi=mid;
     }
@@ -45,7 +48,7 @@ float medium_film_radius(float2 u,float2 centre) {
     let axis=select(d>float2(0.),d/(1.-centre),-d/centre);
     return max(axis.x,axis.y);
 }
-void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2 focus,PathSampler sampler,inout float film_measure,inout uint guide_light) {
+void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2 focus,PathSampler sampler,inout float film_measure) {
     uint matches=0u;
     var rng=pixel_hash(sampler.seed^pixel_hash(sampler.index)^0xd1b54a35u);
     var centre=float2(0.);
@@ -54,7 +57,7 @@ void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2
         if(medium_film_centre(i,pixel,size,eye,focus,candidate)) {
             matches++;
             if(matches==1u || path_random(rng)*float(matches)<1.) {
-                centre=candidate;guide_light=i;
+                centre=candidate;
             }
         }
     }
@@ -69,14 +72,13 @@ void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2
     if(matches>1u) {
         // The marginal density covers every source in the filter even on
         // samples drawn about a different centre.
-        var reciprocal_sum=0.;var nearest=REG_FP32_MAX;
+        var reciprocal_sum=0.;
         for(uint i=0u;i<uint(frame_light_count(frame));i++) {
             float2 candidate;
             if(medium_film_centre(i,pixel,size,eye,focus,candidate)) {
                 let radius=medium_film_radius(u,candidate);
-                if(radius==0.) {film_measure=0.;guide_light=i;return;}
+                if(radius==0.) {film_measure=0.;return;}
                 reciprocal_sum+=1./radius;
-                if(radius<nearest) {nearest=radius;guide_light=i;}
             }
         }
         film_measure=4./(2.+reciprocal_sum/float(matches));
@@ -84,7 +86,7 @@ void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2
 }
 #endif
 // Calibrated nominal controls describe the surface at the pixel centre.
-struct PathCameraSampleRay {float3 origin;float3 direction;float3 observer;float minimum;float maximum;float3 weight;float film_measure;uint guide_light;};
+struct PathCameraSampleRay {float3 origin;float3 direction;float3 observer;float minimum;float maximum;float3 weight;float film_measure;};
 bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay result,bool fog_guide=false) {
     result={};
     uint width,height;path_output.GetDimensions(width,height);
@@ -103,13 +105,13 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
     }
     let eye=float3(frame.view[0].x,frame.view[1].x,frame.view[2].x)*(lens.x-shared.z)+float3(frame.view[0].y,frame.view[1].y,frame.view[2].y)*(lens.y-shared.w);
     var film=camera_sample.xy;
-    var film_measure=1.;var guide_light=0xffffffffu;
+    var film_measure=1.;
 #if defined(VORK_MEDIUM_FILM_GUIDE) || defined(VORK_QUEUED_PATH)
 #ifdef VORK_MEDIUM_FILM_GUIDE
     fog_guide=true;
 #endif
     if(!centre_control && fog_guide && path_settings.clamp.x<=0. && (frame.camera_program.z&2u)==0u && !catcher_enabled)
-        medium_film_sample(pixel,float2(width,height),film,eye,focus,sampler,film_measure,guide_light);
+        medium_film_sample(pixel,float2(width,height),film,eye,focus,sampler,film_measure);
 #endif
     let film_offset=centre_control ? float2(0.) : float2(path_filter_offset(film.x),path_filter_offset(film.y));
     let film_pixel=float2(pixel)+.5+film_offset;
@@ -167,7 +169,7 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
 #ifdef VORK_PROPAGATION
     origin=camera_origin;
 #endif
-    result=PathCameraSampleRay(origin,direction,camera_origin,camera_min,camera_max,weight,film_measure,guide_light);
+    result=PathCameraSampleRay(origin,direction,camera_origin,camera_min,camera_max,weight,film_measure);
     return true;
 }
 #endif

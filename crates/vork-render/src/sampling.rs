@@ -53,17 +53,32 @@ pub(crate) struct Parameters {
     film_offsets: std::collections::BTreeMap<usize,u32>,
 }
 impl Parameters {
-    pub(crate) fn new(d: &wgpu::Device, scene: &vork_scene::Scene, render: &vork_scene::Render) -> Self {
+    pub(crate) fn new(d: &wgpu::Device, scene: &vork_scene::Scene, render: &vork_scene::Render, outputs: crate::compositor::Dependencies, main_exposures: u32) -> Self {
         let mut counts = std::collections::BTreeSet::from([1usize, vork_slang::registry::MOTION_TAPS as usize]);
         let mut film_counts=std::collections::BTreeSet::from([1usize]);
-        for settings in std::iter::once(render.clone()).chain(
-            scene.images.values().filter_map(|i| i.resolved_render(render))
+        for (settings, is_main) in std::iter::once((render.clone(), true)).chain(
+            scene.images.values().filter_map(|i| i.resolved_render(render)).map(|settings| (settings, false))
         ) {
             counts.insert(settings.settings.samples as usize);
             film_counts.insert(settings.settings.samples as usize);
             let (steps, spatial) = crate::plan::sampling_counts(&settings, true);
             counts.insert(steps as usize * spatial as usize);
             film_counts.insert(spatial as usize);
+            // A centre-lit view can request extra visibility independently of
+            // the exposure budget. Keep the ordinary sequences for sibling views.
+            if outputs.coverage && settings.settings.center_lighting {
+                let mut reserve = |(steps, spatial): (u32, u32)| {
+                    let visible = outputs.visibility_samples(&settings.settings, spatial) as usize;
+                    counts.insert(steps as usize * visible);
+                    film_counts.insert(visible);
+                };
+                reserve(crate::plan::sampling_counts(&settings, false));
+                // Installation reserves exposure strata across the main shutter track.
+                let exposures = if is_main { main_exposures } else { steps };
+                if exposures > 1 {
+                    reserve((exposures, 1));
+                }
+            }
         }
         let (mut words, offsets) = parameter_table(counts, render.settings.seed);
         let mut film_offsets=std::collections::BTreeMap::new();

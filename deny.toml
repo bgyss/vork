@@ -29,6 +29,13 @@ name = "ar_archive_writer"
 version = "=0.5.5"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 
+# Manifold's deterministic trigonometry preserves the permissive SunPro notice
+# from its math.h. scripts/generate-notice includes that notice.
+[[licenses.exceptions]]
+name = "vork-manifold"
+version = "=3.5.5"
+allow = ["SunPro"]
+
 # Mozilla CA root data used by rustls: redistribution requires carrying the
 # permissive data licence; scripts/generate-notice includes its full text.
 [[licenses.exceptions]]

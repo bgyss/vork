@@ -1,4 +1,4 @@
-//! Bounds on the existing scalar IEEE evaluator, used only for camera weights.
+//! Bounds on the existing scalar IEEE evaluator, used to bound animation layer activity.
 //! The operations round exactly where numeric animation rounds. A whole input
 //! range with a fixed activation can be skipped; ambiguous ranges are split.
 use super::*;
@@ -108,6 +108,9 @@ impl Plan {
     }
     fn camera_weight_ranges(&self,time:Range,step_keys:Option<&[Option<usize>]>)->Vec<Range> {
         self.layers.iter().zip(self.layer_weight_ranges(time,step_keys)).filter(|(l,_)|l.tracks.iter().any(|t|t.camera_keys.is_some())).map(|(_,w)|w).collect()
+    }
+    pub(super) fn active_collider_layers(&self, low: f32, high: f32) -> impl Iterator<Item = bool> {
+        self.layer_weight_ranges(Range(low, high), None).into_iter().map(|w| w.0 != 0.0 || w.1 != 0.0)
     }
     pub(super) fn camera_event_activity(&self, low:f32, high:f32)->Vec<Option<bool>> {
         self.layer_weight_ranges(Range(low,high),None).into_iter().map(|w| {

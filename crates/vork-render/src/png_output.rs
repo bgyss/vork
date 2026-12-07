@@ -1,7 +1,7 @@
 use crate::{FrameOutput, FrameReadback, ReadbackOutputs};
 use anyhow::{Result, anyhow};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-use vork_limits::OUTPUT_FRAME_DIGITS;
+
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -53,6 +53,19 @@ impl std::str::FromStr for Output {
     }
 }
 impl Output {
+    pub(crate) fn png_suffix(&self) -> Option<std::borrow::Cow<'static, str>> {
+        Some(match self {
+            Self::Color => ".png".into(),
+            Self::Depth => ".depth.png".into(),
+            Self::ObjectIndex => ".object_index.png".into(),
+            Self::ViewNormal => ".view_normal.png".into(),
+            Self::Motion => ".motion.png".into(),
+            Self::Aov(name) if name == "shadow_catcher" => ".shadow_catcher.png".into(),
+            Self::Aov(name) => format!(".aov.{name}.png").into(),
+            Self::Camera => return None,
+        })
+    }
+
     /// A built-in channel by its token; vork_scene::v2::OUTPUT_CHANNELS lists the tokens.
     fn builtin(name: &str) -> Option<Self> {
         Some(match name {
@@ -189,10 +202,6 @@ enum Job {
     },
 }
 type Files = Vec<(String, Vec<u8>)>;
-/// Whether a writer's destination is one still: a `.png` path. Anything else is a directory of frames.
-fn one_still(out: &std::path::Path) -> bool {
-    !crate::shot::directory_marked(out) && out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
-}
 /// Every PNG vork writes uses the fast setting: canvas or world, still or sequence frame, colour or control
 /// channel. One policy, no split by kind: the smaller file the default setting gives costs far more time than
 /// it saves bytes (about 1.8 s on a 4K still). Lossless either way.
@@ -230,7 +239,7 @@ fn encode(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDept
         ColorType::{Grayscale, Rgb, Rgba},
     };
     let mut files = Vec::new();
-    let mut png = |suffix: &str, color, depth, data: &[u8]| -> Result<()> {
+    let mut png = |output: &Output, color, depth, data: &[u8]| -> Result<()> {
         let mut bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -238,21 +247,21 @@ fn encode(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDept
             encoder.set_depth(depth);
             encoder.set_compression(COMPRESSION);
             // The colour picture names its display; control channels are data.
-            let cicp = if suffix == ".png" { cicp(display) } else { None };
-            if suffix == ".png" && cicp.is_none() {encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);}
+            let cicp = if output == &Output::Color { cicp(display) } else { None };
+            if output == &Output::Color && cicp.is_none() {encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);}
             let mut writer = encoder.write_header()?;
             if let Some(cicp) = cicp { writer.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp)?; }
             writer.write_image_data(data)?;
         }
-        files.push((suffix.to_owned(), bytes));
+        files.push((output.png_suffix().expect("pixel output").into_owned(), bytes));
         Ok(())
     };
     if outputs.has(Output::Color) {
         match png_depth {
-            PngDepth::Eight => png(".png", Rgba, Eight, &p.rgba)?,
+            PngDepth::Eight => png(&Output::Color, Rgba, Eight, &p.rgba)?,
             PngDepth::Sixteen => {
                 let words: Vec<_> = p.rgba16.iter().map(|v| v.map(u16::to_be)).collect();
-                png(".png", Rgba, Sixteen, bytemuck::cast_slice(&words))?
+                png(&Output::Color, Rgba, Sixteen, bytemuck::cast_slice(&words))?
             }
         }
     }
@@ -262,25 +271,25 @@ fn encode(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDept
     // PNG stores 16-bit components big-endian on every host.
     if outputs.has(Output::Depth) {
         let words: Vec<_> = p.depth_u16.iter().map(|v| v.to_be()).collect();
-        png(".depth.png", Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
+        png(&Output::Depth, Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
     }
     if outputs.has(Output::ObjectIndex) {
         let words: Vec<_> = p.ids.iter().map(|v| v.to_be()).collect();
-        png(".object_index.png", Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
+        png(&Output::ObjectIndex, Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
     }
     if outputs.has(Output::ViewNormal) {
-        png(".view_normal.png", Rgb, Eight, &p.normals)?;
+        png(&Output::ViewNormal, Rgb, Eight, &p.normals)?;
     }
     if outputs.has(Output::Motion) {
         let words: Vec<_> = p.motion.iter().map(|v| [v[0].to_be(), v[1].to_be(), 0u16]).collect();
-        png(".motion.png", Rgb, Sixteen, bytemuck::cast_slice(&words))?;
+        png(&Output::Motion, Rgb, Sixteen, bytemuck::cast_slice(&words))?;
     }
     for output in &outputs.0 {
         if let Output::Aov(name)=output {
             let aov=p.aovs.get(name).ok_or_else(||anyhow!("missing AOV {name}"))?;
             let components=if aov.kind==vork_scene::v2::AovType::Value {1} else {3};
             let bytes:Vec<_>=aov.pixels.iter().flat_map(|v|v[..components].iter().flat_map(|c|((c.clamp(0.,1.)*65535.).round() as u16).to_be_bytes())).collect();
-            png(&if name=="shadow_catcher" {".shadow_catcher.png".into()} else {format!(".aov.{name}.png")},if components==1 {Grayscale} else {Rgb},Sixteen,&bytes)?;
+            png(output,if components==1 {Grayscale} else {Rgb},Sixteen,&bytes)?;
         }
     }
     Ok(files)
@@ -312,19 +321,76 @@ fn beauty_channels(pixels: &[[f32; 4]], color: crate::output_device::RawColor) -
     }
     ["R", "G", "B", "A"].into_iter().zip(channels).collect()
 }
-/// A canvas's EXR frame: its picture after its view (associated RGBA, sRGB code values), through the
-/// writer a world's frame takes.
-fn encode_exr_canvas(w: u32, h: u32, rgba: &[[f32; 4]], codec: crate::ExrCodec, fps: (i32, u32), color: crate::output_device::RawColor, zip_batch: usize) -> Result<Files> {
+/// Borrow the frame and pack directly into the channel planes of each scanline.
+#[derive(Clone, Copy)]
+struct ExrBeauty<'a> {
+    pixels: &'a [[f32; 4]],
+    color: crate::output_device::RawColor,
+}
+
+impl<'a> exr::image::write::channels::WritableChannels<'a> for ExrBeauty<'_> {
+    type Writer = Self;
+
+    fn infer_channel_list(&self) -> exr::meta::attribute::ChannelList {
+        use exr::meta::attribute::{ChannelDescription, ChannelList, SampleType};
+        // EXR scanline channels are sorted by name.
+        ChannelList::new(["A", "B", "G", "R"].into_iter()
+            .map(|name| ChannelDescription::named(name, SampleType::F32)).collect())
+    }
+
+    fn infer_level_modes(&self) -> (exr::meta::attribute::LevelMode, exr::math::RoundingMode) {
+        (exr::meta::attribute::LevelMode::Singular, exr::math::RoundingMode::Down)
+    }
+
+    fn create_writer(&'a self, _: &exr::meta::header::Header) -> Self::Writer {
+        *self
+    }
+}
+
+impl exr::image::write::channels::ChannelsWriter for ExrBeauty<'_> {
+    fn extract_uncompressed_block(
+        &self, header: &exr::meta::header::Header, block: exr::block::BlockIndex,
+    ) -> Vec<u8> {
+        let width = header.layer_size.0;
+        let rows = block.pixel_position.1..block.pixel_position.1 + block.pixel_size.1;
+        let channel_bytes = width * size_of::<f32>();
+        let mut bytes = vec![0; rows.len() * channel_bytes * 4];
+        for (y, line) in rows.zip(bytes.chunks_exact_mut(channel_bytes * 4)) {
+            let (alpha, rgb) = line.split_at_mut(channel_bytes);
+            let (blue, rg) = rgb.split_at_mut(channel_bytes);
+            let (green, red) = rg.split_at_mut(channel_bytes);
+            let pixels = &self.pixels[y * width..(y + 1) * width];
+            for ((((a, b), g), r), &pixel) in alpha.as_chunks_mut::<4>().0.iter_mut()
+                .zip(blue.as_chunks_mut::<4>().0)
+                .zip(green.as_chunks_mut::<4>().0)
+                .zip(red.as_chunks_mut::<4>().0)
+                .zip(pixels)
+            {
+                let [red, green, blue, alpha] = self.color.store_associated(pixel);
+                *a = alpha.to_ne_bytes();
+                *b = blue.to_ne_bytes();
+                *g = green.to_ne_bytes();
+                *r = red.to_ne_bytes();
+            }
+        }
+        bytes
+    }
+}
+
+fn encode_exr_beauty(w: u32, h: u32, rgba: &[[f32; 4]], codec: crate::ExrCodec,
+    fps: Option<(i32, u32)>, color: crate::output_device::RawColor, block_batch: usize) -> Result<Files> {
     anyhow::ensure!(rgba.len() == (w * h) as usize, "EXR channel size mismatch");
-    let channels = beauty_channels(rgba, color).into_iter().map(|(channel, values)|
-        exr::prelude::AnyChannel::new(exr::meta::attribute::Text::from_slice_unchecked(channel.as_bytes()), exr::prelude::FlatSamples::F32(values))).collect();
-    write_exr(w, h, channels, codec, Some(fps), color, zip_batch)
+    write_exr(w, h, ExrBeauty { pixels: rgba, color }, codec, fps, color, block_batch)
 }
 /// `color`: the storage space of the file's colour (beauty and colour AOVs), which the file names in its
 /// chromaticities and `vork:color_space`. Alpha, depth, indices, normals, motion and value AOVs are not colour.
-fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: crate::ExrCodec, fps: Option<(i32,u32)>, color: crate::output_device::RawColor, zip_batch: usize) -> Result<Files> {
+fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: crate::ExrCodec, fps: Option<(i32,u32)>, color: crate::output_device::RawColor, block_batch: usize) -> Result<Files> {
     use exr::prelude::*;
-    let mut all_channels = Vec::new();
+    if matches!(outputs.0.as_slice(), [Output::Color]) {
+        let pixels = p.linear_rgba.as_ref().ok_or_else(|| anyhow!("EXR channels require float readback"))?;
+        return encode_exr_beauty(w, h, pixels, codec, fps, color, block_batch);
+    }
+    let mut all_channels = smallvec::SmallVec::new();
     let count = (w * h) as usize;
     for output in &outputs.0 {
         // Plain OpenEXR: beauty R,G,B,A and depth Z in the default layer; every other
@@ -367,46 +433,47 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
             )
         }));
     }
-    write_exr(w, h, all_channels, codec, fps, color, zip_batch)
+    if all_channels.is_empty() {
+        return Ok(Vec::new());
+    }
+    write_exr(w, h, AnyChannels::sort(all_channels), codec, fps, color, block_batch)
 }
 /// The one EXR file writer: the channels as one layer, with the names of the file's colour.
-fn write_exr(w: u32, h: u32, all_channels: Vec<exr::prelude::AnyChannel<exr::prelude::FlatSamples>>, codec: crate::ExrCodec, fps: Option<(i32,u32)>,
-    color: crate::output_device::RawColor, zip_batch: usize) -> Result<Files> {
+fn write_exr<C>(w: u32, h: u32, channels: C, codec: crate::ExrCodec, fps: Option<(i32,u32)>,
+    color: crate::output_device::RawColor, block_batch: usize) -> Result<Files>
+where
+    C: for<'a> exr::image::write::channels::WritableChannels<'a>,
+{
     use exr::prelude::*;
-    let mut files = Vec::new();
-    if !all_channels.is_empty() {
-        let mut image = Image::from_layer(Layer::new(
-            (w as usize, h as usize),
-            LayerAttributes {frames_per_second:fps,..Default::default()},
-            codec.encoding(),
-            AnyChannels::sort(all_channels.into()),
-        ));
-        // The file says what its colour is: the storage space's primaries and white, its name, and the
-        // picture's reference domain: scene (a world's raw picture bypasses the view) or display (a canvas's
-        // picture after its view).
-        let [red, green, blue, white] = color.storage.chromaticities().map(|[x, y]| Vec2(x, y));
-        image.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities { red, green, blue, white });
-        image.layer_data.attributes.other.insert(Text::from("vork:color_space"), AttributeValue::Text(Text::from(color.storage.name())));
-        image.layer_data.attributes.other.insert(Text::from("vork:reference_domain"), AttributeValue::Text(Text::from(color.reference_domain())));
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        if zip_batch > 1 {
-            write_zip_blocks(&image, &mut bytes, zip_batch)?;
-        } else {
-            image.write().non_parallel().to_buffered(&mut bytes)?;
-        }
-        files.push((".exr".into(), bytes.into_inner()));
+    let mut image = Image::from_layer(Layer::new(
+        (w as usize, h as usize),
+        LayerAttributes {frames_per_second:fps,..Default::default()},
+        codec.encoding(),
+        channels,
+    ));
+    // Store the primaries, white point and reference domain with the samples.
+    let [red, green, blue, white] = color.storage.chromaticities().map(|[x, y]| Vec2(x, y));
+    image.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities { red, green, blue, white });
+    image.layer_data.attributes.other.insert(Text::from("vork:color_space"), AttributeValue::Text(Text::from(color.storage.name())));
+    image.layer_data.attributes.other.insert(Text::from("vork:reference_domain"), AttributeValue::Text(Text::from(color.reference_domain())));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    if block_batch > 1 {
+        write_exr_blocks(&image, &mut bytes, block_batch)?;
+    } else {
+        image.write().non_parallel().to_buffered(&mut bytes)?;
     }
-    Ok(files)
+    Ok(vec![(".exr".into(), bytes.into_inner())])
 }
 
-type ExrImage = exr::image::Image<exr::image::Layer<exr::image::AnyChannels<exr::image::FlatSamples>>>;
-
 /// Feed one EXR chunk writer in line order. A batch bounds scratch per frame.
-fn write_zip_blocks(
-    image: &ExrImage,
+fn write_exr_blocks<'a, L>(
+    image: &'a exr::image::Image<L>,
     bytes: &mut std::io::Cursor<Vec<u8>>,
     batch_size: usize,
-) -> exr::error::UnitResult {
+) -> exr::error::UnitResult
+where
+    L: exr::image::write::layers::WritableLayers<'a>,
+{
     use exr::block::{UncompressedBlock, writer::ChunksWriter};
     use exr::image::write::{
         WritableImage,
@@ -451,8 +518,8 @@ pub struct FrameOutputWriter {
     pub worker_count: usize,
 }
 impl FrameOutputWriter {
-    pub(crate) fn canvas(out: PathBuf, w: u32, h: u32, pending_frames: usize, first_frame: usize, display: vork_scene::v2::OutputDisplay) -> Self {
-        Self::new(out, w, h, Outputs(vec![Output::Color]), false, crate::ExrCodec::default(),
+    pub(crate) fn canvas(out: PathBuf, sink: crate::output_run::Sink, w: u32, h: u32, pending_frames: usize, first_frame: usize, display: vork_scene::v2::OutputDisplay) -> Self {
+        Self::new(out, sink, w, h, Outputs(vec![Output::Color]), false, crate::ExrCodec::default(),
             PngDepth::Eight, pending_frames, first_frame, (1, 1), display, Default::default())
     }
     pub(crate) fn push_canvas(&self, frame: usize, rgba: Arc<CanvasPixels>, lease: Arc<crate::ring::Lease>) -> Result<()> {
@@ -460,9 +527,9 @@ impl FrameOutputWriter {
             .map_err(|_| anyhow!("frame output workers stopped"))
     }
     /// A canvas's EXR destination (`x.%06d.exr`): one file per frame, its colour stored as `raw` says.
-    pub(crate) fn canvas_exr(out: PathBuf, w: u32, h: u32, exr_codec: crate::ExrCodec, pending_frames: usize, first_frame: usize, fps: (i32, u32),
+    pub(crate) fn canvas_exr(out: PathBuf, sink: crate::output_run::Sink, w: u32, h: u32, exr_codec: crate::ExrCodec, pending_frames: usize, first_frame: usize, fps: (i32, u32),
         raw: crate::output_device::RawColor) -> Self {
-        Self::new(out, w, h, Outputs(vec![Output::Color]), true, exr_codec, PngDepth::Eight, pending_frames, first_frame, fps,
+        Self::new(out, sink, w, h, Outputs(vec![Output::Color]), true, exr_codec, PngDepth::Eight, pending_frames, first_frame, fps,
             vork_scene::v2::OutputDisplay::Srgb, raw)
     }
     /// One frame of a canvas's picture after its view: associated RGBA, sRGB code values.
@@ -470,8 +537,10 @@ impl FrameOutputWriter {
         self.jobs.send(Input::CanvasFloat { frame, rgba, lease })
             .map_err(|_| anyhow!("frame output workers stopped"))
     }
-    pub fn new(
+    pub(crate) fn new(
         out: PathBuf,
+        // Where this destination's frames are published (`OutputRun::sink`).
+        sink: crate::output_run::Sink,
         w: u32,
         h: u32,
         outputs: Outputs,
@@ -488,24 +557,27 @@ impl FrameOutputWriter {
         raw: crate::output_device::RawColor,
     ) -> Self {
         let plane_count = if exr { 1 } else { outputs.0.len() };
-        // Only sufficiently large ZIP frames benefit from spending multiple
+        // Only sufficiently large EXR frames benefit from spending multiple
         // workers on one frame. Keep the batch bounded while frames overlap.
-        let zip_blocks = if exr
-            && exr_codec == crate::ExrCodec::Zip
+        let exr_blocks = if exr
             && u64::from(w) * u64::from(h) >= 128 * 1024
         {
-            (h as usize).div_ceil(exr::prelude::Compression::ZIP16.scan_lines_per_block())
+            (h as usize).div_ceil(exr_codec.encoding().compression.scan_lines_per_block())
         } else {
             1
         };
-        let zip_workers = zip_blocks.min(8);
+        let exr_workers = exr_blocks.min(8);
         let worker_count = thread::available_parallelism()
             .map_or(1, usize::from)
-            .min((pending_frames.max(1) * plane_count.max(1)).max(zip_workers));
+            .min((pending_frames.max(1) * plane_count.max(1)).max(exr_workers));
         // A full ring can keep workers busy across frames. Spend extra
         // workers within a frame only when the ring has fewer frame credits.
         let workers_per_frame = (worker_count / pending_frames.max(1)).max(1);
-        let zip_batch = zip_workers.min(workers_per_frame);
+        let block_batch = if exr_workers > 1 && workers_per_frame > 1 {
+            (workers_per_frame.min(exr_workers) * 2).min(exr_blocks)
+        } else {
+            1
+        };
 
         let (requests, input) = mpsc::channel::<Input>();
         let (done, results) = mpsc::channel();
@@ -523,7 +595,7 @@ impl FrameOutputWriter {
                     }
                     Job::CanvasFloat { order, frame, rgba, lease } => {
                         let started = std::time::Instant::now();
-                        let files = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_exr_canvas(w, h, &rgba, exr_codec, fps, raw, zip_batch)))
+                        let files = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_exr_beauty(w, h, &rgba, exr_codec, Some(fps), raw, block_batch)))
                             .unwrap_or_else(|_| Err(anyhow!("frame compression worker panicked")));
                         crate::timing::output_interval(crate::timing::OutputStage::ImageEncode, started);
                         let _ = done.send((order, frame, files, Some(lease)));
@@ -552,7 +624,7 @@ impl FrameOutputWriter {
                         let files =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if exr {
-                                    encode_exr_clock(w, h, &pixels, &outputs, exr_codec,Some(fps),raw,zip_batch)
+                                    encode_exr_clock(w, h, &pixels, &outputs, exr_codec,Some(fps),raw,block_batch)
                                 } else {
                                     encode(w, h, &pixels, &outputs, png_depth, display)
                                 }
@@ -639,28 +711,27 @@ impl FrameOutputWriter {
             let mut pending = BTreeMap::new();
             let mut next = 0;
             let mut error = None;
+            // A frame's planes publish together, once its last plane is encoded.
+            let mut set: Result<Vec<(PathBuf, Vec<u8>)>> = Ok(Vec::new());
             for (order, frame, files, lease) in results {
                 pending.insert(order, (frame, files, lease));
                 while let Some((frame, files, _lease)) = pending.remove(&next) {
+                    let files = files.map(|files| files.into_iter().map(|(suffix, bytes)| {
+                        let path = if exr {
+                            crate::output_run::exr_frame_path(&out, frame)
+                        } else {
+                            crate::output_run::png_frame_path(&out, frame, &suffix)
+                        };
+                        (path, bytes)
+                    }));
+                    set = set.and_then(|mut set: Vec<_>| { set.extend(files?); Ok(set) });
+                    next += 1;
+                    if next % plane_count.max(1) != 0 {
+                        continue;
+                    }
                     let started = std::time::Instant::now();
-                    let written = files.and_then(|files| {
-                        for (suffix, bytes) in files {
-                            let path = if exr {
-                                crate::output_run::exr_frame_path(&out, frame)
-                            } else if one_still(&out) {
-                                // A one-still PNG destination: colour at the path, other channels beside it.
-                                if suffix == ".png" {
-                                    out.clone()
-                                } else {
-                                    let stem = out.file_stem().unwrap().to_string_lossy();
-                                    out.with_file_name(format!("{stem}{suffix}"))
-                                }
-                            } else {
-                                out.join(format!("{frame:0OUTPUT_FRAME_DIGITS$}{suffix}"))
-                            };
-                            crate::output_run::write_atomic(&path, &bytes)?;
-                        }
-                        Ok(())
+                    let written = std::mem::replace(&mut set, Ok(Vec::new())).and_then(|files| {
+                        if files.is_empty() { Ok(()) } else { sink.write_frames(files) }
                     });
                     crate::timing::output_interval(crate::timing::OutputStage::ImageWrite, started);
                     if let Err(e) = written {
@@ -668,10 +739,9 @@ impl FrameOutputWriter {
                             error = Some(e);
                         }
                     }
-                    next += 1;
                 }
             }
-            if !pending.is_empty() {
+            if !pending.is_empty() || set.as_ref().is_ok_and(|set| !set.is_empty()) {
                 return Err(anyhow!("frame output worker left a gap in output order"));
             }
             error.map_or(Ok(()), Err)

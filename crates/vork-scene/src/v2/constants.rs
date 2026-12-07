@@ -4,8 +4,6 @@
 use super::{OpenPbrKind, OpenPbrParam};
 /// Blender 5.2.1 EEVEE offline render accumulation samples.
 pub const RENDER_SAMPLES: u32 = 64;
-/// Previs spends four camera samples on silhouette coverage and ray shadows.
-pub const PREVIS_SAMPLES: u32 = 4;
 /// Built-in `--channels` output tokens in default order (the renderer parses
 /// exactly these). EXR layers use the same names (`object_index.X`) and an AOV
 /// writes `<name>.*`, so AOVs may not take these names.
@@ -80,6 +78,7 @@ pub(super) fn subdivision_render_levels() -> u32 { 2 }
 pub(super) fn subdivision_limit() -> bool { true }
 
 
+pub(super) fn area_spread() -> f32 { std::f32::consts::PI }
 pub(super) fn spot_blend() -> f32 { SPOT_BLEND }
 pub(super) fn spot_size() -> f32 { SPOT_SIZE }
 

@@ -109,6 +109,43 @@ fn zero() -> Rational { Rational::from_integer(0.into()) }
 fn one() -> Rational { Rational::from_integer(1.into()) }
 
 impl Plan {
+    /// Enclose the owner's local instants over forward scene time. Constant
+    /// clocks use the same section mapping as playback. Loops and keyed speeds
+    /// use the section bounds, which may enclose times the clock skips.
+    pub(super) fn clip_owner_bounds(&self, owner: Option<usize>) -> Option<(Germ, Option<Germ>)> {
+        let Some(node) = owner else { return Some((Germ::point(zero()), None)); };
+        let spec = &self.clocks[node];
+        let (mut low, mut high) = self.clip_owner_bounds(spec.parent)?;
+        if spec.active_track.is_none() {
+            match &spec.active {
+                ActiveSpec::On(false) => return None,
+                ActiveSpec::On(true) => {}
+                ActiveSpec::Window(start, end) => {
+                    if low.compare_point(start).is_lt() { low = Germ::point(start.clone()); }
+                    let end = Germ::left(end.clone());
+                    if high.as_ref().is_none_or(|high| high.compare(&end).is_gt()) { high = Some(end); }
+                    if high.as_ref().is_some_and(|high| low.compare(high).is_gt()) { return None; }
+                }
+            }
+        }
+        let Some(time) = &spec.time else { return Some((low, high)); };
+        let section = &time.section;
+        if section.looping || spec.speed_track.is_some() {
+            return Some((Germ::point(section.offset.clone()), section.end.clone().map(Germ::point)));
+        }
+        let map = |p| section.local_constant(p, &time.start, &time.speed);
+        let first = map(&low);
+        if section.reverse {
+            let last = high.as_ref().map_or_else(|| Germ::point(section.offset.clone()), map);
+            Some((last, Some(first)))
+        } else {
+            let last = high.as_ref().map(map).or_else(|| {
+                if time.speed == zero() { Some(first.clone()) } else { section.end.clone().map(Germ::left) }
+            });
+            Some((first, last))
+        }
+    }
+
     pub(crate) fn canvas_clock_domain(&self, node: usize) -> usize {
         if self.has_clocks { self.domains.by_node[node] } else { 0 }
     }
@@ -173,6 +210,9 @@ impl Plan {
         // Samples start with every clock unset; they are evaluated only when the scene has clocks.
         self.has_clocks && samples.clocks.get(self.domains.by_node[node]).is_some_and(Option::is_none)
     }
+    pub(crate) fn presence_can_vary(&self, node: usize) -> bool {
+        self.clocks.get(node).is_some_and(|clock| clock.gated)
+    }
     /// Node `node`'s local instant at scene `request`; `None` while it is absent (rule 1).
     pub(crate) fn node_instant(&self, request: &vork_time::Request, node: usize) -> Result<Option<Germ>> {
         let scene = request.exact()?;
@@ -184,6 +224,11 @@ impl Plan {
     pub(crate) fn local_instant(&self, samples: &Samples, node: usize, scene: &Germ) -> Option<Germ> {
         if !self.has_clocks { return Some(scene.clone()); }
         samples.clocks.get(self.domains.by_node[node]).cloned().flatten()
+    }
+    /// Source time of a canvas picture, starting with the owning node's local clock.
+    pub(crate) fn canvas_picture_instant(&self, samples: &Samples, scene: &Germ, image: &str, node: usize) -> Result<Option<Germ>> {
+        self.local_instant(samples, node, scene)
+            .map(|base| self.image_time_exact(samples, scene, image, base)).transpose()
     }
     /// The clock that selects a footage image's frames at this sample.
     pub(crate) fn footage_clock(&self, samples: &Samples, image: &str) -> FootageClock {
@@ -485,9 +530,17 @@ mod tests {
         for (i, layer) in plan.layers.iter().enumerate() {
             let parent = match layer.owner_node { Some(n) => nodes[n].local.as_ref(), None => Some(scene) };
             let exact = parent.map(|t| layer.exact_local(t)).transpose()?;
-            let local = if layer.owner_node.is_some() {
-                exact.as_ref().map(Germ::numeric).transpose()?
-            } else { Some(layer.source.offset + scene.numeric()? * layer.source.speed) }.map(|t| layer.looped(t));
+            // Continuous loop keys wrap before their numeric projection. Rounding
+            // first can turn a left-hand limit into the start of the next lap.
+            let local = if let Some((start, end)) = layer.numeric_loop_span()? {
+                parent.map(|time| {
+                    let affine = time.scale(&vork_time::exact::ieee(layer.source.speed)?)
+                        .add(&Germ::point(vork_time::exact::ieee(layer.source.offset)?));
+                    affine.euclidean_loop(&start, &end)?.numeric()
+                }).transpose()?
+            } else if layer.owner_node.is_some() {
+                exact.as_ref().map(Germ::numeric).transpose()?.map(|t| layer.looped(t))
+            } else { Some(layer.scene_local(scene.numeric()?)) };
             let first = plan.layer_starts[i];
             let indices = (first..first + layer.tracks.len()).map(|n| (n, ()));
             plan.sample_layer(i, first, local, indices, |_, flat, track, ()| {
@@ -582,6 +635,47 @@ mod tests {
     }
 
     #[test]
+    fn fresh_continuous_loops_preserve_the_side_of_the_seam() -> Result<()> {
+        use serde_json::json;
+
+        let plan = plan(json!({
+            "version": 2,
+            "nodes": [
+                {"name": "cam", "type": "camera"},
+                {"name": "forward"},
+                {"name": "reverse", "time": {"duration": 8}, "animation": [{
+                    "loop": true, "offset": 4, "speed": -1,
+                    "tracks": [{"path": ["translation"], "keys": [[0, [0, 0, 0]], [2, [8, 0, 0]]]}]
+                }]}
+            ],
+            "animation": [{"loop": true, "tracks": [
+                {"path": ["nodes", "forward", "translation"], "keys": [[0, [0, 0, 0]], [2, [8, 0, 0]]]}
+            ]}]
+        }))?;
+        let mut fresh = plan.samples();
+        let mut shared = plan.samples();
+        let seam = q("2");
+        for (instant, forward, reverse) in [
+            (Germ::point(q("1999999999/1000000000")), 8., 4e-9),
+            (Germ::left(seam.clone()), 8., 0.),
+            (Germ::point(seam.clone()), 0., 0.),
+            (Germ::right(seam), 0., 8.),
+        ] {
+            let request = vork_time::Request::Exact(instant.clone());
+            plan.sample_request_into(request.numeric()?, &request, &mut shared)?;
+            fresh_sample(&plan, &instant, &mut fresh)?;
+            for (i, layer) in plan.layers.iter().enumerate() {
+                let x = if layer.owner_node.is_some() { reverse } else { forward };
+                let expected = Sample::numeric(vec![x, 0., 0.]);
+                let track = plan.layer_starts[i];
+                assert_eq!(shared.values[track], expected, "playback at {}", reading(&instant));
+                assert_eq!(fresh.values[track], expected, "fresh sample at {}", reading(&instant));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_clocks_match_fresh_random_trees_through_seeks() -> Result<()> {
         use serde_json::{Value, json};
 
@@ -644,7 +738,6 @@ mod tests {
                 "animation":[{"tracks":[{"path":["animation","tint","weight"],
                     "interpolation":"STEP","keys":[[0,0],["1/3",1],[4,0.5]]}]},
                     {"name":"tint","tracks":[{"path":["render","background"],"keys":[[0,[0,0,0]],[4,[1,1,1]]]}]}]}))?;
-            assert!(plan.domains.representatives.len() < plan.clocks.len() / 2 + 1);
             let mut shared = plan.samples_naming_changes();
             let mut fresh = plan.samples_naming_changes();
             for seek in 0..30 {

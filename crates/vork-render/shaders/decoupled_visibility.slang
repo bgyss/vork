@@ -1,3 +1,4 @@
+import loop_bound;
 // Decoupled visibility passes (passes/decoupled.rs): one sample's triangle key
 // per pixel into its batch's key layer; decoupled_merge.slang records each key's
 // covered samples in the pixel's slots and decoupled.slang shades each slot.
@@ -79,9 +80,12 @@ void record_transparent(Varying v,uint primitive) {
     let list=fragment_layout();
     let bit=1u<<(v.sample%32u);let pass=v.sample%REG_MERGE_BATCH;
     for (uint layer=0u;layer<pass;layer++) {
-        for (var e=fragments[list.head(layer,pixel)];e!=0u;e=fragments[list.record(e-1u)]) {
+        var e=fragments[list.head(layer,pixel)];
+        for(uint visits=0u;e!=0u;visits++) {
+            if(loop_exhausted(e>list.capacity() ? list.capacity() : visits,list.capacity(),REG_LOOP_SITE_TRANSPARENT_FRAGMENT)) return;
             let at=list.record(e-1u);
             if (fragments[at+1u]==k.x && fragments[at+2u]==k.y) {uint ignored;InterlockedOr(fragments[at+3u],bit,ignored);return;}
+            e=fragments[at];
         }
     }
     uint n;InterlockedAdd(fragments[0],1u,n);
@@ -121,7 +125,9 @@ TransparentDepth transparent_fragments_fs(Varying v, uint primitive : SV_Primiti
         let list=fragment_layout();
         let stored=fragments[list.depth(v.sample,uint2(v.position.xy),max(frame.sampling.w,1u))];
         depth=field_depth(v.object,hit);
+        let limit=field_root_limit(FragmentGeometry(fragment_draw_table,fragment_hit_buffers),descriptor);
         for(uint crossing=0u;hit.found;crossing++) {
+            if(loop_exhausted(crossing,limit,REG_LOOP_SITE_TRANSPARENT_FIELD)) break;
             let z=field_depth(v.object,hit);
             if(z>emitter_depth || (stored!=0u && z>asfloat(~stored))) break;
             record_transparent(v,~crossing);

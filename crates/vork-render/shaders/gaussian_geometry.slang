@@ -1,6 +1,7 @@
 // Point attributes and analytic Gaussian intersections; no traversal state.
 import hit_geometry;
 import point_sphere;
+import point_disc;
 import hit;
 import variant;
 import surface;
@@ -15,7 +16,7 @@ public bool gaussian_geometry<G:IHitGeometry>(G g,uint instance) {
     return false;
 #else
     let kind=hit_geometry_kind<G>(g,instance_hit_record<G>(g,instance));
-    return kind==REG_HIT_KIND_GAUSSIAN || kind==REG_HIT_KIND_SPHERE;
+    return kind==REG_HIT_KIND_GAUSSIAN || point_surface_kind(kind);
 #endif
 }
 GaussianHit gaussian_intersection<G:IHitGeometry>(G g,uint record,uint primitive,float3 origin,float3 direction,float minimum,float maximum) {
@@ -51,6 +52,15 @@ public bool next_point_hit<G:IHitGeometry>(G g,uint instance,uint primitive,uint
         let pose=point_pose<G>(g,record,primitive);
         return point_sphere_crossings(pose.xyz,pose.w,origin,direction,minimum,maximum,t,pending);
     }
+    if(kind==REG_HIT_KIND_DISC) {
+        let normal=point_disc_normal<G>(g,record,primitive);
+        if(!material_covers_side<Unspecialized>(object,dot(direction,normal)<0.)) {
+            t=-1.;
+            return false;
+        }
+        let pose=point_pose<G>(g,record,primitive);
+        return point_disc_hit(pose.xyz,pose.w,normal,origin,direction,minimum,maximum,t);
+    }
     t=-1.;
     if(kind!=REG_HIT_KIND_GAUSSIAN) return false;
     let hit=gaussian_intersection(g,record,primitive,origin,direction,minimum,maximum);
@@ -61,16 +71,33 @@ public HitTriangle gaussian_local_triangle<G:IHitGeometry>(G g,uint instance,uin
     let record=g.word(instance*REG_RAY_SLOT_WORDS+2u);let buffer=g.word(record+REG_HIT_POINT_POSE);
     let at=g.word(record+REG_HIT_POINT_BASE)+primitive*g.word(record+REG_HIT_POINT_STRIDE);
     HitTriangle t={};t.object=object;t.primitive_offset=g.word(record+REG_HIT_PRIMITIVE_START);t.normal_matrix=(float3x3)world_to_object;
-    let sphere=hit_geometry_kind<G>(g,record)==REG_HIT_KIND_SPHERE;
+    let kind=hit_geometry_kind<G>(g,record);
+    let disc=kind==REG_HIT_KIND_DISC;
+    let sphere=kind==REG_HIT_KIND_SPHERE;
+    let surface=sphere || disc;
     let attribute_buffer=g.word(record+REG_HIT_POINT_ATTRIBUTES);
     let attribute_at=g.word(record+REG_HIT_POINT_ATTRIBUTE_BASE)+primitive*g.word(record+REG_HIT_POINT_ATTRIBUTE_STRIDE);
-    t.face=sphere ? normalize(local-hit_vec3<G>(g,buffer,at)) : gaussian_normal(hit_vec3<G>(g,buffer,at+4u),hit_vec4<G>(g,buffer,at+8u));
-    HitCorner c={};c.POSITION=local;c.rest=c.POSITION;c.NORMAL=t.face;c.COLOR_0=sphere ? hit_vec4<G>(g,attribute_buffer,attribute_at+7u) : float4(1.);
+    // A disc's geometric front is its authored normal on both sides of the sheet.
+    float3 disc_u=0.,disc_v=0.;
+    float2 disc_at=0.;
+    if(disc) {
+        t.face=point_disc_normal<G>(g,record,primitive);
+        point_disc_frame(t.face,disc_u,disc_v);
+        let pose=point_pose<G>(g,record,primitive);
+        disc_at=point_disc_local(local-pose.xyz,pose.w,disc_u,disc_v);
+    } else {
+        t.face=sphere ? normalize(local-hit_vec3<G>(g,buffer,at)) : gaussian_normal(hit_vec3<G>(g,buffer,at+4u),hit_vec4<G>(g,buffer,at+8u));
+    }
+    HitCorner c={};c.POSITION=local;c.rest=c.POSITION;c.NORMAL=t.face;c.COLOR_0=surface ? hit_vec4<G>(g,attribute_buffer,attribute_at+7u) : float4(1.);
     float4 rest_pose=0.;
     if(sphere) {
         rest_pose=sphere_rest_pose<G>(g,record,primitive);
         c.rest=rest_pose.xyz+rest_pose.w*t.face;
         c.TEXCOORD_0=point_sphere_uv(t.face);
+    } else if(disc) {
+        rest_pose=sphere_rest_pose<G>(g,record,primitive);
+        c.rest=rest_pose.xyz+rest_pose.w*(disc_at.x*disc_u+disc_at.y*disc_v);
+        c.TEXCOORD_0=point_disc_uv(disc_at);
     }
 #if VORK_ATTRIBUTES > 0
     let offsets=g.word(record+REG_HIT_POINT_OFFSETS);
@@ -85,7 +112,7 @@ public HitTriangle gaussian_local_triangle<G:IHitGeometry>(G g,uint instance,uin
 #endif
 #ifdef VORK_MESH_SURFACE_CALLS
     // Vulkan instance indices use at most 24 bits. Carry geometry kind to the callable.
-    t.instance=callable_instance(instance,sphere ? REG_HIT_KIND_SPHERE : REG_HIT_KIND_GAUSSIAN);
+    t.instance=callable_instance(instance,kind);
 #endif
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
     // The high bit identifies packed point channels with per-slot width and offset.
@@ -94,6 +121,16 @@ public HitTriangle gaussian_local_triangle<G:IHitGeometry>(G g,uint instance,uin
     t.attribute_corner=uint3(attribute_at,g.word(record+REG_HIT_POINT_OFFSETS),0u);
 #endif
     t.c[0]=c;t.c[1]=c;t.c[2]=c;
+    if(disc) {
+        // The disc's own plane: one radius along u is half a unit of U, along v minus half of V.
+        let radius=point_pose<G>(g,record,primitive).w;
+        t.c[1].POSITION+=radius*disc_u;
+        t.c[2].POSITION+=radius*disc_v;
+        t.c[1].rest+=rest_pose.w*disc_u;
+        t.c[2].rest+=rest_pose.w*disc_v;
+        t.c[1].TEXCOORD_0.x+=.5;
+        t.c[2].TEXCOORD_0.y-=.5;
+    }
     if(sphere) {
         // A tangent plane with its origin at the hit lets hit_coordinates
         // project the camera differentials exactly as for other surfaces.

@@ -1,4 +1,60 @@
-use std::{path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+mod std_help;
+
+fn embed_skill() {
+    use std::fmt::Write;
+
+    fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+        {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                collect_files(&path, files);
+            } else {
+                assert!(
+                    kind.is_file(),
+                    "expected a regular skill file: {}",
+                    path.display()
+                );
+                files.push(path);
+            }
+        }
+    }
+
+    let root = "../../skills/vork";
+    // Cargo scans the directory recursively, including additions and removals.
+    println!("cargo:rerun-if-changed={root}");
+    let mut files = Vec::new();
+    collect_files(Path::new(root), &mut files);
+    files.sort();
+
+    let mut source = String::from("&[\n");
+    for file in files {
+        let name = file
+            .strip_prefix(root)
+            .unwrap()
+            .iter()
+            .map(|part| part.to_str().expect("UTF-8 skill filename"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let include_path = format!("/{root}/{name}");
+        writeln!(
+            source,
+            "    ({name:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {include_path:?}))),"
+        )
+        .unwrap();
+    }
+    source.push_str("]\n");
+    let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
+    fs::write(Path::new(&out).join("skill-files.rs"), source).expect("write embedded skill list");
+}
 
 fn program_input_help() {
     use std::fmt::Write;
@@ -105,13 +161,53 @@ fn program_input_help() {
     .unwrap();
 }
 
+fn bloom_recipe_help(out: &Path) {
+    use std::fmt::Write;
+
+    const EXAMPLE: &str = "../../examples/compositor-bloom.json";
+    println!("cargo:rerun-if-changed={EXAMPLE}");
+    let example: serde_json::Value =
+        serde_json::from_slice(&fs::read(EXAMPLE).expect("read bloom example"))
+            .expect("parse bloom example");
+    let composition = &example["composition"];
+    let space = composition["space"].as_str().expect("bloom composition space");
+    let steps = composition["compositor"].as_array().expect("bloom compositor steps");
+    // The recipe ends when std/bloom combines the pyramid with beauty.
+    let combine = steps
+        .iter()
+        .position(|step| {
+            let material = &step["material"];
+            let stage = material["inputs"].get("stage");
+            material["program"] == "std/bloom"
+                && stage.is_none_or(|stage| stage.as_str() == Some("combine"))
+        })
+        .expect("std/bloom combine step");
+    let mut text = format!("{{\"composition\":{{\"space\":{space:?},\"compositor\":[\n");
+    for (index, step) in steps[..=combine].iter().enumerate() {
+        let comma = if index == combine { "" } else { "," };
+        writeln!(text, "  {step}{comma}").unwrap();
+    }
+    text.push_str("]}}\n");
+    fs::write(out.join("bloom-recipe.txt"), text).expect("write bloom recipe help");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(vork_private_tests)");
+    println!("cargo:rerun-if-env-changed=VORK_PRIVATE_TESTS");
+    if std::env::var("VORK_PRIVATE_TESTS").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=vork_private_tests");
+    }
     // The native cache reads the executable's linker ID from the loaded image.
     // Apple ld emits a content-based LC_UUID by default.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-arg-bin=vork=-Wl,--build-id=sha1");
     }
     program_input_help();
+    println!("cargo:rerun-if-changed=std_help.rs");
+    let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
+    std_help::generate(Path::new(&out));
+    bloom_recipe_help(Path::new(&out));
+    embed_skill();
     // Version follows this worktree. Ref updates in other worktrees do not change its help.
     println!("cargo:rerun-if-changed=build.rs");
     let git = |args: &[&str]| {

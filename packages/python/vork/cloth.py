@@ -31,6 +31,74 @@ def norm(a):
     return math.sqrt(dot(a, a))
 
 
+def closed_components(points, faces):
+    """Label oriented watertight components, welding split render vertices."""
+    edges = {}
+    parents = list(range(len(faces)))
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    for face, indices in enumerate(faces):
+        a, b, c = (tuple(points[i]) for i in indices)
+        for start, end in ((a, b), (b, c), (c, a)):
+            key = tuple(sorted((start, end)))
+            uses = edges.setdefault(key, [])
+            if uses:
+                parents[root(face)] = root(uses[0][0])
+            uses.append((face, start < end))
+    open_roots = {
+        root(uses[0][0]) for uses in edges.values()
+        if len(uses) != 2 or uses[0][1] == uses[1][1]
+    }
+    labels = {}
+    return [0 if root(f) in open_roots else labels.setdefault(root(f), len(labels) + 1)
+            for f in range(len(faces))]
+
+
+def outward(points, faces, components):
+    """Wind every closed component outward: positive signed volume.
+
+    A solid authored inside out is the same solid; its free side is still the
+    outside. Sheets (component 0) are two-sided and keep their winding."""
+    volume = {}
+    for indices, component in zip(faces, components):
+        if component:
+            a, b, c = (points[i] for i in indices)
+            volume[component] = volume.get(component, 0.0) + dot(a, cross(b, c))
+    return [
+        [indices[0], indices[2], indices[1]] if component and volume[component] < 0 else list(indices)
+        for indices, component in zip(faces, components)
+    ]
+
+
+def self_order(points, triangles):
+    """Self-contact BVH over the cloth's faces at rest.
+
+    Leaves hold faces in rest-space median-split order, as the soft builder
+    orders them, so each subtree groups nearby material-space faces."""
+    count = len(triangles) // 3
+    centres = [
+        [sum(points[triangles[3 * f + j]][k] for j in range(3)) / 3 for k in range(3)]
+        for f in range(count)
+    ]
+
+    def order(ids):
+        if len(ids) < 2:
+            return ids
+        lo = [min(centres[i][k] for i in ids) for k in range(3)]
+        hi = [max(centres[i][k] for i in ids) for k in range(3)]
+        axis = max(range(3), key=lambda k: hi[k] - lo[k])
+        ids = sorted(ids, key=lambda i: (centres[i][axis], i))
+        middle = (1 << (len(ids) - 1).bit_length()) // 2
+        return order(ids[:middle]) + order(ids[middle:])
+
+    return order(list(range(count)))
+
+
 def colored(items):
     groups = []
     used = []
@@ -70,10 +138,8 @@ def _build(
     if not math.isfinite(thickness) or thickness <= 0:
         raise ValueError("cloth collision_margin must be positive and finite")
     n = len(positions)
-    if not 3 <= n <= 1024:
-        raise ValueError(
-            "cloth requires 3..1024 vertices in one workgroup; split larger meshes into independent patches"
-        )
+    if n < 3:
+        raise ValueError("cloth needs at least three vertices")
     if any(len(p) != 3 or not all(math.isfinite(x) for x in p) for p in positions):
         raise ValueError("positions must be finite xyz triples")
     if len(triangles) % 3:
@@ -208,20 +274,24 @@ def _build(
     buf("neighbours", "u32", items)
     faces_count = len(triangles) // 3
     self_leaves = 1 << (faces_count - 1).bit_length()
-    buf("self_order", "u32", list(range(faces_count)))
+    buf("self_order", "u32", self_order(positions, triangles))
     buf("snapshot", "vec3", positions)
     buf("rest_position", "vec3", positions)
     for key in ["self_lo", "self_hi"]:
         buf(key, "vec3", [[0, 0, 0]] * (2 * self_leaves))
+    buf("contact_start", "u32", [0] * n)
     buf("contact_status", "u32", [0])
-    contact_capacity = 512
     for key in ["contact_key", "contact_ids", "contact_weights", "contact_plane"]:
-        buf(key, "vec4", [[0, 0, 0, 0]] * (n * contact_capacity))
-    for key in ["contact_kind", "contact_lambda", "contact_owner"]:
-        buf(key, "f32", [0] * (n * contact_capacity))
-    buf("contact_count", "f32", [0] * n)
+        buf(key, "vec4", [[0, 0, 0, 0]])
+    for key in ["contact_kind", "contact_lambda"]:
+        buf(key, "f32", [0])
+    buf("contact_count", "u32", [0] * n)
     for key in ["contact_motion", "contact_tangent_lambda"]:
-        buf(key, "vec3", [[0, 0, 0]] * (n * contact_capacity))
+        buf(key, "vec3", [[0, 0, 0]])
+    contact_columns = [k for k in buffers if k.startswith("contact_")
+                       and k not in ("contact_count", "contact_status", "contact_start")]
+    for key in contact_columns:
+        buffers[key]["dims"] = [1, 1, 1]
     if uvs is not None:
         if len(uvs) != n or any(
             len(v) != 2 or not all(math.isfinite(x) for x in v) for v in uvs
@@ -238,20 +308,12 @@ def _build(
         if uvs is not None
         else "float2 cloth_uv(uint i){return float2(0);}"
     ) + "\n"
-    config += "".join(
-        f"static const uint {k}={v}u;\n"
-        for k, v in dict(
-            CLOTH_VERTICES=n,
-            CLOTH_EDGES=len(stretch),
-            CLOTH_HINGES=len(bends),
-            CLOTH_EDGE_COLORS=len(ec) - 1,
-            CLOTH_BEND_COLORS=len(bc) - 1,
-            CLOTH_ITERATIONS=iterations,
-            CLOTH_ROUNDS=math.gcd(iterations, 8 if body else 2),
-            CLOTH_FACES=faces_count,
-            SELF_LEAVES=self_leaves,
-            CONTACT_CAPACITY=contact_capacity,
-        ).items()
+    config += (
+        "#define CLOTH_VERTICES p_count\n"
+        "#define CLOTH_EDGES (edges_raw_count / 2u)\n"
+        "#define CLOTH_HINGES (hinges_raw_count / 4u)\n"
+        "#define CLOTH_FACES (triangles_raw_count / 3u)\n"
+        "#define SELF_LEAVES (self_lo_count / 2u)\n"
     )
     config += f"static const float DAMPING={float(damping):.12g};\nstatic const float SELF_MARGIN={float(thickness * 3):.12g};\n"
     if body:
@@ -280,22 +342,15 @@ def _build(
             return order(fs[:cut]) + order(fs[cut:])
 
         ordered = order(list(range(count)))
-        inverse = [0] * count
-        for leaf, face in enumerate(ordered):
-            inverse[face] = leaf
-        vertex_faces = [[] for _ in bp]
-        for f in range(count):
-            for v in bt[3 * f : 3 * f + 3]:
-                vertex_faces[v].append(inverse[f])
-        offsets = [0]
-        inc = []
-        for row in vertex_faces:
-            inc += row
-            offsets.append(len(inc))
-        buf("collider_offsets", "u32", offsets)
-        buf("collider_faces", "u32", inc)
-        buf("collider_triangles", "vec3", [bt[3 * f : 3 * f + 3] for f in ordered])
-        for key in ["collider_current", "collider_previous", "collider_normal"]:
+        faces = [list(bt[3 * f : 3 * f + 3]) for f in ordered]
+        components = closed_components(bp, faces)
+        faces = outward(bp, faces, components)
+        if any(components):
+            config += f"#define CLOTH_COMPONENT_WORDS {(max(components) + 31) // 32}\n"
+            buf("collider_triangles", "vec4", [face + [component] for face, component in zip(faces, components)])
+        else:
+            buf("collider_triangles", "vec3", faces)
+        for key in ["collider_current", "collider_previous"]:
             buf(key, "vec3", [[0, 0, 0]] * len(bp))
         config += f"static const uint COLLIDER_VERTICES={len(bp)}u;\n"
         for k in [
@@ -310,19 +365,19 @@ def _build(
         for k in ["body_lo", "body_hi"]:
             buf(k, "vec3", [[0, 0, 0]] * (2 * leaves))
         config += f"static const uint BODY_TRIANGLES={count}u;\nstatic const uint BODY_LEAVES={leaves}u;\nstatic const float THICKNESS={thickness};\n"
-        contact = '#include "cloth/body.slang"\n'
+        contact = '#include "sim/soft/body.slang"\n'
     config += (
-        ("struct Inputs {Geometry body;};\n" if body else "struct Inputs {};\n")
+        ("struct Inputs {Geometry body; uint first=0;};\n" if body else "struct Inputs {uint first=0;};\n")
         + "float3 cloth_force(uint i,float3 p,float3 v,float time){"
         + force
         + "}\n"
     )
-    solver = '#include "cloth/solver.slang"\n'
+    solver = '#include "sim/soft/solver.slang"\n'
     contact = (
         contact
         or "void cloth_body_generate(uint i){}\nvoid cloth_collider_update(uint lane,Inputs inputs,bool initial){}\n"
     )
-    metadata = [k for k, v in buffers.items() if v["type"] == "u32" and k not in ["indices", "contact_status"]]
+    metadata = [k for k, v in buffers.items() if v["type"] == "u32" and k not in ["indices", "contact_status", "contact_start", "contact_count"]]
     for k in metadata:
         buffers[k]["type"] = "f32"
     config = (
@@ -337,10 +392,11 @@ def _build(
 
     def program(name, entry, count):
         source = (
-            config
+            ("#define CLOTH_COUNT_ONLY\n" if name.startswith("count_") else "")
+            + config
             + solver
             + contact
-            + '#include "cloth/self.slang"\n'
+            + '#include "sim/soft/self.slang"\n'
             + "\nvoid compute(ComputeContext ctx,Inputs inputs){"
             + entry
             + "}\n"
@@ -360,7 +416,16 @@ def _build(
         materials[name] = dict(program=name, inputs=inputs)
 
     program("integrate", "cloth_integrate(ctx,inputs);", n)
-    program("solve", "cloth_solve(ctx,inputs);", 64)
+    sweep = []
+    for kind, offsets in [("stretch", ec), ("bend", bc)]:
+        for color, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+            name = f"{kind}_{color}"
+            program(name, f"cloth_{kind}(inputs.first+ctx.id.x,ctx.dt);", end - begin)
+            materials[name]["inputs"]["first"] = begin
+            sweep.append(name)
+    program("contacts", "cloth_contacts_jacobi(ctx.id.x);", n)
+    program("apply_contacts", "if(contact_count_load(ctx.id.x)>0)p_store(ctx.id.x,p_load(ctx.id.x)+snapshot_load(ctx.id.x));", n)
+    sweep.extend(["contacts", "apply_contacts"])
     program("publish", "cloth_publish(ctx,inputs);", n)
     contacts = []
     if body:
@@ -371,15 +436,40 @@ def _build(
         n,
     )
     program("self_refit", "cloth_self_refit(ctx.id.x);", 64)
-    program("self_generate", "cloth_self_generate(ctx.id.x);", n)
-    contacts += ["snapshot", "self_refit", "self_generate"]
+    program("self_generate", "if(contact_count_load(ctx.id.x)>0)cloth_self_generate(ctx.id.x);", n)
+    program("count_contacts", "cloth_self_generate(ctx.id.x);", n)
+    programs["reserve_contacts"] = dict(program="sim/sparse_reserve_rows", schedule="simulation", dispatch=64)
+    materials["reserve_contacts"] = dict(program="reserve_contacts", inputs={
+        k: dict(buffer=column) for k, column in [("counts", "contact_count"), ("offsets", "contact_start"), ("required", "contact_status")]
+    })
+    contacts += ["snapshot", "self_refit", "count_contacts", "reserve_contacts", "self_generate"]
     init = ["integrate"] + (["refit"] if body else []) + ["publish"]
-    steps = (
-        ["integrate"]
-        + (["refit"] if body else [])
-        + (contacts + ["solve"]) * math.gcd(iterations, 8 if body else 2)
-        + ["publish"]
-    )
+    steps = ["integrate"] + (["refit"] if body else [])
+    repeats = []
+    steps += contacts
+    remaining = iterations
+    while remaining:
+        count = min(remaining, 32)
+        start = len(steps)
+        steps += sweep
+        if count > 1:
+            repeats.append(dict(start=start, end=len(steps), iterations=count))
+        remaining -= count
+    if body:
+        # Structural sweeps can carry vertices into the collider after the
+        # refresh. Collider rows are refreshed and projected before
+        # publication; self rows wait for the next tick's refresh.
+        program("count_body_contacts", "cloth_body_contacts(ctx.id.x);", n)
+        program("body_generate", "if(contact_count_load(ctx.id.x)>0)cloth_body_contacts(ctx.id.x);", n)
+        steps += ["snapshot", "count_body_contacts", "reserve_contacts", "body_generate"]
+        start = len(steps)
+        steps += ["contacts", "apply_contacts"]
+        # Jacobi averages simultaneous contacts by incident degree. Newly
+        # discovered rows need multiple projections before publication too.
+        repeats.append(dict(start=start, end=len(steps), iterations=min(iterations, 32)))
+    steps.append("publish")
+    repeats.append(dict(start=len(steps) - 1, end=len(steps), iterations=1,
+                        grow=dict(count="contact_status", buffers=contact_columns)))
     return dict(
         buffers=buffers,
         programs=programs,
@@ -397,6 +487,7 @@ def _build(
             state=[k for k in buffers if k != "indices"],
             init=init,
             steps=steps,
+            repeats=repeats,
         ),
     )
 
@@ -522,6 +613,7 @@ def attach(
         if "indices" in shape
         else list(range(len(positions)))
     )
+    existing = scene.get("simulation")
     body = None
     if collider is not None:
         if collider == node:
@@ -530,6 +622,17 @@ def attach(
             )
         body_node, _ = _node(scene, collider)
         body_shape = _geometry(scene, body_node)
+        # sim/soft marks its boundary and visual meshes with the solver's status buffer.
+        status_buffer = (body_shape.get("status") or {}).get("buffer")
+        if any(
+            solver.get("library") == "sim/soft"
+            and status_buffer == f"{solver['options']['name']}_inversion"
+            for solver in (existing or {}).get("solvers", [])
+        ):
+            raise ValueError(
+                f"cloth {node!r}: collider {collider!r} is a soft body. "
+                "Use a separate native triangle mesh as a collision proxy."
+            )
         bp = _data(
             scene,
             body_shape.get("attributes", {}).get("POSITION"),
@@ -555,7 +658,6 @@ def attach(
             raise ValueError("cloth collider: triangulate valid native geometry")
         if any(len(p) != 3 or not all(math.isfinite(x) for x in p) for p in bp):
             raise ValueError("cloth collider POSITION needs finite xyz triples")
-    existing = scene.get("simulation")
     step = dt if dt is not None else (existing.get("dt") if existing else "1/240")
     try:
         period = Fraction(str(step))
@@ -627,12 +729,6 @@ def attach(
         {k: remap(v) for k, v in fragment["geometry"]["cloth"]["attributes"].items()}
     )
     geometry["indices"] = remap("indices")
-    geometry["status"] = dict(
-        buffer=remap("contact_status"),
-        message=(f"cloth node {node!r}: self-contact capacity exceeded (512 slots per vertex; "
-                 "reported value is a lower bound on required slots). Reduce collision_margin "
-                 "or initial intersections; reduce dt for fast motion or extreme folding"),
-    )
     # All validation/build work precedes mutation of the author's scene.
     for table, values in [
         ("buffers", {remap(k): v for k, v in fragment["buffers"].items()}),
@@ -646,9 +742,16 @@ def attach(
         scene["simulation"] = {
             k: v
             for k, v in fragment["simulation"].items()
-            if k not in ["state", "init", "steps"]
+            if k not in ["state", "init", "steps", "repeats"]
         }
         existing = scene["simulation"]
+    base = len(existing.get("steps", []))
+    for r in fragment["simulation"]["repeats"]:
+        block = dict(r, start=r["start"] + base, end=r["end"] + base)
+        if "grow" in r:
+            grow = r["grow"]
+            block["grow"] = dict(count=remap(grow["count"]), buffers=[remap(k) for k in grow["buffers"]])
+        existing.setdefault("repeats", []).append(block)
     for field in ["state", "init", "steps"]:
         existing.setdefault(field, []).extend(
             remap(k) for k in fragment["simulation"][field]

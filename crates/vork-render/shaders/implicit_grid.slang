@@ -109,6 +109,7 @@ struct ImplicitGridHit {
     // The march reached its cell limit unfinished (also invalid): the caller
     // reports REG_LOOP_SITE_FIELD_MARCH (loop_report) instead of an invalid field.
     bool exhausted;
+    uint cells_visited;
     float distance;
     float3 gradient;
     uint3 cell;
@@ -130,8 +131,8 @@ float implicit_boundary_value<G:IImplicitGrid>(G grid,float threshold,float3 p) 
 // Grid samples are cell centres in local [-1,1]^3. Direction is NOT normalized: retaining
 // the caller's parameterization preserves world ray distances under affine TRS.
 ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
-    float3 origin,float3 direction,float minimum,float maximum) {
-    ImplicitGridHit hit={false,true,false,false,maximum,float3(0.),uint3(0u)};
+    float3 origin,float3 direction,float minimum,float maximum,bool strictly_positive=false) {
+    ImplicitGridHit hit={false,true,false,false,0u,maximum,float3(0.),uint3(0u)};
     uint3 dims=grid.dimensions();
     if(any(dims<uint3(2u)) || !isfinite(threshold) || !all(isfinite(origin))
         || !all(isfinite(direction)) || !isfinite(minimum) || !isfinite(maximum)
@@ -141,6 +142,9 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
     // Offsetting a continuation or short shadow chord can exhaust its interval.
     // A finite empty segment has no crossing; it is not an invalid field.
     if(minimum>maximum) return hit;
+    // A strictly positive publication has neither a trilinear root nor a
+    // negative region to close at the physical domain faces.
+    if(strictly_positive && threshold==0.) return hit;
     // Cell-centred data extends constantly through each outer half-cell.
     // Close negative regions at the physical domain faces, without moving nodes.
     float box_near=-REG_FP32_MAX,box_far=REG_FP32_MAX;
@@ -174,6 +178,7 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
     // advances follow the first cell. Block skips only take fewer visits.
     let cell_limit=dims.x+dims.y+dims.z+2u;
     for(uint cells=0u;;cells++) {
+        if(REG_LOOP_CENSUS_ENABLED!=0u) hit.cells_visited=cells+1u;
         if(cells>=cell_limit) {hit.valid=false;hit.exhausted=true;return hit;}
         // Recompute boundary parameters from the original ray, avoiding drift
         // from repeatedly adding a rounded cell stride across a large grid.
@@ -213,7 +218,9 @@ ImplicitGridHit implicit_grid_hit<G:IImplicitGrid>(G grid,float threshold,
                     b[axis]=float(vertices[axis]-cell[axis]);
             }
             var roots=implicit_cell_roots(values,a,b);float fraction;
-            while(implicit_cell_next(values,a,b,roots,fraction)) {
+            // One start endpoint, then at most one yield per monotone interval.
+            for(uint yielded=0u;yielded<1u+REG_IMPLICIT_CELL_INTERVALS;yielded++) {
+                if(!implicit_cell_next(values,a,b,roots,fraction)) break;
                 let local=fraction==0. ? a : (fraction==1. ? b : a+fraction*(b-a));
                 bool valid;
                 let admitted=implicit_negative_boundary(grid,threshold,cell,local,low_value<threshold,valid);

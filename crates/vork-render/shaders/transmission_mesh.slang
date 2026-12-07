@@ -5,8 +5,8 @@ import frame;
 import vork_constants;
 struct SolidGeometry<G:IHitGeometry> : IExitGeometry {
     G g;
-    uint buffer;uint3 positions;bool deformed;bool compact;uint2 base;
-    __init(G g,uint buffer,uint3 positions,bool deformed,bool compact,uint2 base) {this.g=g;this.buffer=buffer;this.positions=positions;this.deformed=deformed;this.compact=compact;this.base=base;}
+    uint buffer;uint3 positions;bool deformed;bool compact;uint2 base;uint point;
+    __init(G g,uint buffer,uint3 positions,bool deformed,bool compact,uint2 base,uint point) {this.g=g;this.buffer=buffer;this.positions=positions;this.deformed=deformed;this.compact=compact;this.base=base;this.point=point;}
     bool bounded() {return !deformed;}
     uint mesh_word(uint index) {return g.load(buffer,index);}
     uint4 mesh_vec(uint index) {return uint4(mesh_word(index),mesh_word(index+1u),mesh_word(index+2u),mesh_word(index+3u));}
@@ -18,25 +18,27 @@ struct SolidGeometry<G:IHitGeometry> : IExitGeometry {
         let index=mesh_word(first+corner*4u+3u);
         if(compact) {
             let count=g.load(positions.x,positions.y);let shape_count=g.load(positions.x,positions.y+1u);
-            let pose=positions.y+2u+(index/shape_count)*10u;
+            let pose=positions.y+2u+(point+index/shape_count)*10u;
             let shape=positions.y+2u+count*10u+(index%shape_count)*5u;
             return hit_vec3<G>(g,positions.x,pose)+hit_vec3<G>(g,positions.x,shape)*asfloat(g.load(positions.x,pose+3u))*0.5;
         }
         return hit_vec3<G>(g,positions.x,positions.y+index*positions.z);
     }
 };
-SolidExit mesh_solid_exit<G:IHitGeometry>(G g,uint draw,uint object,float3 origin,float3 direction,float eta) {
+SolidExit mesh_solid_exit<G:IHitGeometry>(G g,uint draw,uint object,uint primitive,float3 origin,float3 direction,float eta) {
     let buffer=g.word(draw*REG_RAY_SLOT_WORDS);
     if (buffer==0xffffffffu) {return SolidExit(REG_FP32_MAX,float3(0.),false);}
     let normal=object_normal(object);let inverse=transpose(normal);
     let p=mul(float4(origin,1.),inverse).xyz;let d=mul(float4(direction,0.),inverse).xyz;
     let record=g.word(draw*REG_RAY_SLOT_WORDS+2u);
-    let positions=uint3(g.word(record),g.word(record+1u),g.word(record+2u));
-    let deformed=(g.word(record+8u)&(1u<<24u))!=0u;
+    let positions=uint3(g.word(record),g.word(record+1u),g.word(record+REG_HIT_TRIANGLE_ADDRESS));
+    let deformed=hit_deformed<G>(g,record);
     let count=g.load(buffer,0u);
     let base=uint2(1u,1u+count*REG_EXIT_NODE_VEC4S*4u);
-    let compact=(g.word(record+8u)&(1u<<26u))!=0u;
-    let geometry=SolidGeometry<G>(g,buffer,positions,deformed,compact,base);
+    let compact=hit_points<G>(g,record)!=REG_HIT_TRIANGLE_POINTS_NONE;
+    // A whole pulled draw's primitive ordinal carries its point row.
+    let point=hit_shared_shape<G>(g,record) ? primitive*3u/max(positions.z,1u) : 0u;
+    let geometry=SolidGeometry<G>(g,buffer,positions,deformed,compact,base,point);
     let hit=mesh_exit<SolidGeometry<G>>(geometry,count,p,d,REG_FP32_MAX,0.);
     if (!hit.found) {return SolidExit(hit.distance,float3(0.),false);}
     let first=geometry.triangle(hit.triangle);

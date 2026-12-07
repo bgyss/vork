@@ -15,18 +15,18 @@ impl<'a> Sources<'a> {
             Self::Canvas { .. } => anyhow::bail!("compositor channel {channel} is a 3D world's; a 2D canvas has color"),
         }
     }
-    /// An image input's texture and whether its colour is associated. File and video textures carry straight
-    /// alpha; render images and OpenEXR files hold associated RGBA.
-    fn image(self, name: &str) -> Result<(&'a wgpu::TextureView, bool)> {
+    /// An image input's texture, alpha association, and compact file channel layout.
+    fn image(self, name: &str) -> Result<(&'a wgpu::TextureView, bool, u32)> {
         match self {
-            Self::Canvas { images, .. } => images.get(name).map(|(view, associated)| (view, *associated)).context("uninstalled compositor image"),
+            Self::Canvas { images, .. } => images.get(name).map(|(view, associated)| (view, *associated, 0)).context("uninstalled compositor image"),
             Self::World(s, _) => {
-                let view = if let Some(view) = s.file_images.get(name) { view } else {
-                    &s.graph.views.entries.iter().find_map(|entry| match &entry.kind {
-                        crate::views::ViewKind::Image { name: image, render } if image == name => Some(render.as_ref()), _ => None,
-                    }).context("uninstalled compositor image")?.output
-                };
-                Ok((view, !s.file_images.contains_key(name) || associated_file(&s.scene.images[name])))
+                if let Some(view) = s.file_images.get(name) {
+                    return Ok((view, associated_file(&s.scene.images[name]), crate::materials::file_texture_channels(view)));
+                }
+                let render = s.graph.views.entries.iter().find_map(|entry| match &entry.kind {
+                    crate::views::ViewKind::Image { name: image, render } if image == name => Some(render.as_ref()), _ => None,
+                }).context("uninstalled compositor image")?;
+                Ok((&render.output, true, 0))
             }
         }
     }
@@ -152,6 +152,7 @@ pub(super) fn pass(
     let store = "destination[gid.y*image_sizes[0].x+gid.x]=result[0];";
     let mut declarations = String::new();
     let mut loads = String::new();
+    let mut ranked_reads = String::new();
     let mut extents = String::new();
     let mut next_binding = 4u32;
     let mut bound = std::collections::BTreeMap::<&str, String>::new();
@@ -161,6 +162,8 @@ pub(super) fn pass(
         if !program.reads(slot) {continue;}
         let key = if channel.starts_with("aov:") {
             "aov:"
+        } else if channel == "object_index_coverage" || channel.starts_with("coverage_ids:") || channel.starts_with("coverage_aov:") {
+            "raster coverage"
         } else if matches!(channel.as_str(), "motion") {
             "motion"
         } else {
@@ -194,15 +197,35 @@ pub(super) fn pass(
             (format!("var<storage,read> {name}:array<vec4<f32>>;"),
                 format!("let extent={extent};let at=vec2<u32>(clamp(p,vec2(0),vec2<i32>(extent)-1));return {name}[at.y*extent.x+at.x];"), extent)
         } else if let Some(image) = channel.strip_prefix("image:") {
-            let (view, associated) = sources.image(image)?;
+            let (view, associated, channels) = sources.image(image)?;
             if new {
                 let mut item=pipelines::texture_entry(binding,wgpu::TextureSampleType::Float {filterable:false},false);
                 item.visibility=wgpu::ShaderStages::COMPUTE;
                 layout.push(item);bindings.push((binding,Binding::Texture(view.clone())));
             }
             // Associate each straight-alpha texel before interpolation, so hidden RGB cannot bleed into edges.
+            let value = match channels {
+                vork_slang::registry::MATERIAL_TEXTURE_LUMA => "vec4(texel.rrr,1.)",
+                vork_slang::registry::MATERIAL_TEXTURE_LUMA_ALPHA => "vec4(texel.rrr,texel.g)",
+                _ => "texel",
+            };
             let result=if associated {"value"} else {"vec4(value.rgb*value.a,value.a)"};
-            (format!("var {name}:texture_2d<f32>;"),format!("let at=clamp(p,vec2(0),vec2<i32>(textureDimensions({name}))-1);let value=textureLoad({name},at,0);return {result};"),format!("textureDimensions({name})"))
+            (format!("var {name}:texture_2d<f32>;"),format!("let at=clamp(p,vec2(0),vec2<i32>(textureDimensions({name}))-1);let texel=textureLoad({name},at,0);let value={value};return {result};"),format!("textureDimensions({name})"))
+        } else if key == "raster coverage" {
+            let (_, targets)=sources.world(channel)?;
+            let coverage=targets.coverage.as_ref().context("raster coverage producer missing")?;
+            if new {buffer(&mut layout,&mut bindings,binding,&coverage.buffer,Storage {read_only:true});}
+            use vork_slang::registry::{COV_HEADER_SCALE,COV_PAIR_WORDS,COV_RANKS,COV_PAIR_WEIGHT,COV_PAIR_ID};
+            let scale_word = coverage.header + COV_HEADER_SCALE as u32;
+            let load=if channel=="object_index_coverage" {
+                let base=coverage.ranks.context("ranked object coverage missing")?;
+                ranked_reads.push_str(&format!("case {slot}u:{{let at={base}u+{COV_PAIR_WORDS}u*({COV_RANKS}u*index+rank);return CoveragePair({name}[at+{COV_PAIR_ID}u],bitcast<f32>({name}[at+{COV_PAIR_WEIGHT}u])*bitcast<f32>({name}[{scale_word}u]));}}"));
+                "return vec4(0.);".into()
+            } else {
+                let base=coverage.masks.get(channel).context("scalar coverage plane missing")?;
+                format!("let pixel=u32(q.y)*image_sizes[1].x+u32(q.x);let value=bitcast<f32>({name}[{base}u+pixel])*bitcast<f32>({name}[{scale_word}u]);return vec4(vec3(value),1.);")
+            };
+            (format!("var<storage,read> {name}:array<u32>;"),load,"image_sizes[1].xy".to_owned())
         } else if channel.starts_with("aov:") {
             let (s, targets) = sources.world(channel)?;
             if new {
@@ -350,8 +373,12 @@ pub(super) fn pass(
         Sources::World(..) | Sources::Canvas { group_picture: false, .. } => "",
         Sources::Canvas { group_picture: true, .. } => "let extent=composite_extent(slot);let center=floor(uv*extent);if all(uv==(center+.5)/extent){return composite_channel_load(slot,vec2<i32>(center));}",
     };
+    let coverage_access=if program.compiled.wgsl.contains("vork_compositor_coverage(") {
+        format!("struct CoveragePair {{ id:u32, coverage:f32 }}\nfn compositor_coverage(image:u32,pixel:vec2<i32>,rank:u32)->CoveragePair{{if rank>=4u{{return CoveragePair(0u,0.);}}let q=vec2<u32>(clamp(pixel,vec2(0),vec2<i32>(image_sizes[1].xy)-1));let index=q.y*image_sizes[1].x+q.x;switch image{{{ranked_reads}default:{{return CoveragePair(0u,0.);}}}}}}fn vork_compositor_coverage(slot:u32,pixel:vec2<i32>,rank:u32)->vec2<u32>{{let pair=compositor_coverage(slot,pixel,rank);return vec2(pair.id,bitcast<u32>(pair.coverage));}}")
+
+    } else {String::new()};
     let shader = format!(
-        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{{exact_center}let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
+        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{coverage_access}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{{exact_center}let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
         code,
         group[0],
         group[1]
@@ -400,7 +427,7 @@ pub(super) fn pass(
         crate::gpu_memory::device_limit("compositor dispatch", format_args!("{groups:?} workgroups at {w}x{h}"), format_args!("{} workgroups per axis",limits.max_compute_workgroups_per_dimension), "reduce compositor image resolution or increase the program workgroup within its limits")
     );
     let d = &r.device;
-    let module=if r.check_only {
+    let module=if r.check_only() {
         crate::native::module(d,"check compositor image pass",None,Some(""),(group[0],group[1],1))
     } else if r.adapter_info.backend==wgpu::Backend::Vulkan && !layout.iter().any(|entry|matches!(entry.ty,wgpu::BindingType::Sampler(_))) {
         // Vulkan HAL packs each group's sparse bindings in sorted order. Its

@@ -25,9 +25,13 @@ float brdf_alpha(uint row) {
     if (row==REG_BRDF_SIZE-1u) {return 1.;}
     return exp2(log2(REG_GGX_ALPHA_MIN)*(1.-float(row)/float(REG_BRDF_SIZE-1u)));
 }
+// Each 8 x 8 workgroup writes one 64-texel dielectric row. Share its
+// directional values so the mean integrates the curve the sampler interpolates.
+groupshared float2 row_deficits[REG_BRDF_ALBEDO_SIZE];
+
 [shader("compute")]
 [numthreads(REG_COMPUTE_TILE, REG_COMPUTE_TILE, 1)]
-void filter_main(uint3 id : SV_DispatchThreadID) {
+void filter_main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     id.y+=uint(params.distribution_size.w);
     uint width, height; output.GetDimensions(width, height);
     let size=uint2(width, height);if (any(id.xy>=size)) {return;}
@@ -39,15 +43,28 @@ void filter_main(uint3 id : SV_DispatchThreadID) {
     let mode=uint(params.settings.y);
     if (mode==2u && id.y>=REG_BRDF_SIZE) {
         let n=REG_BRDF_ALBEDO_SIZE;
-        let cell=uint2(id.x%n,(id.y-REG_BRDF_SIZE)%n);
-        let slice=((id.y-REG_BRDF_SIZE)/n)*2u+id.x/n;
-        if (slice>REG_BRDF_IOR_STEPS) {output[id.xy]=float4(0.);return;}
+        let tile=REG_COMPUTE_TILE;
+        let row=id.y-id.y%tile+(id.x%n)/tile;
+        let pixel=uint2(id.x-id.x%n+lane,row);
+        let cell=uint2(lane,(row-REG_BRDF_SIZE)%n);
+        let slice=((row-REG_BRDF_SIZE)/n)*2u+id.x/n;
+        if (slice>REG_BRDF_IOR_STEPS) {output[pixel]=float4(0.);return;}
         let no=max(float(cell.x)/float(n-1u),REG_GGX_ALPHA_MIN);
         let r=float(cell.y)/float(n-1u);
         let q=float(slice)/float(REG_BRDF_IOR_STEPS);
         let eta=select(slice==REG_BRDF_IOR_STEPS,0.,q/max(1.-q,REG_POSITIVE_EPSILON));
-        let albedo=dielectric_directional_albedo(no,r,eta,REG_DIELECTRIC_ALBEDO_SAMPLES);
-        output[id.xy]=float4(albedo,0.,0.,1.);return;
+        let albedo=dielectric_scattering_energy(no,r,eta,REG_DIELECTRIC_ALBEDO_SAMPLES);
+        row_deficits[lane]=albedo.yz;
+        GroupMemoryBarrierWithGroupSync();
+        var average=1.;
+        if (lane<2u) {
+            // Integral of 2*mu against each piecewise-linear basis function.
+            let m=float(n-1u);
+            var integral=row_deficits[0][lane]/3.+(m-1./3.)*row_deficits[n-1u][lane];
+            for (uint i=1u;i<n-1u;i++) integral+=2.*float(i)*row_deficits[i][lane];
+            average=integral/(m*m);
+        }
+        output[pixel]=float4(albedo,average);return;
     }
     if (mode==1u) {
         output[id.xy]=float4(max(params.sh[0].rgb+params.sh[1].rgb*n.x+params.sh[2].rgb*n.y+params.sh[3].rgb*n.z,float3(0.)),1.);

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "base": "std/previs",
+  "shading": "material",
+  "fragment": null,
+  "sampling": {"samples": 2}
+}

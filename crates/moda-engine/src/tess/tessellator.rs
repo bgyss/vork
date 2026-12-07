@@ -4484,6 +4484,7 @@ mod trim_tests {
 
 #[cfg(test)]
 mod stroke_cap_tests {
+    use super::super::square_cmds;
     use super::*;
 
     use super::banded_fill_tests::coverage;
@@ -4498,18 +4499,9 @@ mod stroke_cap_tests {
             .collect()
     }
 
-    fn square() -> Vec<PathCmd> {
-        vec![
-            PathCmd::Move { x: 0.0, y: 0.0 },
-            PathCmd::Line { x: 100.0, y: 0.0 },
-            PathCmd::Line { x: 100.0, y: 100.0 },
-            PathCmd::Line { x: 0.0, y: 100.0 },
-        ]
-    }
-
     fn dashed_square(pattern: Option<&[f64]>) -> Vec<f64> {
         stroke_triangles(tessellate_combined_oracle(
-            &square(),
+            &square_cmds(),
             2.0,
             true,
             None,
@@ -4543,7 +4535,7 @@ mod stroke_cap_tests {
     #[test]
     fn closed_square_stitches_the_wrapping_dash_through_the_seam() {
         let pattern = [150.0, 30.0];
-        let mut path = square();
+        let mut path = square_cmds();
         let runs = dash_runs(&path, &pattern, true);
         assert_eq!(runs.len(), 2);
         assert!(runs.contains(&(false, vec![[0., 40.], [0., 0.], [100., 0.], [100., 50.]])));
@@ -4567,7 +4559,7 @@ mod stroke_cap_tests {
     fn a_dash_longer_than_the_contour_is_one_closed_piece() {
         let pattern = [1000.0, 10.0];
         assert_eq!(
-            dash_runs(&square(), &pattern, true),
+            dash_runs(&square_cmds(), &pattern, true),
             [(
                 true,
                 vec![[0., 0.], [100., 0.], [100., 100.], [0., 100.], [0., 0.]]
@@ -4581,7 +4573,7 @@ mod stroke_cap_tests {
     #[test]
     fn a_gap_at_the_seam_leaves_the_pieces_open() {
         assert_eq!(
-            dash_runs(&square(), &[100.0, 100.0], true),
+            dash_runs(&square_cmds(), &[100.0, 100.0], true),
             [
                 (false, vec![[0., 0.], [100., 0.]]),
                 (false, vec![[100., 100.], [0., 100.]])

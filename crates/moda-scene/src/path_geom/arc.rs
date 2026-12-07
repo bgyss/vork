@@ -191,5 +191,9 @@ pub fn arc_to_beziers(x1: f64, y1: f64, arc: &ArcParams) -> Vec<ArcBezier> {
         current_theta = end_theta;
     }
 
+    // The path cursor and the last cubic share the authored endpoint.
+    if let Some(last) = curves.last_mut() {
+        last.end = [arc.x, arc.y];
+    }
     curves
 }

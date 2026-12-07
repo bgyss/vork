@@ -33,9 +33,8 @@ def check(work):
             {"type": "light", "shape": "environment", "energy": 0}, pane,
         ],
     }
-    profile = {"version": 2, "base": "std/path", "settings": {"samples": 512, "denoise": False},
-               "path": {"adaptive": {"enabled": False}, "bounces": {"total": 3},
-                        "sample_clamp": {"direct": 0, "indirect": 0}}}
+    profile = {"version": 3, "base": "std/path", "sampling": {"samples": 512, "noise_target": None},
+               "reconstruct": "none", "secondary": {"bounces": 3, "indirect_clamp": 0}}
     (work / "test.profile.json").write_text(json.dumps(profile))
     errors = []
     for name, depth in (("surface", 0), ("absorption", .04)):

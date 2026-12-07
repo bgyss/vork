@@ -1,9 +1,11 @@
 DielectricHit pane_first_hit(float3 origin,float3 direction,uint mask) {
     RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     query.TraceRayInline(path_scene,RAY_FLAG_NONE,mask,path_ray(origin,direction,REG_FP32_MAX));
-    while(query.Proceed()) {}
     DielectricHit hit={};
     hit.t=-1.;
+    for(uint trips=0u;query.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_PANE_QUERY)) return hit;
+    }
     if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
         hit.t=query.CommittedRayT();
         hit.instance=query.CommittedInstanceIndex();

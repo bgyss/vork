@@ -188,12 +188,15 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
     materials::warn_gltf_extensions(&document, authored);
     let base = path.parent().unwrap_or(Path::new("."));
     let buffers = import::buffers(&document, Some(base), blob)?;
-    for image in document.images() {
+    let images = import::ImageIndices::for_document(&document, import::ImageUse::Render);
+    for image in document.images().filter(|image| images.slot(image.index()).is_some()) {
         materials::gltf_image_source(
             &image,
             &buffers,
             base,
             authored.parent().unwrap_or(Path::new(".")),
+            files,
+            import::identity::usd_document(&document),
         )?;
     }
     let scene = document
@@ -256,7 +259,7 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let mut decoded = Vec::new();
-                    for primitive in mesh.primitives() {
+                    for primitive in mesh.primitives().filter(import::is_triangle_primitive) {
                         let primitive = ImportedPrimitive::read(primitive, &buffers)?;
                         let corners = primitive.triangles.indices.len();
                         counts.triangles += corners / 3;
@@ -294,10 +297,11 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
                 (asset, vork)
             };
             let same_space = visible && asset_transform == vork_transform;
+            let weights = animation::rest_weights(&node);
             for primitive in primitives {
                 let (points, indices) = primitive.points(
                     &buffers,
-                    animation::rest_weights(&node),
+                    &weights,
                     palette.as_deref(),
                 )?;
                 for &index in indices {
@@ -340,16 +344,41 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
         finish(&mut ancestors, &mut nodes);
     }
 
+    let primitive_material_count: usize = meshes.values().map(Vec::len).sum();
+    let primitive_materials: Vec<_> = meshes
+        .iter()
+        .flat_map(|(&mesh, primitives)| {
+            primitives
+                .iter()
+                .enumerate()
+                .map(move |(index, primitive)| {
+                    json!({"mesh":mesh,"primitive":index,"material":primitive.material()})
+                })
+        })
+        .take(DETAIL_LIMIT)
+        .collect();
     let material_count = materials.len();
     let materials = materials
         .into_iter()
         .take(DETAIL_LIMIT)
-        .map(|index| {
+        .map(|index| -> Result<Value> {
             let material = index.and_then(|index| document.materials().nth(index));
-            json!({"index":index,"name":material.as_ref().and_then(|m| name(m.name())),
-            "has_textures":material.as_ref().is_some_and(|m| material_has_textures(m, import::fbx::is_file(authored)))})
+            let base_color_factor = material.as_ref().map_or([1.0; 4], |m| {
+                m.pbr_metallic_roughness().base_color_factor()
+            });
+            let mut row = json!({"index":index,"name":material.as_ref().and_then(|m| name(m.name())),
+            "base_color_factor":base_color_factor,
+            "has_textures":material.as_ref().is_some_and(|m| material_has_textures(m, import::fbx::is_file(authored)))});
+            if import::usd::is_file(authored) && let Some(material) = &material {
+                let coordinates = import::usd::texture_inputs(material)?.describe_coordinates();
+                if !coordinates.is_empty() {
+                    row["has_textures"] = json!(true);
+                    row["texture_coordinates"] = Value::Object(coordinates);
+                }
+            }
+            Ok(row)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let clip_count = document.animations().len();
     let clips = document
         .animations()
@@ -377,9 +406,10 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({
-        "format":if crate::import::fbx::is_file(authored) {"fbx"} else {"gltf"},"source_to_vork":Mat4::IDENTITY.to_cols_array(),
+        "format":if crate::import::fbx::is_file(authored) {"fbx"} else if crate::import::usd::is_file(authored) {"usd"} else {"gltf"},"source_to_vork":Mat4::IDENTITY.to_cols_array(),
         "import_convention":{"up":[0,1,0],"front":[0,0,1],"meters_per_unit":1},
         "bounds":bounds,"counts":counts,"nodes":nodes,"node_count":node_count,
+        "primitive_materials":primitive_materials,"primitive_material_count":primitive_material_count,
         "materials":materials,"material_count":material_count,"clips":clips,"clip_count":clip_count,
     }))
 }
@@ -401,6 +431,7 @@ fn gaussian(path: &Path) -> Result<Value> {
         "format":if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("spz")) {"spz"} else {"ply"},
         "source_to_vork":Mat4::IDENTITY.to_cols_array(),"import_convention":null,
         "bounds":Spaces {asset:bounds,vork:bounds},"counts":counts,"nodes":[],"node_count":0,
+        "primitive_materials":[],"primitive_material_count":0,
         "materials":[],"material_count":0,"clips":[],"clip_count":0,
     }))
 }

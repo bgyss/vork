@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.24)
+project(vork_usd_reader LANGUAGES CXX)
+find_package(pxr CONFIG REQUIRED)
+add_library(vork_usd_reader SHARED reader.cpp)
+target_compile_features(vork_usd_reader PRIVATE cxx_std_17)
+target_link_libraries(vork_usd_reader PRIVATE ar usd usdGeom usdShade usdPhysics usdSkel)
+if(APPLE)
+    # OpenUSD compares C++ type identities across dylibs when reading metadata.
+    # Keep the bridge's template type information visible to dyld.
+    set_target_properties(vork_usd_reader PROPERTIES INSTALL_RPATH "@loader_path")
+else()
+    set_target_properties(vork_usd_reader PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+    if(UNIX)
+        set_target_properties(vork_usd_reader PROPERTIES INSTALL_RPATH "$ORIGIN")
+    endif()
+endif()
+install(TARGETS vork_usd_reader LIBRARY DESTINATION lib RUNTIME DESTINATION bin)

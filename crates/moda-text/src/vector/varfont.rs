@@ -217,7 +217,7 @@ mod tests {
     /// A variable face instanced at a named instance's coordinates: advances,
     /// outlines and the HarfBuzz face all follow the instance.
     #[test]
-    #[cfg(vork_private_tests)] // Reads a private Greenlight scene font.
+    #[cfg(vork_private_tests)] // Reads a private scene font.
     fn variable_instance_changes_advances_and_outlines() {
         let bytes = read(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../../scenes/greenlight/text/assets/NotoSans.ttf")).unwrap();
@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(vork_private_tests)] // Reads a private Greenlight scene font.
+    #[cfg(vork_private_tests)] // Reads a private scene font.
     fn axes_are_listed_for_variable_fonts_only() {
         let bytes = read(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../../scenes/greenlight/text/assets/NotoSans.ttf")).unwrap();

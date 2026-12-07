@@ -6,7 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
 blake3 = "1"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

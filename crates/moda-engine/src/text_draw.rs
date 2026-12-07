@@ -305,17 +305,9 @@ fn try_build_vector_batch(
     }
     match moda_text_draw::try_build_vector_batch(&store, &host, spec, model_matrix, z, page_clip, render_scale, placement)? {
         Ok(moda_text_draw::TextBuildOutcome::Item(batch)) => {
-            if fall_label == moda_assets::report::VECTOR_LANE_LABEL {
-                moda_assets::report::record_vector_text_served(&spec.node_id);
-            }
             Ok(Some(TextBuildOutcome::Item(Box::new(DrawItem::Text(batch)))))
         }
-        Ok(moda_text_draw::TextBuildOutcome::Empty) => {
-            if fall_label == moda_assets::report::VECTOR_LANE_LABEL {
-                moda_assets::report::record_vector_text_served(&spec.node_id);
-            }
-            Ok(Some(TextBuildOutcome::Empty))
-        }
+        Ok(moda_text_draw::TextBuildOutcome::Empty) => Ok(Some(TextBuildOutcome::Empty)),
         Ok(moda_text_draw::TextBuildOutcome::Degraded { reason }) => Ok(Some(TextBuildOutcome::Degraded { reason })),
         Err(reason) => {
             moda_assets::report::record(moda_assets::report::RuntimeEvent::FontFallbackClass {

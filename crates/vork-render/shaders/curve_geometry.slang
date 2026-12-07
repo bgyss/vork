@@ -1,3 +1,4 @@
+import loop_bound;
 #ifndef VORK_ATTRIBUTES
 #define VORK_ATTRIBUTES 0
 #endif
@@ -225,7 +226,8 @@ public float3 curve_strand_origin<G:IHitGeometry>(RaytracingAccelerationStructur
     ray.Origin=world; ray.Direction=direction; ray.TMin=max(epsilon,1e-9); ray.TMax=REG_FP32_MAX;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,255u,ray);
-    while(q.Proceed()) {
+    for(uint trips=0u;q.Proceed();trips++) {
+        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_CURVE_ORIGIN)) return world+epsilon*direction;
         if(q.CandidateInstanceID()!=object || q.CandidateType()!=CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
         uint record;
         if(!curve_geometry_record<G>(g,q.CandidateInstanceIndex(),record)) continue;

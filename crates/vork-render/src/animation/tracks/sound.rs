@@ -616,9 +616,9 @@ impl Plan {
                 horizon.reach(local.value(), &rate, b);
             }
             let numeric = match layer.owner_node {
-                Some(_) => owner_local,
-                None => Some(layer.source.offset + time * layer.source.speed),
-            }.map(|t| layer.looped(t));
+                Some(_) => owner_local.map(|t| layer.looped(t)),
+                None => Some(layer.scene_local(time)),
+            };
             self.sample_layer(*index, self.layer_starts[*index], numeric, tracks.iter().copied(),
                 |_, flat, track, constant| {
                     if self.subjects[flat].is_some_and(|node| scratch.states[node].local.is_none()) { return Ok(None); }
@@ -641,8 +641,8 @@ impl Plan {
                         } else {
                             // Numeric interpolation uses the writer's f32 clock. After its
                             // final key in the travel direction it holds until a clock decision.
-                            let t = layer.looped(if layer.owner_node.is_some() { owner_local.unwrap() }
-                                else { layer.source.offset + time * layer.source.speed });
+                            let t = if layer.owner_node.is_some() { layer.looped(owner_local.unwrap()) }
+                                else { layer.scene_local(time) };
                             let times = track.channel.times();
                             spans = !layer.source.looping && if rate > zero() { t >= *times.last().unwrap() } else { t <= times[0] };
                         }

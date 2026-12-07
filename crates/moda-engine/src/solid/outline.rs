@@ -189,14 +189,23 @@ pub fn stroke_color(node: &RawNode) -> Option<([f32; 4], f64)> {
     Some((color, stroke.width))
 }
 
-/// `contours` as clean, non-overlapping contours (nonzero union): what the extruder's walls and bevel expect.
-fn simplify(contours: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+/// Resolve the nonzero fill into shapes, each with its outer ring followed by its holes.
+pub fn nonzero_shapes(
+    contours: &[Vec<[f64; 2]>],
+    preserve_collinear: bool,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
     use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::float::simplify::SimplifyShape;
+    use i_overlay::float::{overlay::OverlayOptions, simplify::SimplifyShape};
     if contours.is_empty() {
-        return contours;
+        return Vec::new();
     }
-    contours.simplify_shape(FillRule::NonZero).into_iter().flatten().filter(|c| c.len() >= 3).collect()
+    let mut options = OverlayOptions::default();
+    options.preserve_output_collinear = preserve_collinear;
+    contours.simplify_shape_custom(FillRule::NonZero, options, Default::default())
+}
+
+fn simplify(contours: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+    nonzero_shapes(&contours, false).into_iter().flatten().filter(|c| c.len() >= 3).collect()
 }
 
 /// The node's stroke along `cmds` (its outline, node-local) as a part in the stroke colour (see the module docs).

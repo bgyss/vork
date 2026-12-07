@@ -8,6 +8,7 @@ export type AskQuestion = { asset: string; read: 'info'; at?: never } | ({ at?: 
   { text: string; read: 'size' } |
   { path: string; read: 'length' } |
   { field: string } |
+  { ray: { origin: [number, number, number]; direction: [number, number, number]; max_distance?: number } } |
   { buffer: string; range?: [number, number] } |
   { buffer: string; read: 'count' } |
   { image: string; read: 'info' } |

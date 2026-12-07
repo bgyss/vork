@@ -167,11 +167,7 @@ struct Geometry : IExitGeometry {{
             wgpu::BufferBindingType::Storage { read_only: false },
         ),
     ];
-    let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &entries,
-    });
-    let pipeline = medium::test_pipeline(&renderer, &source, &medium::Native::default(), &entries, (64, 1, 1))?;
+    let (pipeline,errors) = medium::test_loop_pipeline(&renderer, &source, &medium::Native::default(), &entries, (64, 1, 1))?;
     let tree_buffer = init(
         d,
         "strand test trees",
@@ -205,11 +201,11 @@ struct Geometry : IExitGeometry {{
     );
     let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
-        layout: &layout,
+        layout: &pipeline.get_bind_group_layout(0),
         entries: &[
             entry(0, tree_buffer.as_entire_binding()),
             entry(1, ray_buffer.as_entire_binding()),
-            entry(2, output.as_entire_binding()),
+            entry(2, output.as_entire_binding()),entry(3,errors.as_entire_binding()),
         ],
     });
     let mut encoder = d.create_command_encoder(&Default::default());

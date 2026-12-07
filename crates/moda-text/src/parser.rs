@@ -201,6 +201,7 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
     let mut pending_character: Vec<(String, String)> = Vec::new();
     // Paragraph indents, hyphenation, composer, word spacing (`crate::paragraph_format`), after the walk too.
     let mut pending_paragraph: Vec<(String, String)> = Vec::new();
+    let mut css_tab_size = None;
     for rule in style_attr.split(';') {
         // `const [rawProp, rawValue] = rule.split(':')` — second element only.
         let mut it = rule.split(':');
@@ -284,7 +285,8 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
             | crate::paragraph_format::WORD_BREAK_PROPERTY
             | crate::paragraph_format::LINE_BREAK_PROPERTY
             | crate::paragraph_format::TEXT_SPACING_TRIM_PROPERTY
-            | crate::paragraph_format::TEXT_AUTOSPACE_PROPERTY => {
+            | crate::paragraph_format::TEXT_AUTOSPACE_PROPERTY
+            | "white-space" => {
                 // parser.ts: inherits; the paragraph a run opens takes it, like `text-wrap`.
                 pending_paragraph.push((prop.clone(), value.clone()));
             }
@@ -342,6 +344,11 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
                 // E6.3 (parser.ts): inherits; `normal` clears.
                 style.font_variations =
                     crate::font_variations::parse_font_variation_settings(&value);
+            }
+            "tab-size" => {
+                if let Some(size) = crate::tab_stops::CssTabSize::parse(&value) {
+                    css_tab_size = Some(size);
+                }
             }
             crate::tab_stops::TAB_STOPS_PROPERTY => {
                 // parser.ts: inherits; the paragraph a run opens takes it, like `text-wrap`.
@@ -420,6 +427,12 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
     }
     for (prop, value) in &pending_paragraph {
         style.paragraph.apply_declaration(prop, value, fs);
+    }
+    if style.paragraph.white_space != crate::paragraph_format::WhiteSpace::Legacy
+        && (css_tab_size.is_some() || style.tab_stops.is_none())
+    {
+        let size = css_tab_size.unwrap_or(crate::tab_stops::CssTabSize::Spaces(8.0));
+        style.tab_stops = Some(std::sync::Arc::new(crate::tab_stops::TabStops::css(size, style.clone())));
     }
     style
 }
@@ -678,8 +691,11 @@ pub fn parse_rich_text_with_source(html: &str) -> ParsedText {
     // width.
     let mut default_stops = None;
     for p in &mut state.paragraphs {
-        if p.tab_stops.is_none() && p.runs.iter().any(|r| r.text.contains('\t')) {
+        let has_tabs = p.runs.iter().any(|r| r.text.contains('\t'));
+        if p.tab_stops.is_none() && has_tabs {
             p.tab_stops = Some(default_stops.get_or_insert_with(crate::tab_stops::default_tab_stops).clone());
+        } else if !has_tabs && p.tab_stops.as_ref().is_some_and(|stops| stops.is_css()) {
+            p.tab_stops = None;
         }
     }
     // Direction (`crate::paragraph_direction`): the base level from `dir` or the first strong character; start / end.
@@ -916,6 +932,20 @@ apply_tag_style(&tag, &style_after_attr)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_tabs_use_preserving_paragraphs() {
+        use crate::paragraph_format::WhiteSpace;
+
+        let paragraphs = parse_rich_text_to_paragraphs(
+            "<p style='white-space: pre; tab-size: 4'><span>a\tb</span></p><p style='white-space: pre-wrap'>x  y</p>",
+        );
+        assert_eq!(paragraphs[0].format.white_space, WhiteSpace::Pre);
+        assert_eq!(paragraphs[0].runs[0].text, "a\tb");
+        assert!(paragraphs[0].tab_stops.as_ref().unwrap().is_css());
+        assert_eq!(paragraphs[1].format.white_space, WhiteSpace::PreWrap);
+        assert_eq!(paragraphs[1].runs[0].text, "x  y");
+    }
 
     #[test]
     fn a_tab_with_no_stops_of_its_own_takes_the_default_stops() {

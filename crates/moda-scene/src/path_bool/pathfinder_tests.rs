@@ -423,7 +423,9 @@ fn json_errors_are_typed() {
     let one = call(json!({ "op": "divide", "operands": [{ "points": json_points(&a) }] }));
     assert_eq!(one["code"], "too_few_operands");
     assert_eq!(call(json!("nope"))["code"], "invalid_request");
-    assert_eq!(pathfinder_paths_json("{"), pathfinder_paths_json("{"));
+    let malformed: Value = crate::value::from_str(&pathfinder_paths_json("{")).unwrap();
+    assert_eq!(malformed["status"], "error");
+    assert_eq!(malformed["code"], "invalid_json");
 }
 
 #[test]

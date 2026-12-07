@@ -1,5 +1,5 @@
 //! Error-only diagnostics: successful scene decoding does not generate or walk a schema.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -207,7 +207,15 @@ pub fn without_bom(bytes: &[u8]) -> &[u8] {
 pub fn read_document(bytes: &[u8]) -> anyhow::Result<Value> {
     let bytes = without_bom(bytes);
     if let Some(refusal) = too_deep(bytes, super::MAX_JSON_DEPTH, "scene") { return Err(refusal); }
-    Ok(read_value(bytes)?)
+    let document = read_value(bytes)?;
+    if let Some(fields) = document.as_object()
+        && fields.len() == 2
+        && fields.get("result").is_some_and(Value::is_object)
+        && fields.get("scene").is_some_and(Value::is_object)
+    {
+        anyhow::bail!("this file contains a builder reply; save its .scene member as a separate JSON file beside the reply, then use that file");
+    }
+    Ok(document)
 }
 
 /// JSON text as a value, however deeply it nests. The reader's own nesting limit is off: the limit a document
@@ -272,6 +280,59 @@ pub(super) fn decode_error(bytes: &[u8], original: serde_json::Error) -> anyhow:
     original.into()
 }
 
+/// Check the scene schedule before a builder reads its clock or loads colliders.
+/// A builder that does not load the existing scene can fill in missing fields.
+pub fn check_simulation(value: &Value, require_complete: bool) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().context("simulation: expected an object")?;
+    if let Ok(sim) = serde_json::from_value::<super::Simulation>(value.clone())
+        && sim.t0.as_f32().is_finite() && super::Simulation::valid_dt(&sim.dt)
+    {
+        return Ok(());
+    }
+
+    let root = super::schema::full_schema().to_value();
+    let schema = &root["$defs"]["Simulation"];
+    let fields = schema["properties"].as_object().expect("Simulation schema properties");
+    let required = schema["required"].as_array().expect("Simulation required fields");
+    let mut errors = Vec::new();
+    for (name, field) in fields {
+        let path = format!("simulation.{name}");
+        let expected = field["x-help"].as_str().expect("Simulation field help");
+        let Some(value) = object.get(name) else {
+            if require_complete && required.iter().any(|key| key == name.as_str()) {
+                errors.push(anyhow::anyhow!("{path}: missing; expected {expected}"));
+            }
+            continue;
+        };
+        let valid = match name.as_str() {
+            "t0" | "dt" => serde_json::from_value::<vork_time::Clock>(value.clone()).is_ok_and(|clock|
+                if name == "dt" { super::Simulation::valid_dt(&clock) } else { clock.as_f32().is_finite() }),
+            "seed" => serde_json::from_value::<u32>(value.clone()).is_ok(),
+            _ => {
+                if let Err(error) = inspect(value, field, &root, &path) {
+                    errors.push(error);
+                } else if name == "repeats"
+                    && let Err(error) = serde_json::from_value::<Vec<super::SimulationRepeat>>(value.clone())
+                {
+                    // The schema walk does not check the integer ranges inside repeat blocks.
+                    errors.push(anyhow::anyhow!("{path}: {error}"));
+                }
+                continue;
+            }
+        };
+        if !valid {
+            errors.push(anyhow::anyhow!("{path}: expected {expected}"));
+        }
+    }
+    for name in object.keys().filter(|name| !fields.contains_key(*name)) {
+        errors.push(anyhow::anyhow!("simulation: {}", unknown("field", name, fields.keys().map(String::as_str))));
+    }
+    joined(errors)
+}
+
 pub(super) fn profile_error(bytes: &[u8], original: serde_json::Error) -> anyhow::Error {
     if let Ok(mut value) = serde_json::from_slice::<Value>(bytes) {
         for pointer in ["/fps", "/resolution", "/path/film_filter/radius_px", "/clay/lighting/studio/floor", "/path/subsurface"] {
@@ -286,7 +347,7 @@ pub(super) fn profile_error(bytes: &[u8], original: serde_json::Error) -> anyhow
         if let Some(level) = value.get("level") {
             let base = match level.as_u64() {
                 Some(0) => return anyhow::anyhow!(
-                    r#"replace profile.level = 0 with "base": "std/final". If settings.samples is absent, set it to 4 to keep the old budget"#
+                    r#"replace profile.level = 0 with "base": "std/final". If sampling.samples is absent, set it to 4 to keep the old budget"#
                 ),
                 Some(1) => Some("std/final"),
                 Some(2) => Some("std/path"),
@@ -333,6 +394,19 @@ fn accepts(value: &Value, schema: &Value, root: &Value) -> bool {
         _ => true,
     }
 }
+/// A one- or two-dimensional size written where dense dims need three: the
+/// same array padded with ones, which is what the buffer means.
+fn short_dims(value: &Value) -> Option<[u64; 3]> {
+    let sizes: Vec<u64> = match value {
+        Value::Number(n) => vec![n.as_u64()?],
+        Value::Array(items) if (1..3).contains(&items.len()) =>
+            items.iter().map(Value::as_u64).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let mut padded = [1; 3];
+    padded[..sizes.len()].copy_from_slice(&sizes);
+    Some(padded)
+}
 fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()> {
     let schema = resolve(schema, root);
     if schema.get("x-clock").and_then(Value::as_bool)==Some(true) {
@@ -351,6 +425,11 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()
             }
             bail!("{path}: {}", unknown("value", &name, variants.iter().filter_map(Value::as_str)));
         }
+    }
+    if schema.get("x-help-path").and_then(Value::as_str) == Some("buffer.dims")
+        && let Some(sizes) = short_dims(value) {
+        let corrected = format!("[{}]", sizes.map(|n| n.to_string()).join(", "));
+        bail!("{path}: dims takes three sizes [x, y, z], x contiguous; use {corrected}");
     }
     ensure!(accepts(value, schema, root), "{path}: expected {}, got {}",
         schema.get("type").unwrap_or(&Value::Null), value);
@@ -443,6 +522,11 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()
     // Sibling fields and items are independent: report every one that fails.
     let mut errors = Vec::new();
     if let Some(object) = value.as_object() {
+        for name in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !object.contains_key(name) {
+                errors.push(anyhow::anyhow!("{path}.{name}: required field is missing"));
+            }
+        }
         let additional = schema.get("additionalProperties").filter(|v| v.is_object());
         for (name, value) in object {
             if let Some(field) = properties.get(name.as_str()) {

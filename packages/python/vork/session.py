@@ -30,9 +30,11 @@ class Session:
     VORK_BIN selects the executable.
     """
 
-    def __init__(self, *, gpu: Optional[Union[int, str]] = None):
+    def __init__(self, *, gpu: Optional[Union[int, str]] = None, gpu_memory_mib: Optional[int] = None):
         executable = _engine()
         args = [executable, 'session'] + (['--gpu', str(gpu)] if gpu is not None else [])
+        if gpu_memory_mib is not None:
+            args += ['--gpu-memory-mib', str(gpu_memory_mib)]
         try:
             self._process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              text=True, encoding='utf-8')
@@ -83,6 +85,8 @@ class Session:
         first picture available (one sample, no denoise), labelled; render again for the final."""
         body: dict[str, Any] = {'op': 'render', 'out': [p if isinstance(p, dict) else str(p) for p in ([out] if isinstance(out, (str, dict)) else out)]}
         for key, value in (set or {}).items():
+            if key in ('set.camera', 'render.camera'):
+                raise TypeError(f"unknown render-call field: {key}; use set={{'camera': 'NAME'}}")
             if key not in _CALL_KEYS:
                 raise TypeError('unknown render-call field: ' + key)
         if at is not None:

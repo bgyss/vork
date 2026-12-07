@@ -150,6 +150,50 @@ mod tests {
         plan.image_time_exact(&samples,time,"plate",time.clone())
     }
     #[test]
+    fn exact_step_pulses_inside_one_float_time_set_the_layer_weight() -> Result<()> {
+        // Two exact requests that both read numeric scene time 64.5 s. Layer
+        // A keys B's weight and B keys the rig layer's; only between their
+        // exact STEP keys is the rig layer on (audit 325 (4), audit 354 test 1).
+        let pulse = serde_json::json!([[0, 0], [0.5000001, 1], [0.5000002, 0], [1, 0]]);
+        let rig = serde_json::json!({"name": "rig", "weight": 0, "tracks": [{"path": ["nodes", "arm", "translation"], "keys": [[0, [1, 0, 0]]]}]});
+        let inside = ieee(64.5)? + Rational::new(5.into(), (1i64 << 25).into());
+        for (animation, on_inside) in [
+            // Chained pulses: both drivers must be on.
+            (serde_json::json!([
+                {"offset": -64, "tracks": [{"path": ["animation", "B", "weight"], "keys": pulse.clone(), "interpolation": "STEP"}]},
+                {"name": "B", "weight": 0, "offset": -64, "tracks": [{"path": ["animation", "rig", "weight"], "keys": pulse, "interpolation": "STEP"}]},
+                rig.clone(),
+            ]), 1.),
+            // Overlapping single switches: A turns B on at local 0.5000001 s
+            // and B turns the rig layer off at 0.5000002 s.
+            (serde_json::json!([
+                {"offset": -64, "tracks": [{"path": ["animation", "B", "weight"], "keys": [[0, 0], [0.5000001, 1]], "interpolation": "STEP"}]},
+                {"name": "B", "weight": 0, "offset": -64, "tracks": [{"path": ["animation", "rig", "weight"], "keys": [[0, 1], [0.5000002, 0]], "interpolation": "STEP"}]},
+                rig,
+            ]), 1.),
+        ] {
+            let scene: v2::Scene = vork_scene::v2::from_test_value(serde_json::json!({
+                "version": 2, "nodes": [{"type": "node", "name": "arm"}], "animation": animation.clone(),
+            }))?;
+            let mut plan = Plan::compile(&scene, std::path::Path::new("."))?;
+            plan.layers[2].tracks[0].node_targets.push(NodeBinding {
+                node: 0, property: v2::NodeProperty::Translation, base: Sample::numeric(vec![0.; 3]),
+            });
+            let events = plan.collider_events(&[0].into(), &Default::default(), &Default::default(),
+                &ieee(64.5)?, &ieee(65.)?)?;
+            assert_eq!(events.iter().filter(|(time, jump)| **jump && *time < &ieee(65.).unwrap()).count(), 2);
+            let mut samples = plan.samples();
+            for (time, on) in [(inside.clone(), on_inside), (ieee(64.5)?, 0.)] {
+                let time = Germ::point(time);
+                let numeric = time.numeric()?;
+                plan.sample_where_request(numeric, Some(&vork_time::Request::Exact(time)), &mut samples, |_| true)?;
+                assert_eq!(numeric, 64.5);
+                assert_eq!(samples.layer_weights[2], on, "{animation}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn linked_hour_identity_has_no_frame_selection_errors() -> Result<()> {
         for (interpolation,keys) in [
             ("LINEAR", serde_json::json!([[0,0],[3600,3600]])),
@@ -298,13 +342,13 @@ impl LayerTimes {
         let t = if layer.owner_node.is_some() {
             let Some(owner) = owner else { return Ok(None) };
             let projection = &self.projection[layer.exact_domain];
-            if let Some(t) = projection.get() { t } else {
+            let t = if let Some(t) = projection.get() { t } else {
                 let t = self.remaps.read(layer, owner)?.numeric()?;
                 projection.set(Some(t));
                 t
-            }
-        } else { layer.source.offset + scene * layer.source.speed };
-        let t = layer.looped(t);
+            };
+            layer.looped(t)
+        } else { layer.scene_local(scene) };
         slot.set(Some(t));
         Ok(Some(t))
     }
@@ -347,6 +391,13 @@ impl Plan {
 }
 
 impl CompiledLayer {
+    pub(super) fn numeric_loop_span(&self) -> Result<Option<(Rational, Rational)>> {
+        match self.span {
+            Some((a, b)) if self.source.looping && b > a => Ok(Some((ieee(a)?, ieee(b)?))),
+            _ => Ok(None),
+        }
+    }
+
     /// The exact span a looping layer's clock wraps over.
     pub(super) fn loop_span(&self)->Option<&(Rational,Rational)> {
         if !self.source.looping {return None}
@@ -361,7 +412,7 @@ impl CompiledLayer {
 impl Plan {
     pub fn has_camera_tracks(&self)->bool {self.camera_tracks}
     pub fn camera_at_request(&self,time:&vork_time::Request,fallback:usize)->Result<usize> {
-        if !self.has_camera_tracks() {return Ok(fallback)}
+        if !self.plays_camera_cuts() {return Ok(fallback)}
         let mut samples=self.samples();
         let numeric=match time {vork_time::Request::Exact(t)=>t.numeric_side()?,_=>time.numeric()?};
         self.sample_where_request(numeric,Some(time),&mut samples,|track|track.camera_keys.is_some())?;
@@ -371,6 +422,7 @@ impl Plan {
         self.camera_selection(samples,time)?.map(|name|self.cameras.get(name).copied().context("camera track must refer to installed camera")).unwrap_or(Ok(fallback))
     }
     pub(super) fn camera_selection<'a>(&'a self,samples:&Samples,time:&vork_time::Request)->Result<Option<&'a str>> {
+        if !self.plays_camera_cuts() { return Ok(None); }
         let mut result=None;
         let mut index=0;
         let request = OnceLock::new();
@@ -443,12 +495,190 @@ impl CompiledLayer {
     }
 }
 impl Plan {
+    /// Pose keys crossed by a named mesh or one of its transform ancestors.
+    /// The same affine layer clock and exact STEP times drive pose sampling.
+    pub(crate) fn collider_events(&self, nodes: &std::collections::BTreeSet<usize>, embedded: &std::collections::BTreeSet<(usize,usize)>,
+        materials: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, lo: &Rational, hi: &Rational) -> Result<std::collections::BTreeMap<Rational, bool>> {
+        let mut events = std::collections::BTreeMap::new();
+        let active = self.active_collider_layers(
+            Germ::point(lo.clone()).numeric()?.next_down(),
+            Germ::point(hi.clone()).numeric()?.next_up(),
+        );
+        let drives_pose = |track: &PropertyTrack| {
+            track.node_targets.iter().any(|binding| nodes.contains(&binding.node)
+                    && matches!(binding.property, v2::NodeProperty::Translation | v2::NodeProperty::Rotation
+                        | v2::NodeProperty::Scale | v2::NodeProperty::Target | v2::NodeProperty::RigWeight(_) | v2::NodeProperty::MorphWeight(_)))
+                    || track.asset_targets.iter().any(|target|embedded.contains(&(target.asset,target.node)))
+                    || matches!(&track.target, Some(v2::TrackTarget::Material { material, input })
+                        if materials.get(material).is_some_and(|fields| fields.contains(input)))
+        };
+        // Weight tracks can drive other weight tracks. Their targets follow
+        // them in evaluation order, so one reverse pass finds all ancestors.
+        let mut needed = std::collections::BTreeSet::new();
+        for (id, layer) in self.layers.iter().enumerate().rev() {
+            if layer.tracks.iter().any(|t| drives_pose(t) ||
+                t.weight_target.is_some_and(|target| needed.contains(&target))) {
+                needed.insert(id);
+            }
+        }
+        for (layer, active) in self.layers.iter().zip(active) {
+            if !active { continue; }
+            let speed = ieee(layer.source.speed)?;
+            if speed == Rational::from_integer(0.into()) { continue; }
+            let offset = ieee(layer.source.offset)?;
+            let numeric_span = layer.numeric_loop_span()?;
+            let span = layer.loop_span().or(numeric_span.as_ref());
+            let period = span.map(|(a,b)| (b-a)/&speed)
+                .map(|p| if p < Rational::from_integer(0.into()) { -p } else { p });
+            let a = lo * &speed + &offset;
+            let b = hi * &speed + &offset;
+            let (first,last) = if a <= b { (a,b) } else { (b,a) };
+            let windows = if let Some((start,end)) = span {
+                if &last - &first >= end - start {
+                    vec![(start.clone(),end.clone())]
+                } else {
+                    let left = Germ::point(first).euclidean_loop(start,end)?.value().clone();
+                    let right = Germ::point(last).euclidean_loop(start,end)?.value().clone();
+                    if left <= right { vec![(left,right)] }
+                    else { vec![(start.clone(),right),(left,end.clone())] }
+                }
+            } else { vec![(first,last)] };
+            for track in &layer.tracks {
+                if !drives_pose(track) && !track.weight_target.is_some_and(|id| needed.contains(&id)) { continue; }
+                let mut record = |key:Rational, discontinuous:bool| -> Result<()> {
+                    if span.is_some_and(|(a,b)| &key < a || &key >= b) { return Ok(()); }
+                    let jump = discontinuous || span.is_some_and(|(a,_)| a == &key);
+                    let mut occurrence = CameraEvent::new((key-&offset)/&speed,period.clone(),lo,hi,true);
+                    while let Some(time) = occurrence.next.as_ref() {
+                        if time > lo {
+                            *events.entry(time.clone()).or_default() |= jump;
+                            anyhow::ensure!(events.len() <= 4096, "collider crosses more than 4096 pose keys in one tick");
+                        }
+                        occurrence.advance(lo,hi,true);
+                    }
+                    Ok(())
+                };
+                // Another track can own the first key in this layer. Its seam
+                // still changes the clock of every collider-driving track.
+                if let Some((start, _)) = span {
+                    record(start.clone(), true)?;
+                }
+                let Channel::Numeric(curve) = &track.channel else {
+                    if let Some(keys) = &track.discrete_keys {
+                        let keys = keys.exact_keys();
+                        for (lo, hi) in &windows {
+                            for key in &keys[keys.partition_point(|k| k < lo)..keys.partition_point(|k| k <= hi)] {
+                                record(key.clone(), true)?;
+                            }
+                        }
+                    }
+                    continue;
+                };
+                let discrete = track.discrete_keys.as_ref();
+                // Keep the bracketing segments for extrema and angular subdivisions.
+                // STEP keys retain their exact authored times even when f32 keys coincide.
+                for (first,last) in &windows {
+                    let (start,end) = if let Some(keys) = discrete {
+                        let times = keys.exact_keys();
+                        (times.partition_point(|t| t < first), times.partition_point(|t| t <= last))
+                    } else {
+                        let low = Germ::point(first.clone()).numeric()?.next_down();
+                        let high = Germ::point(last.clone()).numeric()?.next_up();
+                        (curve.times.partition_point(|&t| t < low), curve.times.partition_point(|&t| t <= high))
+                    };
+                    let range = start.saturating_sub(1)..end.saturating_add(1).min(curve.times.len());
+                    for index in range.clone() {
+                        let time = curve.times[index];
+                        let key = match discrete {
+                            Some(keys) => keys.exact_keys()[index].clone(),
+                            None => ieee(time)?,
+                        };
+                        record(key, discrete.is_some() && index != 0)?;
+                    }
+                    // A cubic can leave and return between identical authored keys.
+                    // Split at each component extremum before bounding its motion.
+                    if curve.interpolation == Interpolation::Cubic {
+                        let width = if curve.euler {3} else {curve.width};
+                        for (local,interval) in curve.times[range.clone()].windows(2).enumerate() {
+                            let index = range.start + local;
+                            let dt = f64::from(interval[1])-f64::from(interval[0]);
+                            for k in 0..width {
+                                let component = |key,part| f64::from(curve.values[(3*key+part)*width+k]);
+                                let a = component(index,1);
+                                let b = component(index+1,1);
+                                let m = dt*component(index,2);
+                                let n = dt*component(index+1,0);
+                                let c = 3.*(b-a)-2.*m-n;
+                                let d = 2.*(a-b)+m+n;
+                                let slope = 2.*c;
+                                let disc = slope*slope-12.*d*m;
+                                if disc<0. {continue;}
+                                let q = -0.5*(slope+disc.sqrt().copysign(slope));
+                                for u in [if d==0. {-m/slope} else {q/(3.*d)}, m/q] {
+                                    if u>0. && u<1. {
+                                        record(ieee((f64::from(interval[0])+u*dt) as f32)?,false)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Bound the angular arc before testing its spatial support.
+                    // Euler keys can encode many full turns with equal endpoints
+                    // in world space. Cubic derivative controls are the three
+                    // edges of its equivalent Bezier polygon, scaled by three.
+                    if curve.euler && curve.interpolation != Interpolation::Step {
+                        let cubic = curve.interpolation == Interpolation::Cubic;
+                        for (local,interval) in curve.times[range.clone()].windows(2).enumerate() {
+                            let index = range.start + local;
+                            let dt = f64::from(interval[1])-f64::from(interval[0]);
+                            use num_traits::ToPrimitive;
+                            let start = ieee(interval[0])?;
+                            let end = ieee(interval[1])?;
+                            let left = first.max(&start).clone();
+                            let right = last.min(&end).clone();
+                            if right <= left { continue; }
+                            let width = &right - &left;
+                            let span = end - &start;
+                            let unit = |v: &Rational| ((v - &start) / &span).to_f64().context("Euler key fraction");
+                            let (u,v) = (unit(&left)?,unit(&right)?);
+                            let mut angle = 0.;
+                            for k in 0..3 {
+                                let value = |key:usize,part:usize| f64::from(curve.values[
+                                    (key*(if cubic {3} else {1})+part)*3+k]);
+                                let delta = value(index+1,usize::from(cubic))-value(index,usize::from(cubic));
+                                angle += if cubic {
+                                    let outgoing = dt*value(index,2);
+                                    let incoming = dt*value(index+1,0);
+                                    // The derivative is quadratic. Its three Bernstein
+                                    // controls on [u,v] bound every derivative there.
+                                    let middle = 3.*delta-outgoing-incoming;
+                                    let control = |a:f64,b:f64| (1.-b)*((1.-a)*outgoing+a*middle)
+                                        + b*((1.-a)*middle+a*incoming);
+                                    control(u,u).abs().max(control(u,v).abs()).max(control(v,v).abs())
+                                } else {delta.abs()};
+                            }
+                            let fraction = &width / &span;
+                            let divisions = (angle * fraction.to_f64().context("Euler interval width")?
+                                / std::f64::consts::FRAC_PI_2).ceil();
+                            anyhow::ensure!(divisions<=4096.,"collider angular path exceeds 4096 quarter turns in one tick");
+                            for part in 1..divisions as u32 {
+                                record(&left + &width * Rational::new(part.into(), (divisions as u32).into()), false)?;
+                            }
+                        }
+                    }
+
+                }
+            }
+        }
+        Ok(events)
+    }
+
     /// Clamp to the connected camera ownership interval containing nominal.
     /// STEP controls and camera keys are lazy affine event streams. Numeric
     /// activation runs partition each STEP interval before camera events are
     /// considered, so inactive or overwritten tracks do no repeated-loop work.
     pub fn clamp_camera_request(&self,nominal:&Germ,target:&Germ,fallback:usize)->Result<Germ> {
-        if target==nominal || !self.has_camera_tracks() {return Ok(target.clone())}
+        if target==nominal || !self.plays_camera_cuts() {return Ok(target.clone())}
         let forward=target.compare(nominal).is_ge();
         let (lo,hi)=if forward {(nominal.value(),target.value())}else{(target.value(),nominal.value())};
         let low=Germ::point(lo.clone()).numeric()?.max(0.).next_down().max(0.);
@@ -652,6 +882,74 @@ mod discrete_tests {
         {"path":["render","background"],"interpolation":"STEP","keys":[[0,[1,0,0]],[0.5,[0,0,1]]]},
         {"path":["nodes","cam","translation"],"keys":[[0,[0,0,0]],[1,[2,0,0]]]}
     ])}
+    #[test]
+    fn baked_collider_events_follow_the_local_tick_across_a_reverse_wrap() -> Result<()> {
+        let keys: Vec<_> = (0..1024).map(|i| serde_json::json!([i,[i,0,0]])).collect();
+        let mut plan = plan(serde_json::json!({
+            "loop":true, "speed":-1,
+            "tracks":[{"path":["nodes","cam","translation"], "keys":keys}]
+        }))?;
+        plan.layers[0].tracks[0].node_targets.push(NodeBinding {
+            node: 0, property: v2::NodeProperty::Translation, base: Sample::numeric(vec![0.; 3]),
+        });
+        let nodes = std::collections::BTreeSet::from([0]);
+        let events = plan.collider_events(&nodes, &Default::default(), &Default::default(), &ieee(-1.5)?, &ieee(1.5)?)?;
+        let times: Vec<_> = events.keys().cloned().collect();
+        assert_eq!(times, [ieee(-1.)?, ieee(0.)?, ieee(1.)?]);
+        assert_eq!(events.get(&ieee(0.)?), Some(&true));
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_wall_repeats_interior_keys_and_seams_owned_by_another_track() -> Result<()> {
+        let mut plan = plan(serde_json::json!({"loop":true,"tracks":[
+            {"path":["nodes","cam","translation"],"keys":[[0.25,[0,0,0]],[0.75,[1,0,0]]]},
+            {"path":["render","background"],"keys":[[0,[0,0,0]],[1,[1,1,1]]]}
+        ]}))?;
+        plan.layers[0].tracks[0].node_targets.push(NodeBinding {
+            node: 0, property: v2::NodeProperty::Translation, base: Sample::numeric(vec![0.; 3]),
+        });
+        let events = plan.collider_events(&[0].into(), &Default::default(), &Default::default(), &ieee(1.)?, &ieee(2.)?)?;
+        assert_eq!(events, [(ieee(1.25)?, false), (ieee(1.75)?, false), (ieee(2.)?, true)].into());
+        Ok(())
+    }
+
+    #[test]
+    fn slow_euler_collider_events_only_partition_the_requested_tick() -> Result<()> {
+        for speed in [-1, 1] {
+            let mut plan = plan(serde_json::json!({"speed":speed,"offset":1800,"tracks":[
+                {"path":["nodes","cam","rotation"],"keys":[[0,{"euler":[0,0,0]}],
+                    [3600,{"euler":[0,0,22619.5]}]]}
+            ]}))?;
+            plan.layers[0].tracks[0].node_targets.push(NodeBinding {
+                node: 0, property: v2::NodeProperty::Rotation, base: Sample::numeric(vec![0.,0.,0.,1.]),
+            });
+            let events = plan.collider_events(&[0].into(), &Default::default(), &Default::default(),
+                &ieee(0.)?, &ieee(1./60.)?)?;
+            assert!(events.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_loop_has_no_collider_events() -> Result<()> {
+        let mut plan = plan(serde_json::json!({
+            "weight":0,"loop":true,"speed":16384,
+            "tracks":[{"path":["nodes","cam","translation"],
+                       "keys":[[0,[0,0,0]],[1,[1,0,0]]]}]
+        }))?;
+        plan.layers[0].tracks[0].node_targets.push(NodeBinding {
+            node: 0, property: v2::NodeProperty::Translation, base: Sample::numeric(vec![0.; 3]),
+        });
+        let nodes = std::collections::BTreeSet::from([0]);
+        let events = plan.collider_events(&nodes, &Default::default(), &Default::default(), &ieee(0.)?, &ieee(1.)?)?;
+        assert!(events.is_empty());
+        plan.layers[0].source.weight = 1.;
+        let short = plan.collider_events(&nodes, &Default::default(), &Default::default(), &ieee(0.)?, &ieee(1./8192.)?)?;
+        assert!(!short.is_empty(), "the active layer must contribute loop boundaries");
+        Ok(())
+    }
+
     #[test]
     fn one_sided_discrete_keys_leave_continuous_evaluation_at_endpoint()->Result<()> {
         let plan=plan(serde_json::json!({"tracks":tracks()}))?;

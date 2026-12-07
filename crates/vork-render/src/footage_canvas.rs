@@ -1,5 +1,6 @@
 //! Read ahead on the decoder pipe and publish immutable canvas pixels. The world
 //! texture consumer samples the deep intermediate and uses its own session.
+use std::io::Write as _;
 use super::footage::{DecoderProcess, Video};
 use anyhow::{Context, Result};
 #[cfg(test)]
@@ -198,7 +199,7 @@ impl CanvasDecoder {
         })();
         match frame {
             Ok(texture) => {
-                if std::env::var_os("MODA_PIPELINE_STATS").is_some() { eprintln!("canvas movie native ordinal={index}"); }
+                if std::env::var_os("MODA_PIPELINE_STATS").is_some() { let _ = writeln!(std::io::stderr(), "canvas movie native ordinal={index}"); }
                 Ok(Some(moda_assets::AssetEntry::DeviceFrame(
                 moda_assets::ExternalImageMeta {
                     width: video.size[0],
@@ -210,8 +211,7 @@ impl CanvasDecoder {
             ))) },
             Err(err) => {
                 loss.check()?;
-                eprintln!(
-                    "movie {} frame {index}: using portable decoder ({err})",
+                let _ = writeln!(std::io::stderr(), "movie {} frame {index}: using portable decoder ({err})",
                     video.path.display()
                 );
                 self.native = None;
@@ -257,7 +257,7 @@ impl CanvasDecoder {
         straight: bool,
         limit: u32,
     ) -> Result<Arc<PreparedImage>> {
-        if std::env::var_os("MODA_PIPELINE_STATS").is_some() { eprintln!("canvas movie portable ordinal={index}"); }
+        if std::env::var_os("MODA_PIPELINE_STATS").is_some() { let _ = writeln!(std::io::stderr(), "canvas movie portable ordinal={index}"); }
         video.check_limit(limit)?;
         let hardware = video.hardware && !self.software_only;
         let mut result = self.read_frame(video, index, straight, hardware, false);
@@ -268,8 +268,7 @@ impl CanvasDecoder {
         }
         match result {
             Err(error) if hardware => {
-                eprintln!(
-                    "movie {} frame {index}: retrying with software decode ({error:#})",
+                let _ = writeln!(std::io::stderr(), "movie {} frame {index}: retrying with software decode ({error:#})",
                     video.path.display()
                 );
                 self.software_only = true;

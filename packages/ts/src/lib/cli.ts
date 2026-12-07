@@ -1,16 +1,17 @@
 import { engine, launchError } from './engine.js';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 
 /** Run `vork std FUNCTION -` (VORK_BIN overrides the executable); failures carry the CLI's message. */
-export function stdCommand(name: string, argument: unknown, library = 'std'): unknown {
-  try {
-    return JSON.parse(execFileSync(engine(), [library, name, '-'], {
-      input: JSON.stringify(argument), encoding: 'utf8', maxBuffer: library === 'geo' ? Infinity : 64 * 1024 * 1024,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }));
-  } catch (error) {
-    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
-    if (!stderr) launchError(error);
-    throw new Error(`vork ${library} ${name}: ${stderr}`, { cause: error });
+export function stdCommand(name: string, argument: unknown, library = 'std', flags: string[] = []): unknown {
+  const reply = spawnSync(engine(), [library, name, '-', ...flags], {
+    input: JSON.stringify(argument), encoding: 'utf8', maxBuffer: Infinity,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  if (reply.error) launchError(reply.error);
+  if (reply.status !== 0) {
+    const message = reply.stderr.trim() || `process ended with ${reply.signal ?? reply.status}`;
+    throw new Error(`vork ${library} ${name}: ${message}`);
   }
+  if (library === 'sim' && reply.stderr) process.stderr.write(reply.stderr);
+  return JSON.parse(reply.stdout);
 }

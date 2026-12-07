@@ -5,6 +5,15 @@
 use crate::*;
 use std::fmt::Write as _;
 
+/// One compact point row's TLAS placement: its pose's first word and, for a
+/// disc row, its frame (u, v, normal as three vec4s) in a per-row frame buffer.
+#[derive(Clone)]
+pub(crate) struct PointPose {
+    pub poses: wgpu::Buffer,
+    pub word: u32,
+    pub frame: Option<(wgpu::Buffer, u32)>,
+}
+
 pub(crate) struct Placement {
     pub buffer: wgpu::Buffer,
     pub references: Vec<wgpu::Blas>,
@@ -176,7 +185,7 @@ impl Placement {
         objects: &wgpu::Buffer,
         instances: &[(u32,bool,u32,bool,wgpu::Blas)],
         retained: &Pipelines,
-        point_poses: &[Option<(wgpu::Buffer,u32)>],
+        point_poses: &[Option<PointPose>],
         instance_options: &[InstanceOptions],
     ) -> Result<Self> {
         ensure!(instance_options.len()==instances.len(),"triangle sidedness mapping length differs from TLAS");
@@ -246,14 +255,16 @@ impl Placement {
                 entry(2, buffer.as_entire_binding()),
             ],
         });
-        let mut point_groups:Vec<(wgpu::Buffer,Vec<[u32;4]>)>=Vec::new();
+        let mut point_groups:Vec<(wgpu::Buffer,Option<wgpu::Buffer>,Vec<[u32;4]>)>=Vec::new();
         for (slot,pose) in point_poses.iter().enumerate() {
-            let Some((poses,row))=pose else {continue};
-            let index=point_groups.iter().position(|(b,_)|b==poses).unwrap_or_else(||{point_groups.push((poses.clone(),Vec::new()));point_groups.len()-1});
-            point_groups[index].1.push([slot as u32,instances[slot].0,*row,0]);
+            let Some(PointPose {poses,word,frame})=pose else {continue};
+            let frames=frame.as_ref().map(|(buffer,_)|buffer);
+            let index=point_groups.iter().position(|(b,f,_)|b==poses && f.as_ref()==frames)
+                .unwrap_or_else(||{point_groups.push((poses.clone(),frames.cloned(),Vec::new()));point_groups.len()-1});
+            point_groups[index].2.push([slot as u32,instances[slot].0,*word,frame.as_ref().map_or(0,|(_,at)|*at)]);
         }
         let mut points=Vec::new();
-        for (poses,rows) in point_groups {
+        for (poses,frames,rows) in point_groups {
             let count=rows.len() as u32;
             let width=count.div_ceil(64).min(r.device.limits().max_compute_workgroups_per_dimension);
             let mut code=format!(r#"
@@ -263,6 +274,7 @@ impl Placement {
 @group(0) @binding(1) var<storage,read> mapping:array<vec4<u32>>;
 @group(0) @binding(2) var<storage,read_write> descriptors:array<u32>;
 @group(0) @binding(3) var<storage,read> poses:array<u32>;
+{frame_binding}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{
     let i=gid.x+gid.y*{dispatch_width}u;if(i>={count}u) {{return;}}
     let map=mapping[i];let pose=bitcast<vec4<f32>>(vec4<u32>(poses[map.z],poses[map.z+1u],poses[map.z+2u],poses[map.z+3u]));
@@ -270,19 +282,26 @@ impl Placement {
     let base=map.x*{words}u;
     var mask=(descriptors[base+{mask_word}u]>>{mask_shift}u)&255u;
     let radius=pose.w*0.5;
-    for(var row=0u;row<3u;row++) {{let original=rows[row];rows[row]=vec4<f32>(original.xyz*radius,dot(original.xyz,pose.xyz)+original.w);}}
+    // A disc row turns the shared unit shape into its frame (u, v, normal).
+    var axes=mat3x3<f32>(vec3(1.,0.,0.),vec3(0.,1.,0.),vec3(0.,0.,1.));
+    {frame_load}
+    for(var row=0u;row<3u;row++) {{let original=rows[row];rows[row]=vec4<f32>((original.xyz*axes)*radius,dot(original.xyz,pose.xyz)+original.w);}}
     let determinant=dot(rows[0].xyz,cross(rows[1].xyz,rows[2].xyz));
     if(!(radius>0.) || determinant==0. || !finite_f32(determinant) || !finite4(pose) || !finite4(rows[0]) || !finite4(rows[1]) || !finite4(rows[2])) {{mask=0u;}}
     if(mask==0u) {{rows=mat3x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.));}}
-"#,finite_checks=crate::compute::FINITE_WGSL,object_abi=crate::object_abi::wgsl("Object"),dispatch_width=width*64,words=layout.stride/4,mask_word=layout.mask,mask_shift=layout.mask_shift);
+"#,finite_checks=crate::compute::FINITE_WGSL,object_abi=crate::object_abi::wgsl("Object"),dispatch_width=width*64,words=layout.stride/4,mask_word=layout.mask,mask_shift=layout.mask_shift,
+                frame_binding=if frames.is_some() {"@group(0) @binding(4) var<storage,read> frames:array<vec4<f32>>;"} else {""},
+                frame_load=if frames.is_some() {"axes=mat3x3<f32>(frames[map.w].xyz,frames[map.w+1u].xyz,frames[map.w+2u].xyz);"} else {""});
             for (coefficient,offset) in layout.transform.into_iter().enumerate() {
                 writeln!(code,"descriptors[base+{offset}u]=bitcast<u32>(rows[{}][{}]);",coefficient/4,coefficient%4)?;
             }
             writeln!(code,"descriptors[base+{}u]=(descriptors[base+{}u]&{}u)|(mask<<{}u);}}",layout.mask,layout.mask,!(255u32<<layout.mask_shift),layout.mask_shift)?;
-            let pipeline=crate::compute::pipeline_layout(r,&code,"compact point TLAS placement",&[Some(true),Some(true),Some(false),Some(true)],"main");
+            let bindings:&[Option<bool>]=if frames.is_some() {&[Some(true),Some(true),Some(false),Some(true),Some(true)]} else {&[Some(true),Some(true),Some(false),Some(true)]};
+            let pipeline=crate::compute::pipeline_layout(r,&code,"compact point TLAS placement",bindings,"main");
             let mapping=init(&r.device,"point placement mapping",bytemuck::cast_slice(&rows),wgpu::BufferUsages::STORAGE);
-            let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("compact point TLAS placement"),layout:&pipeline.get_bind_group_layout(0),entries:&[
-                entry(0,objects.as_entire_binding()),entry(1,mapping.as_entire_binding()),entry(2,buffer.as_entire_binding()),entry(3,poses.as_entire_binding())]});
+            let mut entries=vec![entry(0,objects.as_entire_binding()),entry(1,mapping.as_entire_binding()),entry(2,buffer.as_entire_binding()),entry(3,poses.as_entire_binding())];
+            if let Some(frames)=&frames {entries.push(entry(4,frames.as_entire_binding()));}
+            let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("compact point TLAS placement"),layout:&pipeline.get_bind_group_layout(0),entries:&entries});
             points.push((pipeline,group,count,width));
         }
         let software_masked = if r.adapter_info.device_type == wgpu::DeviceType::Cpu {

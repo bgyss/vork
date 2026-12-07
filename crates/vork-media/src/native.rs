@@ -1,5 +1,6 @@
 //! Owns the libav demux cursor from stream discovery through the last indexed picture.
 use crate::{MediaRevision, NativeMatrix, Picture, Streams, revision::pixel_tool};
+use vork_limits::media::{INCOMPLETE_SCAN_LIMIT, PICTURE_READ_AHEAD};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -221,12 +222,6 @@ unsafe fn string(value: *const c_char) -> Option<String> {
 fn time(ticks: i64, num: i32, den: i32) -> Option<String> {
     (ticks != i64::MIN).then(|| format!("{:.6}", (f64::from(num) / f64::from(den)) * ticks as f64))
 }
-
-/// Retain the decoder's read-ahead with a bounded queue of picture facts.
-const PICTURE_READ_AHEAD: usize = 256;
-// Broken inputs with a known short prefix must emit their demux/decoder
-// diagnostics during admission. Bound the extra decode to two queuefuls.
-const INCOMPLETE_SCAN_LIMIT: i32 = 2 * PICTURE_READ_AHEAD as i32;
 
 type PictureResult = Result<Option<Picture>>;
 

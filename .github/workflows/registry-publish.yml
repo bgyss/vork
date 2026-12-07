@@ -11,12 +11,17 @@
 # Dispatch in the public repository at a published release tag, or select main
 # and enter the published tag to use updated tooling with earlier release files.
 name: Publish approved registry assets
+run-name: Registry ${{ inputs.registry }} for ${{ inputs.tag || github.ref_name }} (receipt ${{ inputs.manifest_sha256 }}, dry run ${{ inputs.dry_run }})
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Published release tag (vX.Y.Z), required when dispatching on main
         type: string
+      manifest_sha256:
+        description: Tested manifest SHA-256 retained in the approved release record
+        type: string
+        required: true
       registry:
         description: Registry to publish (select one to finish after a partial failure)
         type: choice
@@ -28,6 +33,8 @@ on:
         default: true
 permissions:
   contents: read
+env:
+  MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
 concurrency:
   group: registry-${{ github.ref == 'refs/heads/main' && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
@@ -64,7 +71,10 @@ jobs:
       - name: Verify the complete set of tested registry files
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        run: python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json --version "$VERSION"
+        run: |
+          set -euo pipefail
+          python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json \
+            --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: tested-registry-files
@@ -103,7 +113,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          python3 ../scripts/registry_plan.py --dist . --manifest tested-manifest.json --version "$VERSION" --publish-npm
+          python3 ../scripts/registry_plan.py --dist . --manifest tested-manifest.json --version "$VERSION" --publish-npm --manifest-sha256 "$MANIFEST_SHA256"
 
   pypi:
     needs: plan
@@ -126,12 +136,15 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json --version "$VERSION" --prepare-pypi common
-          if [[ -d common ]]; then
-            echo "pending=true" >> "$GITHUB_OUTPUT"
+          staging=$(mktemp -d .pypi-upload.XXXXXXXX)
+          python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json \
+            --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" --prepare-pypi "$staging/wheels"
+          if [[ -d "$staging/wheels" ]]; then
+            echo "packages_dir=$staging/wheels" >> "$GITHUB_OUTPUT"
           fi
       - name: Publish the common wheel
-        if: steps.wheel.outputs.pending == 'true'
+        if: steps.wheel.outputs.packages_dir != ''
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: common/
+          packages-dir: ${{ steps.wheel.outputs.packages_dir }}
+          repository-url: https://upload.pypi.org/legacy/

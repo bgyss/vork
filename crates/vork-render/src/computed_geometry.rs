@@ -5,13 +5,26 @@ use std::{collections::BTreeSet, fmt::Write};
 use vork_scene::v2;
 
 pub(crate) fn dynamic(scene: &Scene, g: &v2::Geometry) -> bool {
-    if matches!(g.topology, v2::Topology::Volume | v2::Topology::Implicit) { return false; }
-    g.take.is_some() || g.status.is_some() || g.count.is_some() || g.attributes.values().chain(g.widths.iter()).chain(g.ids.iter())
-        .any(|name|crate::compute::writes_buffer(scene,name))
+    scene.computed_geometry(g)
 }
 /// Membership and shading streams cannot invalidate authored spatial bounds.
 pub(crate) fn spatial(scene: &Scene, g: &v2::Geometry) -> bool {
-    g.take.is_some() || g.attributes.get("POSITION").into_iter().chain(g.widths.iter()).chain(g.status.iter().map(|s| &s.buffer)).any(|name|crate::compute::writes_buffer(scene,name))
+    g.take.is_some() || g.attributes.get("POSITION").into_iter().chain(g.widths.iter()).chain(g.status.iter().map(|s| &s.buffer)).any(|name|scene.writes_buffer(name))
+}
+
+/// One offset per vertex plus a sentinel, three index triples per face,
+/// optional source rows, and the immutable rest frames.
+fn admit_triangle_incidents(limits: &wgpu::Limits, vertices: u32, triangles: usize, rows: usize, rest: usize) -> Result<()> {
+    let bytes = (u128::from(vertices) + 1 + 9 * triangles as u128 + rows as u128 + 10 * rest as u128) * 4;
+    gpu_memory::storage_binding(limits, "computed triangle incidents", bytes.try_into().context("incident buffer exceeds u64 addressing")?, "reduce mesh density")
+}
+
+#[cfg(vork_private_tests)]
+#[test]
+fn soft_visual_incident_binding_limit() {
+    let limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..Default::default() };
+    assert!(admit_triangle_incidents(&limits, 1_200_000, 2_400_000, 1_200_000, 1_200_000).is_err());
+    assert!(admit_triangle_incidents(&limits, 1_200_000, 2_400_000, 1_200_000, 0).is_ok());
 }
 
 type History = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<compute::ComputeTimeKey, Vec<wgpu::Buffer>>>>;
@@ -35,6 +48,49 @@ pub(crate) struct Mesh {
     historical_attributes: bool,
     status_message: Option<String>,
 }
+/// One computed geometry's GPU bounds record, in u32 words. The host reads
+/// and the generated gather writes it only through these names (`wgsl`).
+pub(crate) struct Bounds;
+impl Bounds {
+    /// Ordered-float minimum, three words (`BoundsPublication` reads 0..6).
+    const MIN: u32 = 0;
+    /// Ordered-float maximum, three words.
+    const MAX: u32 = 3;
+    /// Validation flags: `OVER_CAPACITY`, `NONFINITE`, `DUPLICATE_ID`.
+    pub(crate) const FLAGS: u32 = 6;
+    /// The previous pose's live count.
+    const PREVIOUS_COUNT: u32 = 7;
+    /// Solver status (maximum over the frame).
+    pub(crate) const STATUS: u32 = 8;
+    /// A pulled point draw's live vertex count (`PointDraws`).
+    pub(crate) const POINT_VERTICES: u32 = 9;
+    const WORDS: u32 = 10;
+    pub(crate) const OVER_CAPACITY: u32 = 1;
+    const NONFINITE: u32 = 2;
+    const DUPLICATE_ID: u32 = 4;
+    /// Empty bounds (an inverted ordered-float box); every other word zero.
+    const EMPTY: [u32; Self::WORDS as usize] = {
+        let mut words = [0; Self::WORDS as usize];
+        let mut c = 0;
+        while c < 3 { words[(Self::MIN + c) as usize] = u32::MAX; c += 1; }
+        words
+    };
+    pub(crate) const fn byte(word: u32) -> u64 { word as u64 * 4 }
+    /// The record's word and flag names for the generated gather.
+    fn wgsl() -> String {
+        [("BOUNDS_MIN", Self::MIN), ("BOUNDS_MAX", Self::MAX), ("BOUNDS_FLAGS", Self::FLAGS),
+            ("BOUNDS_PREVIOUS_COUNT", Self::PREVIOUS_COUNT), ("BOUNDS_STATUS", Self::STATUS),
+            ("BOUNDS_POINT_VERTICES", Self::POINT_VERTICES), ("BOUNDS_OVER_CAPACITY", Self::OVER_CAPACITY),
+            ("BOUNDS_NONFINITE", Self::NONFINITE), ("BOUNDS_DUPLICATE_ID", Self::DUPLICATE_ID)]
+            .map(|(name, value)| format!("const {name}:u32={value}u;\n")).concat()
+    }
+    /// The diagnostic for a nonzero `FLAGS` word.
+    pub(crate) fn validation_message(flags: u32) -> &'static str {
+        if flags & Self::OVER_CAPACITY != 0 { "live count exceeds installed capacity" }
+        else if flags & Self::DUPLICATE_ID != 0 { "duplicate point identities in the live prefix" }
+        else { "nonfinite attribute or negative/nonfinite width" }
+    }
+}
 pub(crate) struct Frame {
     pub geometry: EvaluatedGeometry,
     bind: wgpu::BindGroup,
@@ -53,6 +109,7 @@ impl Mesh {
         names: &[String],
         buffers: &buffers::ProgramBuffers,
         historical_attributes: bool,
+        soft_visual: bool,
     ) -> Result<Self> {
         let points = matches!(g.topology, v2::Topology::Points);
         let curves = matches!(g.topology, v2::Topology::Curves);
@@ -60,7 +117,7 @@ impl Mesh {
         let point_capacity=buffers.bindings[&g.attributes["POSITION"]].count;
         if let Some(ids)=&g.ids {ensure!(buffers.bindings[ids].count==point_capacity && buffers.bindings[ids].width==1,"point ids must match POSITION capacity");}
         let id_slots=if identities {u64::from(point_capacity).checked_next_power_of_two().and_then(|n|n.checked_mul(2)).context("point identity table overflow")?} else {0};
-        let pose_base=id_slots*2;
+        let pose_base=if identities {2*(id_slots+1)} else {0};
         let identity_words=pose_base+if identities {u64::from(point_capacity)*5} else {0};
         if let Some(count) = &g.count {
             ensure!(
@@ -113,6 +170,7 @@ impl Mesh {
             }).collect()
         }).collect();
         let mut code = String::from(crate::compute::FINITE_WGSL);
+        code.push_str(&Bounds::wgsl());
         for (binding, page) in pages.iter().enumerate() {
             writeln!(
                 code,
@@ -151,7 +209,7 @@ impl Mesh {
                 float(name, i, 2)
             )
         };
-        let analytic=draw.procedural_points.as_ref().is_some_and(|shape|shape.sphere);
+        let analytic=draw.procedural_points.as_ref().is_some_and(|shape|shape.primitive.analytic());
         let count = if let Some(shape)=&draw.curves {u32::try_from(shape.controls.size()/16)?} else if points && !analytic {point_capacity} else {draw.vertex_count};
         let limits = r.device.limits();
         let bytes = u64::from(count) * if curves { 32 } else { 80 };
@@ -168,7 +226,7 @@ impl Mesh {
         let placed_points=points && !analytic;
         let point_vertices=if placed_points {
             let mesh=topology.unwrap();
-            (mesh.vertices.len()/mesh.point_centers.len()) as u32
+            (mesh.vertices.len() / if mesh.shared_point_shape { 1 } else { mesh.point_centers.len() }) as u32
         } else {0};
         let point_template=placed_points.then(|| {
             let mut words=vec![point_capacity,point_vertices];words.resize(2+point_capacity as usize*10,0);
@@ -178,6 +236,11 @@ impl Mesh {
         if let Some(template)=&point_template {gpu_memory::storage_binding(&limits,"compact point geometry",template.len() as u64*4, "reduce the point pool size")?;}
         // Point normals come from the immutable sphere. They never read triangle
         // adjacency; constructing it would replicate the shape for every point.
+        if !points && !curves {
+            let mesh = topology.context("computed mesh requires retained topology")?;
+            admit_triangle_incidents(&limits, count, mesh.indices.len() / 3, mesh.vertex_ids.len(),
+                if soft_visual { mesh.vertices.len() } else { 0 })?;
+        }
         let mut incidents = vec![Vec::new(); if points || curves {0} else {count as usize}];
         if !points && !curves {
             for tri in topology.unwrap().indices.chunks_exact(3) {
@@ -224,6 +287,14 @@ impl Mesh {
             )?;
         } else {
             code.push_str("fn source_row(i:u32)->u32 {return i;}\n");
+        }
+        if soft_visual {
+            let base = adjacency.len();
+            for vertex in &topology.context("missing soft visual rest topology")?.vertices {
+                adjacency.extend(vertex.POSITION.into_iter().chain(vertex.NORMAL).chain(vertex.TANGENT).map(f32::to_bits));
+            }
+            writeln!(code, "fn rest_word(i:u32,k:u32)->f32 {{return bitcast<f32>(incidents[{base}u+i*10u+k]);}}")?;
+            code.push_str("fn rest_vec(i:u32,k:u32)->vec3<f32> {return vec3<f32>(rest_word(i,k),rest_word(i,k+1u),rest_word(i,k+2u));}\n");
         }
         inputs.extend([
             draw.vertices.clone(),
@@ -293,17 +364,21 @@ impl Mesh {
         let width = groups.min(r.device.limits().max_compute_workgroups_per_dimension);
         writeln!(
             code,
-            "fn gather(index:u32,previous:bool) {{ if(index>={work_count}u) {{return;}} let live=min({live},{capacity}u); if(index==0u) {{if({live}>{capacity}u) {{atomicOr(&bounds[6],1u);}} if(previous) {{atomicStore(&bounds[7],live);}} }}"
+            "fn gather(index:u32,previous:bool) {{ if(index>={work_count}u) {{return;}} let live=min({live},{capacity}u); if(index==0u) {{if({live}>{capacity}u) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_OVER_CAPACITY);}} if(previous) {{atomicStore(&bounds[BOUNDS_PREVIOUS_COUNT],live);}} }}"
         )?;
         if let Some(status) = &g.status {
-            writeln!(code,"if(index==0u) {{atomicMax(&bounds[8],{});}}",load(&status.buffer,"0u",0))?;
+            writeln!(code,"if(index==0u) {{atomicMax(&bounds[BOUNDS_STATUS],{});}}",load(&status.buffer,"0u",0))?;
+        }
+        if draw.pulled_points {
+            let shape_indices = topology.unwrap().indices.len();
+            writeln!(code, "if(index==0u && !previous) {{atomicStore(&bounds[BOUNDS_POINT_VERTICES],live*{shape_indices}u);}}")?;
         }
         if curves {
-            code.push_str("var p=curve_control(index);if(!finite4(p) || p.w<0.) {atomicOr(&bounds[6],2u);p=vec4<f32>(0.);}
+            code.push_str("var p=curve_control(index);if(!finite4(p) || p.w<0.) {atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);p=vec4<f32>(0.);}
 ");
             code.push_str("let bits=bitcast<vec4<u32>>(p);for(var c=0u;c<4u;c++) {endpoints[index*8u+select(4u,0u,previous)+c]=bits[c];if(!previous) {vertices[index*4u+c]=bits[c];}}
 ");
-            code.push_str("if(!previous) {for(var c=0u;c<3u;c++) {atomicMin(&bounds[c],ordered(p[c]-p.w));atomicMax(&bounds[c+3u],ordered(p[c]+p.w));}}
+            code.push_str("if(!previous) {for(var c=0u;c<3u;c++) {atomicMin(&bounds[BOUNDS_MIN+c],ordered(p[c]-p.w));atomicMax(&bounds[BOUNDS_MAX+c],ordered(p[c]+p.w));}}
 ");
             let stride=draw.curve_attribute_stride;
             if stride==0 {
@@ -333,13 +408,13 @@ impl Mesh {
         }
         if let Some(ids)=g.ids.as_ref().filter(|_|identities) {
             let id=load(ids,"row",0);let width=float(g.widths.as_ref().unwrap(),"row",0);
-            writeln!(code,"if(previous) {{if(row<live) {{let o={pose_base}u+row*5u;let center=position(row);if(!finite3(center) || !finite_f32({width}) || {width}<0.) {{atomicOr(&bounds[6],2u);}} atomicStore(&identity[o],{id});atomicStore(&identity[o+1u],bitcast<u32>(center.x));atomicStore(&identity[o+2u],bitcast<u32>(center.y));atomicStore(&identity[o+3u],bitcast<u32>(center.z));atomicStore(&identity[o+4u],bitcast<u32>({width}));}} return;}} var prior_center=position(row);var prior_width={width};")?;
+            writeln!(code,"if(previous) {{if(row<live) {{let o={pose_base}u+row*5u;let center=position(row);if(!finite3(center) || !finite_f32({width}) || {width}<0.) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} atomicStore(&identity[o],{id});atomicStore(&identity[o+1u],bitcast<u32>(center.x));atomicStore(&identity[o+2u],bitcast<u32>(center.y));atomicStore(&identity[o+3u],bitcast<u32>(center.z));atomicStore(&identity[o+4u],bitcast<u32>({width}));}} return;}} var prior_center=position(row);var prior_width={width};")?;
             let saved = format!("{pose_base}u+(entry-1u)*5u");
             let read = format!("atomicLoad(&identity[{saved}])");
             let found = format!("let o={saved};prior_center=vec3<f32>(bitcast<f32>(atomicLoad(&identity[o+1u])),bitcast<f32>(atomicLoad(&identity[o+2u])),bitcast<f32>(atomicLoad(&identity[o+3u])));prior_width=bitcast<f32>(atomicLoad(&identity[o+4u]));");
-            let lookup = crate::row_identity::lookup("identity", 0, id_slots, &read, &found);
-            let other = load(ids,"claim.old_value-1u",0);
-            let claim = crate::row_identity::claim("identity", id_slots, id_slots, &other, "atomicOr(&bounds[6],4u);");
+            let lookup = crate::row_identity::lookup("identity", 0, id_slots, "atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])", &read, &found);
+            let other = load(ids,"entry-1u",0);
+            let claim = crate::row_identity::claim("identity", id_slots+1, id_slots, "live", &other, "atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_DUPLICATE_ID);");
             writeln!(code,"if(row<live) {{let id={id};{{{lookup}}}{{{claim}}}}}")?;
         }
         if placed_points {
@@ -349,7 +424,7 @@ impl Mesh {
             if identities {
                 code.push_str("point_poses[row*2u]=select(vec4<f32>(0.),vec4<f32>(prior_center,prior_width),row<live);\n");
             } else {
-                code.push_str("if(row>=atomicLoad(&bounds[7])) {point_poses[row*2u]=pose;}\n");
+                code.push_str("if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {point_poses[row*2u]=pose;}\n");
             }
             code.push_str("}}\n");
         }
@@ -365,11 +440,13 @@ impl Mesh {
             let shape=topology.map_or(&[][..],|mesh|&mesh.vertices[..point_vertices as usize]);
             let (lo,hi)=if analytic {(-Vec3::ONE,Vec3::ONE)} else {shape.iter().fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),|(lo,hi),v|(lo.min(Vec3::from(v.NORMAL)),hi.max(Vec3::from(v.NORMAL))))};
             let vector=|v:Vec3|format!("vec3<f32>({:?},{:?},{:?})",v.x,v.y,v.z);
-            writeln!(code,"if(row<live) {{let diameter={};let center=position(row);if(!finite_f32(diameter) || diameter<0. || !finite3(center) || !finite3(center+{}*diameter*0.5) || !finite3(center+{}*diameter*0.5)) {{atomicOr(&bounds[6],2u);}} else {{p=center;n=vec3<f32>(diameter,0.,0.);}}}}",float(g.widths.as_ref().unwrap(),"row",0),vector(lo),vector(hi))?;
+            writeln!(code,"if(row<live) {{let diameter={};let center=position(row);if(!finite_f32(diameter) || diameter<0. || !finite3(center) || !finite3(center+{}*diameter*0.5) || !finite3(center+{}*diameter*0.5)) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} else {{p=center;n=vec3<f32>(diameter,0.,0.);}}}}",float(g.widths.as_ref().unwrap(),"row",0),vector(lo),vector(hi))?;
         } else {
             code.push_str("p=position(i);\n");
             if let Some(normal) = g.attributes.get("NORMAL") {
                 writeln!(code, "n={};", vector(normal, "row"))?;
+            } else if soft_visual {
+                code.push_str(include_str!("soft_visual_frame.wgsl"));
             } else {
                 code.push_str("n=vec3<f32>(0.); for(var j=incidents[i];j<incidents[i+1u];j+=3u) {let a=position(incidents[j]);let b=position(incidents[j+1u]);let c=position(incidents[j+2u]);n+=cross(b-a,c-a);} if(dot(n,n)>0.) {n=normalize(n);} else {n=vec3<f32>(0.,1.,0.);}\n");
             }
@@ -384,10 +461,10 @@ impl Mesh {
                 )?;
             }
         }
-        code.push_str("if(!finite3(p) || !finite3(n) || !finite4(t)) {atomicOr(&bounds[6],2u);p=vec3<f32>(0.);n=vec3<f32>(0.,1.,0.);t=vec4<f32>(0.);}\n");
+        code.push_str("if(!finite3(p) || !finite3(n) || !finite4(t)) {atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);p=vec3<f32>(0.);n=vec3<f32>(0.,1.,0.);t=vec4<f32>(0.);}\n");
         if placed_points {
             code.push_str("if(previous) {point_poses[row*2u]=vec4<f32>(p,n.x);} else {point_poses[row*2u+1u]=vec4<f32>(p,n.x);\n");
-            if !identities {code.push_str("if(row>=atomicLoad(&bounds[7])) {point_poses[row*2u]=vec4<f32>(p,n.x);}\n");}
+            if !identities {code.push_str("if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {point_poses[row*2u]=vec4<f32>(p,n.x);}\n");}
             code.push_str("}\n");
         }
         if identities {code.push_str("var prior=p; if(row<live) {prior=prior_center;}\n");}
@@ -409,11 +486,11 @@ impl Mesh {
                 let prior=if offset<3 {format!("prior.{}",["x","y","z"][offset])} else if offset==3 {"prior_width".to_owned()} else {expr.to_string()};
                 writeln!(code,"endpoints[i*20u+{offset}u]=bitcast<u32>({prior});")?;
             } else if points {
-                writeln!(code,"if(row>=atomicLoad(&bounds[7])) {{endpoints[i*20u+{offset}u]=bitcast<u32>({expr});}}")?;
+                writeln!(code,"if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {{endpoints[i*20u+{offset}u]=bitcast<u32>({expr});}}")?;
             }
             code.push_str("}\n");
         }
-        let source_attribute=if points && !analytic {format!("i*{point_vertices}u")} else {"i".to_owned()};
+        let source_attribute=if draw.pulled_points {"0u".to_owned()} else if points && !analytic {format!("i*{point_vertices}u")} else {"i".to_owned()};
         if historical_attributes {
             writeln!(code,"let attribute_at=i*{stride}u*2u+select({stride}u,0u,previous); for(var c=0u;c<{stride}u;c++) {{let value=source_attributes[({source_attribute})*{stride}u+c];attribute_history[attribute_at+c]=value;if(!previous) {{attributes[i*{stride}u+c]=value;}}}}")?;
         } else {
@@ -447,10 +524,10 @@ impl Mesh {
                     };
                     if historical_attributes {
                         let at=offset+u64::from(c);
-                        writeln!(code,"if(row<live) {{let value={value};if(!finite_f32(bitcast<f32>(value))) {{atomicOr(&bounds[6],2u);}} attribute_history[attribute_at+{at}u]=value;if(!previous) {{attributes[i*{stride}u+{at}u]=value;}}}}")?;
+                        writeln!(code,"if(row<live) {{let value={value};if(!finite_f32(bitcast<f32>(value))) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} attribute_history[attribute_at+{at}u]=value;if(!previous) {{attributes[i*{stride}u+{at}u]=value;}}}}")?;
                     } else { writeln!(
                         code,
-                        "if(row<live) {{ let value={value}; if(!finite_f32(bitcast<f32>(value))) {{atomicOr(&bounds[6],2u);}} attributes[i*{stride}u+{}u]=value; }}",
+                        "if(row<live) {{ let value={value}; if(!finite_f32(bitcast<f32>(value))) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} attributes[i*{stride}u+{}u]=value; }}",
                         offset + u64::from(c)
                     )?; }
                 }
@@ -462,9 +539,9 @@ impl Mesh {
         // still overflow during reconstruction.
         let reduction = if points {
             let diameter=float(g.widths.as_ref().unwrap(), "row", 0);
-            format!("if(row<live) {{let center=position(row);let radius={diameter}*0.5;for(var c=0u;c<3u;c++) {{atomicMin(&bounds[c],ordered(max(center[c]-radius,-3.402823466e+38)));atomicMax(&bounds[c+3u],ordered(min(center[c]+radius,3.402823466e+38)));}}}}")
+            format!("if(row<live) {{let center=position(row);let radius={diameter}*0.5;for(var c=0u;c<3u;c++) {{atomicMin(&bounds[BOUNDS_MIN+c],ordered(max(center[c]-radius,-3.402823466e+38)));atomicMax(&bounds[BOUNDS_MAX+c],ordered(min(center[c]+radius,3.402823466e+38)));}}}}")
         } else {
-            "if(row<live) {for(var c=0u;c<3u;c++) {atomicMin(&bounds[c],ordered(p[c]));atomicMax(&bounds[c+3u],ordered(p[c]));}}".to_owned()
+            "if(row<live) {for(var c=0u;c<3u;c++) {atomicMin(&bounds[BOUNDS_MIN+c],ordered(p[c]));atomicMax(&bounds[BOUNDS_MAX+c],ordered(p[c]));}}".to_owned()
         };
         if analytic {
             code.push_str("if(!previous) {let radius=n.x*0.5;vertices[i*10u+3u]=bitcast<u32>(radius);for(var axis=0u;axis<3u;axis++){vertices[i*10u+4u+axis]=bitcast<u32>(p[axis]-radius);vertices[i*10u+7u+axis]=bitcast<u32>(p[axis]+radius);}}");
@@ -481,9 +558,9 @@ impl Mesh {
             constants::DEFORM_GROUP
         )?;
         if identities {
-            let other = format!("atomicLoad(&identity[{pose_base}u+(claim.old_value-1u)*5u])");
-            let claim = crate::row_identity::claim("identity", 0, id_slots, &other, "atomicOr(&bounds[6],4u);");
-            writeln!(code,"@compute @workgroup_size({}) fn map_ids(@builtin(global_invocation_id) g:vec3<u32>) {{let row=g.x;if(row>=atomicLoad(&bounds[7])) {{return;}} let id=atomicLoad(&identity[{pose_base}u+row*5u]);{claim}}}",constants::DEFORM_GROUP)?;
+            let other = format!("atomicLoad(&identity[{pose_base}u+(entry-1u)*5u])");
+            let claim = crate::row_identity::claim("identity", 0, id_slots, "atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])", &other, "atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_DUPLICATE_ID);");
+            writeln!(code,"@compute @workgroup_size({}) fn map_ids(@builtin(global_invocation_id) g:vec3<u32>) {{let row=g.x;if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {{return;}} let id=atomicLoad(&identity[{pose_base}u+row*5u]);{claim}}}",constants::DEFORM_GROUP)?;
         }
         let mut history_code = code.clone();
         for name in &sources {
@@ -612,7 +689,7 @@ pub(crate) fn resources(r: &Renderer, s: &InstalledScene) -> Result<Vec<Option<F
             let previous_attributes=mesh.historical_attributes.then(||make("computed historical attributes",attributes.size()*2,usage));
             let bounds = make(
                 "computed bounds",
-                36,
+                Bounds::byte(Bounds::WORDS),
                 wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
@@ -620,7 +697,7 @@ pub(crate) fn resources(r: &Renderer, s: &InstalledScene) -> Result<Vec<Option<F
             let initial = init(
                 &r.device,
                 "empty computed bounds",
-                bytemuck::cast_slice(&[u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, 0, 0, 0]),
+                bytemuck::cast_slice(&Bounds::EMPTY),
                 wgpu::BufferUsages::COPY_SRC,
             );
             let identity=(mesh.identity_words>0).then(||make("point identity correspondence",mesh.identity_words*4,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST));
@@ -708,7 +785,7 @@ fn snapshot_sources(r: &Renderer, mesh: &Mesh, frame: &Frame, encoder: &mut wgpu
 /// Evaluate the union of current and historical requests in scene-time order.
 pub(crate) fn prepare_exposure(
     r: &Renderer, s: &InstalledScene, frames: &[Option<Frame>], compute: &compute::Compute,
-    samples: &[vork_time::Request], previous: &[vork_time::Request], placement: bool,
+    samples: &[vork_time::Request], previous: &[vork_time::Request], shutter_open: vork_time::Request, placement: bool,
     checkpoint: &mut Option<compute::Checkpoint>,
 ) -> Result<bool> {
     #[cfg(test)]
@@ -741,10 +818,11 @@ pub(crate) fn prepare_exposure(
             .collect::<std::collections::BTreeMap<_, _>>()
     }).collect::<Vec<_>>();
     r.errors.check()?;
+    let last_tick = canonical.tick;
     let Some(exposure) = compute.allocate_exposure(&keys, &placement_keys, canonical) else { return Ok(false); };
 
     let mut cursor = compute.cursor.lock().unwrap();
-    compute.plan_requests(&mut cursor, std::iter::empty())?;
+    compute.plan_exposure(&mut cursor, shutter_open, times[0].1, last_tick)?;
     let mut encoder = r.device.create_command_encoder(&Default::default());
     let mut pending = keys;
     pending.extend(placement_keys);
@@ -863,12 +941,11 @@ pub(crate) fn evaluate(
             }
             Ok(())
         };
-    let restore_sample = if cursor.exposure.is_some() {
-        compute.select_exposure_sample(&mut encoder, &mut cursor, time, compute::ExposureRead::Geometry)?
+    if cursor.exposure.is_some() {
+        compute.select_exposure_sample(&mut encoder, &mut cursor, time, compute::ExposureRead::Geometry)?;
     } else {
         advance(&mut encoder, &mut cursor, time)?;
-        false
-    };
+    }
     for (i,frame) in frames.iter().enumerate() {
         let Some(frame) = frame else {continue};
         let mesh = s.computed_geometry[i].as_ref().unwrap();
@@ -899,7 +976,7 @@ pub(crate) fn evaluate(
         changes.changed(values::ChangeKey::ComputedPositions(i), &geometry_key);
         if dirty {
             active.push(i);
-            encoder.copy_buffer_to_buffer(&frame.initial, 0, &frame.bounds, 0, 36);
+            encoder.copy_buffer_to_buffer(&frame.initial, 0, &frame.bounds, 0, frame.initial.size());
             if let Some(identity)=&frame.identity {encoder.clear_buffer(identity,0,None);}
         }
     }
@@ -942,10 +1019,10 @@ pub(crate) fn evaluate(
         for &i in &active {
             let f = frames[i].as_ref().unwrap();
             let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("computed geometry validation receipt"),size:4,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-            encoder.copy_buffer_to_buffer(&f.bounds,24,&readback,0,4);
+            encoder.copy_buffer_to_buffer(&f.bounds,Bounds::byte(Bounds::FLAGS),&readback,0,4);
             if let Some(message)=&s.computed_geometry[i].as_ref().unwrap().status_message {
                 let receipt=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("solver status receipt"),size:4,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-                encoder.copy_buffer_to_buffer(&f.bounds,32,&receipt,0,4);
+                encoder.copy_buffer_to_buffer(&f.bounds,Bounds::byte(Bounds::STATUS),&receipt,0,4);
                 receipts.push((crate::graph::PublicationDiagnostic::SolverStatus(message.clone()),receipt));
             }
             receipts.push((crate::graph::PublicationDiagnostic::ComputedGeometry,readback));
@@ -973,7 +1050,7 @@ pub(crate) fn evaluate(
         }
         changes.changed(values::ChangeKey::ComputedPositions(i), &key);
     }
-    if restore_sample { compute.restore_exposure_canonical(&mut encoder, &cursor, compute::ExposureRead::Geometry); }
+    compute.restore_exposure_canonical(&mut encoder, &mut cursor);
     let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
     drop(cursor);
     r.errors.check()?;
@@ -984,12 +1061,6 @@ pub(crate) fn evaluate(
     // Unknown CPU bounds disable camera rejection. Shading consumes the reduced
     // GPU bounds below, while containment conservatively retains unknown solids.
     Ok(vec![None;cached.len()])
-}
-
-pub(crate) fn validation_message(flags:u32)->&'static str {
-    if flags&1!=0 {"live count exceeds installed capacity"}
-    else if flags&4!=0 {"duplicate point identities in the live prefix"}
-    else {"nonfinite attribute or negative/nonfinite width"}
 }
 
 /// Publish reduced bounds after the sample's material uploads. Rest/Generated
@@ -1174,7 +1245,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let mut checkpoint = None;
-        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, false, &mut checkpoint)?);
+        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, &mut checkpoint)?);
         let (optional, required) = (
             compute.cursor.lock().unwrap().test_exposure_bytes(),
             frames.iter().flatten().flat_map(|frame| {
@@ -1189,7 +1260,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let (status, budget) = gpu_memory::test_exposure_budget(capacity, || {
-            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, false, &mut checkpoint)
+            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, &mut checkpoint)
         });
         eprintln!("capacity={capacity}, optional={optional}, required={required}, refused_optional={}, overcommitted_history={}",
             budget.refused_optional, budget.overcommitted_history);
@@ -1507,6 +1578,53 @@ void compute(ComputeContext ctx,Inputs inputs) {
         assert!(format!("{error:#}").contains("duplicate point identities"));
         Ok(())
     }
+    #[test]
+    #[ignore = "requires GPU and pinned Slang"]
+    fn late_blurred_frame_reuses_the_previous_solver_prefix() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let mut value = scene(false);
+        value["render"]["fps"] = json!(8);
+        value["render"]["duration"] = json!(4);
+        value["programs"]["move"]["schedule"] = json!("simulation");
+        value["programs"]["initialize"] = value["programs"]["move"].clone();
+        value["materials"]["initialize"] = value["materials"]["move"].clone();
+        value["materials"]["initialize"]["program"] = json!("initialize");
+        value["simulation"] = json!({"t0":0,"dt":0.03125,"seed":0,
+            "state":["p","color","uv","heat","width","live"],"init":["initialize"],"steps":["move"]});
+        v2::replace_integrator(&mut value, json!({"integrator":"raster","samples":1,
+            "fast_gi":null,"reflections":"environment"}));
+        let samples = |tick: u32| [tick, tick + 2].map(|i| vork_time::Request::Numeric(i as f32 / 32.));
+        let mut retry_ticks = Vec::new();
+        for starts in [&[95, 95, 95, 99][..], &[118, 95, 95][..]] {
+            // A fresh installation prevents the forward test from supplying
+            // an older checkpoint to the backward seek from tick 120.
+            let installed = r.install(serde_json::from_value(value.clone())?, Path::new("."))?;
+            let compute = installed.compute.as_ref().unwrap();
+            let mut checkpoint = None;
+            for (index, &start) in starts.iter().enumerate() {
+                let frames = resources(&r, &installed)?;
+                let before = compute.cursor.lock().unwrap().replay_ticks;
+                assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(start),
+                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, &mut checkpoint)?);
+                let mut cursor = compute.cursor.lock().unwrap();
+                cursor.exposure = None;
+                let ticks = cursor.replay_ticks - before;
+                if index == 2 {
+                    retry_ticks.push(ticks);
+                }
+                if index > 0 && starts[0] == 95 {
+                    anyhow::ensure!(ticks <= 8, "late blurred frame ran {ticks} ticks for a four-tick frame");
+                }
+            }
+        }
+        // Both retries should restore history tick 91 and reuse shutter-open
+        // tick 94 on the way to the last sample at tick 97.
+        assert_eq!(retry_ticks[0], retry_ticks[1],
+            "retry replay ticks after forward and backward seeks");
+        r.wait(None)?;
+        r.errors.check()
+    }
+
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn historical_columns_exclude_scratch_and_do_not_replay_previous_poses() -> Result<()> {

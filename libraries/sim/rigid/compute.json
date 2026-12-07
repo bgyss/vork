@@ -1,0 +1,2864 @@
+{
+  "version": 2,
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "fixture",
+      "geometry": "fixture"
+    }
+  ],
+  "buffers": {
+    "cached_constraint_count": {"type":"u32","dims":[4,1,1]},
+    "corner_ring": {"type":"u32","dims":[1,1,1]},
+    "support_rotation": {"type":"vec4","dims":[4,1,1]},
+    "support_position": {"type":"vec3","dims":[4,1,1]},
+    "support_moment": {"type":"vec3","dims":[4,1,1]},
+    "capacities": {"type":"u32","data":[1,8],"dims":[2,1,1]},
+    "tick_velocity": {"type":"vec3","dims":[1,1,1]},
+    "tick_changed": {"type":"u32","dims":[1,1,1]},
+    "tube_lower": {"type":"vec3","dims":[1,1,1]},
+    "tube_upper": {"type":"vec3","dims":[1,1,1]},
+    "local_left": {"type":"f32","dims":[1,1,1]},
+    "local_step": {"type":"f32","dims":[1,1,1]},
+    "local_sweeps": {"type":"u32","dims":[1,1,1]},
+    "local_witness": {"type":"u32","dims":[1,1,1]},
+    "local_bound": {"type":"u32","dims":[1,1,1]},
+    "local_active": {"type":"u32","dims":[1,1,1]},
+    "local_reset": {"type":"u32","dims":[1,1,1]},
+    "local_uncertified": {"type":"f32","dims":[1,1,1]},
+    "limit_a": {"type":"u32","dims":[1,1,1]},
+    "limit_b": {"type":"u32","dims":[1,1,1]},
+    "initial_overlap": {"type":"u32","dims":[3,1,1],"data":[4294967295,0,0]},
+    "work_counts": {"type": "u32", "dims": [9,1,1]},
+    "angular_velocity": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "bound_radius": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "normal": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "pair_a": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "pair_b": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "remaining": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "remaining_word": {"type": "u32", "dims": [1, 1, 1]},
+    "required": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "safe_interval": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "speculative": {"type": "u32", "dims": [4, 1, 1]},
+    "separation": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "velocity": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "advance": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "asleep": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inertia_x": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inertia_y": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inertia_z": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inverse_mass": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_inverse_x": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_inverse_y": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_inverse_z": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "position": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "rotation": {
+      "type": "vec4",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "sorted": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "swept_max": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "swept_min": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "tree_max": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "tree_min": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "batch": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "colour": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "colour_claims": {"type":"u32","dims":[128,1,1]},
+    "dense_counts": {"type":"u32","dims":[33,1,1]},
+    "colour_sizes": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "colour_offsets": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "island_first": {"type":"u32","dims":[4,1,1]},
+    "island_size": {"type":"u32","dims":[4,1,1]},
+    "island_pairs": {"type":"u32","dims":[4,1,1]},
+    "colour_end": {"type":"u32","dims":[4,1,1]},
+    "colour_pairs": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "colour_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "contact_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mask": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_begin": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_end": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_face_a": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_face_b": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "edge_start": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "face_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "face_normal": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "face_start": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "face_vertex": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "feature_a": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "feature_b": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "vertex": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "vertex_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "vertex_start": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "neighbor_start": {"type":"u32","dims":[4,1,1]},
+    "neighbor_vertex": {"type":"u32","dims":[4,1,1]},
+    "witness_kind": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "anchor_a": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "anchor_b": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "feature_in": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "feature_out": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "clip_edge": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "clip_point": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "clip_required": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "corner_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "corner_start": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "corner_vertex": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "changed": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "island_rest": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "island_support": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "parent": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "rest": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "end_position": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "end_rotation": {
+      "type": "vec4",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "start_position": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "start_rotation": {
+      "type": "vec4",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "counts": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "offsets": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "bounciness": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "friction": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "normal_impulse": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_a": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_b": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_local_a": {
+      "type": "vec3",
+      "dims": [16, 1, 1]
+    },
+    "cached_local_b": {
+      "type": "vec3",
+      "dims": [16, 1, 1]
+    },
+    "cached_contacts": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "posed_position": {"type":"vec3","dims":[4,1,1]},
+    "posed_rotation": {"type":"vec4","dims":[4,1,1]},
+    "pose_unchanged": {"type":"u32","dims":[4,1,1]},
+    "patch_normal": {"type":"vec3","dims":[4,1,1]},
+    "patch_kind": {"type":"u32","dims":[4,1,1]},
+    "cached_patch_normal": {"type":"vec3","dims":[4,1,1]},
+    "cached_patch_kind": {"type":"u32","dims":[4,1,1]},
+    "deferred": {"type":"u32","dims":[4,1,1]},
+    "cached_deferred": {"type":"u32","dims":[4,1,1]},
+    "cached_axes": {"type":"uvec3","dims":[4,1,1]},
+    "member_first": {"type":"u32","dims":[4,1,1]},
+    "member_size": {"type":"u32","dims":[4,1,1]},
+    "member_rows": {"type":"u32","dims":[4,1,1]},
+    "member_index": {"type":"u32","dims":[4,1,1]},
+    "graph_cache": {"type":"u32","dims":[2,1,1]},
+    "cached_count": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_feature_in": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_feature_out": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_kind": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_normal": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_normal_impulse": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "cached_tangent_impulse": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "support_head": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "support_incoming": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "support_count": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "support_load": {
+      "type": "f32",
+      "dims": [4, 1, 1]
+    },
+    "support_next": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "support_order": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "tangent_impulse": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "target_speed": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "instance_id": {
+      "type": "u32",
+      "data": [0, 1, 2, 3]
+    },
+    "instance_position": {
+      "type": "vec3",
+      "data": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    },
+    "instance_rotation": {
+      "type": "vec4",
+      "data": [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
+    },
+    "instance_translation": {
+      "type": "vec3",
+      "data": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    },
+    "instance_velocity": {
+      "type": "vec3",
+      "data": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    },
+    "instance_turn": {
+      "type": "vec3",
+      "data": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    },
+    "turn": {"type": "vec3", "dims": [4, 1, 1]},
+    "local_centre": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "piece": {
+      "type": "u32",
+      "data": [0, 1, 2, 3]
+    },
+    "inverse_inertia_x": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inverse_inertia_y": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inverse_inertia_z": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "sphere_radius": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_max": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_min": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_vertex": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "local_normal": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "acceleration": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "last_acceleration": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_base": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_start": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_end": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_lower": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_upper": {
+      "type": "vec3",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_leaf": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "mesh_escape": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "inradius": {
+      "type": "f32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "ccd_status": {"type": "u32", "dims": [10, 1, 1], "data": [4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 0, 4294967295, 0]}
+  },
+  "programs": {
+    "advance_limit": {"program":"sim/rigid_advance_limit","dispatch":1,"schedule":"simulation"},
+    "advance_pose": {
+      "program": "sim/rigid_advance_pose",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "build_bounds": {
+      "program": "sim/rigid_build_bounds",
+      "dispatch": 64,
+      "schedule": "simulation"
+    },
+    "dense_colour": {"program":"sim/rigid_dense_colour","dispatch":64,"schedule":"simulation"},
+    "dense_solve": {"program":"sim/rigid_dense_solve","dispatch":64,"schedule":"simulation"},
+    "color_pairs": {
+      "program": "sim/rigid_color_pairs",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "convex_axes": {
+      "program": "sim/rigid_convex_axes",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "edge_contact": {
+      "program": "sim/rigid_edge_contact",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "face_contact": {
+      "program": "sim/rigid_face_contact",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "islands": {
+      "program": "sim/rigid_islands",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "kinematic_velocity": {
+      "program": "sim/rigid_kinematic_velocity",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "order_pairs": {
+      "program": "sim/rigid_order_pairs",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "pair_offsets": {
+      "program": "sim/rigid_pair_offsets",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "prepare_contacts": {
+      "program": "sim/rigid_prepare_contacts",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "publish_instances": {
+      "program": "sim/rigid_publish_instances",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "query_pairs": {
+      "program": "sim/rigid_query_pairs",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "solve_contacts": {
+      "program": "sim/rigid_solve_contacts",
+      "dispatch": 64,
+      "schedule": "simulation"
+    },
+    "sort_bounds": {
+      "program": "sim/rigid_sort_bounds",
+      "dispatch": 64,
+      "schedule": "simulation"
+    },
+    "sphere_contact": {
+      "program": "sim/rigid_sphere_contact",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "swept_bounds": {
+      "program": "sim/rigid_swept_bounds",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "pose_shape": {
+      "program": "sim/rigid_pose_shape",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "cache_contacts": {
+      "program": "sim/rigid_cache_contacts",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "sample_collider": {
+      "program": "sim/rigid_sample_collider",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "free_velocity": {
+      "program": "sim/rigid_free_velocity",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "clock": {
+      "program": "sim/rigid_clock",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "support_load": {
+      "program": "sim/rigid_support_load",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "wake_changes": {
+      "program": "sim/rigid_wake_changes",
+      "schedule": "simulation",
+      "dispatch": 1
+    }
+  },
+  "materials": {
+    "advance_limit": {
+      "program": "advance_limit",
+      "inputs": {
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rotation": {"buffer":"rotation"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "cached_count": {"buffer":"cached_count"},
+        "cached_a": {"buffer":"cached_a"},
+        "cached_b": {"buffer":"cached_b"},
+        "cached_contacts": {"buffer":"cached_contacts"},
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "local_step": {"buffer":"local_step"},
+        "face_count": {"buffer":"face_count"},
+        "face_start": {"buffer":"face_start"},
+        "face_normal": {"buffer":"face_normal"},
+        "edge_count": {"buffer":"edge_count"},
+        "edge_start": {"buffer":"edge_start"},
+        "edge_begin": {"buffer":"edge_begin"},
+        "edge_end": {"buffer":"edge_end"},
+        "local_left": {"buffer":"local_left"},
+        "local_active": {"buffer":"local_active"},
+        "parent": {"buffer":"parent"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "position": {"buffer":"position"},
+        "vertex": {"buffer":"vertex"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "vertex_count": {"buffer":"vertex_count"},
+        "pair_lanes": 1,
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "bound_radius": {
+          "buffer": "bound_radius"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "safe_interval": {
+          "buffer": "safe_interval", "rollback":"attempt_scratch"
+        },
+        "separation": {
+          "buffer": "separation"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "inradius": {
+          "buffer": "inradius"
+        }
+      }
+    },
+    "advance_pose": {
+      "program": "advance_pose",
+      "inputs": {
+        "posed_rotation": {"buffer":"posed_rotation"},
+        "local_step": {"buffer":"local_step"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_active": {"buffer":"local_active"},
+        "local_left": {"buffer":"local_left"},
+        "tick_velocity": {"buffer":"tick_velocity"},
+        "tick_changed": {"buffer":"tick_changed"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rest": {"buffer":"rest"},
+        "changed": {"buffer":"changed"},
+        "parent": {"buffer":"parent"},
+        "turn": {"buffer": "turn"},
+        "remaining": {"buffer": "remaining"},
+        "remaining_word": {"buffer": "remaining_word"},
+        "advance": {
+          "buffer": "advance"
+        },
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "asleep": {
+          "buffer": "asleep"
+        },
+        "inertia_x": {
+          "buffer": "inertia_x"
+        },
+        "inertia_y": {
+          "buffer": "inertia_y"
+        },
+        "inertia_z": {
+          "buffer": "inertia_z"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "local_inverse_x": {
+          "buffer": "local_inverse_x"
+        },
+        "local_inverse_y": {
+          "buffer": "local_inverse_y"
+        },
+        "local_inverse_z": {
+          "buffer": "local_inverse_z"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        }
+      }
+    },
+    "build_bounds": {
+      "program": "build_bounds",
+      "inputs": {
+        "sorted": {
+          "buffer": "sorted"
+        },
+        "swept_max": {
+          "buffer": "swept_max"
+        },
+        "swept_min": {
+          "buffer": "swept_min"
+        },
+        "tree_max": {
+          "buffer": "tree_max"
+        },
+        "tree_min": {
+          "buffer": "tree_min"
+        },
+        "body_count": 1,
+        "subtree": 256,
+        "top": 0,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "dense_colour": {
+      "program": "dense_colour",
+      "inputs": {
+        "phase":0, "round_index":0, "lanes":64, "pair_capacity":4, "min_rows":512, "body_count":4,
+        "batch": {"buffer":"batch"},
+        "colour_sizes": {"buffer":"colour_sizes"},
+        "colour_offsets": {"buffer":"colour_offsets"},
+        "required": {"buffer":"required"},
+        "remaining": {"buffer":"remaining"},
+        "graph_cache": {"buffer":"graph_cache"},
+        "colour_claims": {"buffer":"colour_claims"},
+        "dense_counts": {"buffer":"dense_counts"},
+        "parent": {"buffer":"parent"},
+        "island_size": {"buffer":"island_size"},
+        "island_first": {"buffer":"island_first"},
+        "colour_pairs": {"buffer":"colour_pairs"},
+        "colour_end": {"buffer":"colour_end"},
+        "island_pairs": {"buffer":"island_pairs"},
+        "colour": {"buffer":"colour"},
+        "contact_count": {"buffer":"contact_count"},
+        "pair_a": {"buffer":"pair_a"},
+        "pair_b": {"buffer":"pair_b"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "mask": {"buffer":"mask"},
+        "colour_count": {"buffer":"colour_count"}
+      }
+    },
+    "dense_solve": {
+      "program": "dense_solve",
+      "inputs": {
+        "colour_index":0, "warm_start":0, "lanes":64, "pair_capacity":4, "min_rows":512,
+        "local_left": {"buffer":"local_left"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rotation": {"buffer":"rotation"},
+        "local_step": {"buffer":"local_step"},
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_active": {"buffer":"local_active"},
+        "speculative": {"buffer":"speculative"},
+        "island_first": {"buffer":"island_first"},
+        "island_size": {"buffer":"island_size"},
+        "island_pairs": {"buffer":"island_pairs"},
+        "colour_end": {"buffer":"colour_end"},
+        "anchor_a": {"buffer":"anchor_a"},
+        "anchor_b": {"buffer":"anchor_b"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "asleep": {"buffer":"asleep"},
+        "contact_count": {"buffer":"contact_count"},
+        "friction": {"buffer":"friction"},
+        "inverse_inertia_x": {"buffer":"inverse_inertia_x"},
+        "inverse_inertia_y": {"buffer":"inverse_inertia_y"},
+        "inverse_inertia_z": {"buffer":"inverse_inertia_z"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "normal": {"buffer":"normal"},
+        "normal_impulse": {"buffer":"normal_impulse"},
+        "pair_a": {"buffer":"pair_a"},
+        "pair_b": {"buffer":"pair_b"},
+        "position": {"buffer":"position"},
+        "colour_offsets": {"buffer":"colour_offsets"},
+        "required": {"buffer":"required"},
+        "tangent_impulse": {"buffer":"tangent_impulse"},
+        "target_speed": {"buffer":"target_speed"},
+        "velocity": {"buffer":"velocity"},
+        "remaining": {"buffer":"remaining"},
+        "dense_counts": {"buffer":"dense_counts"},
+        "parent": {"buffer":"parent"},
+        "colour_rows": {"buffer":"colour_claims"}
+      }
+    },
+    "color_pairs": {
+      "program": "color_pairs",
+      "inputs": {
+        "member_first": {"buffer":"member_first"},
+        "member_size": {"buffer":"member_size"},
+        "member_rows": {"buffer":"member_rows"},
+        "member_index": {"buffer":"member_index"},
+        "graph_cache": {"buffer":"graph_cache"},
+        "parent": {"buffer":"parent"},
+        "island_first": {"buffer":"island_first"},
+        "island_size": {"buffer":"island_size"},
+        "island_pairs": {"buffer":"island_pairs"},
+        "colour_end": {"buffer":"colour_end"},
+        "colour_sizes": {"buffer": "colour_sizes"},
+        "colour_offsets": {"buffer": "colour_offsets"},
+        "colour_pairs": {"buffer": "colour_pairs"},
+        "batch": {
+          "buffer": "batch"
+        },
+        "colour": {
+          "buffer": "colour"
+        },
+        "colour_count": {
+          "buffer": "colour_count"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "mask": {
+          "buffer": "mask"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "body_count": 1,
+        "pair_capacity": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "convex_axes": {
+      "program": "convex_axes",
+      "inputs": {
+        "bound_radius": {"buffer":"bound_radius"},
+        "neighbor_start": {"buffer":"neighbor_start"},
+        "neighbor_vertex": {"buffer":"neighbor_vertex"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "position": {"buffer":"position"},
+        "rotation": {"buffer":"rotation"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "cached_axes": {"buffer":"cached_axes"},
+        "cached_kind": {"buffer":"cached_kind"},
+        "cached_normal": {"buffer":"cached_normal"},
+        "pose_unchanged": {"buffer":"pose_unchanged"},
+        "cached_a": {"buffer":"cached_a"},
+        "cached_b": {"buffer":"cached_b"},
+        "cached_count": {"buffer":"cached_count"},
+        "same_pose": 0,
+        "axis_lanes": 16,
+        "pair_lanes": 1,
+        "edge_begin": {
+          "buffer": "edge_begin"
+        },
+        "edge_count": {
+          "buffer": "edge_count"
+        },
+        "edge_end": {
+          "buffer": "edge_end"
+        },
+        "edge_face_a": {
+          "buffer": "edge_face_a"
+        },
+        "edge_face_b": {
+          "buffer": "edge_face_b"
+        },
+        "edge_start": {
+          "buffer": "edge_start"
+        },
+        "face_count": {
+          "buffer": "face_count"
+        },
+        "face_normal": {
+          "buffer": "face_normal"
+        },
+        "face_start": {
+          "buffer": "face_start"
+        },
+        "face_vertex": {
+          "buffer": "face_vertex"
+        },
+        "feature_a": {
+          "buffer": "feature_a"
+        },
+        "feature_b": {
+          "buffer": "feature_b"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "separation": {
+          "buffer": "separation"
+        },
+        "vertex": {
+          "buffer": "vertex"
+        },
+        "vertex_count": {
+          "buffer": "vertex_count"
+        },
+        "vertex_start": {
+          "buffer": "vertex_start"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "edge_contact": {
+      "program": "edge_contact",
+      "inputs": {
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "position": {"buffer":"position"},
+        "rotation": {"buffer":"rotation"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "face_start": {"buffer":"face_start"},
+        "local_normal": {"buffer":"local_normal"},
+        "face_normal": {"buffer":"face_normal"},
+        "pair_lanes": 1,
+        "anchor_a": {
+          "buffer": "anchor_a"
+        },
+        "anchor_b": {
+          "buffer": "anchor_b"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "edge_begin": {
+          "buffer": "edge_begin"
+        },
+        "edge_end": {
+          "buffer": "edge_end"
+        },
+        "edge_start": {
+          "buffer": "edge_start"
+        },
+        "feature_a": {
+          "buffer": "feature_a"
+        },
+        "feature_b": {
+          "buffer": "feature_b"
+        },
+        "feature_in": {
+          "buffer": "feature_in"
+        },
+        "feature_out": {
+          "buffer": "feature_out"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "separation": {
+          "buffer": "separation"
+        },
+        "vertex": {
+          "buffer": "vertex"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "face_contact": {
+      "program": "face_contact",
+      "inputs": {
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "position": {"buffer":"position"},
+        "rotation": {"buffer":"rotation"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "capacities": {"buffer":"capacities"},
+        "pair_lanes": 1,
+        "anchor_a": {
+          "buffer": "anchor_a"
+        },
+        "anchor_b": {
+          "buffer": "anchor_b"
+        },
+        "clip_edge": {
+          "buffer": "clip_edge"
+        },
+        "clip_point": {
+          "buffer": "clip_point"
+        },
+        "clip_required": {
+          "buffer": "clip_required"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "corner_count": {
+          "buffer": "corner_count"
+        },
+        "corner_start": {
+          "buffer": "corner_start"
+        },
+        "corner_vertex": {
+          "buffer": "corner_vertex"
+        },
+        "face_count": {
+          "buffer": "face_count"
+        },
+        "face_normal": {
+          "buffer": "face_normal"
+        },
+        "face_start": {
+          "buffer": "face_start"
+        },
+        "feature_a": {
+          "buffer": "feature_a"
+        },
+        "feature_in": {
+          "buffer": "feature_in"
+        },
+        "feature_out": {
+          "buffer": "feature_out"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "separation": {
+          "buffer": "separation"
+        },
+        "vertex": {
+          "buffer": "vertex"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "islands": {
+      "program": "islands",
+      "inputs": {
+        "member_index": {"buffer":"member_index"},
+        "member_size": {"buffer":"member_size"},
+        "member_first": {"buffer":"member_first"},
+        "member_rows": {"buffer":"member_rows"},
+        "local_active": {"buffer":"local_active"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "speculative": {"buffer":"speculative"},
+        "graph_cache": {"buffer":"graph_cache"},
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "asleep": {
+          "buffer": "asleep"
+        },
+        "changed": {
+          "buffer": "changed"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "island_rest": {
+          "buffer": "island_rest"
+        },
+        "island_support": {
+          "buffer": "island_support"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "parent": {
+          "buffer": "parent"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "rest": {
+          "buffer": "rest"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "body_count": 1,
+        "pair_capacity": 1,
+        "rest_ticks": 1,
+        "linear_limit": 1,
+        "angular_limit": 1,
+        "count_rest": 1,
+        "work_counts": {"buffer":"work_counts"},
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "kinematic_velocity": {
+      "program": "kinematic_velocity",
+      "inputs": {
+        "wake_distance": 0.00001,
+        "support_position": {"buffer":"support_position"},
+        "support_rotation": {"buffer":"support_rotation"},
+        "changed": {"buffer":"changed"},
+        "bound_radius": {"buffer":"bound_radius"},
+        "sphere_radius": {"buffer":"sphere_radius"},
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "end_position": {
+          "buffer": "end_position"
+        },
+        "end_rotation": {
+          "buffer": "end_rotation"
+        },
+        "start_position": {
+          "buffer": "start_position"
+        },
+        "start_rotation": {
+          "buffer": "start_rotation"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "body": 0,
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        }
+      }
+    },
+    "order_pairs": {
+      "program": "order_pairs",
+      "inputs": {
+        "counts": {
+          "buffer": "counts"
+        },
+        "offsets": {
+          "buffer": "offsets"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "capacity": 1,
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "pair_offsets": {
+      "program": "pair_offsets",
+      "inputs": {
+        "capacity": 1,
+        "capacities": {"buffer":"capacities"},
+        "ccd_status": {"buffer":"ccd_status"},
+        "pair_a": {"buffer":"pair_a"},
+        "counts": {
+          "buffer": "counts"
+        },
+        "offsets": {
+          "buffer": "offsets"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "body_count": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "prepare_contacts": {
+      "program": "prepare_contacts",
+      "inputs": {
+        "initial_overlap": {"buffer":"initial_overlap"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "local_step": {"buffer":"local_step"},
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "deferred": {"buffer":"deferred", "rollback":"attempt_scratch"},
+        "cached_deferred": {"buffer":"cached_deferred"},
+        "patch_normal": {"buffer":"patch_normal", "rollback":"attempt_scratch"},
+        "patch_kind": {"buffer":"patch_kind", "rollback":"attempt_scratch"},
+        "cached_patch_normal": {"buffer":"cached_patch_normal"},
+        "cached_patch_kind": {"buffer":"cached_patch_kind"},
+        "local_left": {"buffer":"local_left"},
+        "local_active": {"buffer":"local_active"},
+        "local_reset": {"buffer":"local_reset"},
+        "parent": {"buffer":"parent"},
+        "sphere_radius": {"buffer":"sphere_radius"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "speculative": {"buffer":"speculative", "rollback":"attempt_scratch"},
+        "work_counts": {"buffer": "work_counts"},
+        "bound_radius": {"buffer": "bound_radius"},
+        "pair_lanes": 1,
+        "cached_local_a": {"buffer": "cached_local_a"},
+        "cached_local_b": {"buffer": "cached_local_b"},
+        "rotation": {"buffer": "rotation"},
+        "separation": {"buffer": "separation"},
+        "anchor_a": {
+          "buffer": "anchor_a"
+        },
+        "anchor_b": {
+          "buffer": "anchor_b"
+        },
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "bounciness": {
+          "buffer": "bounciness"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "feature_in": {
+          "buffer": "feature_in"
+        },
+        "feature_out": {
+          "buffer": "feature_out"
+        },
+        "friction": {
+          "buffer": "friction"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "normal_impulse": {
+          "buffer": "normal_impulse", "rollback":"attempt_scratch"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "cached_a": {
+          "buffer": "cached_a"
+        },
+        "cached_b": {
+          "buffer": "cached_b"
+        },
+        "cached_contacts": {
+          "buffer": "cached_contacts"
+        },
+        "cached_count": {
+          "buffer": "cached_count"
+        },
+        "cached_feature_in": {
+          "buffer": "cached_feature_in"
+        },
+        "cached_feature_out": {
+          "buffer": "cached_feature_out"
+        },
+        "cached_normal_impulse": {
+          "buffer": "cached_normal_impulse"
+        },
+        "cached_tangent_impulse": {
+          "buffer": "cached_tangent_impulse"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "tangent_impulse": {
+          "buffer": "tangent_impulse", "rollback":"attempt_scratch"
+        },
+        "target_speed": {
+          "buffer": "target_speed", "rollback":"attempt_scratch"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "interval": 1,
+        "slop": 1,
+        "correction_fraction": 1,
+        "max_correction_speed": 1,
+        "restitution_threshold": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "publish_instances": {
+      "program": "publish_instances",
+      "inputs": {
+        "instance_id": {
+          "buffer": "instance_id"
+        },
+        "instance_position": {
+          "buffer": "instance_position"
+        },
+        "instance_rotation": {
+          "buffer": "instance_rotation"
+        },
+        "instance_translation": {
+          "buffer": "instance_translation"
+        },
+        "instance_velocity": {
+          "buffer": "instance_velocity"
+        },
+        "instance_turn": {
+          "buffer": "instance_turn"
+        },
+        "turn": {
+          "buffer": "turn"
+        },
+        "local_centre": {
+          "buffer": "local_centre"
+        },
+        "piece": {
+          "buffer": "piece"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        }
+      }
+    },
+    "query_pairs": {
+      "program": "query_pairs",
+      "inputs": {
+        "tick_velocity": {"buffer":"tick_velocity"},
+        "velocity": {"buffer":"velocity"},
+        "counts": {
+          "buffer": "counts"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "offsets": {
+          "buffer": "offsets"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "sorted": {
+          "buffer": "sorted"
+        },
+        "swept_max": {
+          "buffer": "swept_max"
+        },
+        "swept_min": {
+          "buffer": "swept_min"
+        },
+        "tree_max": {
+          "buffer": "tree_max"
+        },
+        "tree_min": {
+          "buffer": "tree_min"
+        },
+        "body_count": 1,
+        "emit_pairs": 1,
+        "mesh_base": {
+          "buffer": "mesh_base"
+        },
+        "mesh_start": {
+          "buffer": "mesh_start"
+        },
+        "mesh_end": {
+          "buffer": "mesh_end"
+        },
+        "mesh_lower": {
+          "buffer": "mesh_lower"
+        },
+        "mesh_upper": {
+          "buffer": "mesh_upper"
+        },
+        "mesh_leaf": {
+          "buffer": "mesh_leaf"
+        },
+        "mesh_escape": {
+          "buffer": "mesh_escape"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        },
+        "mesh_count": 0,
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "ccd_status": {
+          "buffer": "ccd_status"
+        }
+      }
+    },
+    "solve_contacts": {
+      "program": "solve_contacts",
+      "inputs": {
+        "local_left": {"buffer":"local_left"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rotation": {"buffer":"rotation"},
+        "local_step": {"buffer":"local_step"},
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_active": {"buffer":"local_active"},
+        "speculative": {"buffer":"speculative"},
+        "island_first": {"buffer":"island_first"},
+        "island_size": {"buffer":"island_size"},
+        "island_pairs": {"buffer":"island_pairs"},
+        "colour_end": {"buffer":"colour_end"},
+        "anchor_a": {
+          "buffer": "anchor_a"
+        },
+        "anchor_b": {
+          "buffer": "anchor_b"
+        },
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "asleep": {
+          "buffer": "asleep"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "friction": {
+          "buffer": "friction"
+        },
+        "inverse_inertia_x": {
+          "buffer": "inverse_inertia_x"
+        },
+        "inverse_inertia_y": {
+          "buffer": "inverse_inertia_y"
+        },
+        "inverse_inertia_z": {
+          "buffer": "inverse_inertia_z"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "normal_impulse": {
+          "buffer": "normal_impulse"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "tangent_impulse": {
+          "buffer": "tangent_impulse"
+        },
+        "target_speed": {
+          "buffer": "target_speed"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "pair_capacity": 1,
+        "iterations": 12,
+        "iteration_limit": 24,
+        "tolerance": 0.0,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "sort_bounds": {
+      "program": "sort_bounds",
+      "inputs": {
+        "sorted": {
+          "buffer": "sorted"
+        },
+        "swept_max": {
+          "buffer": "swept_max"
+        },
+        "swept_min": {
+          "buffer": "swept_min"
+        },
+        "body_count": 1,
+        "run": 0,
+        "stride": 0,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "sphere_contact": {
+      "program": "sphere_contact",
+      "inputs": {
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rotation": {"buffer":"rotation"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "corner_ring": {"buffer":"corner_ring"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "mesh_body_start": 4,
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "parent": {"buffer":"parent"},
+        "local_left": {"buffer":"local_left"},
+        "cached_a": {"buffer":"cached_a"},
+        "cached_b": {"buffer":"cached_b"},
+        "cached_count": {"buffer":"cached_count"},
+        "same_pose": 0,
+        "pair_lanes": 1,
+        "anchor_a": {
+          "buffer": "anchor_a"
+        },
+        "anchor_b": {
+          "buffer": "anchor_b"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "corner_count": {
+          "buffer": "corner_count"
+        },
+        "corner_start": {
+          "buffer": "corner_start"
+        },
+        "corner_vertex": {
+          "buffer": "corner_vertex"
+        },
+        "face_count": {
+          "buffer": "face_count"
+        },
+        "face_normal": {
+          "buffer": "face_normal"
+        },
+        "face_start": {
+          "buffer": "face_start"
+        },
+        "feature_in": {
+          "buffer": "feature_in"
+        },
+        "feature_out": {
+          "buffer": "feature_out"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "separation": {
+          "buffer": "separation"
+        },
+        "sphere_radius": {
+          "buffer": "sphere_radius"
+        },
+        "vertex": {
+          "buffer": "vertex"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "swept_bounds": {
+      "program": "swept_bounds",
+      "inputs": {
+        "tick_velocity": {"buffer":"tick_velocity"},
+        "tube_lower": {"buffer":"tube_lower"},
+        "tube_upper": {"buffer":"tube_upper"},
+        "local_left": {"buffer":"local_left"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "local_max": {
+          "buffer": "local_max"
+        },
+        "local_min": {
+          "buffer": "local_min"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        },
+        "swept_max": {
+          "buffer": "swept_max"
+        },
+        "swept_min": {
+          "buffer": "swept_min"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "interval": 1,
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "contact_distance": 0.001
+      }
+    },
+    "pose_shape": {
+      "program": "pose_shape",
+      "inputs": {
+        "posed_position": {"buffer":"posed_position"},
+        "posed_rotation": {"buffer":"posed_rotation"},
+        "pose_unchanged": {"buffer":"pose_unchanged"},
+        "face_count": {
+          "buffer": "face_count"
+        },
+        "face_normal": {
+          "buffer": "face_normal"
+        },
+        "face_start": {
+          "buffer": "face_start"
+        },
+        "inverse_inertia_x": {
+          "buffer": "inverse_inertia_x"
+        },
+        "inverse_inertia_y": {
+          "buffer": "inverse_inertia_y"
+        },
+        "inverse_inertia_z": {
+          "buffer": "inverse_inertia_z"
+        },
+        "local_inverse_x": {
+          "buffer": "local_inverse_x"
+        },
+        "local_inverse_y": {
+          "buffer": "local_inverse_y"
+        },
+        "local_inverse_z": {
+          "buffer": "local_inverse_z"
+        },
+        "local_normal": {
+          "buffer": "local_normal"
+        },
+        "local_vertex": {
+          "buffer": "local_vertex"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "rotation": {
+          "buffer": "rotation"
+        },
+        "vertex": {
+          "buffer": "vertex"
+        },
+        "vertex_count": {
+          "buffer": "vertex_count"
+        },
+        "vertex_start": {
+          "buffer": "vertex_start"
+        },
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "cache_contacts": {
+      "program": "cache_contacts",
+      "inputs": {
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "deferred": {"buffer":"deferred"},
+        "cached_deferred": {"buffer":"cached_deferred", "rollback":"attempt_scratch"},
+        "patch_normal": {"buffer":"patch_normal"},
+        "patch_kind": {"buffer":"patch_kind"},
+        "cached_patch_normal": {"buffer":"cached_patch_normal"},
+        "cached_patch_kind": {"buffer":"cached_patch_kind"},
+        "speculative": {"buffer":"speculative"},
+        "cached_constraint_count": {"buffer":"cached_constraint_count"},
+        "cached_axes": {"buffer":"cached_axes"},
+        "feature_a": {"buffer":"feature_a"},
+        "feature_b": {"buffer":"feature_b"},
+        "separation": {"buffer":"separation"},
+        "pair_lanes": 1,
+        "cached_local_a": {"buffer": "cached_local_a"},
+        "cached_local_b": {"buffer": "cached_local_b"},
+        "rotation": {"buffer": "rotation"},
+        "position": {"buffer": "position"},
+        "anchor_a": {"buffer": "anchor_a"},
+        "anchor_b": {"buffer": "anchor_b"},
+        "cached_a": {
+          "buffer": "cached_a"
+        },
+        "cached_b": {
+          "buffer": "cached_b"
+        },
+        "cached_contacts": {
+          "buffer": "cached_contacts"
+        },
+        "cached_count": {
+          "buffer": "cached_count"
+        },
+        "cached_feature_in": {
+          "buffer": "cached_feature_in"
+        },
+        "cached_feature_out": {
+          "buffer": "cached_feature_out"
+        },
+        "cached_kind": {
+          "buffer": "cached_kind"
+        },
+        "cached_normal": {
+          "buffer": "cached_normal"
+        },
+        "cached_normal_impulse": {
+          "buffer": "cached_normal_impulse"
+        },
+        "cached_tangent_impulse": {
+          "buffer": "cached_tangent_impulse"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "feature_in": {
+          "buffer": "feature_in"
+        },
+        "feature_out": {
+          "buffer": "feature_out"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "normal_impulse": {
+          "buffer": "normal_impulse"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "tangent_impulse": {
+          "buffer": "tangent_impulse"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "pair_capacity": 1,
+        "remaining": {
+          "buffer": "remaining"
+        }
+      }
+    },
+    "sample_collider": {
+      "program": "sample_collider",
+      "inputs": {
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "end_position": {
+          "buffer": "end_position"
+        },
+        "end_rotation": {
+          "buffer": "end_rotation"
+        },
+        "start_position": {
+          "buffer": "start_position"
+        },
+        "start_rotation": {
+          "buffer": "start_rotation"
+        },
+        "local_centre": {
+          "buffer": "local_centre"
+        },
+        "collider": {
+          "geometry": "fixture"
+        },
+        "body": 0
+      }
+    },
+    "free_velocity": {
+      "program": "free_velocity",
+      "inputs": {
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "acceleration": {
+          "buffer": "acceleration"
+        },
+        "last_acceleration": {
+          "buffer": "last_acceleration"
+        },
+        "changed": {
+          "buffer": "changed"
+        },
+        "asleep": {
+          "buffer": "asleep"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "gravity": [
+          0,
+          -9.81,
+          0
+        ],
+        "interval": 0.004166666666666667
+      }
+    },
+    "clock": {
+      "program": "clock",
+      "inputs": {
+        "tick_velocity": {"buffer":"tick_velocity", "rollback":"attempt_scratch"},
+        "turn": {"buffer":"turn"},
+        "tick_changed": {"buffer":"tick_changed", "rollback":"attempt_scratch"},
+        "tube_lower": {"buffer":"tube_lower", "rollback":"attempt_scratch"},
+        "tube_upper": {"buffer":"tube_upper", "rollback":"attempt_scratch"},
+        "local_left": {"buffer":"local_left", "rollback":"attempt_scratch"},
+        "local_step": {"buffer":"local_step", "rollback":"attempt_scratch"},
+        "local_sweeps": {"buffer":"local_sweeps", "rollback":"attempt_scratch"},
+        "local_witness": {"buffer":"local_witness", "rollback":"attempt_scratch"},
+        "local_bound": {"buffer":"local_bound", "rollback":"attempt_scratch"},
+        "local_active": {"buffer":"local_active", "rollback":"attempt_scratch"},
+        "local_reset": {"buffer":"local_reset", "rollback":"attempt_scratch"},
+        "local_uncertified": {"buffer":"local_uncertified", "rollback":"attempt_scratch"},
+        "limit_a": {"buffer":"limit_a", "rollback":"attempt_scratch"},
+        "limit_b": {"buffer":"limit_b", "rollback":"attempt_scratch"},
+        "velocity": {"buffer":"velocity"},
+        "changed": {"buffer":"changed"},
+        "parent": {"buffer":"parent", "rollback":"attempt_scratch"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "graph_cache": {"buffer":"graph_cache"},
+        "work_counts": {"buffer": "work_counts"},
+        "colour_count": {"buffer": "colour_count"},
+        "advance": {
+          "buffer": "advance"
+        },
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {"buffer": "pair_b"},
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "safe_interval": {
+          "buffer": "safe_interval"
+        },
+        "operation": 1,
+        "pair_capacity": 1,
+        "sweep_cap": 1
+      }
+    },
+    "support_load": {
+      "program": "support_load",
+      "inputs": {
+        "local_step": {"buffer":"local_step"},
+        "local_sweeps": {"buffer":"local_sweeps"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_active": {"buffer":"local_active"},
+        "speculative": {"buffer":"speculative"},
+        "member_first": {"buffer":"member_first"},
+        "member_size": {"buffer":"member_size"},
+        "member_rows": {"buffer":"member_rows"},
+        "member_index": {"buffer":"member_index"},
+        "colour_pairs": {"buffer":"colour_pairs"},
+        "island_first": {"buffer":"island_first"},
+        "island_size": {"buffer":"island_size"},
+        "support_moment": {"buffer":"support_moment"},
+        "anchor_a": {"buffer":"anchor_a"},
+        "anchor_b": {"buffer":"anchor_b"},
+        "acceleration": {
+          "buffer": "acceleration"
+        },
+        "angular_velocity": {
+          "buffer": "angular_velocity"
+        },
+        "asleep": {
+          "buffer": "asleep"
+        },
+        "bound_radius": {
+          "buffer": "bound_radius"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        },
+        "normal": {
+          "buffer": "normal"
+        },
+        "normal_impulse": {
+          "buffer": "normal_impulse"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "position": {
+          "buffer": "position"
+        },
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "support_count": {
+          "buffer": "support_count"
+        },
+        "support_head": {
+          "buffer": "support_head"
+        },
+        "support_incoming": {
+          "buffer": "support_incoming"
+        },
+        "support_load": {
+          "buffer": "support_load"
+        },
+        "support_next": {
+          "buffer": "support_next"
+        },
+        "support_order": {
+          "buffer": "support_order"
+        },
+        "velocity": {
+          "buffer": "velocity"
+        },
+        "gravity": [
+          0,
+          -9.81,
+          0
+        ],
+        "interval": 0.004166666666666667,
+        "body_count": 4,
+        "pair_capacity": 1
+      }
+    },
+    "wake_changes": {
+      "program": "wake_changes",
+      "inputs": {
+        "local_active": {"buffer":"local_active"},
+        "cached_constraint_count": {"buffer":"cached_constraint_count"},
+        "graph_cache": {"buffer":"graph_cache"},
+        "ccd_status": {
+          "buffer": "ccd_status"
+        },
+        "witness_kind": {
+          "buffer": "witness_kind"
+        },
+        "clip_required": {
+          "buffer": "clip_required"
+        },
+        "cached_a": {
+          "buffer": "cached_a"
+        },
+        "cached_b": {
+          "buffer": "cached_b"
+        },
+        "cached_count": {
+          "buffer": "cached_count"
+        },
+        "changed": {
+          "buffer": "changed"
+        },
+        "contact_count": {
+          "buffer": "contact_count"
+        },
+        "pair_a": {
+          "buffer": "pair_a"
+        },
+        "pair_b": {
+          "buffer": "pair_b"
+        },
+        "remaining": {
+          "buffer": "remaining"
+        },
+        "required": {
+          "buffer": "required"
+        },
+        "pair_capacity": 1,
+        "inverse_mass": {
+          "buffer": "inverse_mass"
+        }
+      }
+    }
+  },
+  "simulation": {
+    "dt": 0.004166666666666667,
+    "state": [
+      "cached_constraint_count",
+      "member_first",
+      "member_size",
+      "member_rows",
+      "member_index",
+      "posed_position",
+      "posed_rotation",
+      "pose_unchanged",
+      "patch_normal",
+      "patch_kind",
+      "cached_patch_normal",
+      "cached_patch_kind",
+      "deferred",
+      "cached_deferred",
+      "cached_axes",
+      "graph_cache",
+      "support_rotation",
+      "support_position",
+      "support_moment",
+      "capacities",
+      "tick_velocity",
+      "tick_changed",
+      "tube_lower",
+      "tube_upper",
+      "local_left",
+      "local_step",
+      "local_sweeps",
+      "local_witness",
+      "local_bound",
+      "local_active",
+      "local_reset",
+      "local_uncertified",
+      "limit_a",
+      "limit_b",
+      "initial_overlap",
+      "work_counts",
+      "colour_end",
+      "island_pairs",
+      "island_size",
+      "island_first",
+      "angular_velocity",
+      "bound_radius",
+      "normal",
+      "pair_a",
+      "pair_b",
+      "remaining",
+      "remaining_word",
+      "required",
+      "safe_interval",
+      "speculative",
+      "separation",
+      "velocity",
+      "advance",
+      "asleep",
+      "inertia_x",
+      "inertia_y",
+      "inertia_z",
+      "inverse_mass",
+      "local_inverse_x",
+      "local_inverse_y",
+      "local_inverse_z",
+      "position",
+      "rotation",
+      "sorted",
+      "swept_max",
+      "swept_min",
+      "tree_max",
+      "tree_min",
+      "batch",
+      "colour",
+      "colour_count",
+      "colour_claims",
+      "dense_counts",
+      "colour_sizes",
+      "colour_offsets",
+      "colour_pairs",
+      "contact_count",
+      "mask",
+      "edge_begin",
+      "edge_count",
+      "edge_end",
+      "edge_face_a",
+      "edge_face_b",
+      "edge_start",
+      "face_count",
+      "face_normal",
+      "face_start",
+      "face_vertex",
+      "feature_a",
+      "feature_b",
+      "vertex",
+      "vertex_count",
+      "vertex_start",
+      "neighbor_start",
+      "neighbor_vertex",
+      "witness_kind",
+      "anchor_a",
+      "anchor_b",
+      "feature_in",
+      "feature_out",
+      "clip_edge",
+      "clip_point",
+      "clip_required",
+      "corner_count",
+      "corner_start",
+      "corner_vertex",
+      "corner_ring",
+      "changed",
+      "island_rest",
+      "island_support",
+      "parent",
+      "rest",
+      "end_position",
+      "end_rotation",
+      "start_position",
+      "start_rotation",
+      "counts",
+      "offsets",
+      "bounciness",
+      "friction",
+      "normal_impulse",
+      "cached_a",
+      "cached_b",
+      "cached_contacts",
+      "cached_local_a",
+      "cached_local_b",
+      "cached_count",
+      "cached_feature_in",
+      "cached_feature_out",
+      "cached_kind",
+      "cached_normal",
+      "cached_normal_impulse",
+      "cached_tangent_impulse",
+      "support_head",
+      "support_incoming",
+      "support_count",
+      "support_load",
+      "support_next",
+      "support_order",
+      "tangent_impulse",
+      "target_speed",
+      "instance_id",
+      "instance_position",
+      "instance_rotation",
+      "instance_translation",
+      "instance_velocity",
+      "instance_turn",
+      "turn",
+      "local_centre",
+      "piece",
+      "inverse_inertia_x",
+      "inverse_inertia_y",
+      "inverse_inertia_z",
+      "sphere_radius",
+      "local_max",
+      "local_min",
+      "local_vertex",
+      "local_normal",
+      "acceleration",
+      "last_acceleration",
+      "mesh_base",
+      "mesh_start",
+      "mesh_end",
+      "mesh_lower",
+      "mesh_upper",
+      "mesh_leaf",
+      "mesh_escape",
+      "inradius",
+      "ccd_status"
+    ],
+    "init": [
+      "publish_instances"
+    ],
+    "steps": [
+      "advance_limit",
+      "advance_pose",
+      "build_bounds",
+      "color_pairs",
+      "dense_colour",
+      "dense_solve",
+      "convex_axes",
+      "edge_contact",
+      "face_contact",
+      "islands",
+      "kinematic_velocity",
+      "order_pairs",
+      "pair_offsets",
+      "prepare_contacts",
+      "publish_instances",
+      "query_pairs",
+      "solve_contacts",
+      "sort_bounds",
+      "sphere_contact",
+      "swept_bounds",
+      "pose_shape",
+      "cache_contacts",
+      "sample_collider",
+      "free_velocity",
+      "clock",
+      "support_load",
+      "wake_changes"
+    ],
+    "t0": 0,
+    "seed": 1
+  },
+  "geometry": {
+    "fixture": {
+      "attributes": {
+        "POSITION": {
+          "type": "vec3",
+          "data": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              0
+            ]
+          ]
+        },
+        "NORMAL": {
+          "type": "vec3",
+          "data": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ]
+        }
+      }
+    }
+  }
+}

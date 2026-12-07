@@ -53,12 +53,14 @@ impl VfsLease {
         let mut registry = SCOPED_VFS.get_or_init(Default::default).lock().unwrap();
         registry.retain(|_, file| file.strong_count() > 0);
         Self(files.into_iter().map(|(path, bytes)| {
-            let file = registry.get(&path).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
-                let file = Arc::new(ScopedFile { bytes: Arc::new(bytes.clone()) });
+            let file = if let Some(file) = registry.get(&path).and_then(std::sync::Weak::upgrade) {
+                assert_eq!(file.bytes.as_slice(), bytes.as_slice(), "immutable font overlay path changed");
+                file
+            } else {
+                let file = Arc::new(ScopedFile { bytes: Arc::new(bytes) });
                 registry.insert(path.clone(), Arc::downgrade(&file));
                 file
-            });
-            assert_eq!(file.bytes.as_slice(), bytes.as_slice(), "immutable font overlay path changed");
+            };
             (path, file)
         }).collect())
     }
@@ -160,31 +162,6 @@ static EMOJI_PROVIDER: OnceLock<EmojiBytesProvider> = OnceLock::new();
 /// loose dir / VFS has no bytes for the cluster.
 pub fn install_emoji_bytes_provider(provider: EmojiBytesProvider) {
     let _ = EMOJI_PROVIDER.set(provider);
-}
-
-// A miss RECORDER, installed by native code alongside the provider. It fires
-// whenever `emoji_rgba` yields no image — the SINGLE choke both the planning
-// site (`ops.rs`, which drops the emoji op) and the draw site
-// (`moda-engine::text_draw::emoji_bind_group`) route through — so a miss is
-// reported (classified into a browser-parity coverage gap vs. a real missing
-// resource by the installed backend) no matter which site observes it. Recording
-// HERE (not only at the draw site) is required because the planning site drops
-// unrenderable emoji before they ever reach a draw. moda-text can't depend on
-// the report crate, so this stays a bare seam (inert on wasm — nothing installs
-// it there, and the browser has its own emoji fetch path).
-type EmojiMissRecorder = Box<dyn Fn(&str) + Send + Sync>;
-static EMOJI_MISS_RECORDER: OnceLock<EmojiMissRecorder> = OnceLock::new();
-
-/// Install the process-global emoji-miss recorder (first call wins). Called by
-/// [`TextHost::emoji_rgba`] every time a cluster yields no image.
-pub fn install_emoji_miss_recorder(recorder: EmojiMissRecorder) {
-    let _ = EMOJI_MISS_RECORDER.set(recorder);
-}
-
-fn record_emoji_miss(cluster: &str) {
-    if let Some(rec) = EMOJI_MISS_RECORDER.get() {
-        rec(cluster);
-    }
 }
 
 fn emoji_provider_bytes(cluster: &str) -> Option<Vec<u8>> {
@@ -296,7 +273,7 @@ impl TextHost {
 
         let vector_files = crate::vector::manifest_files(&manifest);
         let authored_fonts = manifest.get("fontLists").map(|lists| {
-            crate::authored_fonts::AuthoredFonts::load(fonts_root, catalog.clone(), &vector_files, lists).map(Arc::new)
+            crate::authored_fonts::AuthoredFonts::load(fonts_root, catalog.clone(), &vector_files, lists, &manifest["files"]).map(Arc::new)
         }).transpose()?;
         Ok(TextHost {
             vfs_lease: None,
@@ -364,15 +341,6 @@ impl TextHost {
         self.canvas_engine.get_or_init(|| Arc::new(self.build_engine(true)))
     }
 
-    /// Compare against the manifest snapshot already loaded by this host, without
-    /// rereading a shared directory. Includes TTF-only resources, which need not
-    /// have an atlas key. Byte-read failures remain the vector store's concern.
-    pub fn covers_vendored_files(&self, files: &HashMap<String, String>) -> bool {
-        files
-            .iter()
-            .all(|(url, path)| self.vector_files.get(url) == Some(path))
-    }
-
     /// Rasterize (and cache) one emoji cluster from its Noto SVG at intrinsic
     /// size (Chromium rasterizes the blob at intrinsic size; Noto SVGs have a
     /// 128×128 viewBox). PREMULTIPLIED rgba, matching the browser's
@@ -386,14 +354,6 @@ impl TextHost {
     /// consulted, so behavior there is unchanged.
     pub fn emoji_rgba(&self, cluster: &str) -> Option<std::sync::Arc<RgbaImage>> {
         if let Some(cached) = self.emoji_cache.lock().unwrap().get(cluster) {
-            // Re-record a cached miss too: the negative cache lives for the
-            // host's lifetime (a process-global default host outlives many
-            // renders) while the report resets per render, so classifying only
-            // when the cache is first populated would drop the miss from every
-            // later render. The recorder dedupes within a render.
-            if cached.is_none() {
-                record_emoji_miss(cluster);
-            }
             return cached;
         }
         let fname = emoji_cluster_to_noto_filename(cluster);
@@ -403,9 +363,6 @@ impl TextHost {
         let result = svg
             .and_then(|bytes| rasterize_svg_bytes(&bytes))
             .map(std::sync::Arc::new);
-        if result.is_none() {
-            record_emoji_miss(cluster);
-        }
         // Charge the decoded bytes (or ~0 for the missing-SVG `None` placeholder,
         // so negatives stay cached cheaply but can still be evicted).
         let bytes = result.as_ref().map(|img| rgba_byte_size(img)).unwrap_or(0);

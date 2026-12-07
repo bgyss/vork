@@ -27,13 +27,18 @@ Varying main_vs([[vk::location(0)]] VertexIn v, uint object : SV_VulkanInstanceI
 OpaqueDepth opaque_single_depth_vs([[vk::location(0)]] float3 p : POSITION, uint vertex_index : SV_VertexID, uint object : SV_VulkanInstanceID, [[vk::location(REG_CAMERA_INSTANCE_LOCATION)]] uint mapped : CAMERA_INSTANCE) {
     let id=camera_object(object,mapped);return opaque_single_depth(point_position(p,id,vertex_index),id);
 }
+// Metal binary archives require a fragment stage even when the pass only
+// writes rasterized depth. This entry leaves depth and coverage untouched.
+[shader("fragment")]
+void opaque_depth_fs() {}
+
 [shader("fragment")]
 void opaque_single_depth_fs(OpaqueDepth v, bool front : SV_IsFrontFace) {
     if (front==(v.mirrored!=0u)) {discard;}
 }
 // Fibre capture vertices retain the material varying interface.
 [shader("vertex")]
-Varying shadow_vs([[vk::location(0)]] VertexIn v, uint object : SV_VulkanInstanceID) {return shadow_vertex(point_vertex(v,object),object);}
+Varying shadow_vs([[vk::location(0)]] VertexIn v, uint object : SV_VulkanInstanceID, [[vk::location(REG_CAMERA_INSTANCE_LOCATION)]] uint mapped : CAMERA_INSTANCE) {let id=camera_object(object,mapped);return shadow_vertex(point_vertex(v,id),id);}
 // Alpha-tested depth: cutout materials, then dithered ones, whose hashed
 // coverage needs the primitive.
 [shader("fragment")]

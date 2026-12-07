@@ -354,6 +354,7 @@ features = [
     "NSRange",
     "NSString",
     "NSURL",
+    "NSZone",
 ]
 optional = true
 default-features = false

@@ -2,7 +2,7 @@
 //! attributes; parsing, shape mathematics and radiance remain shared modules.
 use crate::*;
 use vork_splat::{Cloud, Metadata};
-use std::{collections::BTreeMap, fs::File, io::BufReader};
+use std::{collections::BTreeMap, io::BufReader};
 
 /// The radiance program the importer binds to a capture's SH attributes.
 pub(crate) const PROGRAM: &str = "std/gaussian";
@@ -17,11 +17,17 @@ pub(crate) fn present(scene: &Scene) -> bool {
     visit(&scene.nodes)
 }
 pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
-    let file=BufReader::new(File::open(path).with_context(||format!("open Gaussian splat {}",path.display()))?);
+    inspect_in(path, &Default::default())
+}
+pub(crate) fn inspect_in(path: &Path, inputs: &crate::asset_revision::SourceFiles) -> Result<Metadata> {
+    let file = BufReader::new(inputs.source(path).open_regular().with_context(|| format!("open Gaussian splat {}", path.display()))?);
     if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("spz")) {vork_splat::inspect_spz(file)} else {vork_splat::inspect_ply(file)}
 }
 pub(crate) fn read(path: &Path, available: u64) -> Result<Cloud> {
-    let file=BufReader::new(File::open(path)?);
+    read_in(path, &Default::default(), available)
+}
+pub(crate) fn read_in(path: &Path, inputs: &crate::asset_revision::SourceFiles, available: u64) -> Result<Cloud> {
+    let file = BufReader::new(inputs.source(path).open_regular()?);
     if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("spz")) {vork_splat::read_spz(file,available)} else {vork_splat::read_ply(file,available)}
 }
 
@@ -97,13 +103,13 @@ pub(crate) fn prepare(r: &Renderer, scene: &mut Scene, base: &Path) -> Result<()
         return prepare_proxies(scene, base, available);
     }
     fn visit(nodes: &mut [Node], materials: &mut BTreeMap<String,vork_scene::v2::Material>, base: &Path,
-        seen: &mut BTreeMap<PathBuf,Metadata>) -> Result<()> {
+        inputs: &crate::asset_revision::SourceFiles, seen: &mut BTreeMap<PathBuf,Metadata>) -> Result<()> {
         for node in nodes {
             if let NodeKind::Asset {file,materials: bindings,nodes: overrides}=&mut node.kind {
                 if is_file(&*file) {
                     ensure!(overrides.is_empty(),"Gaussian splat assets have no imported nodes; transform the asset node instead");
                     let path=base.join(&*file);
-                    if !seen.contains_key(&path) {seen.insert(path.clone(),inspect(&path)?);}
+                    if !seen.contains_key(&path) {seen.insert(path.clone(),inspect_in(&path, inputs)?);}
                     let metadata=&seen[&path];
                     if install::splat_material(bindings)?.is_none() {
                         let mut name=String::from("Gaussian radiance");
@@ -123,13 +129,14 @@ pub(crate) fn prepare(r: &Renderer, scene: &mut Scene, base: &Path) -> Result<()
                     }
                 }
             }
-            visit(&mut node.children,materials,base,seen)?;
+            visit(&mut node.children,materials,base,inputs,seen)?;
         }
         Ok(())
     }
+    let inputs = crate::asset_revision::SourceFiles::for_scene(scene);
     let mut seen=BTreeMap::new();
     let fields = scene.fields_mut();
-    visit(&mut fields.nodes,&mut fields.materials,base,&mut seen)?;
+    visit(&mut fields.nodes,&mut fields.materials,base,&inputs,&mut seen)?;
     if !seen.is_empty() {
         ensure!(r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),"Gaussian splats require native ray queries; use a ray-tracing-capable device");
         // Device admission precedes payload decompression and shader compilation.
@@ -172,7 +179,7 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
     type Capture = (Metadata, Instances);
     fn visit(nodes: &mut [Node], fields: &mut vork_scene::v2::SceneFields,
         captures: &mut BTreeMap<PathBuf, Capture>, mesh: &str, default: &str,
-        color_attribute: &str, requested: &[String], base: &Path, available: u64) -> Result<()> {
+        color_attribute: &str, requested: &[String], base: &Path, inputs: &crate::asset_revision::SourceFiles, available: u64) -> Result<()> {
         for node in nodes {
             if let NodeKind::Asset {file, materials, nodes: overrides} = &node.kind && is_file(file) {
                 ensure!(overrides.is_empty(), "Gaussian splat assets have no imported nodes; transform the asset node instead");
@@ -185,7 +192,7 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
                 };
                 let path = base.join(file);
                 if let std::collections::btree_map::Entry::Vacant(entry) = captures.entry(path.clone()) {
-                    let cloud = read(&path, available)?;
+                    let cloud = read_in(&path, inputs, available)?;
                     let prefix = format!("{mesh} capture {}", fields.generated_buffer_words.len());
                     let position = column(fields, format!("{prefix} positions"), BufferType::Vec3, floats(cloud.positions))?;
                     let scale = column(fields, format!("{prefix} scales"), BufferType::Vec3, floats(cloud.scales))?;
@@ -214,7 +221,7 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
                             }
                         }
                     }
-                    entry.insert((cloud.metadata, Instances {ids: None, count: None, attributes}));
+                    entry.insert((cloud.metadata, Instances { attributes, ..Default::default() }));
                 }
                 let (metadata, instances) = &captures[&path];
                 if material != default {
@@ -227,11 +234,12 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
                 node.kind = NodeKind::Mesh {geometry: mesh.into(), materials: vec![material],
                     instances: Some(instances.clone()), skin: None, morph_weights: Default::default()};
             }
-            visit(&mut node.children, fields, captures, mesh, default, color_attribute, requested, base, available)?;
+            visit(&mut node.children, fields, captures, mesh, default, color_attribute, requested, base, inputs, available)?;
         }
         Ok(())
     }
 
+    let inputs = &crate::asset_revision::SourceFiles::for_scene(scene);
     let requested = attributes::names(scene)?;
     let mut color_attribute = String::from("Gaussian colour");
     while requested.contains(&color_attribute) { color_attribute.push('_'); }
@@ -247,7 +255,7 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
     fields.gaussian_proxy_geometry = Some(mesh.clone());
     let default = unique(&fields.materials, "Gaussian point colour".into());
     let mut nodes = std::mem::take(&mut fields.nodes);
-    visit(&mut nodes, fields, &mut BTreeMap::new(), &mesh, &default, &color_attribute, &requested, base, available)?;
+    visit(&mut nodes, fields, &mut BTreeMap::new(), &mesh, &default, &color_attribute, &requested, base, inputs, available)?;
     fields.nodes = nodes;
     Ok(())
 }
@@ -289,7 +297,7 @@ pub(crate) fn upload(import: &mut import::GeometryUpload<'_>, cloud: &Cloud) -> 
             points.extend(cloud.scales[i]);points.push(0.);points.extend(cloud.rotations[i]);
             for column in &cloud.harmonics {points.extend(column[i]);}
         }
-        crate::procedural_points::upload_chunk(import,false,first as u32,(end-first) as u32,cloud.metadata.count,stride,&offsets,&points,&aabbs,lo,hi)?;
+        crate::procedural_points::upload_chunk(import,crate::procedural_points::Primitive::Gaussian,first as u32,(end-first) as u32,cloud.metadata.count,stride,&offsets,&points,&aabbs,lo,hi)?;
     }
     // Storage chunks share the capture's generated-coordinate domain.
     for draw in &mut import.draws[first_draw..] {draw.generated_bounds=(*import.min,*import.max);}
@@ -341,7 +349,7 @@ mod tests {
         assert_eq!(attributes::resolve(&scene, proxy, "POSITION")?, center);
         assert_eq!(attributes::resolve(&scene, native, "POSITION")?, "p");
         let buffers = crate::buffers::SceneBuffers::decode(&scene, base.path())?;
-        assert!(std::sync::Arc::ptr_eq(&buffers.data[center].words, &scene.generated_buffer_words[center]));
+        assert!(std::sync::Arc::ptr_eq(&buffers.data[center].words.shared(), &scene.generated_buffer_words[center]));
         let expected = read(&base.path().join("point.ply"), u64::MAX)?.positions[0];
         let actual = attributes::instance_value(&scene, proxy, Some(0), "POSITION", &buffers).unwrap();
         assert_eq!(&actual[..3], &expected);

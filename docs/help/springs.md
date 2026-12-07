@@ -6,6 +6,6 @@ rebake when FPS or motion parameters change.
 Keep overshoot for translation/scale; clamp bounded values such as opacity.
 Pick an explicit end: tracks hold the last value. CUBICSPLINE tangents are
 per second; convert per-frame derivatives.
-examples/animation-recipes/spring.py uses Python math to bake a resting underdamped unit-step spring
+Use Python math to bake a resting underdamped unit-step spring
 and smoothstep. For exact library motion, bake that library's version, FPS and
-parameters. Commands: examples/animation-recipes/README.md. See vork help animation.
+parameters. See vork help animation.

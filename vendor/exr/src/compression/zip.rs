@@ -2,6 +2,14 @@
 
 use super::{optimize_bytes::*, *};
 use crate::error::Result;
+use libdeflater::{CompressionLvl, Compressor};
+use std::cell::RefCell;
+
+thread_local! {
+    static COMPRESSOR: RefCell<Compressor> =
+        // Level zero emits stored blocks. Level one is the fastest compressed parser.
+        RefCell::new(Compressor::new(CompressionLvl::new(1).expect("valid ZIP level")));
+}
 
 // scanline decompression routine, see https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfScanLineInputFile.cpp
 // 1. Uncompress the data, if necessary (If the line is uncompressed, it's in
@@ -36,11 +44,27 @@ pub fn compress_bytes(
     uncompressed_ne: ByteVec,
     rectangle: IntegerBounds,
 ) -> Result<ByteVec> {
-    // see https://github.com/AcademySoftwareFoundation/openexr/blob/3bd93f85bcb74c77255f28cdbb913fdbfbb39dfe/OpenEXR/IlmImf/ImfTiledOutputFile.cpp#L750-L842
-    let mut packed_le = convert_current_to_little_endian(uncompressed_ne, channels, rectangle)?;
-
-    separate_bytes_fragments(&mut packed_le);
-    samples_to_differences(&mut packed_le);
-
-    Ok(miniz_oxide::deflate::compress_to_vec_zlib(packed_le.as_slice(), 4))
+    let raw = convert_current_to_little_endian(uncompressed_ne, channels, rectangle)?;
+    // OpenEXR stores an expanding chunk verbatim. Keep the original and give
+    // libdeflate room only for a payload smaller than the raw scanlines.
+    let mut compressed = vec![0; raw.len().saturating_sub(1)];
+    let mut size = None;
+    with_reused_buffer(raw.len(), |packed| {
+        let (even, odd) = packed.split_at_mut(raw.len().div_ceil(2));
+        for ((even, odd), pair) in even.iter_mut().zip(odd).zip(raw.chunks_exact(2)) {
+            *even = pair[0];
+            *odd = pair[1];
+        }
+        if raw.len() % 2 != 0 {
+            even[even.len() - 1] = raw[raw.len() - 1];
+        }
+        samples_to_differences(packed);
+        size = COMPRESSOR.with_borrow_mut(|compressor| compressor.zlib_compress(packed, &mut compressed).ok());
+    });
+    if let Some(size) = size {
+        compressed.truncate(size);
+        Ok(compressed)
+    } else {
+        Ok(raw)
+    }
 }

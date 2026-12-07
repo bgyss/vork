@@ -17,6 +17,26 @@ fn check_profile(scene: &Value, profile: &str) -> Output {
     child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
     child.wait_with_output().unwrap()
 }
+
+#[test]
+fn picture_admission_reports_ambiguous_camera_alongside_missing_asset() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("scene.json");
+    std::fs::write(&file, json!({"version":2,"nodes":[
+        {"type":"camera","name":"front"}, {"type":"camera","name":"side"},
+        {"type":"asset","file":"missing.glb"},
+    ]}).to_string()).unwrap();
+    for mode in ["check", "render"] {
+        let mut command = Command::new(binary());
+        command.arg(mode).arg(&file).env("VORK_NO_UPDATE_NOTIFIER", "1");
+        if mode == "render" { command.arg("--out").arg(root.path().join("still.png")); }
+        let output = command.output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{mode}: {error}");
+        assert!(error.contains("requires render.camera"), "{mode}: {error}");
+        assert!(error.contains("missing.glb"), "{mode}: {error}");
+    }
+}
 #[test]
 fn source_admission_reports_independent_files_and_references_before_device_startup() {
     let scene = json!({"version":2,"nodes":[{"type":"camera","material":"filemat"},{"type":"light","shape":"point","image":"ies"},
@@ -61,7 +81,7 @@ fn cheap_refusals_keep_actionable_fixes() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{error}");
     assert!(error.contains("unsupported asset format .obj:") && error.contains("scene.obj"), "{error}");
-    assert!(error.contains("supported formats are glTF/GLB, FBX, SPZ and Gaussian PLY"), "{error}");
+    assert!(error.contains("supported formats are glTF/GLB, FBX, USD, SPZ and Gaussian PLY"), "{error}");
     assert!(!error.contains("not-a-device"), "{error}");
     assert!(!error.contains("preparing scene, shaders and encoder"), "{error}");
 }

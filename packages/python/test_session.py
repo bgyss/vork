@@ -110,7 +110,7 @@ class SessionProtocol(unittest.TestCase):
             capture = os.path.join(directory, 'requests.json')
             write_executable(executable, WORKER)
             with patch.dict(os.environ, {'VORK_BIN': executable, 'VORK_ARGS_CAPTURE': capture}):
-                with Session(gpu='cpu') as s:
+                with Session(gpu='cpu', gpu_memory_mib=768) as s:
                     self.assertEqual(s.open('shot.json'), {'revision': 1, 'reuse': 'reinstalled', 'changed': []})
                     first = s.render('a.png', at=0.5, profile='std/draft', set={'samples': 4, 'denoise': False, 'camera': 'side view'})
                     self.assertEqual(first, {'warnings': [{'code': 'x', 'requested': {}, 'dropped': 'y'}],
@@ -133,12 +133,15 @@ class SessionProtocol(unittest.TestCase):
                     self.assertEqual(usage.exception.kind, 'usage')
                     with self.assertRaises(TypeError):
                         s.render('x.png', set={'sample': 1})
+                    for key in ('set.camera', 'render.camera'):
+                        with self.assertRaisesRegex(TypeError, r"use set=\{'camera': 'NAME'\}"):
+                            s.render('x.png', set={key: 'side view'})
                 s.close()
                 with self.assertRaises(RuntimeError):
                     s.open('again.json')
             with open(capture) as f:
                 captured = json.load(f)
-            self.assertEqual(captured['argv'], ['session', '--gpu', 'cpu'])
+            self.assertEqual(captured['argv'], ['session', '--gpu', 'cpu', '--gpu-memory-mib', '768'])
             self.assertEqual(captured['requests'], [
                 {'id': 1, 'op': 'open', 'scene': 'shot.json'},
                 {'id': 2, 'op': 'render', 'out': ['a.png'], 'at': 0.5, 'profile': 'std/draft', 'set': {'samples': 4, 'denoise': False, 'camera': 'side view'}},

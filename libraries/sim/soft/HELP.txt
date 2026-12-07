@@ -1,0 +1,105 @@
+Start with a USD physics asset (.usd, .usda or .usdc). Install the reader with
+vork setup --usd, then place the file as a scene asset node. The composed stage
+needs a prim with OmniPhysicsDeformableBodyAPI and a bound physics material
+with elasticity and positive density or body mass. Both body types need one
+collision prim with contact and rest offsets. A surface simulation mesh needs
+initial points, restShapePoints and int3[] restTriVtxIndices. It can double as
+the collision mesh. For a volume, set physxDeformableBody:cookingSourceMesh
+to a closed, triangulated mesh and author physxDeformableBody:resolution and
+physxDeformableBody:solverPositionIterationCount.
+Copy the minimal surface USDA and runnable request in vork help sim/soft --all.
+
+<!-- help-reference -->
+vork sim soft REQUEST.json --output reply.json
+<!-- /help-reference -->
+Pass {"scene": SCENE, "options": OPTIONS} as JSON, a file path or - for stdin.
+The builder resolves relative asset paths from the working directory.
+Example options: {"name":"fabric","body":"patch","collider":"floor"}.
+body names an asset node with one deformable body, or an absolute composed
+prim path that resolves to one placement. The optional collider names a
+triangle mesh node with source POSITION and NORMAL attributes. Save the
+reply's .scene beside the reply and its binary sidecar, preserving relative
+asset paths. Rebuild from the original scene when the body or collider changes.
+
+<!-- all -->
+If the reader for this build is unpublished, set VORK_DOWNLOAD_BASE to a
+file:// or HTTPS mirror with the matching reader archive and SHA256SUMS,
+then run vork setup --usd.
+With the USD reader installed, run this shell example in an empty directory.
+<!-- help-example surface -->
+```sh
+cat > patch.usda <<'USD'
+#usda 1.0
+(defaultPrim = "Patch"; metersPerUnit = 1; kilogramsPerUnit = 1; upAxis = "Y")
+def Xform "Patch" (
+    apiSchemas = ["OmniPhysicsDeformableBodyAPI", "PhysxSurfaceDeformableBodyAPI", "MaterialBindingAPI"]
+) {
+    rel material:binding:physics = </Patch/Fabric>
+    def Material "Fabric" (
+        apiSchemas = ["OmniPhysicsBaseMaterialAPI", "OmniPhysicsDeformableMaterialAPI", "OmniPhysicsSurfaceDeformableMaterialAPI"]
+    ) {
+        float omniphysics:density = 110
+        float omniphysics:youngsModulus = 2000000
+        float omniphysics:poissonsRatio = 0.3
+        float omniphysics:surfaceThickness = 0.005
+    }
+    def Mesh "Surface" (
+        apiSchemas = ["PhysicsCollisionAPI", "PhysxCollisionAPI", "OmniPhysicsSurfaceDeformableSimAPI"]
+    ) {
+        float physxCollision:contactOffset = 0.004
+        float physxCollision:restOffset = 0.0025
+        point3f[] points = [(-0.2,0,-0.2), (0.2,0,-0.2), (0.2,0,0.2), (-0.2,0,0.2)]
+        int[] faceVertexCounts = [3,3]
+        int[] faceVertexIndices = [0,2,1,0,3,2]
+        point3f[] omniphysics:restShapePoints = [(-0.2,0,-0.2), (0.2,0,-0.2), (0.2,0,0.2), (-0.2,0,0.2)]
+        int3[] omniphysics:restTriVtxIndices = [(0,2,1), (0,3,2)]
+        uniform token subdivisionScheme = "none"
+    }
+}
+USD
+cat > request.json <<'JSON'
+{"scene":{"version":2,"nodes":[
+  {"type":"asset","name":"patch","file":"patch.usda","translation":[0,0.3,0]},
+  {"type":"mesh","name":"floor","geometry":{"std":"grid"},"materials":["slate"]},
+  {"type":"camera","name":"cam","translation":[0.8,0.65,1.1],"target":[0,0.15,0]},
+  {"type":"light","name":"key","shape":"sun","energy":2,"translation":[1,2,1],"target":[0,0,0]}
+],"materials":{"slate":{"inputs":{"base_color":[0.08,0.13,0.21]}}}},
+"options":{"name":"fabric","body":"patch","collider":"floor"}}
+JSON
+vork sim soft request.json --output reply.json
+python3 -c 'import json; print(json.dumps(json.load(open("reply.json", encoding="utf-8"))["scene"]))' > scene.json
+vork check scene.json
+```
+<!-- /help-example -->
+
+A body collides only with that one mesh, which may be animated by node tracks,
+skin or morphs: merge a floor and its props into one collider mesh. Soft bodies
+do not collide with each other, with cloth or with rigid bodies; a collider that
+a solver writes (cloth, a soft body, rigid instances) is refused. Bake such a
+prop to an animated mesh proxy first.
+The builder reads mass, density, friction and elastic properties from the USD
+physics material and body. It assembles membrane and bend constraints for a
+surface, or cooks a closed source boundary into tetrahedra at its authored
+resolution. On PhysX volume materials, elasticityDamping follows the native
+volume solver: the coefficient is a relaxation time in seconds multiplying
+the strain rate. The USD schema lists 1/seconds for both material types.
+For surfaces the coefficient acts as a damping rate in 1/seconds.
+The scene displays the simulation boundary by default. A separate USD render
+surface follows the deformation and replaces the visible boundary.
+The returned scene records the library and options in simulation.solvers.
+For pins, forces and native triangle cloth authoring, use vork help cloth --all.
+
+Native cloth evaluates the acceleration callback once per simulation tick.
+For isotropic wind acceleration k*(wind-v), k is in 1/s. With steady wind
+and no other forces or damping, k*dt <= 1 approaches the wind speed without
+overshoot. For normal pressure c*abs(u)*u, u is the normal component of
+wind minus cloth velocity in m/s. Keep c*abs(u)*dt below 1 so a single
+force update cannot reverse that relative velocity. Use the largest expected
+relative speed, including motion of the cloth itself. These estimates cover
+the drag update alone. Pins, folding, contact and changing wind also affect motion.
+
+Volume contact acts on the source boundary embedded in the cooked cells.
+If the solver cannot complete a tick, it restores the previous tick's state.
+An attempt can be rejected when an element determinant is nonpositive or
+nonfinite. A failure code can also mark an unfinished tick with no recorded
+bad element.

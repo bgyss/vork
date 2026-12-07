@@ -8,6 +8,15 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewSt
     let metal = r.adapter_info.backend == wgpu::Backend::Metal;
     if metal { timing::boundary(r, encoder, &f.queries, timing::query("depth")); }
     let compacted = f.camera_cull.encode(encoder, (!metal).then_some(&f.queries));
+    // Studio beauty takes depth from the single-sample visibility pass.
+    // The depth step still publishes camera selection before the first draw.
+    if f.uses_studio_visibility_controls() {
+        if !metal && !compacted {
+            timing::boundary(r, encoder, &f.queries, timing::query("depth"));
+        }
+        timing::boundary(r, encoder, &f.queries, timing::query("depth") + 1);
+        return;
+    }
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("depth prepass"),

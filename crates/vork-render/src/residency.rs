@@ -354,7 +354,7 @@ fn common_headroom<T>(heaps: impl IntoIterator<Item = T>) -> Option<T> {
 /// Snapshot bytes of startup headroom and its matching usage baseline together.
 /// The qualification override lowers headroom, so it has the same relative basis.
 pub(crate) fn camera_budget(device: &wgpu::Device, device_memory: u64, override_bytes: Option<u64>) -> (u64, u64, bool) {
-    let (usage, headroom) = camera_usage_headroom(device).unwrap_or_else(|| {
+    let (usage, headroom) = gpu_usage_headroom(device).unwrap_or_else(|| {
         let usage = device.generate_allocator_report().map_or(0, |m| m.total_reserved_bytes);
         (usage, fallback_headroom(device_memory, usage))
     });
@@ -372,16 +372,20 @@ fn fallback_headroom(capacity: u64, usage: u64) -> u64 {
 /// heap. Driver reservations and other processes reduce headroom, not our usage.
 /// Camera storage selects the single local heap independently of host staging;
 /// multiple local heaps remain unknown because their allocation type is opaque.
-pub(crate) fn camera_usage_headroom(device: &wgpu::Device) -> Option<(u64, u64)> {
+pub(crate) fn gpu_usage_headroom(device: &wgpu::Device) -> Option<(u64, u64)> {
+    let Some(limit) = wgpu::hal::worker_memory::limit() else { return native_usage_headroom(device); };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
-        use ash::{ext, vk};
-        if !hal.enabled_device_extensions().contains(&ext::memory_budget::NAME) {return None;}
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe {hal.shared_instance().raw_instance().get_physical_device_memory_properties2(hal.raw_physical_device(), &mut properties);}
-        return local_headroom(properties.memory_properties.memory_heaps_as_slice().iter().enumerate()
-            .map(|(i, heap)| (heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), (budget.heap_usage[i], budget.heap_budget[i].saturating_sub(budget.heap_usage[i])))));
+        return Some(hal.worker_usage_headroom(limit));
+    }
+    let (used, free) = native_usage_headroom(device).unwrap_or((0, u64::MAX));
+    Some((used, wgpu::hal::worker_memory::headroom(limit, used, free)))
+}
+
+fn native_usage_headroom(device: &wgpu::Device) -> Option<(u64, u64)> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+        return hal.worker_heap_snapshot();
     }
     #[cfg(target_os = "macos")]
     if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
@@ -393,12 +397,22 @@ pub(crate) fn camera_usage_headroom(device: &wgpu::Device) -> Option<(u64, u64)>
     }
     None
 }
-#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+#[cfg(test)]
 fn local_headroom<T>(heaps: impl IntoIterator<Item = (bool, T)>) -> Option<T> {
     common_headroom(heaps.into_iter().filter_map(|(local, free)| local.then_some(free)))
 }
 
+pub(crate) fn gpu_headroom(device: &wgpu::Device) -> Option<u64> {
+    gpu_usage_headroom(device).map(|(_, free)| free)
+}
+
 pub(crate) fn available(device: &wgpu::Device) -> Option<u64> {
+    let native = native_available(device);
+    if wgpu::hal::worker_memory::limit().is_none() { return native; }
+    gpu_headroom(device).map(|free| free.min(native.unwrap_or(u64::MAX)))
+}
+
+fn native_available(device: &wgpu::Device) -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
         use ash::{ext, vk};
@@ -422,37 +436,4 @@ pub(crate) fn available(device: &wgpu::Device) -> Option<u64> {
             .saturating_sub(native.currentAllocatedSize() as u64));
     }
     None
-}
-
-/// Headroom for the heap of an existing buffer, only when its actual allocator
-/// properties identify one heap. Never combine device and staging heap budgets.
-pub(crate) fn buffer_available(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    if let (Some(hal),Some(native)) = (unsafe {device.as_hal::<wgpu::hal::api::Vulkan>()}, unsafe {buffer.as_hal::<wgpu::hal::api::Vulkan>()}) {
-        use ash::{ext,vk};
-        if !hal.enabled_device_extensions().contains(&ext::memory_budget::NAME) {return None;}
-        let flags=native.memory_properties()?;
-        let mut budget=vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut properties=vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe {hal.shared_instance().raw_instance().get_physical_device_memory_properties2(hal.raw_physical_device(),&mut properties);}
-        let heap=unique_heap(properties.memory_properties.memory_types_as_slice().iter()
-            .filter(|m|m.property_flags==flags).map(|m|m.heap_index))? as usize;
-        return Some(budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap]));
-    }
-    available(device)
-}
-#[cfg(any(target_os="linux",target_os="windows",test))]
-fn unique_heap(heaps: impl IntoIterator<Item=u32>) -> Option<u32> {
-    let mut heaps=heaps.into_iter();let first=heaps.next()?;
-    heaps.all(|heap|heap==first).then_some(first)
-}
-#[cfg(test)]
-mod buffer_heap_tests {
-    #[test]
-    fn actual_properties_must_identify_one_heap() {
-        assert_eq!(super::unique_heap([0,0,0]),Some(0));
-        assert_eq!(super::unique_heap([1]),Some(1));
-        assert_eq!(super::unique_heap([0,1]),None);
-        assert_eq!(super::unique_heap([]),None);
-    }
 }

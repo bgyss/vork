@@ -1,3 +1,4 @@
+import loop_bound;
 // Environment/screen transport through a transparent surface:
 // the solid's interior (analytic thickness or mesh exits) and what it refracts
 // (the world or an opaque image). The decoupled shade's transparent slots
@@ -13,6 +14,9 @@ import stream;
 import surface;
 import bsdf;
 import variant;
+#ifdef VORK_PROBES
+import probes;
+#endif
 
 // What a transparent surface refracts: the opaque image it sees through
 // (its size, each pixel's receiver normal and depth, negative for background,
@@ -48,9 +52,9 @@ float4 opaque_point<O:ITransmission>(float2 pixel) {
 }
 // A screen hit must be a surface crossed after the solid exit. Opaque foreground
 // pixels (labels/caps) cannot serve as a refracted background merely by projecting there.
-struct TransmissionHit { float2 uv; bool found; };
+struct TransmissionHit { float2 uv; bool found; float distance; };
 TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 direction) {
-    let missed=TransmissionHit(float2(0.),false);
+    let missed=TransmissionHit(float2(0.),false,0.);
     float3 start,end;if (!screen_ray_segment(origin,direction,frame,start,end)) {return missed;}
     let delta=end-start;let begin=0.;let finish=1.;
     let size=float2(O.size());
@@ -62,7 +66,9 @@ TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 directio
     var cell=clamp(int2(floor((start+delta*begin).xy*size)),int2(0),int2(size)-1);
     let step=int2(select(delta.xy>float2(0.),float2(1.),float2(-1.)));
     var cursor=begin;
-    while (cursor<finish && all(cell>=int2(0)) && all(cell<int2(size))) {
+    let ray_cells=O.size().x+O.size().y;
+    for(uint trips=0u;cursor<finish && all(cell>=int2(0)) && all(cell<int2(size));trips++) {
+        if(loop_exhausted(trips,ray_cells,REG_LOOP_SITE_SCREEN_DDA)) return missed;
         let receiver_pixel=cell;
         let edge=float2(cell)+select(delta.xy>float2(0.),float2(1.),float2(0.));
         let crossing=select(delta.xy!=float2(0.),(edge-start.xy*size)/(delta.xy*size),float2(1.));
@@ -106,12 +112,59 @@ TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 directio
         let tolerance=max(footprint*2.,REG_TRANSMISSION_DEPTH_TOLERANCE*max(1.,distance(expected,frame.eye.xyz)));
         if (actual.w>0. && dot(actual.xyz-origin,direction)>0.
             && distance(actual.xyz,expected)<=tolerance) {
-            return TransmissionHit(at.xy,true);
+            return TransmissionHit(at.xy,true,ray_distance);
         }
     }
     return missed;
 }
-float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Surface s,float3 facet) {
+// Sample the opaque refraction pyramid at the angular cone footprint of rough
+// transmission. At lod <= 0.5 a single fetch preserves smooth glass; rougher
+// glass uses a 5-tap rotated tent one mip finer to remove box-mip grid lines.
+float4 sample_refraction_blur<O:ITransmission>(float2 uv, float2 size, float lod) {
+    if (lod <= 0.5) { return O.color(uv, lod); }
+    let tap_lod = lod - 1.;
+    let radius = (0.5 * exp2(tap_lod)) / size;
+    let d0 = float2(0.9238795, 0.3826834) * radius;
+    let d1 = float2(-0.3826834, 0.9238795) * radius;
+    let lo = 0.5 / size;
+    let hi = 1. - lo;
+    return O.color(uv, tap_lod) * 0.28
+        + (O.color(clamp(uv + d0, lo, hi), tap_lod)
+         + O.color(clamp(uv - d0, lo, hi), tap_lod)
+         + O.color(clamp(uv + d1, lo, hi), tap_lod)
+         + O.color(clamp(uv - d1, lo, hi), tap_lod)) * 0.18;
+}
+float transmission_blur_lod(
+    float2 uv, float2 size, float3 hit_world, float roughness, float eta,
+    bool thin_walled, bool entering, bool interior, float chord, float hit_distance
+) {
+    if (roughness <= 0.) { return 0.; }
+    let alpha = roughness * roughness;
+    var blur_world = 0.;
+    if (thin_walled) {
+        // Thin-walled GGX BTDF deflects by 2 * theta_h (bsdf.slang).
+        blur_world = hit_distance * (2. * alpha);
+    } else if (interior) {
+        blur_world = chord * abs(1. - 1. / eta) * alpha;
+    } else {
+        // Entry scatters across the interior chord; exit magnifies entry scatter
+        // and adds an independent exit lobe in quadrature.
+        let exit_scale = entering ? 1.41421356 : 1.;
+        blur_world = chord * abs(1. - 1. / eta) * alpha + hit_distance * (exit_scale * abs(eta - 1.) * alpha);
+    }
+    if (blur_world <= 0.) { return 0.; }
+    let hit_clip = mul(float4(hit_world, 1.), frame.vp);
+    if (hit_clip.w <= 0.) { return log2(1. + alpha * REG_TRANSMISSION_BLUR_DIAMETER); }
+    let hit_z = hit_clip.z / hit_clip.w;
+    let next_world = unproject(uv + float2(1. / size.x, 0.), hit_z);
+    let pixel_world = distance(hit_world, next_world);
+    if (!all(isfinite(hit_world)) || !all(isfinite(next_world)) || pixel_world <= 1e-6) {
+        return log2(1. + alpha * REG_TRANSMISSION_BLUR_DIAMETER);
+    }
+    let max_lod = floor(log2(max(size.x, size.y)));
+    return clamp(log2(1. + (4. * blur_world) / pixel_world), 0., max_lod);
+}
+float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Surface s,float3 facet,bool local_fallback=false) {
     let c=s.closure;
     var color=float3(0.);
     if (V.has_transmission && c.transmission_weight>0.) {
@@ -124,20 +177,33 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
         let entering=c.geometry_thin_walled || s.front_facing;
         // Thin sheets have no interior. Solids intersect their raster mesh in local space,
         // using the same per-frame transform and deformed positions as the camera pass.
-        let into=refract(-view,n,1./dielectric_ior(interface_closure));
+        let relative_eta=1./dielectric_ior(interface_closure);
+        let into=refract(-view,n,relative_eta);
         let rear_tir=!entering && dot(into,into)==0.;
         let interface_fresnel=rear_tir ? float3(0.) : interface_reflection<V>(interface_closure,view);
         var chord=0.;var exit=v.world;var out_dir=entering ? -view : into;
         var escaped=c.geometry_thin_walled || (!entering && dot(into,into)>0.);
+        // The entry and exit radiance Jacobians cancel for a complete
+        // air-solid-air path. A submerged opaque receiver only crosses entry.
+        var radiance_eta=c.geometry_thin_walled || rear_tir ? 1. : relative_eta;
         var exit_transmission=float3(1.);
+        var interior_hit=TransmissionHit(float2(0.),false,0.);
+        var interior_world=v.world;
         var exit_tint=float3(1.);
         if (V.has_solid_transmission && !c.geometry_thin_walled && ((entering && dot(into,into)>0.) || rear_tir)) {
             var inside=rear_tir ? reflect(-view,n) : into;
             {
             // Entry consumes one boundary event. Reserve subsequent events for
             // each internal reflection and the exit, like the authored path budget.
-            for (uint bounce=1u;frame.environment_links.z>0u;bounce++) {
+            for (uint bounce=1u;bounce<=frame.environment_links.z;bounce++) {
                 let boundary=O.solid_exit(v.object,exit,inside,eta);
+                if (local_fallback) {
+                    // A submerged opaque receiver can terminate the interior segment before the liquid exits.
+                    let receiver=transmission_hit<O>(exit,inside);
+                    if (receiver.found && (!boundary.found || receiver.distance<=boundary.distance)) {
+                        interior_hit=receiver;interior_world=exit+inside*receiver.distance;chord+=receiver.distance;break;
+                    }
+                }
                 // An open volume boundary has no exit interface. Continue its interior
                 // ray into the scene; do not invent an exit normal, thickness, or black wall.
                 if (!boundary.found) {out_dir=inside;escaped=true;break;}
@@ -145,6 +211,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
                 chord+=boundary.distance;exit+=inside*boundary.distance;
                 out_dir=refract(inside,boundary.normal,eta);
                 if (dot(out_dir,out_dir)>0.) {
+                    radiance_eta*=eta;
                     exit_transmission=1.-interface_reflection<V>(exiting_closure(c,boundary.normal),-inside);
                     // Tint belongs only to a transmitted interface.
                     // Internal reflection and an absent exit do not cross one.
@@ -155,7 +222,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
                 // next boundary. It never samples the unrelated camera pixel.
                 inside=reflect(inside,boundary.normal);
             }
-            if (!escaped) {O.exhausted(v.object);}
+            if (!escaped && !interior_hit.found) {O.exhausted(v.object);}
             }
         }
         let size=float2(O.size());
@@ -170,14 +237,33 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
         var transmitted_scene=float3(0.);
         var found=false;
         if ((frame.environment_links.w&1u)==0u) {
-            var hit=TransmissionHit(v.position.xy/size,c.geometry_thin_walled);
-            if (V.has_solid_transmission && !c.geometry_thin_walled && escaped) {hit=transmission_hit<O>(exit,out_dir);}
+            var hit=TransmissionHit(float2(0.),false,0.);
+            var hit_world=exit;
+            if (V.has_solid_transmission && !c.geometry_thin_walled && escaped) {
+                hit=transmission_hit<O>(exit,out_dir);
+                hit_world=exit+out_dir*hit.distance;
+            }
+            if (interior_hit.found) {hit=interior_hit;hit_world=interior_world;}
+            if (!hit.found && (c.geometry_thin_walled || (local_fallback && escaped && dot(out_dir,-view)>0.))) {
+                // Thin sheets follow the camera ray. Staged solid refraction can
+                // also use that ray on a forward miss. Both need a receiver
+                // behind the interface to use the undistorted opaque layer.
+                let uv=v.position.xy/size;
+                let receiver=O.receiver(int2(v.position.xy));
+                let clip=mul(float4(v.world,1.),frame.vp);
+                if (clip.w>0. && receiver.w>clip.z/clip.w) {
+                    let receiver_world=unproject(uv,receiver.w);
+                    let receiver_distance=all(isfinite(receiver_world)) ? distance(exit,receiver_world) : 0.;
+                    hit=TransmissionHit(uv,true,receiver_distance);
+                    hit_world=receiver_world;
+                }
+            }
             found=hit.found;
             if (found) {
-                let lod=log2(1.+roughness*roughness*REG_TRANSMISSION_BLUR_DIAMETER);
+                let lod=transmission_blur_lod(hit.uv,size,hit_world,roughness,eta,c.geometry_thin_walled,entering,interior_hit.found,chord,hit.distance);
                 // The capture includes the camera background over its uncovered part (1-alpha).
                 // Glass that does not receive the world removes it, estimated at the hit's centre.
-                let captured=O.color(hit.uv,lod);
+                let captured=sample_refraction_blur<O>(hit.uv,size,lod);
                 transmitted_scene=captured.rgb;
                 if (!world_allowed && captured.a<1.) {transmitted_scene=max(captured.rgb-O.background(hit.uv)*(1.-captured.a),float3(0.));}
             }
@@ -187,11 +273,17 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
             if (frame.environment.x>0.) {
                 transmitted_scene+=frame.environment.x*frame.environment.y*frame.environment_color.rgb*env_specular.SampleLevel(env_sampler,environment_uv(out_dir,frame.environment_rotation),roughness*frame.environment.z).rgb;
             }
+#ifdef VORK_PROBES
+            if(local_fallback) {
+                let probe=probe_directional_field(exit,n,view,out_dir,roughness,transmitted_scene);
+                if(probe.valid) transmitted_scene=probe.radiance;
+            }
+#endif
             transmitted_scene*=frame.radiance.w;
         }
         // Exit-interface transmission belongs to the escaped scene radiance;
         // interior sources are integrated before that boundary.
-        var behind=transmitted_scene*attenuation*exit_transmission;
+        var behind=transmitted_scene*attenuation*exit_transmission*(radiance_eta*radiance_eta);
         // Light from behind passes the base substrate, so the coat and fuzz attenuate it too.
         if (V.layered && (c.coat_weight>0. || c.fuzz_weight>0.)) { let l=layers<V>(interface_closure,view);behind*=l.throughput*l.crossing; }
         let transmission=c.transmission_weight*(1.-interface_fresnel);

@@ -1,7 +1,7 @@
 //! CPU sound samples and analysis. No rendering device or output-frame clock.
 use anyhow::{Context, Result, ensure};
 use std::{
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::Path,
     process::{ChildStdout, Stdio},
     sync::{Arc, Mutex},
@@ -47,15 +47,15 @@ enum Stream {
     Wav(Wav),
     External(External),
 }
-struct Wav {
-    input: BufReader<vork_media::MediaReader>,
+struct Wav<R = vork_media::MediaReader> {
+    input: BufReader<R>,
     spec: hound::WavSpec,
     sample_bytes: usize,
     length: usize,
 }
 
-impl Wav {
-    fn open(input: vork_media::MediaReader) -> hound::Result<Self> {
+impl<R: Read + Seek> Wav<R> {
+    fn open(input: R) -> hound::Result<Self> {
         let reader = hound::WavReader::new(BufReader::new(input))?;
         let spec = reader.spec();
         let length = reader.duration() as usize;
@@ -157,7 +157,7 @@ fn pcm24(a: u8, b: u8, c: u8) -> f32 {
 struct External {
     child: vork_media::DecoderProcess,
     stdout: ChildStdout,
-    errors: Option<std::thread::JoinHandle<Vec<u8>>>,
+    errors: Option<std::thread::JoinHandle<vork_media::DiagnosticTail>>,
 }
 impl Source {
     fn new(revision: Arc<vork_media::MediaRevision>, rate: u32, channels: u32, length: Option<usize>) -> Self {
@@ -272,16 +272,17 @@ impl Source {
 
     /// Open the decoder at the file's first frame.
     fn start(&self) -> Result<Stream> {
+        let revision = &self.revision;
         if self.length.is_some() {
-            let reader = Wav::open(self.revision.reader()?)
-                .with_context(|| format!("audio: {}", self.revision.original().display()))?;
+            let reader = Wav::open(revision.reader()?)
+                .with_context(|| format!("audio: {}", revision.original().display()))?;
             let spec = reader.spec;
             ensure!(
                 u32::from(spec.channels) == self.channels
                     && spec.sample_rate == self.rate
                     && Some(reader.length) == self.length,
                 "audio: {} changed while it was open",
-                self.revision.original().display()
+                revision.original().display()
             );
             return Ok(Stream::Wav(reader));
         }
@@ -290,7 +291,7 @@ impl Source {
         if self.picture.is_some() {
             decoder.arg("-copyts");
         }
-        self.revision.input(decoder.arg("-i"))?;
+        revision.input(decoder.arg("-i"))?;
         let mono = "pan=stereo|c0=c0|c1=c0";
         if let Some(picture) = &self.picture {
             // Preserve packet timing through resampling. first_pts pads/trims at the
@@ -317,13 +318,9 @@ impl Source {
         let child = vork_media::DecoderProcess::start(decoder)
             .context("audio: install ffmpeg to decode this file")?;
         let stdout = child.stdout();
-        let mut stderr = child.stderr().expect("piped decoder errors");
+        let stderr = child.stderr().expect("piped decoder errors");
         // Drained beside the samples so a talkative decoder never blocks on its error pipe.
-        let errors = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text);
-            text
-        });
+        let errors = std::thread::spawn(move || vork_media::DiagnosticTail::read(stderr));
         Ok(Stream::External(External {
             child,
             stdout,
@@ -438,12 +435,13 @@ impl External {
             .errors
             .take()
             .and_then(|errors| errors.join().ok())
+            .map(|errors| errors.text())
             .unwrap_or_default();
         ensure!(
             status.success(),
             "audio: cannot decode {}: {}",
             path.display(),
-            String::from_utf8_lossy(&errors).trim()
+            errors
         );
         Ok(())
     }

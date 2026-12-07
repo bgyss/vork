@@ -1,0 +1,35 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 0
+    endTimeCode = 48
+    timeCodesPerSecond = 24
+)
+def Xform "Parent"
+{
+    token visibility.timeSamples = {0: "invisible", 24: "inherited", 48: "invisible"}
+    double3 xformOp:translate = (10, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def Mesh "Reset"
+    {
+        double3 xformOp:translate = (3, 0, 0)
+        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+    def PointInstancer "Scatter"
+    {
+        rel prototypes = </Parent/Scatter/Triangle>
+        int[] protoIndices = [0]
+        point3f[] positions = [(2, 0, 0)]
+        def Mesh "Triangle"
+        {
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        }
+    }
+}

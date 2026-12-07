@@ -1,18 +1,22 @@
 //! Retained AO visibility and tile-local separable reconstruction.
 use crate::*;
 use wgpu::util::DeviceExt;
-/// Retain one GI hit-shading specialization over every installed material.
-pub(crate) fn ray_pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
-    let kernel = crate::pipelines::ProgramKernel::Gi { features };
-    let layout = cached.compute_layout(&r.device, kernel, "ray-traced diffuse indirect");
-    cached.install_hit(r, kernel, mode, layout, "ray-traced diffuse indirect")
-}
 
 #[cfg(test)]
 thread_local! {
     static TEST_GI_BUDGET: std::cell::Cell<Option<u32>> = const {std::cell::Cell::new(None)};
     static TEST_GI_LIMIT: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)};
     static TEST_GI_BYTES: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+}
+
+// Match gi_guide.slang: one float4 per receiver and two per 2x2 tile.
+// Width and height are the half-resolution receiver extent.
+fn gi_guide_bytes(limits: &wgpu::Limits, width: u32, height: u32) -> Result<u64> {
+    let cells = u64::from(width) * u64::from(height);
+    let pilots = u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2));
+    let bytes = (cells + 2 * pilots) * 16;
+    gpu_memory::storage_binding(limits, "GI independent pilot guide", bytes, "reduce resolution")?;
+    Ok(bytes)
 }
 
 // Retain complete rows, reusing their records only after every ray batch finishes.
@@ -149,6 +153,12 @@ impl Resources {
         // Query selection is shared by both blur axes and every upsampling tap.
         let cell_receivers = image("AO selected receivers", aw, ah, wgpu::TextureFormat::Rgba32Float);
         if enabled && s.plan.effects.indirect {
+            let spread = s.light_plan.nodes.iter().any(|&index| matches!(
+                s.nodes[index].node.kind,
+                vork_scene::v2::NodeKind::Light { shape: vork_scene::LightShape::Rectangle | vork_scene::LightShape::Ellipse, spread, .. }
+                    if spread < std::f32::consts::TAU / 3.
+            ));
+            let steps = reconstruction_steps(extent, spread);
             let ao_view = image("AO filtered visibility depth normal", aw, ah, wgpu::TextureFormat::Rgba32Float);
             let incident_horizontal = incident_image("hemisphere incident radiance");
             let (receivers, post_normals) = guides.context("AO needs retained slot receivers")?;
@@ -158,7 +168,7 @@ impl Resources {
             ];
             let (demand_work, demand_ping) = demand_dispatches(
                 d, s.pipelines.gi_demand_pipeline.get().context("GI demand pipeline")?,
-                uniform, receivers, ambient, diffuse_response, &demand, extent, budget,
+                uniform, receivers, ambient, diffuse_response, &demand, extent, &steps, budget,
             );
             recorder.compute(crate::graph::Pass::Ao,"GI exact consumer demand","gi demand",false,demand_work);
             if configured_budget.is_some() {recorder.separate_last_every(1);}
@@ -174,8 +184,7 @@ impl Resources {
             });
             let (band_rows, accumulation_bytes) = accumulation_band(&limits, aw, ah, budget)?;
             let bands = ah.div_ceil(band_rows);
-            let guide_bytes=u64::from(aw)*u64::from(ah)*32;
-            gpu_memory::storage_binding(&d.limits(),"GI independent pilot guide",guide_bytes, "reduce resolution or request fewer samples")?;
+            let guide_bytes = gi_guide_bytes(&d.limits(), aw, ah)?;
             let guide=s.transients.buffer(d,"GI independent pilot guide",guide_bytes,wgpu::BufferUsages::STORAGE);
             let hits={
                 let accumulation=s.transients.buffer(d,"GI prepared queries and accumulation",accumulation_bytes,wgpu::BufferUsages::STORAGE);
@@ -190,18 +199,26 @@ impl Resources {
             let source_records=u64::from(bands)*(u64::from(batches)+1);
             anyhow::ensure!(source_records<=d.limits().max_buffer_size/256,
                 crate::gpu_memory::device_limit("GI dispatch uniforms", format_args!("{} bytes",source_records*256), format_args!("max_buffer_size={} bytes",d.limits().max_buffer_size), "reduce resolution or samples with --set samples=N"));
+            // The equirectangular proposal is bounded by the device's texture extent.
+            let environment_size = if s.environment.distribution.is_some() {
+                let [width, height] = s.environment.distribution_size;
+                width | (height << 16)
+            } else { 0 };
             let mut source_words=vec![0u32;source_records as usize*64];
             let topology=s.rays.as_ref().unwrap();
+            // Dispatch mode matches GiSources.batch.w in gi_ray.slang:
+            // 0 = ordinary beauty, 1 = pilots, 2 = spread beauty.
+            let beauty_mode = if spread { 2 } else { 0 };
             for band in 0..bands {
                 for batch_index in 0..batches {
                     let at=((band*batches+batch_index)*64) as usize;
-                    source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],0]);
-                    source_words[at+4..at+8].copy_from_slice(&[batch_index*batch,band*band_rows,(ah-band*band_rows).min(band_rows),0]);
+                    source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],environment_size]);
+                    source_words[at+4..at+8].copy_from_slice(&[batch_index*batch,band*band_rows,(ah-band*band_rows).min(band_rows),beauty_mode]);
                 }
             }
             for band in 0..bands {
                 let at=((bands*batches+band)*64) as usize;
-                source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],0]);
+                source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],environment_size]);
                 source_words[at+4..at+8].copy_from_slice(&[0,band*band_rows,(ah-band*band_rows).min(band_rows),1]);
             }
             let sources=crate::init(d,"diffuse source topology",bytemuck::cast_slice(&source_words),wgpu::BufferUsages::UNIFORM);
@@ -231,16 +248,17 @@ impl Resources {
                         entry(20,wgpu::BindingResource::TextureView(ambient)),
                         entry(21,diffuse_response.as_entire_binding()),
                         entry(22,wgpu::BindingResource::TextureView(&demand[demand_ping])),
+                        entry(23,wgpu::BindingResource::TextureView(&s.environment.source)),
+                        entry(24,s.environment.distribution.as_ref().unwrap_or(table).as_entire_binding()),
                     ]);
                     entries },
                     Some(material),
                 )
             };
-            let max_step=(w.min(h)/vork_slang::registry::GI_FILTER_EXTENT_PER_STEP).clamp(1,vork_slang::registry::GI_FILTER_MAX_STEP);
-            let mut steps=Vec::new();let mut step=1;
-            while step<=max_step {steps.push(step);step*=2;}
             let mut scale_words=vec![0u32;steps.len()*64];
-            for (level,step) in steps.iter().enumerate() {scale_words[level*64]=*step;}
+            for (level,step) in steps.iter().enumerate() {
+                scale_words[level*64..level*64+4].copy_from_slice(step);
+            }
             let scales=d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label:Some("GI reconstruction scales"),contents:bytemuck::cast_slice(&scale_words),usage:wgpu::BufferUsages::UNIFORM,
             });
@@ -318,14 +336,24 @@ impl Resources {
     }
 }
 
-// Three translated copies extend [-r,r] to [-r-s,r+s] without gaps
-// whenever s <= 2r+1. This interval schedule reaches the exact requested
-// radius, including non-power-of-two tails; it never caps reconstruction.
-fn demand_steps([w,h]: [u32;2]) -> Vec<[u32;4]> {
+fn reconstruction_steps([w,h]: [u32;2], spread: bool) -> Vec<[u32;4]> {
     let max_step=(w.min(h)/vork_slang::registry::GI_FILTER_EXTENT_PER_STEP)
         .clamp(1,vork_slang::registry::GI_FILTER_MAX_STEP);
-    let mut step=1;let mut radius=vork_slang::renderer_registry::REG_AO_UPSAMPLE_RADIUS as u32;
-    while step<=max_step {radius+=vork_slang::renderer_registry::REG_GI_FILTER_RADIUS as u32*step;step*=2;}
+    let mut steps=Vec::new();
+    let mut step=1;
+    while step<=max_step {
+        steps.push([step,0,0,0]);
+        step*=2;
+    }
+    if spread {steps.push([step,1,0,0]);}
+    steps
+}
+
+// Three translated copies extend [-r,r] to [-r-s,r+s] without gaps
+// whenever s <= 2r+1. The schedule follows the full reconstruction support.
+fn demand_steps(reconstruction: &[[u32;4]]) -> Vec<[u32;4]> {
+    let radius=vork_slang::renderer_registry::REG_AO_UPSAMPLE_RADIUS as u32
+        + vork_slang::renderer_registry::REG_GI_FILTER_RADIUS as u32*reconstruction.iter().map(|step|step[0]).sum::<u32>();
     let mut steps=vec![[0,0,1,0]];
     for axis in 0..2 {
         let mut covered=0;
@@ -341,9 +369,9 @@ fn demand_steps([w,h]: [u32;2]) -> Vec<[u32;4]> {
 fn demand_dispatches(
     d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, uniform: &wgpu::Buffer,
     receivers: &wgpu::TextureView, ambient: &wgpu::TextureView, response: &wgpu::Buffer,
-    masks: &[wgpu::TextureView;2], extent: [u32;2], budget: u32,
+    masks: &[wgpu::TextureView;2], extent: [u32;2], reconstruction: &[[u32;4]], budget: u32,
 ) -> (Vec<crate::graph::Dispatch>, usize) {
-    let steps=demand_steps(extent);
+    let steps=demand_steps(reconstruction);
     let mut words=vec![0u32;steps.len()*64];
     for (i,step) in steps.iter().enumerate() {words[i*64..i*64+4].copy_from_slice(step);}
     let parameters=d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -424,6 +452,24 @@ pub(crate) fn slang_layout(d: &wgpu::Device) -> wgpu::PipelineLayout {
 mod accumulation_tests {
     use super::*;
     #[test]
+    fn guide_fits_old_square_binding_boundaries() {
+        for side in [4096u32, 8192] {
+            let cells = side.div_ceil(2);
+            let old_bytes = 32 * u64::from(cells).pow(2);
+            for limits in [
+                wgpu::Limits { max_storage_buffer_binding_size: old_bytes, max_buffer_size: 2 * old_bytes, ..Default::default() },
+                wgpu::Limits { max_storage_buffer_binding_size: 2 * old_bytes, max_buffer_size: old_bytes, ..Default::default() },
+            ] {
+                assert_eq!(gi_guide_bytes(&limits, cells, cells).unwrap(), old_bytes * 3 / 4);
+            }
+        }
+        let limits = wgpu::Limits::default();
+        assert_eq!(gi_guide_bytes(&limits, 5, 3).unwrap(), 432);
+        assert_eq!(gi_guide_bytes(&limits, 1, 1).unwrap(), 48);
+        assert!(gi_guide_bytes(&limits, 8192, 8192).is_err());
+    }
+
+    #[test]
     fn gi_work_budget_defaults_to_metal_only() {
         assert_eq!(default_query_budget(wgpu::Backend::Metal), Some(8192));
         assert_eq!(default_query_budget(wgpu::Backend::Vulkan), None);
@@ -501,7 +547,7 @@ mod accumulation_tests {
             label:Some("exact demand qualification"),layout:Some(&layout),module:&module,
             entry_point:Some("build"),compilation_options:Default::default(),cache:r.compiler.cache(),
         });
-        for (w,h) in [(1u32,1u32),(3,5),(131,129),(257,255),(1920,1080)] {
+        for (w,h,spread) in [(1u32,1u32,false),(3,5,false),(131,129,false),(257,255,false),(1920,1080,false),(320,180,true),(257,255,true)] {
           for diffuse in [false,true] {
             let (cw,ch)=(w.div_ceil(2),h.div_ceil(2));
             let texture=|width,height,format| d.create_texture(&wgpu::TextureDescriptor {
@@ -540,7 +586,7 @@ mod accumulation_tests {
             let rv=receivers.create_view(&Default::default());let av=ambient.create_view(&Default::default());
             let mv=masks.each_ref().map(|t|t.create_view(&Default::default()));
             let mut encoder=d.create_command_encoder(&Default::default());let mut ping=0;
-            for step in demand_steps([w,h]) {
+            for step in demand_steps(&reconstruction_steps([w,h],spread)) {
                 let next=1-ping;
                 let parameter=init(d,"exact demand interval",bytemuck::cast_slice(&[step[0],step[1],step[2],step[3],0,0,cw,ch]),wgpu::BufferUsages::UNIFORM);
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -567,6 +613,7 @@ mod accumulation_tests {
             // Independent oracle: original clipped full-resolution square.
             let max_step=(w.min(h)/64).clamp(1,16);let mut stride=1;let mut radius=2i32;
             while stride<=max_step {radius+=2*stride as i32;stride*=2;}
+            if spread {radius+=2*stride as i32;}
             for y in 0..ch {for x in 0..cw {
                 let lo=[((x as i32-radius)*2).max(0),((y as i32-radius)*2).max(0)];
                 let hi=[((x as i32+radius+1)*2).min(w as i32),((y as i32+radius+1)*2).min(h as i32)];
@@ -596,10 +643,13 @@ export float3 ray_eye() {return float3(0.);}
     if(dot(axis,axis)<1.e-6) axis=float3(0.,0.,1.);
     axis=normalize(axis);
     GiProposal guide={};guide.axis[0]=axis;guide.weight[0]=1.;guide.total=1.;
+    guide.cap_height=(id.x&2u)!=0u ? .05 : 0.;
+    guide.spread=(id.x&4u)!=0u;
     let edge=(id.x&1u)==0u ? 1.-REG_FP32_EPSILON*.5 : 1.-1./65536.;
     uint sampled;
     let direction=gi_proposal_direction(guide,axis,float2(edge,float(c>>16u)/65536.),float2(0.),sampled);
-    let minimum=REG_GI_GUIDE_MIX/(2.*REG_PI*(1.-REG_GI_GUIDE_COSINE));
+    let height=(id.x&2u)!=0u ? .05 : 1.-REG_GI_GUIDE_COSINE;
+    let minimum=gi_guide_mix(guide)/(2.*REG_PI*height);
     result[id.x]=float4(gi_proposal_pdf(guide,axis,direction,sampled)/minimum,
         gi_proposal_pdf(guide,axis,direction)/minimum,length(direction),float(sampled));
 }
@@ -637,7 +687,7 @@ export float3 ray_eye() {return float3(0.);}
         let receivers=texture("conservation planes",wgpu::TextureFormat::Rgba32Float);
         let ao=[texture("visibility a",wgpu::TextureFormat::Rgba32Float),texture("visibility b",wgpu::TextureFormat::Rgba32Float)];
         let incident=[texture("incident a",wgpu::TextureFormat::Rgba32Float),texture("incident b",wgpu::TextureFormat::Rgba32Float)];
-        let mut positions=vec![[0f32;4];count];let mut visibility=vec![[0f32;4];count];let mut lighting=vec![[0f32;4];count];let mut guides=vec![[0f32;4];count*2];
+        let mut positions=vec![[0f32;4];count];let mut visibility=vec![[0f32;4];count];let mut lighting=vec![[0f32;4];count];let mut guides=vec![[0f32;4];count];
         let mut expected=[0f64;4];
         for y in 0..h {for x in 0..w {
             let at=(y*w+x) as usize;let valid=x!=8;
@@ -649,7 +699,7 @@ export float3 ray_eye() {return float3(0.);}
             visibility[at]=a;lighting[at]=b;
             for c in 0..3 {expected[c]+=f64::from(lighting[at][c]);}
             expected[3]+=f64::from(visibility[at][0]);
-            guides[at*2+1]=[0.,0.03,16.,0.];
+            guides[at]=[0.,0.03,16.,if y<5 {1.} else {0.}];
         }}
         r.queue.write_texture(receivers.as_image_copy(),bytemuck::cast_slice(&positions),wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(w*16),rows_per_image:Some(h)},extent(w,h));
         for (image,data) in [(&ao[0],&visibility),(&incident[0],&lighting)] {
@@ -665,8 +715,8 @@ export float3 ray_eye() {return float3(0.);}
         });
         let av=ao.each_ref().map(|t|t.create_view(&Default::default()));let iv=incident.each_ref().map(|t|t.create_view(&Default::default()));
         let rv=receivers.create_view(&Default::default());let mut encoder=d.create_command_encoder(&Default::default());let mut ping=0;
-        for step in [1u32,2,4,8,16] {
-            let scale=init(d,"conservation scale",bytemuck::cast_slice(&[step,0,0,0,0,0,w,h]),wgpu::BufferUsages::UNIFORM);
+        for (step,spread_pass) in [(1u32,0u32),(2,0),(4,0),(8,0),(16,0),(4,1)] {
+            let scale=init(d,"conservation scale",bytemuck::cast_slice(&[step,spread_pass,0,0,0,0,w,h]),wgpu::BufferUsages::UNIFORM);
             for pipeline in &pipelines {
                 let next=1-ping;
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[

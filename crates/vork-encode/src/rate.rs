@@ -2,10 +2,9 @@ use crate::{Time, constants::GOP_SECONDS};
 use anyhow::{Result, ensure};
 use std::path::Path;
 
-// CMTimeScale and FFmpeg's track timescale are signed 32-bit integers.
-const MAX_NUMERATOR: i64 = i32::MAX as i64;
-// MOV muxing rewrites a DTS delta >= INT_MAX; native CMTime has no such limit.
-const FFMPEG_MAX_DENOMINATOR: i64 = i32::MAX as i64 - 1;
+use vork_limits::encode::{
+    MAX_FFMPEG_RATE_DENOMINATOR, MAX_NATIVE_RATE_DENOMINATOR, MAX_RATE_NUMERATOR,
+};
 
 /// Shared preflight for the movie clock, before any destination is invalidated.
 /// A reduced p/q uses timescale p and exactly q ticks per frame.
@@ -14,20 +13,20 @@ pub fn validate_video_rate(fps: Time, path: &Path) -> Result<()> {
         fps,
         path,
         if cfg!(target_os = "macos") {
-            i32::MAX as i64
+            MAX_NATIVE_RATE_DENOMINATOR
         } else {
-            FFMPEG_MAX_DENOMINATOR
+            MAX_FFMPEG_RATE_DENOMINATOR
         },
     )
 }
 
 pub(crate) fn validate_ffmpeg_rate(fps: Time, path: &Path) -> Result<()> {
-    validate_rate(fps, path, FFMPEG_MAX_DENOMINATOR)
+    validate_rate(fps, path, MAX_FFMPEG_RATE_DENOMINATOR)
 }
 
 fn validate_rate(fps: Time, path: &Path, max_denominator: i64) -> Result<()> {
     ensure!(fps > Time::ZERO, "fps must be positive; use fps 24");
-    if fps.numerator() > MAX_NUMERATOR || fps.denominator() > max_denominator {
+    if fps.numerator() > MAX_RATE_NUMERATOR || fps.denominator() > max_denominator {
         let format = if crate::is_prores(&path)
         {
             "MOV"
@@ -36,9 +35,9 @@ fn validate_rate(fps: Time, path: &Path, max_denominator: i64) -> Result<()> {
         };
         // Advice also fits FFmpeg fallback and the default keyframe interval.
         // It never changes the authored clock.
-        let usable = fps.min(Time::integer(MAX_NUMERATOR / i64::from(GOP_SECONDS)));
-        let suggested = nearest(usable, MAX_NUMERATOR, FFMPEG_MAX_DENOMINATOR);
-        anyhow::bail!("{format} cannot represent fps {fps}; use fps \"{suggested}\"");
+        let usable = fps.min(Time::integer(MAX_RATE_NUMERATOR / i64::from(GOP_SECONDS)));
+        let suggested = nearest(usable, MAX_RATE_NUMERATOR, MAX_FFMPEG_RATE_DENOMINATOR);
+        anyhow::bail!("{format} cannot represent fps {fps} (numerator limit {MAX_RATE_NUMERATOR}, denominator limit {max_denominator}); use fps \"{suggested}\"");
     }
     Ok(())
 }
@@ -131,10 +130,15 @@ mod tests {
             for extension in ["mp4", "mov"] {
                 let path = std::path::PathBuf::from(format!("clip.{extension}"));
                 let message = validate_video_rate(fps, &path).unwrap_err().to_string();
+                let denominator = if cfg!(target_os = "macos") {
+                    2_147_483_647
+                } else {
+                    2_147_483_646
+                };
                 assert_eq!(
                     message,
                     format!(
-                        "{} cannot represent fps {fps}; use fps \"{suggestion}\"",
+                        "{} cannot represent fps {fps} (numerator limit 2147483647, denominator limit {denominator}); use fps \"{suggestion}\"",
                         extension.to_uppercase()
                     )
                 );

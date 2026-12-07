@@ -31,3 +31,23 @@ public struct ConnectionVisibility {
     public float3 transmittance;
     public uint transparent_crossings;
 };
+
+// Rough sheets scatter transmitted light into a range of directions. Raster
+// can approximate the diffuse illumination with a straight connection, but
+// only its direction-preserving part can carry a sharp source image.
+public struct RasterShadowVisibility {
+    public float3 diffuse;
+    public float3 glossy;
+    public __init(float3 transmission) {
+        diffuse=transmission;
+        glossy=transmission;
+    }
+    public __init(float3 diffuse,float3 glossy) {
+        this.diffuse=diffuse;
+        this.glossy=glossy;
+    }
+    [mutating] public void attenuate(RasterShadowVisibility crossing) {
+        diffuse*=crossing.diffuse;
+        glossy*=crossing.glossy;
+    }
+};

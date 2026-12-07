@@ -1,4 +1,5 @@
 import vork_constants;
+import output_diagnostics;
 // Path contribution clamp shared by every radiance accumulation site.
 // Cycles film clamp: mean absolute RGB, with one scale to preserve hue.
 // A non-finite contribution (an infinite light sample, or inf*0 = NaN) is
@@ -19,9 +20,7 @@ public float3 clamp_sample(float3 value, float limit, inout uint dropped) {
 // Flush one path's total only when it dropped a contribution. Keeping buffer
 // atomics out of clamp_sample lets finite clamps remain ordinary arithmetic.
 public void record_dropped_light_samples(RWStructuredBuffer<uint> diagnostics, uint dropped) {
-    if(dropped==0u) {return;}
-    uint previous;InterlockedAdd(diagnostics[REG_DROPPED_LIGHT_SAMPLES_WORD],dropped,previous);
-    if(previous>0xffffffffu-dropped) {InterlockedAdd(diagnostics[REG_DROPPED_LIGHT_SAMPLES_WORD+1u],1u);}
+    if(dropped!=0u) {add_counter64(diagnostics,REG_DROPPED_LIGHT_SAMPLES_WORD,dropped);}
 }
 
 

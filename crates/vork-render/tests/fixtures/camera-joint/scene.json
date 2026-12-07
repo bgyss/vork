@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "render": {
+    "resolution": [96, 64],
+    "fps": 2,
+    "duration": 1.5
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "name": "cam",
+      "translation": [3, 2, 4],
+      "target": "actor/foot",
+      "focus_object": "actor/foot"
+    },
+    {
+      "type": "asset",
+      "name": "actor",
+      "file": "actor.gltf",
+      "rig": [
+        {
+          "ik": ["hip", "knee", "foot"],
+          "target": "mark"
+        }
+      ]
+    },
+    {
+      "name": "mark",
+      "translation": [0.9, 0.65, 0.2]
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": ["nodes", "mark", "translation"],
+          "keys": [
+            [
+              0,
+              [0.9, 0.65, 0.2]
+            ],
+            [
+              1,
+              [1.45, -0.35, 0.45]
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

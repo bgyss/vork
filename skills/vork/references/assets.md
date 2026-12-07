@@ -43,3 +43,10 @@ Inspect the resulting illumination and reflections, not just the background.
 Packed glTF textures keep roughness in green and metalness in blue. A scalar
 input of the standard material reads red unless the input names a `channel`
 (`vork help materials`); importing the model as an asset wires this for you.
+
+For exposed terrain, choose a matched, unlit scan set such as
+[Rock Face 04](https://polyhaven.com/a/rock_face_04) from Poly Haven. Copy its
+physical width into the recipe once. Use the same scale for every view. Render albedo and roughness alone,
+then turn on relief and check again under a turned light and camera. Watch
+the rock-to-cover edge and bed contacts, and check the distant view during
+a camera move for repeated motifs or shimmer.

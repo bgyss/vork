@@ -1,4 +1,4 @@
-#import <CoreVideo/CoreVideo.h>
+#include "metal.h"
 #import <Metal/Metal.h>
 #include "../../../vork-encode/native/gpu_status.h"
 
@@ -30,42 +30,40 @@ void *vork_conversion_open(void *raw, const char *shader) {
 }
 void vork_conversion_close(void *ptr) { CFRelease(ptr); }
 
-void *vork_conversion_frame(void *ptr, CVPixelBufferRef pixels, int matrix) {
+bool vork_conversion_frame(void *ptr, CVPixelBufferRef pixels, int matrix, void *output) {
     @autoreleasepool {
         VorkConversion *s = (__bridge VorkConversion *)ptr;
         NSUInteger w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels);
         CVMetalTextureRef planes[2] = {};
-        id<MTLTexture> result = nil;
+        id<MTLTexture> result = (__bridge id<MTLTexture>)output;
+        bool success = false;
         for (unsigned i = 0; i < 2; i++) {
             if (CVMetalTextureCacheCreateTextureFromImage(NULL, s->cache, pixels, NULL,
                 i ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm, w >> i, h >> i, i, &planes[i]) ||
                 !CVMetalTextureGetTexture(planes[i])) goto done;
         }
         {
-            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
-            desc.storageMode = MTLStorageModePrivate;
-            desc.usage = MTLTextureUsageShaderWrite;
-            result = [s->queue.device newTextureWithDescriptor:desc];
             id<MTLCommandBuffer> buffer = [s->queue commandBuffer];
             id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
-            if (!result || !encoder) { result = nil; goto done; }
+            if (!encoder) goto done;
             [encoder setComputePipelineState:s->pipeline];
             for (unsigned i = 0; i < 2; i++) [encoder setTexture:CVMetalTextureGetTexture(planes[i]) atIndex:i];
             [encoder setTexture:result atIndex:2];
             [encoder setBytes:&matrix length:sizeof(matrix) atIndex:0];
             [encoder dispatchThreadgroups:MTLSizeMake((w/2+15)/16,(h+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
             [encoder endEncoding];
-            if (vork_gpu_stopped()) { result = nil; goto done; }
+            if (vork_gpu_stopped()) goto done;
             [buffer commit];
             [buffer waitUntilCompleted];
             if (buffer.status != MTLCommandBufferStatusCompleted) {
                 if ([buffer.error.domain isEqualToString:MTLCommandBufferErrorDomain])
                     vork_gpu_report(VORK_METAL, buffer.error.code);
-                result = nil;
+            } else {
+                success = true;
             }
         }
 done:
         for (unsigned i = 0; i < 2; i++) if (planes[i]) CFRelease(planes[i]);
-        return (__bridge_retained void *)result;
+        return success;
     }
 }

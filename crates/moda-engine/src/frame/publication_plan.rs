@@ -872,7 +872,7 @@ impl PicturePlans {
             self.root = Some((frame, plan));
         }
         let plan = &self.root.as_ref().unwrap().1;
-        if crate::prof::on() { eprintln!("canvas root compositor: {} mandatory bytes", plan.required); }
+        if crate::prof::on() { let _ = writeln!(std::io::stderr(), "canvas root compositor: {} mandatory bytes", plan.required); }
         plan.bind_stages(0, &mut vec![None; plan.stage_bytes.len()], allocate)
     }
 
@@ -1180,8 +1180,7 @@ impl Plan {
             }
         }
         if crate::prof::on() {
-            eprintln!(
-                "canvas publication plan: {} peak bytes, {} mandatory bytes, {} budget bytes",
+            let _ = writeln!(std::io::stderr(), "canvas publication plan: {} peak bytes, {} mandatory bytes, {} budget bytes",
                 self.peak + reserve, self.required + reserve, budget
             );
         }

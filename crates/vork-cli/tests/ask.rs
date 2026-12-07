@@ -98,6 +98,37 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn canvas_effects_refuse_spatial_questions_as_usage_errors() {
+    let canvas = Fixture::new(json!({
+        "version":2, "composition":{"space":"2d"}, "render":{"resolution":[640,360]},
+        "nodes":[
+            {"name":"backdrop","filter":"blur(3px)","composition":{"space":"3d","camera":"cam"},"children":[
+                {"name":"cam","type":"camera","translation":[0,1,5],"target":[0,0,0]},
+                {"name":"box","type":"mesh","geometry":{"std":"box"}}
+            ]},
+            {"name":"panel","filter":"blur(2px)","children":[
+                {"name":"label","type":"path","d":"M0 0H10V10H0Z","fill":"white"}
+            ]},
+            {"name":"bar","type":"path","d":"M10 10H60V200H10Z","fill":"white"}
+        ]
+    }));
+    let bar = json!({"node":"bar","read":"bounds"});
+    for (node, read, effect) in [("box", "screen", "backdrop"), ("label", "bounds", "panel")] {
+        let question = json!({"node":node,"read":read});
+        for batch in [json!([question]), json!([bar, question])] {
+            let refused = canvas.run(&batch, false);
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{error}");
+            assert!(refused.stdout.is_empty(), "{refused:?}");
+            assert!(error.contains(&format!("{read} of node {node:?}")), "{error}");
+            assert!(error.contains(&format!("mask, clip or filter on {effect:?}")), "{error}");
+        }
+    }
+    assert_eq!(canvas.ask(json!([bar])), json!([[[10.0,10.0],[60.0,200.0]]]));
+    assert!(!canvas.ask(json!([{"node":"box","read":"bounds"}]))[0].is_null());
+}
+
+#[test]
 fn half_turn_keeps_the_glyphs_ink_box_in_place() {
     // Inter's U+01AB has a control point beyond its rightmost ink. A half turn
     // about the control hull would displace both horizontal edges.
@@ -123,6 +154,29 @@ fn triangle() -> Value {
       "geometry":{"tri":{"attributes":{"POSITION":"p"}}},
       "nodes":[{"name":"parent","translation":[2,0,0],"children":[{"type":"mesh","name":"hero","geometry":"tri"}]},
         {"type":"camera","name":"camera","translation":[0,0,5]}]})
+}
+
+#[test]
+fn world_camera_reads_with_an_animated_canvas_property() {
+    let fixture = Fixture::new(json!({
+        "version":2,
+        "nodes":[
+            {"type":"camera","name":"camera","translation":[0,0,5]},
+            {"name":"panel","composition":{"space":"2d"},"children":[
+                {"type":"path","name":"progress","d":"M0 0 L100 0","stroke":"white",
+                    "stroke-dasharray":[100,100]}
+            ]}
+        ],
+        "images":{"picture":{"render":{"root":"panel","resolution":[100,20]}}},
+        "animation":[{"tracks":[
+            {"path":["nodes","progress","stroke-dashoffset"],"keys":[[0,100],[1,0]]},
+            {"path":["nodes","camera","translation"],"keys":[[0,[0,0,5]],[1,[2,0,5]]]}
+        ]}]
+    }));
+    let result = fixture.ask(json!([{"node":"camera","read":"transform","at":[0,0.5,1]}]));
+    for (index, x) in [0, 1, 2].into_iter().enumerate() {
+        near(&result[0][index][12], &json!(x));
+    }
 }
 
 fn near(actual: &Value, expected: &Value) {
@@ -155,6 +209,216 @@ fn pixel_enclosure(actual: &Value, geometric: [f64; 4]) {
             "{actual} does not enclose {geometric:?}"
         );
     }
+}
+
+#[test]
+fn canvas_world_node_reads_match_the_standalone_reproduction() {
+    let world = json!({"version":2,"render":{"resolution":[640,360],"fps":24,"duration":1},
+        "nodes":[
+            {"type":"camera","name":"c","translation":[0,1,4],"target":[0,0.5,0]},
+            {"type":"light","name":"env","shape":"environment","color":[1,1,1],"energy":1},
+            {"type":"mesh","name":"b","geometry":{"std":"box","size":[1,1,1]},"translation":[0,0.5,0]}
+        ]});
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[640,360],"fps":24,"duration":1,"background":"#203040"},
+        "nodes":[{"name":"w","composition":{"space":"3d"},"children":world["nodes"]},
+            {"name":"label","type":"path","d":"M560 280H640V360H560Z","fill":"#00ff88"}]}));
+    let mut reads = json!([
+        {"node":"b","read":"screen","at":0},
+        {"node":"b","read":"screen","camera":"c","at":0},
+        {"node":"b","read":"transform"},
+        {"node":"b","read":"bounds"},
+    ]);
+    let expected = Fixture::new(world).ask(reads.clone());
+    reads.as_array_mut().unwrap().push(json!({"node":"label","read":"screen"}));
+    let result = canvas.ask(reads);
+    assert_eq!(&result.as_array().unwrap()[..4], expected.as_array().unwrap().as_slice());
+    near(&result[3], &json!([[-0.5,0,-0.5],[0.5,1,0.5]]));
+    assert_eq!(result[4], json!({"box":[560,280,640,360],"inside":1.0}));
+}
+
+#[test]
+fn canvas_world_reads_follow_picture_placement_and_the_world_clock() {
+    let mut world = triangle();
+    world["render"]["resolution"] = json!([640,480]);
+    world["nodes"][0]["translation"] = json!([0,0,0]);
+    world["nodes"].as_array_mut().unwrap().push(json!({"type":"camera","name":"alternate","translation":[1,0,5]}));
+    world["render"]["camera"] = json!("camera");
+    world["animation"] = json!([{"tracks":[{"path":["nodes","parent","translation"],"keys":[[0,[0,0,0]],[1,[1,0,0]]]}]}]);
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d","viewBox":[10,20,320,240]},
+        "render":{"resolution":[640,480],"duration":2},
+        "buffers":world["buffers"],"geometry":world["geometry"],
+        "nodes":[
+            {"name":"other","composition":{"space":"3d"},"children":[{"type":"camera","name":"other-camera"}]},
+            {"name":"group","composition":{"space":"2d"},"translation":[25,15,0],"children":[
+                {"name":"placed","composition":{"space":"3d","camera":"camera"},"active":[0,1],"time":{"speed":2,"duration":1},
+                    "children":world["nodes"],"animation":[{"tracks":[{"path":["children","parent","translation"],"keys":[[0,[0,0,0]],[1,[1,0,0]]]}]}]}
+            ]}
+        ]}));
+    let standalone = Fixture::new(world).ask(json!([
+        {"node":"hero","read":"screen","camera":"alternate","at":[0,0.5]},
+        {"node":"hero","read":"transform","at":[0,0.5]},
+        {"node":"hero","read":"bounds","at":0.5}
+    ]));
+    assert_ne!(standalone[0][0]["box"], standalone[0][1]["box"]);
+    let actual = canvas.ask(json!([
+        {"node":"hero","read":"screen","camera":"alternate","at":[0,0.25,1]},
+        {"node":"hero","read":"transform","at":[0,0.25,1]},
+        {"node":"hero","read":"bounds","at":0.25}
+    ]));
+    for i in 0..2 {
+        let projected = &standalone[0][i];
+        let expected: Vec<i64> = projected["box"].as_array().unwrap().iter()
+            .zip([50,30,50,30]).map(|(edge, offset)| edge.as_i64().unwrap() + offset).collect();
+        assert_eq!(actual[0][i]["box"], json!(expected));
+        assert_eq!(actual[0][i]["depth"], projected["depth"]);
+    }
+    assert_eq!(actual[0][2], Value::Null);
+    assert_eq!(actual[1][2], Value::Null);
+    assert_eq!(&actual[1].as_array().unwrap()[..2], standalone[1].as_array().unwrap().as_slice());
+    assert_eq!(actual[2], standalone[2]);
+}
+
+#[test]
+fn canvas_world_screen_intersects_the_camera_capture_before_placement() {
+    let mut canvas = json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[400,400]},
+        "materials":{"optics":{"program":"std/camera","inputs":{"projection":"ortho","fit":"vertical","ortho_scale":4}}},
+        "nodes":[{"name":"world","translation":[-200,0,0],"composition":{"space":"3d"},"children":[
+            {"type":"camera","name":"camera","translation":[0,0,5],"material":"optics"},
+            {"type":"mesh","name":"miss","geometry":{"std":"box","size":[1,1,1]},"translation":[2.75,0,0]},
+            {"type":"mesh","name":"partial","geometry":{"std":"box","size":[1,1,1]},"translation":[2,0,0]}
+        ]}]});
+    let query = json!([{"node":"miss","read":"screen"},{"node":"partial","read":"screen"}]);
+    let translated = Fixture::new(canvas.clone()).ask(query.clone());
+    pixel_enclosure(&translated[0]["box"], [225., 150., 325., 250.]);
+    assert_eq!(translated[0]["inside"], 0.);
+    assert!((translated[1]["inside"].as_f64().unwrap() - 0.5).abs() < 0.011);
+
+    canvas["nodes"][0]["translation"] = json!([25,0,0]);
+    let page_clipped = Fixture::new(canvas.clone()).ask(query.clone());
+    assert!((page_clipped[1]["inside"].as_f64().unwrap() - 0.25).abs() < 0.011);
+
+    // Both projected boxes still fit on the page after a 45 degree rotation.
+    // The missed box's output enclosure overlaps the rotated capture, but
+    // none of its source pixels are in the camera image.
+    canvas["nodes"][0]["translation"] = json!([-230,390,0]);
+    canvas["nodes"][0]["rotation"] = json!([0,0,-0.38268343,0.92387953]);
+    let rotated = Fixture::new(canvas).ask(query);
+    for row in rotated.as_array().unwrap() {
+        assert!(row["box"].as_array().unwrap().iter().all(|edge| (0..=400).contains(&edge.as_i64().unwrap())));
+    }
+    assert_eq!(rotated[0]["inside"], 0.);
+    near(&rotated[1]["inside"], &translated[1]["inside"]);
+}
+
+#[test]
+fn canvas_world_screen_refuses_a_root_compositor_but_world_bounds_still_read() {
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d","compositor":["flip"]},
+        "materials":{"flip":{"program":"flip"}},
+        "programs":{"flip":{"source":"import vork; public float4 composite(CompositeContext ctx) { return compositor_sample(float2(1. - ctx.uv.x, ctx.uv.y)); }"}},
+        "nodes":[{"name":"world","composition":{"space":"3d"},"children":[
+            {"type":"camera","name":"camera","translation":[0,0,5]},
+            {"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]},"translation":[1,0,0]}
+        ]}]}));
+    let output = canvas.run(&json!([{"node":"box","read":"screen"}]), true);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains("screen of node \"box\"") && error.contains("root composition.compositor"), "{error}");
+    let result = canvas.ask(json!([{"node":"box","read":"transform"},{"node":"box","read":"bounds"}]));
+    near(&result[0][12], &json!(1));
+    near(&result[1], &json!([[0.5,-0.5,-0.5],[1.5,0.5,0.5]]));
+}
+
+#[test]
+fn canvas_world_reads_follow_nested_canvas_and_world_clocks() {
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d"},
+        "render":{"resolution":[160,90],"duration":2},
+        "images":{"picture":{"render":{"root":"panel","resolution":[64,32]}}},
+        "nodes":[
+            {"name":"label","type":"path","d":"M0 0H10V10H0Z","fill":"#fff"},
+            {"name":"front","composition":{"space":"3d"},"time":{"speed":2,"duration":2},"children":[
+                {"type":"camera","name":"front_camera"},
+                {"name":"panel","composition":{"space":"2d"},"time":{"offset":"1/4","duration":2},"children":[
+                    {"name":"deep","composition":{"space":"3d"},"active":[0,1],"time":{"speed":2,"duration":2},
+                        "animation":[{"tracks":[{"path":["children","box","translation"],"keys":[[0,[0,0,0]],[2,[2,0,0]]]}]}],
+                        "children":[{"type":"camera","name":"deep_camera"},
+                            {"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]}}]}
+                ]}
+            ]}
+        ]}));
+    let rows = canvas.ask(json!([
+        {"node":"box","read":"transform","at":[0,"1/8",1]},
+        {"node":"label","read":"screen"},
+        {"node":"box","read":"bounds","at":"1/8"},
+        {"node":"front_camera","read":"transform"}
+    ]));
+    near(&rows[0][0][12], &json!(0.5));
+    near(&rows[0][1][12], &json!(1));
+    assert_eq!(rows[0][2], Value::Null);
+    assert_eq!(rows[1], json!({"box":[0,0,10,10],"inside":1.0}));
+    near(&rows[2], &json!([[0.5,-0.5,-0.5],[1.5,0.5,0.5]]));
+    assert!(rows[3].is_array());
+
+    let output = canvas.run(&json!([{"node":"box","read":"screen","at":"1/8"}]), true);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("used as a 3D texture"));
+}
+
+#[test]
+fn first_canvas_world_reads_cross_two_or_three_textures() {
+    for crossings in [2, 3] {
+        let mut world = json!({
+            "name":"leaf_world","composition":{"space":"3d"},"time":{"duration":2},
+            "animation":[{"tracks":[{"path":["children","box","translation"],
+                "keys":[[0,[0,0,0]],[2,[2,0,0]]]}]}],
+            "children":[{"type":"camera","name":"leaf_camera"},
+                {"type":"mesh","name":"box","geometry":{"std":"box","size":[1,1,1]}}]
+        });
+        let mut images = serde_json::Map::new();
+        for level in 0..crossings {
+            let canvas = format!("panel_{level}");
+            images.insert(format!("picture_{level}"), json!({
+                "render":{"root":canvas,"resolution":[64,32]}
+            }));
+            world = json!({
+                "name":format!("world_{level}"),"composition":{"space":"3d"},"time":{"duration":2},
+                "children":[{"type":"camera","name":format!("camera_{level}")},
+                    {"name":canvas,"composition":{"space":"2d"},
+                        "time":{"offset":"1/4","duration":2},"children":[world]}]
+            });
+        }
+        let fixture = Fixture::new(json!({
+            "version":2,"composition":{"space":"2d"},
+            "render":{"resolution":[160,90],"duration":2},"images":images,"nodes":[world]
+        }));
+        let x = f64::from(crossings) / 4.0;
+        // Each invocation starts cold and asks only for the leaf.
+        let transform = fixture.ask(json!([{"node":"box","read":"transform","at":0}]));
+        near(&transform[0][12], &json!(x));
+        let bounds = fixture.ask(json!([{"node":"box","read":"bounds","at":0}]));
+        near(&bounds[0], &json!([[x-0.5,-0.5,-0.5],[x+0.5,0.5,0.5]]));
+    }
+}
+
+#[test]
+fn canvas_world_reads_use_imported_node_names() {
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d"},"nodes":[
+        {"name":"w","composition":{"space":"3d"},"children":[
+            {"type":"camera","name":"camera","translation":[0,0,5]},
+            {"type":"asset","name":"rig","file":"rig.gltf","translation":[2,0,0]},
+            {"type":"asset","file":"rig.gltf","translation":[3,0,0]}
+        ]},
+        {"name":"unrelated","composition":{"space":"3d"},"children":[
+            {"type":"camera","name":"another_camera"},
+            {"type":"asset","file":"missing.gltf"}
+        ]}
+    ]}));
+    std::fs::write(canvas.0.join("rig.gltf"),
+        include_str!("../../vork-render/tests/goldens/skinned-box.gltf")).unwrap();
+    let result = canvas.ask(json!([{"node":"rig/joint","read":"transform"},{"node":"#2/joint","read":"transform"}]));
+    near(&result[0][12], &json!(2));
+    near(&result[1][12], &json!(3));
 }
 
 #[test]
@@ -191,6 +455,51 @@ fn asset_info_checks_the_complete_source_report_with_or_without_a_scene_referenc
 }
 
 #[test]
+fn asset_info_distinguishes_material_swaps_on_shared_meshes() {
+    let f = Fixture::new(json!({
+        "version":2,"materials":{"white":{"inputs":{"base_color":[1,1,1]}}},
+        "nodes":[{"type":"asset","file":"original.gltf","materials":{"*":"white"}}]
+    }));
+    let original = include_str!("fixtures/ask-asset/primitive-materials.gltf");
+    let mut swapped: Value = serde_json::from_str(original).unwrap();
+    swapped["meshes"][1]["primitives"][0]["material"] = json!(2);
+    swapped["meshes"][2]["primitives"][0]["material"] = json!(0);
+    std::fs::write(f.0.join("original.gltf"), original).unwrap();
+    std::fs::write(f.0.join("swapped.gltf"), swapped.to_string()).unwrap();
+
+    let reports = f.ask(json!([
+        {"asset":"original.gltf","read":"info"}, {"asset":"swapped.gltf","read":"info"}
+    ]));
+    assert_eq!(reports[0]["materials"], reports[1]["materials"]);
+    for (report, body, cap) in [(&reports[0], 0, 2), (&reports[1], 2, 0)] {
+        assert_eq!(report["primitive_material_count"], 3);
+        assert_eq!(report["primitive_materials"], json!([
+            {"mesh":1,"primitive":0,"material":body},
+            {"mesh":1,"primitive":1,"material":null},
+            {"mesh":2,"primitive":0,"material":cap}
+        ]));
+    }
+}
+
+#[test]
+fn asset_info_caps_primitive_material_rows_across_meshes() {
+    let f = Fixture::new(json!({"version":2,"nodes":[]}));
+    let mut source: Value =
+        serde_json::from_str(include_str!("fixtures/ask-asset/primitive-materials.gltf")).unwrap();
+    let body = source["meshes"][1]["primitives"][0].clone();
+    let cap = source["meshes"][2]["primitives"][0].clone();
+    source["meshes"][1]["primitives"] = json!(vec![body; 1023]);
+    source["meshes"][2]["primitives"] = json!([cap, cap]);
+    std::fs::write(f.0.join("large.gltf"), source.to_string()).unwrap();
+
+    let answer = f.ask(json!([{"asset":"large.gltf","read":"info"}]));
+    assert_eq!(answer[0]["primitive_material_count"], 1025);
+    let rows = answer[0]["primitive_materials"].as_array().unwrap();
+    assert_eq!(rows.len(), 1024);
+    assert_eq!(rows[1023], json!({"mesh":2,"primitive":0,"material":2}));
+}
+
+#[test]
 fn asset_info_reports_the_import_convention_without_claiming_model_facing() {
     let f = Fixture::new(json!({"version":2,"nodes":[]}));
     // The Tripo deer's measured bounds, represented by two triangles facing -Z.
@@ -222,6 +531,33 @@ fn asset_info_reports_the_import_convention_without_claiming_model_facing() {
     near(&info["nodes"][0]["transform"], &identity);
     near(&info["bounds"]["asset"], &json!([min,max]));
     near(&info["bounds"]["vork"], &json!([min,max]));
+}
+
+#[test]
+fn asset_info_distinguishes_base_color_edits_on_the_same_material() {
+    let f = Fixture::new(json!({"version":2,"materials":{"white":{}},
+        "nodes":[{"type":"asset","file":"coral.gltf","materials":{"*":"white"}}]}));
+    let coral = [0.75, 0.25, 0.125, 0.5];
+    let blue = [0.03125, 0.0625, 0.875, 0.5];
+    let source = include_str!("fixtures/ask-asset/primitive-materials.gltf");
+    for (file, factor) in [("coral.gltf", coral), ("blue.gltf", blue)] {
+        let mut model: Value = serde_json::from_str(source).unwrap();
+        model["materials"][2]["pbrMetallicRoughness"]["baseColorFactor"] = json!(factor);
+        std::fs::write(f.0.join(file), model.to_string()).unwrap();
+    }
+
+    let reports = f.ask(json!([
+        {"asset":"coral.gltf","read":"info"}, {"asset":"blue.gltf","read":"info"}
+    ]));
+    assert_eq!(reports[0]["primitive_materials"], reports[1]["primitive_materials"]);
+    for (report, factor) in [(&reports[0], coral), (&reports[1], blue)] {
+        assert_eq!(report["material_count"], 3);
+        assert_eq!(report["materials"], json!([
+            {"index":null,"name":null,"has_textures":false,"base_color_factor":[1.0,1.0,1.0,1.0]},
+            {"index":0,"name":"Teal","has_textures":false,"base_color_factor":[1.0,1.0,1.0,1.0]},
+            {"index":2,"name":"Coral","has_textures":false,"base_color_factor":factor}
+        ]));
+    }
 }
 
 #[test]
@@ -337,6 +673,8 @@ fn gaussian_assets_share_cpu_transforms_and_support_bounds() {
     assert_eq!(info["format"], "ply");
     assert_eq!(info["counts"], json!({"vertices":0,"triangles":0,"instances":1,"splats":1,"flat_normal_primitives":0}));
     assert_eq!(info["nodes"], json!([]));
+    assert_eq!(info["primitive_materials"], json!([]));
+    assert_eq!(info["primitive_material_count"], 0);
     assert_eq!(info.get("import_convention"), Some(&Value::Null));
     near(&info["bounds"]["asset"], &json!([[-2,2.-y/3.,3.-z/4.],[4,2.+y/3.,3.+z/4.]]));
     assert_eq!(info["bounds"]["asset"], info["bounds"]["vork"]);
@@ -573,6 +911,24 @@ fn camera_fit_shift_orthographic_and_cut_use_output_pixels() {
 }
 
 #[test]
+fn native_morph_tracks_use_zero_for_omitted_weights() {
+    let mut scene = triangle();
+    scene["buffers"]["delta"] = json!({"type":"vec3","data":[[0,0,0],[0,0,0],[0,2,0]]});
+    scene["geometry"]["tri"]["morphs"] = json!({"grow":{"POSITION":"delta"}});
+    scene["animation"] = json!([{"weight":0.5,"tracks":[
+        {"path":["nodes","hero","morph_weights","grow"],"keys":[[0,0],[1,1]]}
+    ]}]);
+    let result = Fixture::new(scene).ask(json!([
+        {"node":"camera","read":"transform"},
+        {"field":"nodes.hero.morph_weights.grow","at":[0,0.5,1]},
+        {"node":"hero","read":"bounds","at":1}
+    ]));
+    near(&result[0][14], &json!(5));
+    near(&result[1], &json!([0,0.25,0.5]));
+    near(&result[2], &json!([[1,-1,0],[3,2,0]]));
+}
+
+#[test]
 fn native_skin_and_morph_are_evaluated_before_world_bounds() {
     let mut scene = triangle();
     scene["buffers"]["j"] = json!({"type":"uvec4","data":[[0,0,0,0],[0,0,0,0],[1,0,0,0]]});
@@ -776,6 +1132,7 @@ fn gpu_written_geometry_refuses_only_dependent_answers() {
         json!({"buffer":"p"}),
         json!({"buffer":"p","read":"count"}),
         json!({"node":"hero","read":"bounds"}),
+        json!({"ray":{"origin":[2,0,5],"direction":[0,0,-1]}}),
     ] {
         let output = fixture.run(&json!([question]), true);
         assert!(!output.status.success());
@@ -809,7 +1166,13 @@ fn refusals_are_one_line_and_never_emit_partial_answers() {
         ),
         (json!({"geometry":"tri"}), "not built yet"),
         (json!({"pixel":[1,2]}), "not built yet"),
-        (json!({"ray":{"origin":[0,0,0]}}), "not built yet"),
+        (json!({"ray":{"origin":[0,0,0]}}), "ray.direction is required"),
+        (json!({"ray":{"origin":[0,0,0],"direction":[0,0,0]}}), "nonzero"),
+        (json!({"ray":{"origin":[0,0],"direction":[0,0,1]}}), "three finite numbers"),
+        (json!({"ray":{"origin":[0,0,0],"direction":[0,0,1],"max_distance":-1}}), "max_distance"),
+        (json!({"ray":{"origin":[0,0,0],"direction":[0,0,1],"min_distance":1}}), "not a ray field"),
+        (json!({"ray":{"origin":[0,0,0],"direction":[0,0,1]},"read":"hit"}), "property"),
+        (json!({"ray":"hero"}), "ray must be"),
         (json!({"text":"title"}), "not built yet"),
         (json!({"path":"curve"}), "not built yet"),
         (json!({"audio":"voice"}), "window"),
@@ -1000,6 +1363,29 @@ fn canvas_bounds_match_drawn_text_and_stroke() {
 }
 
 #[test]
+fn canvas_bounds_keep_paths_on_both_sides_of_a_degenerate_fill() {
+    let mut paths = (0..70)
+        .map(|i| json!({"type":"path","d":"M0 0H4V4H0Z","fill":"red",
+                        "translation":[i * 5, 2, 0]}))
+        .collect::<Vec<_>>();
+    paths[0]["name"] = json!("first");
+    paths[35] = json!({"type":"path","d":"M0 0L4 0","fill":"red","translation":[175, 2, 0]});
+    paths[69]["name"] = json!("last");
+    let fixture = Fixture::new(json!({
+        "version":2,"composition":{"space":"2d"},"render":{"resolution":[360,16]},
+        "nodes":[{"name":"group","translation":[2,1,0],"children":paths}]
+    }));
+    let answers = fixture.ask(json!([
+        {"node":"first","read":"bounds"},
+        {"node":"last","read":"bounds"},
+        {"node":"group","read":"bounds"}
+    ]));
+    near(&answers[0], &json!([[2,3],[6,7]]));
+    near(&answers[1], &json!([[347,3],[351,7]]));
+    near(&answers[2], &json!([[2,3],[351,7]]));
+}
+
+#[test]
 fn canvas_time_lists_remeasure_styled_paths_and_reflow_text() {
     let fixture = Fixture::new(json!({
         "version":2,"composition":{"space":"2d"},"render":{"resolution":[200,100]},
@@ -1074,4 +1460,255 @@ fn canvas_image_info_reads_stills_and_samples_sequence_time() {
         {"width":1,"height":1},{"width":1,"height":1},{"width":3,"height":2}
     ]));
     assert_eq!(answers[3], json!([[10.0,0.0],[20.0,10.0]]));
+}
+
+#[test]
+fn simulated_buffer_reads_are_admitted_before_any_device_work() {
+    // The fixture has no device: each refusal here happens before one is needed.
+    let fixture = Fixture::new(json!({"version":2,"nodes":[{"type":"camera"}],
+        "buffers":{"grid":{"type":"vec3","dims":[64,64,64]},"painted":{"type":"u32","dims":[1,1,1]}},
+        "simulation":{"t0":0,"dt":0.125,"seed":1,"state":["grid"],"init":["fill"],"steps":["fill"]},
+        "materials":{"fill":{"program":"fill","inputs":{"grid":{"buffer":"grid"}}},
+            "paint":{"program":"paint","inputs":{"painted":{"buffer":"painted"}}}},
+        "programs":{
+            "fill":{"dispatch":262144,"schedule":"simulation","source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { grid_store(c.id.x, float3(1.)); }"},
+            "paint":{"dispatch":1,"schedule":"frame","source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { painted_store(0, 7); }"}}}));
+    for (question, needles) in [
+        (json!({"buffer":"grid"}), vec!["786432 values, over the 262144-value limit", "range [first,count]"]),
+        (json!({"buffer":"grid","range":[0,65536],"at":[1,2]}), vec!["393216 values"]),
+        (json!({"buffer":"painted"}), vec!["not built yet: this answer needs the GPU program writing buffer \"painted\"", "simulation.state"]),
+    ] {
+        let output = fixture.run(&json!([{"field":"version"}, question]), true);
+        assert!(!output.status.success(), "{question}");
+        assert!(output.stdout.is_empty(), "{question}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        for needle in needles {
+            assert!(stderr.contains(needle), "{question}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn rigid_attempt_scratch_refuses_before_any_device_work() {
+    let request = json!({
+        "scene": {"version": 2, "render": {"duration": 1},
+            "geometry": {"piece": {"attributes": {
+                "POSITION": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]},
+                "NORMAL": {"type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1]]}}}},
+            "nodes": [{"type": "camera", "name": "camera"},
+                {"type": "mesh", "name": "floor", "geometry": "piece", "translation": [0, -0.25, 0]}]},
+        "options": {"name": "rig", "dt": "1/60", "body": [{"geometry": "piece", "mass": 1, "friction": 0.5,
+            "translation": [0, 0.5, 0], "shape": {"type": "sphere", "radius": 0.1}}],
+            "collider": [{"node": "floor", "friction": 0.5, "shape": {"type": "box", "size": [4, 0.5, 4]}}]}
+    });
+    let scene = vork_std::sim::evaluate("rigid", &request.to_string()).unwrap()["scene"].clone();
+    let scratch = scene["simulation"]["state"].as_array().unwrap().iter()
+        .filter_map(Value::as_str).find(|name| name.ends_with("safe_interval")).unwrap().to_owned();
+    let fixture = Fixture::new(scene);
+    let output = fixture.run(&json!([{"buffer": scratch, "read": "count", "at": 1}]), true);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rigid solver scratch") && stderr.contains(&scratch), "{stderr}");
+}
+
+/// Every std shape and a few transforms, spread along X so each ray meets one shape.
+fn shapes() -> Value {
+    json!({"version":2,"nodes":[
+        {"type":"mesh","name":"box","geometry":{"std":"box","size":[2,2,2]}},
+        {"type":"mesh","name":"grid","translation":[10,0,0],"geometry":{"std":"grid","size":[4,4]}},
+        {"type":"mesh","name":"cylinder","translation":[20,0,0],"geometry":{"std":"cylinder","radius":1,"height":2}},
+        {"type":"mesh","name":"cone","translation":[30,0,0],"geometry":{"std":"cone","radius":1,"height":2}},
+        {"type":"mesh","name":"sphere","translation":[40,0,0],"geometry":{"std":"sphere","radius":1}},
+        {"type":"mesh","name":"torus","translation":[50,0,0],"geometry":{"std":"torus","radius":1,"tube":0.25}},
+        {"type":"mesh","name":"capsule","translation":[60,0,0],"geometry":{"std":"capsule","radius":0.5,"height":2}},
+        {"type":"camera","name":"camera","translation":[0,0,10]},
+        {"type":"light","name":"panel","shape":"rectangle","size":4,"translation":[0,0,3]}]})
+}
+
+fn ray(origin: [f64; 3], direction: [f64; 3]) -> Value {
+    json!({"ray":{"origin":origin,"direction":direction}})
+}
+
+/// A hit on `node` at `point`. A flat face has exactly `normal`; a facet of a
+/// curved std shape leans from the smooth `normal` by less than 18 degrees.
+fn hit(answer: &Value, node: &str, point: [f64; 3], normal: [f64; 3], facet: bool) {
+    assert_eq!(answer["node"], node, "{answer}");
+    let vector = |key: &str| -> [f64; 3] { std::array::from_fn(|i| answer[key][i].as_f64().unwrap()) };
+    let (p, n) = (vector("point"), vector("normal"));
+    for i in 0..3 {
+        assert!((p[i] - point[i]).abs() <= 1e-5, "point {answer} != {point:?}");
+        assert!(facet || (n[i] - normal[i]).abs() <= 1e-5, "normal {answer} != {normal:?}");
+    }
+    let length = n.iter().map(|v| v * v).sum::<f64>().sqrt();
+    assert!((length - 1.).abs() < 1e-5, "{answer}");
+    let cosine = (0..3).map(|i| n[i] * normal[i]).sum::<f64>();
+    assert!(cosine > 0.95, "normal {answer} != {normal:?}");
+}
+
+#[test]
+fn rays_hit_each_std_shape_at_its_surface_facing_the_origin() {
+    let fixture = Fixture::new(shapes());
+    let answers = fixture.ask(json!([
+        ray([0.3, 0.2, 5.], [0., 0., -1.]),
+        ray([10.5, 3., 0.25], [0., -2., 0.]),
+        ray([10.5, -2., 0.25], [0., 1., 0.]),
+        ray([20.2, 5., 0.1], [0., -1., 0.]),
+        ray([20., 0.3, 5.], [0., 0., -1.]),
+        ray([30.2, -5., 0.1], [0., 1., 0.]),
+        ray([30., 0., 5.], [0., 0., -1.]),
+        ray([40., 0., 5.], [0., 0., -1.]),
+        ray([40., 5., 0.], [0., -1., 0.]),
+        ray([51., 5., 0.], [0., -1., 0.]),
+        ray([50., 5., 0.], [0., -1., 0.]),
+        ray([60., 5., 0.], [0., -1., 0.]),
+        ray([60., 0.5, 5.], [0., 0., -1.]),
+    ]));
+    // Flat faces and caps are exact; a vertex or edge on the ray gives an exact point.
+    hit(&answers[0], "box", [0.3, 0.2, 1.], [0., 0., 1.], false);
+    assert_eq!(answers[0]["distance"], 4.0, "{answers}");
+    hit(&answers[1], "grid", [10.5, 0., 0.25], [0., 1., 0.], false);
+    assert_eq!(answers[1]["distance"], 3.0, "{answers}");
+    // From below, the normal faces the origin.
+    hit(&answers[2], "grid", [10.5, 0., 0.25], [0., -1., 0.], false);
+    hit(&answers[3], "cylinder", [20.2, 1., 0.1], [0., 1., 0.], false);
+    hit(&answers[5], "cone", [30.2, -1., 0.1], [0., -1., 0.], false);
+    // Curved sides are their triangles: the facet normal leans by up to half a segment.
+    hit(&answers[4], "cylinder", [20., 0.3, 1.], [0., 0., 1.], true);
+    let slope = 1. / 5f64.sqrt();
+    hit(&answers[6], "cone", [30., 0., 0.5], [0., slope, 2. * slope], true);
+    hit(&answers[7], "sphere", [40., 0., 1.], [0., 0., 1.], true);
+    hit(&answers[8], "sphere", [40., 1., 0.], [0., 1., 0.], true);
+    hit(&answers[9], "torus", [51., 0.25, 0.], [0., 1., 0.], true);
+    assert_eq!(answers[10], Value::Null, "the ray passes through the hole");
+    hit(&answers[11], "capsule", [60., 1., 0.], [0., 1., 0.], true);
+    hit(&answers[12], "capsule", [60., 0.5, 0.5], [0., 0., 1.], true);
+    for answer in answers.as_array().unwrap().iter().filter(|a| !a.is_null()) {
+        assert_eq!(answer.as_object().unwrap().len(), 4, "{answer}");
+        assert!(answer["distance"].as_f64().unwrap() > 0., "{answer}");
+    }
+}
+
+#[test]
+fn rays_take_the_nearest_drawn_surface_within_their_length() {
+    let fixture = Fixture::new(json!({"version":2,"nodes":[
+        {"type":"mesh","name":"far","translation":[0,0,-4],"geometry":{"std":"box","size":[2,2,2]}},
+        {"type":"mesh","name":"near","geometry":{"std":"box","size":[2,2,2]}},
+        {"type":"mesh","name":"hidden","visible":false,"translation":[0,0,3],"geometry":{"std":"box","size":[2,2,2]}},
+        {"name":"hidden_group","visible":false,"translation":[0,0,6],"children":[
+            {"type":"mesh","name":"hidden_child","geometry":{"std":"box","size":[2,2,2]}}]},
+        {"type":"mesh","name":"flat","scale":[1,0,1],"translation":[0,0,8],"geometry":{"std":"box","size":[2,2,2]}},
+        {"type":"camera","name":"camera","translation":[0,0,4]},
+        {"type":"light","name":"bulb","shape":"point","radius":0.5,"translation":[0,0,2]},
+        {"name":"empty","translation":[0,0,1.5]}]}));
+    let answers = fixture.ask(json!([
+        ray([0.5, 0.5, 20.], [0., 0., -1.]),
+        ray([0.5, 0.5, -20.], [0., 0., 1.]),
+        {"ray":{"origin":[0.5,0.5,20],"direction":[0,0,-1],"max_distance":18.5}},
+        {"ray":{"origin":[0.5,0.5,20],"direction":[0,0,-1],"max_distance":19}},
+        ray([0.5, 5., 20.], [0., 0., -1.]),
+        ray([0., 0., 0.], [0., 0., -1.]),
+    ]));
+    hit(&answers[0], "near", [0.5, 0.5, 1.], [0., 0., 1.], false);
+    assert_eq!(answers[0]["distance"], 19.0);
+    hit(&answers[1], "far", [0.5, 0.5, -5.], [0., 0., -1.], false);
+    assert_eq!(answers[2], Value::Null, "{answers}");
+    hit(&answers[3], "near", [0.5, 0.5, 1.], [0., 0., 1.], false);
+    assert_eq!(answers[4], Value::Null, "{answers}");
+    // From inside a closed mesh, the far wall faces back toward the origin.
+    hit(&answers[5], "near", [0., 0., -1.], [0., 0., 1.], false);
+}
+
+#[test]
+fn rays_follow_animation_nesting_instances_and_assets() {
+    let f = Fixture::new(json!({"version":2,
+        "buffers":{"offsets":{"type":"vec3","data":[[0,0,0],[3,0,0],[6,0,0]]}},
+        "nodes":[
+            {"type":"mesh","name":"mover","geometry":{"std":"box","size":[1,1,1]}},
+            {"name":"arm","translation":[0,10,0],"rotation":{"euler":[0,std::f64::consts::FRAC_PI_2,0]},"scale":[2,2,2],
+             "children":[{"type":"mesh","name":"hand","translation":[1,0,0],"geometry":{"std":"box","size":[1,1,1]}}]},
+            {"type":"mesh","name":"crowd","translation":[0,20,0],"geometry":{"std":"box","size":[1,1,1]},
+             "instances":{"attributes":{"TRANSLATION":"offsets"}}},
+            {"type":"asset","name":"bottle","file":"original.gltf","translation":[0,30,-1],"scale":[2,2,2],
+             "nodes":{"Cap":{"visible":false}}}],
+        "animation":[{"tracks":[{"path":["nodes","mover","translation"],"keys":[[0,[0,0,0]],[1,[0,0,-2]]]}]}]}));
+    std::fs::write(f.0.join("original.gltf"), include_str!("fixtures/ask-asset/primitive-materials.gltf")).unwrap();
+    let answers = f.ask(json!([
+        {"ray":{"origin":[0.1,0.2,5],"direction":[0,0,-1]},"at":[0,1]},
+        {"ray":{"origin":[0.1,0.2,5],"direction":[0,0,-1]},"at":0.5},
+        ray([0.25, 10.5, 5.], [0., 0., -1.]),
+        ray([3.2, 20.1, 5.], [0., 0., -1.]),
+        ray([4.5, 20.1, 5.], [0., 0., -1.]),
+        ray([4.5, 30.5, 5.], [0., 0., -1.]),
+        ray([0.5, 30.5, 5.], [0., 0., -1.]),
+    ]));
+    // The same ray meets the box where it is at each time.
+    hit(&answers[0][0], "mover", [0.1, 0.2, 0.5], [0., 0., 1.], false);
+    hit(&answers[0][1], "mover", [0.1, 0.2, -1.5], [0., 0., 1.], false);
+    assert_eq!(answers[0][1]["distance"], 6.5);
+    hit(&answers[1], "mover", [0.1, 0.2, -0.5], [0., 0., 1.], false);
+    // A quarter turn about Y and a scale of 2 put the child at z=-2, one metre deep.
+    hit(&answers[2], "hand", [0.25, 10.5, -1.], [0., 0., 1.], false);
+    hit(&answers[3], "crowd", [3.2, 20.1, 0.5], [0., 0., 1.], false);
+    assert_eq!(answers[3]["instance"], 1, "{answers}");
+    assert_eq!(answers[4], Value::Null, "between instances");
+    // Imported nodes answer with their scene names; an override hides one.
+    hit(&answers[5], "bottle/Body copy", [4.5, 30.5, -1.], [0., 0., 1.], false);
+    hit(&answers[6], "bottle/Body", [0.5, 30.5, -1.], [0., 0., 1.], false);
+}
+
+#[test]
+fn rays_refuse_geometry_without_triangles_only_where_it_could_be_nearer() {
+    let mut scene = shapes();
+    scene["buffers"] = json!({"strand":{"type":"vec3","data":[[0,0,3],[0,1,3],[0,2,3],[0,3,3]]},
+        "widths":{"type":"f32","data":[0.1,0.1,0.1,0.1]},"counts":{"type":"u32","data":[4]}});
+    scene["geometry"] = json!({"hair":{"topology":"curves","attributes":{"POSITION":"strand"},"widths":"widths","curve_vertex_counts":"counts"}});
+    scene["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","name":"hair","geometry":"hair"}));
+    let fixture = Fixture::new(scene);
+    // Behind the box, or off to the side, the curve cannot be the answer.
+    let answers = fixture.ask(json!([ray([0., 0.2, -5.], [0., 0., 1.]), ray([0.3, -0.5, 5.], [0., 0., -1.])]));
+    hit(&answers[0], "box", [0., 0.2, -1.], [0., 0., -1.], false);
+    hit(&answers[1], "box", [0.3, -0.5, 1.], [0., 0., 1.], false);
+    let output = fixture.run(&json!([ray([0., 1., 5.], [0., 0., -1.])]), true);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("not built yet: ray hits on curves geometry; node \"hair\""), "{stderr}");
+}
+
+#[test]
+fn rays_and_extras_need_a_3d_scene() {
+    let canvas = Fixture::new(json!({"version":2,"composition":{"space":"2d"},"nodes":[{"name":"group"}]}));
+    let output = canvas.run(&json!([ray([0., 0., 5.], [0., 0., -1.])]), true);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rays require a 3D scene"));
+}
+
+#[test]
+fn node_extras_are_kept_and_read_back_as_authored() {
+    let extras = json!({"vp_id":"obj_01JD5Y8V9P3T2Q7W4X6Z8C0B1N","n":1.5,"tags":["a","b"],
+        "nested":{"render":{"compositor":["x"]},"children":[{"extras":1}]}});
+    let fixture = Fixture::new(json!({"version":2,"nodes":[
+        {"name":"group","extras":{"vp_id":"obj_group"},"children":[
+            {"type":"mesh","name":"hero","geometry":{"std":"box"},"extras":extras}]},
+        {"type":"camera","name":"camera","translation":[0,0,5],"extras":{}},
+        {"type":"light","name":"key","shape":"point","extras":null}]}));
+    let answers = fixture.ask(json!([
+        {"field":"nodes.hero.extras"},
+        {"field":"nodes.hero.extras.vp_id"},
+        {"field":"nodes"},
+        {"field":"nodes.camera.extras"},
+    ]));
+    assert_eq!(answers[0], extras);
+    assert_eq!(answers[1], "obj_01JD5Y8V9P3T2Q7W4X6Z8C0B1N");
+    assert_eq!(answers[2][0]["extras"], json!({"vp_id":"obj_group"}));
+    assert_eq!(answers[2][0]["children"][0]["extras"], extras);
+    assert_eq!(answers[3], json!({}));
+    // extras: null reads back as no extras.
+    assert!(answers[2][2].get("extras").is_none(), "{answers}");
+    let refused = Fixture::new(json!({"version":2,"nodes":[{"name":"hero","extras":[1]}]}));
+    let output = refused.run(&json!([{"field":"nodes.hero.extras"}]), true);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("extras"), "{stderr}");
 }

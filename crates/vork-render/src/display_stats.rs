@@ -1,7 +1,11 @@
 //! Exposure report: shares of clipped and near-black pixels and the mean luma of the
 //! final display image, reduced on the GPU after a frame's last colour sample.
 use crate::*;
-use vork_slang::registry::{EXPOSURE_LUMA_SCALE, EXPOSURE_WORDS};
+use vork_slang::registry::{
+    EXPOSURE_CLIPPED_SLOT, EXPOSURE_COVERAGE_SLOT, EXPOSURE_LUMA_SCALE, EXPOSURE_LUMA_SLOT,
+    EXPOSURE_NEAR_BLACK_SLOT, EXPOSURE_PROCESSED_SLOT, EXPOSURE_UNCOVERED_SLOT, EXPOSURE_WORDS,
+    EXPOSURE_WORDS_PER_SLOT,
+};
 
 const BYTES: u64 = (EXPOSURE_WORDS * 4) as u64;
 /// Workgroup side (REG_COMPUTE_TILE) of display_stats, and width of display_stats_packed.
@@ -77,6 +81,13 @@ impl Exposure {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({"coverage": self.coverage, "clipped": self.clipped, "near_black": self.near_black, "mean": self.mean})
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reduction {
+    pub exposure: Exposure,
+    /// Number of pixels whose display alpha is below 255.
+    pub uncovered_pixels: u64,
 }
 
 pub(crate) struct Stats {
@@ -157,7 +168,7 @@ impl Stats {
         self.written.then_some(&self.readback)
     }
     /// Read the mapped counters of a `pixels`-pixel display image.
-    pub(crate) fn read(&mut self, pixels: u64) -> Result<Option<Exposure>> {
+    pub(crate) fn read(&mut self, pixels: u64) -> Result<Option<Reduction>> {
         if !std::mem::take(&mut self.written) {
             return Ok(None);
         }
@@ -171,19 +182,25 @@ impl Stats {
 
 /// Coverage may legitimately be zero, but every display pixel must be visited: a count
 /// that disagrees is GPU work that did not complete, whatever the scene.
-fn decode(words: &[u32], pixels: u64) -> Result<Exposure> {
-    let wide = |i: usize| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32);
-    let processed = wide(4);
+pub(crate) fn decode(words: &[u32], pixels: u64) -> Result<Reduction> {
+    let wide = |slot: usize| {
+        let word = EXPOSURE_WORDS_PER_SLOT * slot;
+        u64::from(words[word]) | (u64::from(words[word + 1]) << 32)
+    };
+    let processed = wide(EXPOSURE_PROCESSED_SLOT);
     if processed != pixels {
         return Err(anyhow::anyhow!("incomplete GPU exposure readback: expected {pixels} pixels, got {processed}")
             .context(crate::failure::FailureKind::Device));
     }
-    let coverage = wide(3) as f64;
-    Ok(Exposure {
-        coverage: coverage / (pixels as f64 * 255.),
-        clipped: Some(wide(0) as f64 / coverage),
-        near_black: wide(1) as f64 / coverage,
-        mean: wide(2) as f64 / coverage / f64::from(EXPOSURE_LUMA_SCALE),
+    let coverage = wide(EXPOSURE_COVERAGE_SLOT) as f64;
+    Ok(Reduction {
+        exposure: Exposure {
+            coverage: coverage / (pixels as f64 * 255.),
+            clipped: Some(wide(EXPOSURE_CLIPPED_SLOT) as f64 / coverage),
+            near_black: wide(EXPOSURE_NEAR_BLACK_SLOT) as f64 / coverage,
+            mean: wide(EXPOSURE_LUMA_SLOT) as f64 / coverage / f64::from(EXPOSURE_LUMA_SCALE),
+        },
+        uncovered_pixels: wide(EXPOSURE_UNCOVERED_SLOT),
     })
 }
 
@@ -228,17 +245,18 @@ mod tests {
     fn zeroed_exposure_is_not_a_completed_transparent_image() {
         let mut words = [0u32; EXPOSURE_WORDS];
         assert!(decode(&words, 60).is_err(), "zero-filled exposure was accepted");
-        words[8] = 60;
-        let empty = decode(&words, 60).unwrap();
+        let processed = EXPOSURE_WORDS_PER_SLOT * EXPOSURE_PROCESSED_SLOT;
+        words[processed] = 60;
+        let empty = decode(&words, 60).unwrap().exposure;
         assert_eq!(empty.coverage, 0.);
         assert!(empty.mean.is_nan());
-        words[6] = 60 * 255; // opaque black is also a valid image
-        words[2] = 60 * 255;
-        let black = decode(&words, 60).unwrap();
+        words[EXPOSURE_WORDS_PER_SLOT * EXPOSURE_COVERAGE_SLOT] = 60 * 255; // opaque black is also a valid image
+        words[EXPOSURE_WORDS_PER_SLOT * EXPOSURE_NEAR_BLACK_SLOT] = 60 * 255;
+        let black = decode(&words, 60).unwrap().exposure;
         assert_eq!((black.coverage, black.near_black, black.mean), (1., 1., 0.));
-        words[8] = 59;
+        words[processed] = 59;
         assert!(decode(&words, 60).is_err(), "partial reduction was accepted");
-        words[8] = 61;
+        words[processed] = 61;
         assert!(decode(&words, 60).is_err(), "duplicate reduction was accepted");
     }
 
@@ -246,16 +264,17 @@ mod tests {
     /// a device failure for the canvas and the 3D frame alike, even inside a scene boundary.
     #[test]
     fn an_incomplete_readback_is_a_device_failure() {
-        let error = decode(&[0; 10], 60).err().expect("a zeroed readback was accepted");
+        let error = decode(&[0; EXPOSURE_WORDS], 60).err().expect("a zeroed readback was accepted");
         assert!(format!("{error:#}").contains("incomplete GPU exposure readback"), "{error:#}");
         assert_eq!(crate::failure::exit_code(&error), 4);
         assert_eq!(crate::failure::exit_code(&crate::failure::scene(error)), 4);
     }
 
-    /// Both reductions preserve opaque statistics and weight mixed/empty coverage.
+    /// Both shader writers and the host decoder agree on every counter.
+    /// The opaque and mixed images each yield six distinct counter values, so any slot swap fails.
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn exposure_counts_clipped_near_black_and_mean_luma() -> Result<()> {
+    fn shader_and_host_agree_on_display_stats_counter_slots() -> Result<()> {
         let r = crate::test_renderer()?;
         // 20x3 so partial workgroups and several groups are exercised.
         let (w, h) = (20u32, 3u32);
@@ -263,10 +282,13 @@ mod tests {
         texels[0] = [255, 0, 0, 255]; // clipped red (low luma, not near-black)
         texels[1] = [255, 255, 255, 255]; // clipped white
         texels[2] = [0, 0, 0, 255]; // black
+        texels[3] = [5, 5, 5, 255]; // 5/255 = 2.0% < 2.5%
         texels[59] = [5, 5, 5, 255]; // 5/255 = 2.0% < 2.5%
-        for case in ["opaque", "mixed", "empty"] {
+        for (case, uncovered_pixels) in [("opaque", 0), ("one", 1), ("mixed", 4), ("empty", 60)] {
             let mut texels = texels.clone();
-            if case == "mixed" {
+            if case == "one" {
+                texels[0][3] = 0;
+            } else if case == "mixed" {
                 texels[0][3] = 0; // hidden clipped RGB must not count
                 texels[2][3] = 0; // transparent black must not count
                 texels[1][3] = 128;
@@ -300,15 +322,20 @@ mod tests {
                 stats.pending().unwrap().map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
                 r.wait(Some(submission))?;
                 rx.recv()??;
-                let e = stats.read(u64::from(w * h))?.unwrap();
+                let reduction = stats.read(u64::from(w * h))?.unwrap();
+                assert_eq!(reduction.uncovered_pixels, uncovered_pixels);
+                let e = reduction.exposure;
                 assert_eq!(e.coverage, coverage / (f64::from(w * h) * 255.));
                 if coverage == 0. {
                     assert!(e.clipped.is_some_and(f64::is_nan) && e.near_black.is_nan() && e.mean.is_nan());
                     assert!(e.json()["mean"].is_null());
                     continue;
                 }
-                let clipped = if case == "opaque" { 510. } else { 128. };
-                let black = if case == "opaque" { 510. } else { 64. };
+                let (clipped, black) = match case {
+                    "opaque" => (510., 765.),
+                    "one" => (255., 765.),
+                    _ => (128., 319.),
+                };
                 assert_eq!((e.clipped, e.near_black), (Some(clipped / coverage), black / coverage), "counters reset between exposures");
                 let luma = |c: [u8; 4]| {
                     let c = if format == wgpu::TextureFormat::Bgra8Unorm { [c[2], c[1], c[0]] } else { [c[0], c[1], c[2]] };

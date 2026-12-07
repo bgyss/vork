@@ -1,0 +1,86 @@
+sim/rigid advances solid bodies on the scene clock and renders them as instances.
+<!-- help-reference -->
+vork sim rigid REQUEST [--output FILE]
+<!-- /help-reference -->
+Pass the whole {"scene": SCENE, "options": OPTIONS} request as inline JSON, a file path or - for stdin.
+SCENE is the scene JSON object. Its resource paths are relative to the working directory,
+even when the request comes from a file elsewhere.
+Without --output, the reply goes to stdout and large buffers go to sidecars in the working directory.
+--output FILE writes the {result, scene} JSON reply with any buffer sidecars beside FILE.
+Save the scene member as its own JSON file in the same directory to render.
+This example uses request.json and python (python3 on some systems).
+<!-- help-reference -->
+  vork sim rigid request.json --output reply.json
+  python -c "import json; from pathlib import Path; p=Path('reply.json'); p.with_name('live.json').write_text(json.dumps(json.loads(p.read_text(encoding='utf-8'))['scene']), encoding='utf-8')"
+  vork render live.json --out live.png
+<!-- /help-reference -->
+Give each body a render geometry and a collision shape in local metres.
+<!-- help-example options -->
+  {"name":"load","body":[{"geometry":"crate","shape":{"type":"box","size":[1,1,1]},
+    "translation":[0,2,0],"mass":2}],"collider":[{"node":"floor","shape":{"type":"triangle_mesh"}}]}
+<!-- /help-example -->
+Options
+  name       Required solver name and prefix for generated resources. Omit slashes and dots.
+  body       Required nonempty list of active bodies.
+  collider   Optional list of colliders bound to scene nodes.
+  dt         Tick duration in seconds. Uses the scene clock or 1/240 s if absent.
+  seed       Unsigned 32-bit seed on the shared clock. Uses the scene seed or 1 if absent.
+  gravity    World acceleration in m/s². Defaults to [0,-9.81,0].
+  sleep      Defaults to true. Set false to keep integrating resting bodies.
+  force      Optional object with program (a scene.programs name) and inputs (named material inputs).
+             The program imports sim, declares public struct Inputs, and defines
+             public float3 force(Point p, Inputs i).
+             It reads centre position, velocity, stable id, time and dt. Return acceleration in m/s².
+
+Body fields
+  geometry   Key in scene.geometry. For example, scene.geometry.crate can be {"std":"box","size":[1,1,1]}.
+  materials  Optional list of render material names.
+  shape      Collision shape in local metres (see below).
+  mass       Mass in kilograms. Defaults to 1.
+  translation, rotation   Render pivot in metres and xyzw orientation. Default to zero and identity.
+  velocity, angular_velocity   Initial velocity in m/s and world angular velocity in rad/s. Default to zero.
+  friction   Nonnegative sliding friction. Defaults to 0.5.
+  bounciness Restitution from 0 to 1. Defaults to 0.
+
+Collider fields
+  node       Name of a mesh node. It can use named or inline geometry, including std shapes.
+  shape      A triangle_mesh reads the triangles of a fixed node. Box, sphere and convex_hull
+             colliders follow the bound node's rigid transform and may share a render geometry.
+             Give each triangle_mesh collider node its own geometry entry.
+  friction, bounciness   Contact friction and restitution, with the same ranges and defaults as bodies.
+  A contact uses the geometric mean of the two frictions, sqrt(a*b), and the larger bounciness.
+  translation, rotation, velocity, angular_velocity   Initial rows use the body defaults and units.
+             The solver samples collider pose and motion from the bound node.
+  mass       Optional shape mass in kg for box, sphere and convex_hull, default 1. Colliders have zero
+             inverse mass and their motion is prescribed by the node.
+
+Shape fields depend on type. A box takes full size as [x,y,z], a sphere takes radius,
+a convex_hull takes vertices in render-pivot coordinates, and triangle_mesh takes only type.
+
+The same device and vork build reproduce the simulation exactly with the same inputs.
+Different devices may produce different results. Publish a take to share the same
+recorded motion across machines. See vork help take.
+The result.added.pieces receipt lists each instance node, geometry and its ordered ids. Each node's instances.ids
+references the u32 identity buffer. Instance attributes include POSITION (centre of mass), velocity,
+TRANSLATION (render pivot), ROTATION (xyzw) and turn (world rotation vector in radians of the advance
+ending at the tick; motion blur turns the held pose by a fraction of it).
+<!-- help-reference -->
+vork sim rigid records its options in simulation.solvers. The expanded buffers, passes, dispatches
+<!-- /help-reference -->
+and pieces nodes are a read-only view of that record: loading rebuilds them from it and refuses any
+edit, animation track or outside writer, naming the difference. Frame passes may read solver state.
+The force material's own inputs stay editable and animatable like any material input.
+Force programs can bind solver buffers as read-only inputs. With solver name "run", set
+force.inputs to {"centres":{"buffer":"run_position"}} and read centres_load(id) in Slang.
+Use an id from the body list. The same binding works for run_velocity and run_inverse_mass.
+Slang gets the typed load accessor from the buffer binding. Keep scalar controls in public Inputs.
+To change the setup, re-run vork sim rigid on the scene with new options under the same name; it
+replaces that solver. Editing a collider node's geometry or the scene dt also needs a re-run.
+Bodies whose paths can touch advance together. When an impulse brings two groups into reach
+during a tick, the solver joins them and replays their motion from the start of that tick.
+If a group spends its sweep budget, it finishes the tick on its last solved velocities without a
+certificate; nothing stops. The rigid_sweeps_exhausted notice reports the island, limiting elements
+and uncertified seconds. Animated colliders always push with their full speed.
+Render records notices in its receipt and metadata. Vork take publish prints notices on
+stderr and records per-tick island and body details in the take index. See vork help take.
+Invalid data (a nonfinite velocity, a degenerate collider) holds every pose.

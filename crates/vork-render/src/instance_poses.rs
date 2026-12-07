@@ -55,8 +55,8 @@ impl Plan {
         let same_pose = |a: &usize, b: &usize| {
             let a = &s.roots[*a];
             let b = &s.roots[*b];
-            (a.node, a.imported_pose, a.imported_visibility)
-                == (b.node, b.imported_pose, b.imported_visibility)
+            (a.node, a.frame(), a.imported_pose, a.imported_visibility)
+                == (b.node, b.frame(), b.imported_pose, b.imported_visibility)
         };
         if !groups
             .clone()

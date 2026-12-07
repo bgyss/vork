@@ -71,7 +71,7 @@ pub fn measure_line_width<M: TextMeasurer>(line: &Line, measurer: &M) -> f64 {
     if let Some(px) = line.space_px {
         total += px * justify_opportunities(line) as f64;
     }
-    total
+    total - line.hanging_width
 }
 
 /// A line's container after its paragraph's indents (`crate::paragraph_format`): `(x, width)`. Every draw walk
@@ -231,24 +231,14 @@ pub fn compute_segment_positions<M: TextMeasurer>(
     list_left_offset: f64,
     measurer: &M,
 ) -> Vec<SegmentPosition> {
-    let mut positions = Vec::with_capacity(line.segments.len());
-    let mut cursor = line_start_x + list_left_offset;
-    for seg in &line.segments {
-        let width = segment_advance(seg, measurer);
-        positions.push(SegmentPosition {
-            start_x: cursor,
-            width,
-        });
-        cursor += width;
-    }
-    positions
+    compute_segment_positions_justified(line, line_start_x, list_left_offset, measurer, 0.0)
 }
 
 /// The spaces a justified line widens: every U+0020 / U+00A0 in its
 /// whitespace-only segments (the wrap puts each run of spaces in a segment of
 /// its own; tabs keep their width).
 pub fn justify_opportunities(line: &Line) -> usize {
-    line.segments.iter().map(|seg| space_count(&seg.text)).sum()
+    line.aligned_segments().iter().map(|seg| space_count(&seg.text)).sum()
 }
 
 /// The widening spaces of one segment: its U+0020 / U+00A0 when it is all
@@ -287,6 +277,15 @@ pub struct JustifiedMeasurer<'a, M: TextMeasurer + ?Sized> {
     pub space_px: f64,
 }
 
+impl<'a, M: TextMeasurer + ?Sized> JustifiedMeasurer<'a, M> {
+    pub(crate) fn for_segment(inner: &'a M, space_px: f64, hanging: bool) -> Self {
+        Self {
+            inner,
+            space_px: if hanging { 0.0 } else { space_px },
+        }
+    }
+}
+
 impl<M: TextMeasurer + ?Sized> TextMeasurer for JustifiedMeasurer<'_, M> {
     fn measure(&self, text: &str, style: &crate::types::InlineStyle) -> f64 {
         let w = self.inner.measure(text, style);
@@ -303,6 +302,19 @@ impl<M: TextMeasurer + ?Sized> TextMeasurer for JustifiedMeasurer<'_, M> {
     }
 }
 
+/// Placement uses the source segment's hanging status, even for a reordered bidi piece.
+pub(crate) fn justified_segment_advance<M: TextMeasurer + ?Sized>(
+    seg: &crate::types::LineSegment,
+    measurer: &M,
+    space_px: f64,
+    hanging: bool,
+) -> f64 {
+    segment_advance(
+        seg,
+        &JustifiedMeasurer::for_segment(measurer, space_px, hanging),
+    )
+}
+
 /// [`compute_segment_positions`] for a justified line: each space of a
 /// whitespace-only segment is `space_px` wider ([`justify_space_px`]).
 pub fn compute_segment_positions_justified<M: TextMeasurer + ?Sized>(
@@ -312,8 +324,18 @@ pub fn compute_segment_positions_justified<M: TextMeasurer + ?Sized>(
     measurer: &M,
     space_px: f64,
 ) -> Vec<SegmentPosition> {
-    let j = JustifiedMeasurer { inner: measurer, space_px };
-    compute_segment_positions(line, line_start_x, list_left_offset, &j)
+    let mut positions = Vec::with_capacity(line.segments.len());
+    let mut cursor = line_start_x + list_left_offset;
+    let hanging_start = line.aligned_segments().len();
+    for (i, seg) in line.segments.iter().enumerate() {
+        let width = justified_segment_advance(seg, measurer, space_px, i >= hanging_start);
+        positions.push(SegmentPosition {
+            start_x: cursor,
+            width,
+        });
+        cursor += width;
+    }
+    positions
 }
 
 /// `computeBulletCenterX` (`bulletMetrics.ts:176-189`).

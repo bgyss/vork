@@ -32,6 +32,10 @@ light is, with the camera outside them. Read `vork help fog` before writing a
 medium. Do not fake haze from the depth channel when depth of field is on: depth
 ignores the blur and darkens out-of-focus objects.
 
+**Fire.** Set the stock smoke medium’s emission tint and intensity with the background
+exposure held fixed. Compare the Standard and AgX views on the same frame. See
+`vork help fog` for the temperature response and `vork help sim/smoke` for source rates.
+
 **Glow and practical lights.** An emissive mesh lights the scene, but a small
 bright one is noisy at preview samples; pair it with a light of the same colour
 when the pool of light matters. Bloom is a compositor step (`vork help

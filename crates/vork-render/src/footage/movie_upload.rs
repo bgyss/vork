@@ -1,4 +1,5 @@
 //! Convert movie texture pixels in the encoder that will sample them.
+use std::io::Write as _;
 use super::FrameColor;
 use crate::{Renderer, entry, init, native};
 use vork_scene::v2::WorkingColorSpace;
@@ -239,7 +240,7 @@ impl PaintDevice {
         let rows = rows_per_binding(&device.limits(), pitch, height)?;
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
             let host_bytes = if matches!(pixels, PaintPixels::Deep(_)) { u64::from(pitch) * u64::from(height) } else { 0 };
-            eprintln!("canvas paint movie conversion {width}x{height} host_bytes={host_bytes}");
+            let _ = writeln!(std::io::stderr(), "canvas paint movie conversion {width}x{height} host_bytes={host_bytes}");
         }
         let levels = if mipmapped { width.max(height).ilog2()+1 } else { 1 };
         let make = |width,height,levels,format| crate::gpu_memory::texture(device, &wgpu::TextureDescriptor {

@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 1920, 1080]},
+  "render": {"resolution": [1920, 1080], "fps": 30, "duration": 20, "background": "#29334a"},
+  "nodes": [
+    {"name": "background", "type": "path", "fill": "#29334a", "d": "M0 0H1920V1080H0Z"}
+  ]
+}

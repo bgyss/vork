@@ -738,6 +738,7 @@ pub fn extract_path_segments_by_arc_length(
 
 #[cfg(test)]
 mod dash_piece_tests {
+    use super::super::square_cmds;
     use super::*;
 
     #[test]
@@ -806,15 +807,6 @@ mod dash_piece_tests {
             };
             assert!((p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6, "{p:?} vs {q:?}");
         }
-    }
-
-    fn square_cmds() -> Vec<PathCmd> {
-        vec![
-            PathCmd::Move { x: 0.0, y: 0.0 },
-            PathCmd::Line { x: 100.0, y: 0.0 },
-            PathCmd::Line { x: 100.0, y: 100.0 },
-            PathCmd::Line { x: 0.0, y: 100.0 },
-        ]
     }
 
     /// Stroke-only geometry (transparent fill contributes nothing on an open path; on a
@@ -968,23 +960,23 @@ mod dash_offset_tests {
     }
 
     #[test]
-    fn phased_walk_at_zero_equals_unphased() {
-        let segs = [seg_line(0.0, 0.0, 100.0, 0.0)];
-        let pat = [10.0, 10.0];
-        assert_eq!(
-            walk_path_by_arc_length_phased(&segs, &pat, 0.0),
-            walk_path_by_arc_length(&segs, &pat)
-        );
-    }
-
-    #[test]
     fn phased_walk_full_period_offset_equals_unphased() {
-        // Offsetting by a whole pattern length is a no-op (one full loop).
-        let segs = [seg_line(0.0, 0.0, 100.0, 0.0)];
-        let pat = [10.0, 10.0];
+        // A 32-unit line with 8 on / 8 off draws [0, 8] and [16, 24].
+        let segs = [seg_line(0.0, 0.0, 32.0, 0.0)];
+        let pat = [8.0, 8.0];
+        let unphased = walk_path_by_arc_length(&segs, &pat);
         assert_eq!(
-            walk_path_by_arc_length_phased(&segs, &pat, 20.0),
-            walk_path_by_arc_length(&segs, &pat)
+            unphased,
+            [
+                WalkCmd::Move([0.0, 0.0]),
+                WalkCmd::Line([8.0, 0.0]),
+                WalkCmd::Move([16.0, 0.0]),
+                WalkCmd::Line([24.0, 0.0]),
+            ]
+        );
+        assert_eq!(
+            walk_path_by_arc_length_phased(&segs, &pat, 16.0),
+            unphased
         );
     }
 

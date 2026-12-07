@@ -97,3 +97,63 @@ pub fn gltf(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// The destination `kind` selects in `directory`: bits 0-1 a frame directory, an
+/// EXR sequence, a PNG still or a video; bit 2 a frame range rather than the
+/// whole clip; bit 3 that range as a chunk; bit 4 claims held by a live run.
+fn output_destination(directory: &Path, kind: u8) -> (std::path::PathBuf, Option<std::ops::RangeInclusive<u32>>, bool) {
+    let name = ["frames/", "shot_%06d.exr", "still.png", "clip.mp4"][usize::from(kind & 3)];
+    (directory.join(name), (kind & 4 != 0).then_some(2..=5), kind & 8 != 0)
+}
+
+/// Every name an earlier run of `kind`'s destination can leave in `directory`
+/// that the next run reads back: sidecars, frames, a claim and a frame ledger.
+pub fn output_names(directory: &Path, kind: u8) -> Vec<std::path::PathBuf> {
+    use crate::output_run::{exr_frame_path, png_frame_path, sidecar};
+    let (destination, frames, _) = output_destination(directory, kind);
+    let chunks = [None, Some(2..=5), Some(0..=3)];
+    let mut names: Vec<_> = ["meta.json", "meta.json.pending", "camera.json", "timings.json"].iter()
+        .flat_map(|suffix| chunks.iter().map(|chunk| sidecar(&destination, suffix, chunk.as_ref())))
+        .collect();
+    for frame in frames.unwrap_or(0..=3) {
+        names.push(png_frame_path(&destination, frame as usize, ".png"));
+        names.push(png_frame_path(&destination, frame as usize, ".depth.png"));
+        names.push(exr_frame_path(&destination, frame as usize));
+    }
+    let folder = if crate::output_run::directory_marked(&destination) { destination.clone() } else { directory.to_owned() };
+    names.push(folder.join(".vork-output-fuzz.claim"));
+    names.push(crate::output_run::legacy_ledger(&destination));
+    names
+}
+
+/// A render's output admission, frame writes and completion over whatever
+/// `directory` already holds (see `output_names`).
+pub fn output(directory: &Path, kind: u8) -> Result<()> {
+    use crate::output_run::{Destination, OutputRun, Selection, exr_frame_path, png_frame_path, sidecar};
+    let (destination, frames, chunk) = output_destination(directory, kind);
+    std::fs::create_dir_all(directory.join("frames"))?;
+    // A live run holds a shared lock on each of its claims.
+    let mut held = Vec::new();
+    if kind & 16 != 0 {
+        for entry in std::fs::read_dir(directory)?.chain(std::fs::read_dir(directory.join("frames"))?) {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "claim") && let Ok(file) = std::fs::File::open(&path)
+                && file.lock_shared().is_ok() {
+                held.push(file);
+            }
+        }
+    }
+    let selection = if chunk && frames.is_some() { Selection::Chunk } else if frames.is_some() { Selection::Still } else { Selection::Clip };
+    let run = OutputRun::begin(std::slice::from_ref(&destination), &[crate::png_output::Output::Color],
+        frames.clone().unwrap_or(0..=3), selection, &Default::default())?;
+    for frame in frames.clone().unwrap_or(0..=3) {
+        let path = match Destination::of(&destination) {
+            Destination::Exr => exr_frame_path(&destination, frame as usize),
+            Destination::Video => break,
+            _ => png_frame_path(&destination, frame as usize, ".png"),
+        };
+        run.sink(&destination).write_frames(vec![(path, b"frame".to_vec())])?;
+    }
+    let meta = sidecar(&destination, "meta.json", frames.as_ref().filter(|_| chunk));
+    run.complete(&[(meta, br#"{"version":1}"#.to_vec())])
+}

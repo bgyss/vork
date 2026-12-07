@@ -2,7 +2,7 @@
 // Separate from the solver so its covariance work does not inflate every solver dispatch.
 import fluid.particles;
 
-void compute(ComputeContext ctx,Inputs i) {uint id=ctx.id.x;
+void fluid_fit(ComputeContext ctx) {uint id=ctx.id.x;
 
   if(id>=markers_count) return;
   float3 p=markers_load(id);if(landed_load(id)>0u) return;
@@ -30,3 +30,9 @@ void compute(ComputeContext ctx,Inputs i) {uint id=ctx.id.x;
 return;
 
 }
+
+// Including this module defines the program's entry (fluid/entry.slang).
+// Its one pass also runs when a wrapper names none (wrappers before 0.9).
+#define FLUID_PASSES(PASS) \
+ PASS(0, fluid_fit)
+#include "fluid/entry.slang"

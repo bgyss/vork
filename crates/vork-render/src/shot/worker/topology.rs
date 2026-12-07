@@ -14,7 +14,7 @@ impl Edit {
         base: &Path, renderer: &Renderer) -> Result<Option<Self>> {
         if world.software_geometry.is_some() {
             if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-                eprintln!("topology edit requires reinstall: software raster passes retain the installed draw buffers");
+                let _ = writeln!(std::io::stderr(), "topology edit requires reinstall: software raster passes retain the installed draw buffers");
             }
             return Ok(None);
         }
@@ -94,6 +94,7 @@ impl Edit {
         crate::gpu_memory::storage_binding(&limits, "edited indices", indices.len() as u64, "reduce the mesh triangle count")?;
         replacement.indices = crate::init(&renderer.device, "edited indices", indices, U::INDEX | U::STORAGE | U::BLAS_INPUT);
         replacement.index_offset = 0;
+        replacement.triangle_source = None;
         replacement.geometry_page = None;
         replacement.count = mesh.indices.len().try_into()?;
         replacement.vertex_count = mesh.vertices.len().try_into()?;
@@ -138,7 +139,7 @@ fn exclusive_column_edit(before: &Scene, next: &Scene, owner: &str, columns: &[&
         }
     }
     fn descriptors(scene: &Scene) -> serde_json::Result<serde_json::Value> {
-        let SceneFields { buffers: _, composite_reads: _, generated_buffer_words: _, gaussian_proxy_geometry: _,
+        let SceneFields { buffers: _, composite_reads: _, solver_ownership: _, generated_buffer_words: _, deferred_geometry: _, gaussian_proxy_geometry: _,
             origins: _, expansion_files: _, library_files: _, delivery: _, geometry: _, schema, version,
             composition, render, nodes, animation, images, programs, geometry_stages, simulation,
             materials, propagation } = &**scene;

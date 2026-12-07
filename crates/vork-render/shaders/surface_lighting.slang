@@ -1,3 +1,4 @@
+import loop_bound;
 __exported import surface;
 #ifdef VORK_FIBRE
 import fibre_transport;
@@ -71,6 +72,10 @@ interface IShadows : IProbeVisibility {
     static float3 integration_sample(uint tap,inout uint index,inout float3 world);
     static uint sample_count();
     static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false);
+    static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
+        return RasterShadowVisibility(visibility_direction(world,normal,record,light,direction,distance,position_error,index,count,fibre));
+    }
+    static bool rough_sheet_direct() {return false;}
     static void record_direct(float3 contribution) {}
     static float thickness(uint object,float3 world,float3 direction);
 }
@@ -95,16 +100,23 @@ LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identit
     Layers layers,Closure closure,float3 view,bool hair,uint mask,float2 u,uint index) {
     // Previs deliberately uses central quadrature, including the BRDF response:
     // fixing visibility alone leaves four-sample direct-light grain on lit surfaces.
+#ifndef VORK_NO_CENTER_LIGHTING
     if((frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u) {return emitter_center_li<V>(record,identity,world,index);}
-    if(hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
-        || (layers.base.specular_weight==0. && dielectric_ior(layers.base)==1. && layers.base.thin_film_weight==0. && layers.base.base_metalness==0. && closure.coat_weight==0.)) {
-        return emitter_sample_li<V>(record,identity,world,u,index);
+#endif
+    let light_only=hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
+        || (layers.base.specular_weight==0. && dielectric_ior(layers.base)==1. && layers.base.thin_film_weight==0. && layers.base.base_metalness==0. && closure.coat_weight==0.);
+    LightConnection source={};source.identity=identity;source.sample_index=index;
+    // One emitter sampling site serves the light-only and the mixture
+    // proposals: each inlined copy carries every emitter shape. Light-only
+    // samples return before the BSDF is built.
+    let emitter_half=light_only || u.x<.5;
+    if(emitter_half) {
+        if(!light_only) u.x*=2.;
+        source=emitter_sample_li<V>(record,identity,world,u,index);
+        if(light_only) return source;
     }
     let bsdf=reflection_bsdf(layers.base,closure,layers.scale,layers.throughput,1.,transport_metal_compensation(layers.base,view));
-    LightConnection source={};source.identity=identity;source.sample_index=index;
-    if(u.x<.5) {
-        u.x*=2.;source=emitter_sample_li<V>(record,identity,world,u,index);
-    } else {
+    if(!emitter_half) {
         u.x=2.*u.x-1.;source.direction=reflection_bsdf_sample(bsdf,view,u);
         if(dot(source.direction,source.direction)==0.) {return source;}
         let value=emitter_eval_li<V>(record,world,source.direction);
@@ -114,6 +126,37 @@ LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identit
     let pdf=reflection_bsdf_pdf(bsdf,view,source.direction);
     source.pdf=.5*(source.pdf+pdf);
     return source;
+}
+
+#ifdef VORK_LIT_DIRECTION
+// The estimate is the central connection's integrated incident RGB. Its PDF
+// converts finite-source radiance to the same measure as delta lights.
+struct DominantLight {
+    uint index;
+    float score;
+};
+void rank_light<V:IVariant>(inout DominantLight best, LightValues record, uint index, float3 world) {
+    let source=emitter_center_li<V>(record,index,world);
+    if(!source.delta && source.pdf<=0.) return;
+    let estimate=source.radiance/select(source.delta,1.,source.pdf);
+    let score=dot(estimate,float3(.2126,.7152,.0722));
+    if(score>0. && (score>best.score || (score==best.score && index<best.index))) {
+        best=DominantLight(index,score);
+    }
+}
+float3 dominant_light_direction(DominantLight best,float3 world) {
+    if(best.score<=0.) return float3(0.);
+    let record=specialized_light<Unspecialized>(lights[best.index]);
+    let delta=record.position.w==0. ? -record.direction.xyz : record.position.xyz-world;
+    let squared=dot(delta,delta);
+    return squared>0. ? delta*rsqrt(squared) : float3(0.);
+}
+#endif
+
+float3 rough_sheet_direct_response(Closure c,float3 view,float3 geometric,float3 direction,
+    bool connected,TransportPreparation prepared) {
+    if(!connected || dot(geometric,direction)>=0.) {return float3(0.);}
+    return transport_eval_mask(c,view,direction,REG_RAY_TRANSMISSION,prepared);
 }
 
 // Shared finite-light, ambient and emission evaluation for one closure.
@@ -126,6 +169,12 @@ Response shade_terms_at<V:IVariant, S:IShadows>(Varying v, Surface s, LightSite 
 [noinline]
 #endif
 Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, LightSite site, AnalyticRadiance policy, out float3 scattering, out float3 indirect_scattering,bool interior_transport=false,bool decode_table=true) {
+#ifdef VORK_LIT_DIRECTION
+    DominantLight best={};
+    return analytic_radiance_at<V,S,false>(v,s,site,policy,scattering,indirect_scattering,interior_transport,decode_table,best,false);
+}
+Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(Varying v, Surface s, LightSite site, AnalyticRadiance policy, out float3 scattering, out float3 indirect_scattering,bool interior_transport,bool decode_table,inout DominantLight best,bool choose_direction) {
+#endif
     let exposure=select(policy.exposed,frame.radiance.w,1.);
     s=transmission_interface<V>(s,site.facet);
     // Interior continuation already transports the transmitting share of TIR.
@@ -150,13 +199,22 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
     var sl=l;sl.base.base_color=float3(1.);sl.base.subsurface_weight=0.;
     let sw=s.closure.geometry_thin_walled ? 0. : s.closure.subsurface_weight;
     let thin=original.geometry_thin_walled && original.subsurface_weight>0.;
+    let rough_sheet=S.rough_sheet_direct() && V.has_transmission && (policy.lobes&REG_RAY_SPECULAR)!=0u
+        && original.geometry_thin_walled && original.transmission_weight>0. && original.base_metalness<1.
+        && transport_rough_transmission(original);
     var c=s.closure;
     let object_grey=object_grey_lighting();
+    let base_color_only=base_color_lighting();
     if (object_grey) {
         c.base_color=float3(frame.clay_surface.x);
         c.emission_luminance=0.;
     }
     let geometric=s.geometric;let view=s.view;
+    let sheet_active=rough_sheet && !base_color_only && !s.is_hair;
+    TransportPreparation sheet_prepared={};
+    if(sheet_active && !policy.indirect_only) {
+        sheet_prepared=transport_prepare<V>(original,view,true,s.normal,geometric);
+    }
     let specular=specular_response<V>(l.base,view);
     let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
     let facet=site.facet;
@@ -169,24 +227,34 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
     // batch is already the exact cluster list, without a receiver lookup.
     // Source selection is a discrete outer proposal over the existing
     // emitter/GGX directional MIS. Small sets retain the exact traversal.
-    let source_count=analytic_light_nodes[0].links.w;
+    let source_count=analytic_tree_sources<V>(analytic_light_nodes[0].links.w);
     let tree_nodes=source_count==0u ? 0u : 2u*source_count-1u;
-    let sampled=(frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)==0u && !policy.exact_sources && !site.exact_sources && policy.selected_source<0
+    let sampled=V.has_analytic_light_tree && (frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)==0u && !policy.exact_sources && !site.exact_sources && policy.selected_source<0
         && source_count>REG_ANALYTIC_LIGHT_SAMPLES;
     let clustered=!sampled && policy.selected_source<0 && V.light_types>1u && site.camera_clusters && camera_cluster_base(v.world,frame,clusters,list_base);
     // Cluster lists are counted and sorted by light kind at construction.
-    let count=uint(frame_light_count(frame));
+    let count=analytic_light_count<V>(frame);
     var covered_normalization=float3(1.);var covered_taps=0u;
     if(sampled && !policy.indirect_only) {covered_taps=S.integration_count(site.sample_index,covered_normalization);}
+#ifdef VORK_LIT_DIRECTION
+    // A pilot or secondary receiver can shade one selected source. A direction
+    // reader still ranks the complete set while shading only that proposal.
+    let selected_only=policy.selected_source>=0 && !(rank_direction && choose_direction);
+#endif
     let visible_count=policy.indirect_only ? 0u : sampled ? covered_taps*REG_ANALYTIC_LIGHT_SAMPLES : clustered ? cluster_lights[list_base] : count;
     var next=0u;
     Sample2DSequence source_sequence;
-    for (;;) {
-    if (next>=visible_count) { break; }
+    for(uint trips=0u;;trips++) {
+    if(next>=visible_count) break;
+    if(loop_exhausted(trips,visible_count,REG_LOOP_SITE_ANALYTIC_LIGHTS)) break;
     let pick_index=next%REG_ANALYTIC_LIGHT_SAMPLES;
     var covered_sample=site.sample_index;var covered_world=v.world;var covered_weight=float3(0.);
     var light_weight=policy.selected_source>=0 ? 1./policy.source_probability : 1.;
+#ifdef VORK_LIT_DIRECTION
+    var i=selected_only ? uint(policy.selected_source) : next;
+#else
     var i=policy.selected_source>=0 ? uint(policy.selected_source) : next;
+#endif
     if(sampled) {
         covered_weight=S.integration_sample(next/REG_ANALYTIC_LIGHT_SAMPLES,covered_sample,covered_world)/covered_normalization;
         next++;
@@ -209,19 +277,30 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
         i=pick.identity;light_weight=1./(float(REG_ANALYTIC_LIGHT_SAMPLES)*pick.probability);
     } else {
         if(clustered) {i=cluster_lights[list_base+REG_CLUSTER_LIST_HEADER+next];}
+#ifdef VORK_LIT_DIRECTION
+        next=selected_only ? visible_count : next+1u;
+#else
         next=policy.selected_source>=0 ? visible_count : next+1u;
+#endif
     }
     if (i>=count) { break; }
     let record=specialized_light<V>(lights[i]);
-    var contribution_mask=REG_RAY_DIFFUSE|REG_RAY_SPECULAR;
+    var contribution_mask=REG_RAY_DIFFUSE|REG_RAY_SPECULAR|REG_RAY_TRANSMISSION;
     if (frame.shadow_links.z!=0u) {
         contribution_mask=lights[i].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
-        if ((contribution_mask&(REG_RAY_DIFFUSE|REG_RAY_SPECULAR))==0u) {continue;}
+        if ((contribution_mask&(REG_RAY_DIFFUSE|REG_RAY_SPECULAR|REG_RAY_TRANSMISSION))==0u) {continue;}
         if (!light_receives(contribution_mask,lights[i].shadow_offsets[REG_LIGHT_LINK_WORD],objects[v.object].metadata.x)) {continue;}
     }
-    contribution_mask&=policy.lobes;
+    let sheet_connection=sheet_active && (contribution_mask&REG_RAY_TRANSMISSION)!=0u;
+    contribution_mask&=policy.lobes|select(sheet_connection,REG_RAY_TRANSMISSION,0u);
     if (contribution_mask==0u) {continue;}
     if (all(record.radiance.rgb==float3(0.))) { continue; }
+#ifdef VORK_LIT_DIRECTION
+    if(rank_direction && choose_direction) {
+        rank_light<V>(best,record,i,v.world);
+        if(policy.selected_source>=0 && i!=uint(policy.selected_source)) continue;
+    }
+#endif
     // Integrate response and visibility together, including each covered
     // camera sample's origin and front-to-back transmission weight.
     var normalization=covered_normalization;var taps=1u;
@@ -242,7 +321,8 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
             let axis=source.direction;
             let response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);
             let irradiance=local ? source.radiance/max(source.pdf,1e-30) : float3(1.);
-            guide+=max(response,.01*(c.base_color+float3(.04)))*irradiance;
+            let transmitted=rough_sheet_direct_response(original,view,geometric,axis,sheet_connection,sheet_prepared);
+            guide+=max(response+transmitted,.01*(c.base_color+float3(.04)))*irradiance;
         }
         camera_direct_scale[i]+=guide/float(cells);
     }
@@ -268,7 +348,8 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
         let axis=source.direction;
         let weight=light_weight*sample_weight*source.radiance/select(source.delta,1.,source.pdf);
         var response=float3(0.);
-        if (base_color_lighting()) {
+        var transmitted=float3(0.);
+        if (base_color_only) {
             response = (contribution_mask & REG_RAY_DIFFUSE) != 0u ? c.base_color * max(dot(s.normal, axis), 0.) / REG_PI : float3(0.);
         } else if (s.is_hair) {
             float pdf;
@@ -277,11 +358,16 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
             let behind=fibre_neighbours(lights[i].shadow_offsets[REG_LIGHT_FIBRE_SLOT_WORD],v.world,record.position.xyz,v.object,uint(v.tangent_metadata.y));
             response+=select((contribution_mask&REG_RAY_SPECULAR)!=0u,strand_neighbours(s.hair0,s.hair1,s.strand,view,axis,behind),float3(0.));
 #endif
-        } else {response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);}
+        } else {
+            response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);
+            transmitted=rough_sheet_direct_response(original,view,geometric,axis,sheet_connection,sheet_prepared);
+        }
         var scattered=float3(0.);
         if (sw>0.) {scattered=direct_brdf(sl.base,view,axis,contribution_mask&REG_RAY_DIFFUSE,diffuse_albedo,reflection_scale);}
-        if (any(response!=float3(0.)) || any(scattered!=float3(0.))) {
-            var shadow_world=source_world+select(s.is_hair || dot(geometric,axis)<=0.,float3(0.),surface_shadow_offset(site.shadow_offset,site.facet,geometric,axis));var shadow_normal=geometric;
+        if (any(response!=float3(0.)) || any(scattered!=float3(0.)) || any(transmitted!=float3(0.))) {
+            let offset=receiver_offset(site.shadow_offset,facet,geometric,axis,c.geometry_thin_walled);
+            var shadow_world=source_world+select(s.is_hair,float3(0.),offset);
+            var shadow_normal=geometric;
             if(s.is_hair) {
 #ifdef VORK_NATIVE_CURVES
                 if (objects[v.object].padding.x == ~0u) {
@@ -293,23 +379,31 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
                 }
                 shadow_normal=axis;
             }
-            if (thin && dot(geometric,axis)<0.) {shadow_normal=-geometric;}
+            if ((thin || sheet_connection) && dot(geometric,axis)<0.) {shadow_normal=-geometric;}
             let connection=surface_ray_connection(shadow_world,source_world,axis,source.distance);
-            var visibility=S.visibility_direction(shadow_world,shadow_normal,record,i,connection.xyz,connection.w,site.position_error,source_sample,S.sample_count(),s.is_hair);
-            S.record_direct(response*weight*s.weight);
-            if(capture_camera_visibility && !source.delta && i<REG_ANALYTIC_LIGHT_SAMPLES) {
-                camera_shadowed[i]+=response*weight*visibility;
+            let visibility=S.visibility_by_lobe(shadow_world,shadow_normal,record,i,connection.xyz,connection.w,site.position_error,source_sample,S.sample_count(),s.is_hair);
+            var visible=(response+transmitted)*weight*visibility.glossy;
+            if(any(visibility.diffuse!=visibility.glossy) && (contribution_mask&REG_RAY_DIFFUSE)!=0u
+                && (base_color_only || !s.is_hair)) {
+                let diffuse_mask=REG_RAY_DIFFUSE;
+                let diffuse=base_color_only ? response : layered_direct<V>(l,c,
+                    direct_brdf(l.base,view,axis,diffuse_mask,diffuse_albedo,reflection_scale),view,axis,diffuse_mask);
+                visible+=diffuse*weight*(visibility.diffuse-visibility.glossy);
             }
-            direct+=response*weight*visibility;scattering+=scattered*weight*visibility;
+            S.record_direct((response+transmitted)*weight*s.weight);
+            if(capture_camera_visibility && !source.delta && i<REG_ANALYTIC_LIGHT_SAMPLES) {
+                camera_shadowed[i]+=visible;
+            }
+            direct+=visible;scattering+=scattered*weight*visibility.diffuse;
         }
         if (spatial && dot(geometric,axis)<0. && (contribution_mask&REG_RAY_DIFFUSE)!=0u) {
             let chord=S.thickness(v.object,source_world,axis);
             if (chord>=0. && chord<source.distance) {
                 let boundary=source_world+axis*chord;
-                var visibility=S.visibility_direction(boundary,axis,record,i,axis,source.distance-chord,site.position_error,source_sample,S.sample_count());
+                let visibility=S.visibility_by_lobe(boundary,axis,record,i,axis,source.distance-chord,site.position_error,source_sample,S.sample_count());
                 let transmission=subsurface_transmission(original,geometric,view,axis,thickness)*max(-dot(geometric,axis),0.)/REG_PI*l.throughput*l.crossing*weight;
                 S.record_direct(transmission*s.weight);
-                direct+=transmission*visibility;
+                direct+=transmission*visibility.diffuse;
             }
         }
     }
@@ -323,6 +417,46 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
     return o;
 }
 
+// Directional material response is shared by lighting and first-hit guides.
+struct SurfaceAlbedo { float3 diffuse; float3 reflected; };
+SurfaceAlbedo base_albedo<V:IVariant>(Closure c,Layers l,float3 view,SpecularResponse specular,float3 diffuse_albedo,float reflection_scale) {
+    let roughness=specular_roughness(l.base.specular_roughness);
+    let moments=brdf_moments(float2(max(dot(c.geometry_normal,view),.0001),roughness));
+    return SurfaceAlbedo(direct_diffuse(l.base,view,diffuse_albedo,reflection_scale)*REG_PI,
+        reflection_scale*specular_reflectance(specular,moments,internal_reflection_quadrature<V>(c)));
+}
+float coat_moment_albedo(Closure c,Layers l,float3 view) {
+    let moments=brdf_moments(float2(max(dot(c.geometry_coat_normal,view),.0001),specular_roughness(c.coat_roughness))).rg;
+    return l.throughput*c.coat_weight*(l.coat_f0*moments.x+moments.y);
+}
+struct LayerAlbedo {
+    bool active, coat, anisotropic;
+    float coat_moment, coat_reflected;
+    float3 base_scale, fuzz;
+
+    SurfaceAlbedo apply(SurfaceAlbedo base) {
+        if(!active) return base;
+        return SurfaceAlbedo(base_scale*base.diffuse+fuzz,base_scale*base.reflected+float3(coat_reflected));
+    }
+};
+LayerAlbedo material_layers<V:IVariant>(Closure c,Layers l,float3 view,bool glossy_ambient,bool integrate_glossy) {
+    LayerAlbedo result={};
+    result.active=V.layered && (c.coat_weight>0. || c.fuzz_weight>0.);
+    if(result.active) {
+        result.base_scale=l.throughput*l.scale;
+        result.fuzz=c.fuzz_weight*c.fuzz_color*l.fuzz_albedo;
+        result.coat=V.has_coat && c.coat_weight>0. && glossy_ambient;
+        if(result.coat) {
+            result.coat_moment=coat_moment_albedo(c,l,view);
+            result.anisotropic=V.has_coat_anisotropy && c.coat_roughness_anisotropy>0. && integrate_glossy;
+            result.coat_reflected=result.anisotropic ? l.throughput*c.coat_weight*coat_directional_albedo<V>(c,view) : result.coat_moment;
+        }
+    }
+    return result;
+}
+SurfaceAlbedo visible_albedo(SurfaceAlbedo response,float visibility) {
+    return SurfaceAlbedo(response.diffuse*visibility,response.reflected*visibility);
+}
 Response surface_terms_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers l, SpecularResponse specular, MaterialUv m, out float3 scattering) {
     return surface_radiance_at<V,S>(v,s,l,specular,material_occlusion<V>(v,m),AnalyticRadiance(REG_RAY_DIFFUSE|REG_RAY_SPECULAR,true),surface_position_error(v.object,v.world),scattering);
 }
@@ -334,42 +468,64 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
         c.base_color=float3(frame.clay_surface.x);
         c.emission_luminance=0.;
     }
-    if (base_color_lighting()) {
+#ifdef VORK_NO_STUDIO_LIGHTING
+    let studio=false;
+#else
+    let studio=(frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u;
+#endif
+    if (base_color_lighting() || studio) {
         Response result = {};
         result.normal = s.normal;
         result.roughness = 1.;
         result.radiance.emission = c.emission_color * c.emission_luminance * exposure;
-        result.color = object_grey ? c.base_color * (.55 + .25 * max(s.normal.y, 0.)) : result.radiance.emission;
-        if ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u) {
+        result.color = result.radiance.emission;
+        if (studio) {
             let normal=mul(float4(s.normal,0.),frame.view).xyz;
             let key=saturate(dot(normal,normalize(frame.clay_key.xyz)));
             let fill=saturate(.5+.5*dot(normal,normalize(frame.clay_fill.xyz)));
-            result.color=c.base_color*(frame.clay_surface.y+frame.clay_key.w*key+frame.clay_fill.w*fill);
+            if (object_grey) {
+                result.color+=c.base_color*(frame.clay_surface.y+frame.clay_key.w*key+frame.clay_fill.w*fill);
+            } else {
+                let mask=REG_RAY_DIFFUSE|REG_RAY_SPECULAR;
+                let key_dir=mul(float4(normalize(frame.clay_key.xyz),0.),transpose(frame.view)).xyz;
+                let fill_dir=mul(float4(normalize(frame.clay_fill.xyz),0.),transpose(frame.view)).xyz;
+                let key_response=layered_direct<V>(l,c,direct_brdf(l.base,s.view,key_dir,mask),s.view,key_dir,mask);
+                let fill_response=layered_direct<V>(l,c,direct_brdf(l.base,s.view,fill_dir,mask),s.view,fill_dir,mask);
+                result.color+=exposure*(frame.clay_surface.y*c.base_color*c.base_weight+
+                    REG_PI*(frame.clay_key.w*key_response+frame.clay_fill.w*fill_response));
+            }
+        } else if (object_grey && !policy.indirect_only && (policy.lobes&frame.environment_links.x&REG_RAY_DIFFUSE)!=0u &&
+                   light_receives(frame.environment_links.x,frame.environment_links.y,objects[v.object].metadata.x)) {
+            var world=frame.radiance.xyz;
+            if (frame.environment.x>0.) {
+                world+=frame.environment.x*frame.environment.y*frame.environment_color.rgb*
+                    env_diffuse.SampleLevel(env_sampler,environment_uv(s.normal,frame.environment_rotation),0.).rgb;
+            }
+            result.color+=c.base_color*world*exposure;
         }
         scattering = float3(0.);
         return result;
     }
     let geometric=s.geometric;let n=c.geometry_normal;let view=s.view;
     // The base lobes under any coat use the layered closure (roughened, IOR ratio).
-    let layered_material=V.layered && (c.coat_weight>0. || c.fuzz_weight>0.);
     let roughness=specular_roughness(l.base.specular_roughness);
     var packed_roughness=roughness;
     // A constant colour is a uniform world: its cosine integral is
     // independent of the surface normal (the constant-environment case).
     // Use the same material response for a constant world as for an HDR.
     // Dielectrics reflect the world too; metals have no diffuse lobe.
-    let nv=max(dot(n,view),.0001);
-    let moments=brdf_moments(float2(nv,roughness));
-    var reflected=reflection_scale*specular_reflectance(specular,moments,internal_reflection_quadrature<V>(c));
     // A cosine hemisphere integrates the same diffuse response used by direct
     // and path lighting. Reserve dielectric directional albedo only: the metal
     // mixture (and its compensation) belongs to glossy reflection, not to the
     // remaining dielectric substrate.
     let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
-    var diffuse=direct_diffuse(l.base,view,diffuse_albedo,reflection_scale)*REG_PI;
+    let base_response=base_albedo<V>(c,l,view,specular,diffuse_albedo,reflection_scale);
+    var diffuse=base_response.diffuse;
+    var reflected=base_response.reflected;
     let linked=light_receives(frame.environment_links.x,frame.environment_links.y,objects[v.object].metadata.x);
     let world_diffuse=linked && (frame.environment_links.x&policy.lobes&REG_RAY_DIFFUSE)!=0u;
     let glossy_enabled=policy.glossy_ambient && (policy.lobes&REG_RAY_SPECULAR)!=0u && (secondary || frame.projection.z!=REG_REFLECTIONS_OFF);
+    let layer=material_layers<V>(c,l,view,policy.glossy_ambient,glossy_enabled && !policy.indirect_only);
     let world_specular=linked && (frame.environment_links.x&REG_RAY_SPECULAR)!=0u && glossy_enabled;
     let world_response=select(world_diffuse,diffuse,float3(0.));
     let back_diffuse=thin_diffuse(l.base,view,diffuse_albedo,reflection_scale)*REG_PI;
@@ -404,7 +560,7 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
     // baseline this receiver actually received, including at the volume edge.
     irradiance=select(world_diffuse,irradiance,float3(0.));
     var probed=irradiance;
-    let diffuse_consumer=layered_material ? l.throughput*l.scale*diffuse+c.fuzz_weight*c.fuzz_color*l.fuzz_albedo : diffuse;
+    let diffuse_consumer=layer.active ? layer.base_scale*diffuse+layer.fuzz : diffuse;
     let diffusion_consumer=c.subsurface_weight>0. && any(c.subsurface_radius*c.subsurface_radius_scale>float3(0.)) && any(scattering_consumer!=float3(0.));
     if(any(diffuse_consumer!=float3(0.)) || diffusion_consumer || s.is_hair) {
         if(camera_indirect_override && !secondary) {probed=camera_indirect_irradiance;}
@@ -466,13 +622,11 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
     }
     var coat_environment=float3(0.);
     var coat_world_environment=float3(0.);
-    if (layered_material) {
+    if (layer.active) {
         // Coat reflection and fuzz under the same constant or HDR world.
-        var coat_reflected=0.;var coat_ambient=float3(0.);
-        if (V.has_coat && c.coat_weight>0. && policy.glossy_ambient) {
+        let coat_reflected=layer.coat_reflected;var coat_ambient=float3(0.);
+        if (layer.coat) {
             let cn=c.geometry_coat_normal;let coat_roughness=specular_roughness(c.coat_roughness);
-            let coat_moments=brdf_moments(float2(max(dot(cn,view),.0001),coat_roughness)).rg;
-            coat_reflected=l.throughput*c.coat_weight*(l.coat_f0*coat_moments.x+coat_moments.y);
             var received=world_specular;
             var local=false;
             var world=frame.radiance.xyz;
@@ -483,9 +637,9 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
                 if(provider.local) {world=provider.radiance;received=glossy_enabled && !policy.indirect_only;local=true;}
             }
 #endif
-            coat_ambient=select(received,coat_reflected*world,float3(0.));
+            coat_ambient=select(received,layer.coat_moment*world,float3(0.));
             if(!local) {coat_world_environment=coat_ambient;}
-            if(V.has_coat_anisotropy && c.coat_roughness_anisotropy>0. && glossy_enabled && !policy.indirect_only) {
+            if(layer.anisotropic) {
                 let coat=transport_coat_closure(c);
                 var integrated=float3(0.);var integrated_world=float3(0.);
                 let samples=reflection_quadrature_samples<V>(coat);
@@ -505,10 +659,9 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
                 }
                 coat_ambient=l.throughput*c.coat_weight*integrated/float(samples*quadrature_rotations(quadrature_sample));
                 coat_world_environment=l.throughput*c.coat_weight*integrated_world/float(samples*quadrature_rotations(quadrature_sample));
-                coat_reflected=l.throughput*c.coat_weight*coat_directional_albedo<V>(c,view);
             }
         }
-        let fuzz=c.fuzz_weight*c.fuzz_color*l.fuzz_albedo;
+        let fuzz=layer.fuzz;
         let back_ambient_received=back_ambient;
         var world_irradiance=frame.radiance.xyz;
         if (frame.environment.x>0.) { world_irradiance+=frame.environment.x*frame.environment.y*frame.environment_color.rgb*env_diffuse.SampleLevel(env_sampler,environment_uv(n,frame.environment_rotation),0.).rgb; }
@@ -531,8 +684,9 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
         let base_reflected=l.throughput*l.scale*reflected;
         let base_strength=max(base_reflected.r,max(base_reflected.g,base_reflected.b));
         packed_roughness=(base_strength*roughness+coat_reflected*specular_roughness(c.coat_roughness))/max(base_strength+coat_reflected,REG_POSITIVE_EPSILON);
-        reflected=base_reflected+float3(coat_reflected);
-        diffuse=l.throughput*l.scale*diffuse+fuzz;
+        let response=layer.apply(base_response);
+        reflected=response.reflected;
+        diffuse=response.diffuse;
     }
     if (s.is_hair) {
         var world=frame.radiance.xyz;
@@ -557,8 +711,8 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
     // sheet's opposite environment/probe response remains represented.
     r.baseline=ReplaceableBaselines(r.radiance.diffuse_indirect-back_ambient*exposure,
         base_world_environment*material_visibility*exposure,coat_world_environment*material_visibility*exposure);
-    r.color=r.radiance.total();r.reflected=reflected*material_visibility;
-    r.diffuse=diffuse*material_visibility;r.missing_diffuse=missing_diffuse ? r.diffuse : float3(0.);r.missing_scattering=missing_diffuse ? scattering_consumer : float3(0.);r.missing_lit=false;r.roughness=packed_roughness;r.normal=n;r.direct=float3(0.);
+    r.color=r.radiance.total();let visible=visible_albedo(SurfaceAlbedo(diffuse,reflected),material_visibility);r.reflected=visible.reflected;
+    r.diffuse=visible.diffuse;r.missing_diffuse=missing_diffuse ? r.diffuse : float3(0.);r.missing_scattering=missing_diffuse ? scattering_consumer : float3(0.);r.missing_lit=false;r.roughness=packed_roughness;r.normal=n;r.direct=float3(0.);
     return r;
 }
 float reflects(Response r) {return max(r.reflected.r,max(r.reflected.g,r.reflected.b));}
@@ -570,8 +724,13 @@ Response weighted(Response r, float weight) {var o=r;o.color*=weight;o.reflected
 // lit stage receives its surface's shared evaluation `r` (all lobes summed) and
 // returns the closure shaded in its place; emission-only results skip the lights.
 // Only the output closure can supply a receiver for scene reflections.
+#ifdef VORK_LIT_DIRECTION
+Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true>(Varying v, Surface s, Coordinates k, LightSite site, Response r,float3 direct_direction) {
+    let lit=surface_response<V>(P.apply_lit(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct,direct_direction)));
+#else
 Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true>(Varying v, Surface s, Coordinates k, LightSite site, Response r) {
     let lit=surface_response<V>(P.apply_lit(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct)));
+#endif
     var o=r;
     if (P.lit_reflects) {
         // The nonlinear hook has consumed its complete input. Its returned
@@ -617,6 +776,11 @@ float3 diffusion_radius(Closure c) {
 // lobe, the radius averaged over their subsurface weight; a lit result is final.
 Response surface_radiance<V:IVariant,S:IShadows,P:IProgram,let decode_table:bool=true>(Varying v, bool entering, Coordinates k, Surface first, LightSite site, out Diffusion d,bool interior_transport=false) {
     site.exact_sources=P.lit && P.lit_material(v);
+#ifdef VORK_LIT_DIRECTION
+    let choose_direction=lit_direction_material<P>(v);
+    DominantLight best_light={};
+    let policy=AnalyticRadiance(REG_RAY_DIFFUSE|REG_RAY_SPECULAR,true);
+#endif
     Response r=(Response)0;d=(Diffusion)0;
     var best=0.;var radius=float3(0.);var total=0.;
     // One lighting call site, including the first lobe. Table materials have a
@@ -625,7 +789,11 @@ Response surface_radiance<V:IVariant,S:IShadows,P:IProgram,let decode_table:bool
         var lobe=first;
         if(i>0u) {lobe=surface_at<V,P,decode_table>(v,entering,first.view,k,Lobe(i,0.));}
         float3 scattering;float3 indirect_scattering;
+#ifdef VORK_LIT_DIRECTION
+        let response=analytic_radiance_at<V,S,P.lit_reads_direction>(v,lobe,site,policy,scattering,indirect_scattering,interior_transport,decode_table,best_light,choose_direction && i==0u);
+#else
         let response=shade_terms_at<V,S>(v,lobe,site,scattering,indirect_scattering,interior_transport,decode_table);
+#endif
         let lobe_radius=diffusion_radius(lobe.closure);
         let lobe_share=select(any(lobe_radius>0.),lobe.closure.subsurface_weight,0.);
         if(i==0u) {
@@ -656,7 +824,11 @@ Response surface_radiance<V:IVariant,S:IShadows,P:IProgram,let decode_table:bool
         d.radius=select(total>0.,radius/max(total,1e-30),float3(0.));
         d.light/=max(total,1e-30);d.ambient/=max(total,1e-30);d.missing/=max(total,1e-30);
     }
+#ifdef VORK_LIT_DIRECTION
+    if (P.lit && P.lit_material(v)) {let emitted=r.radiance.emission;r.color-=emitted;r.radiance.emission=float3(0.);r=lit_terms<V,S,P,decode_table>(v,first,k,site,r,P.lit_reads_direction ? dominant_light_direction(best_light,v.world) : float3(0.));r.color+=emitted;r.radiance.emission+=emitted;d.radius=float3(0.);d.albedo=float3(0.);d.missing=float3(0.);d.missing_albedo=float3(0.);}
+#else
     if (P.lit && P.lit_material(v)) {let emitted=r.radiance.emission;r.color-=emitted;r.radiance.emission=float3(0.);r=lit_terms<V,S,P,decode_table>(v,first,k,site,r);r.color+=emitted;r.radiance.emission+=emitted;d.radius=float3(0.);d.albedo=float3(0.);d.missing=float3(0.);d.missing_albedo=float3(0.);}
+#endif
     return r;
 }
 // A ray hit's lit stage sees every lobe before replacing its chosen surface.
@@ -667,12 +839,21 @@ SurfaceLighting lit_input<V:IVariant,S:IShadows, P:IProgram,let first_is_indexed
     first.closure.emission_luminance=0.;
     float3 scattering;float3 indirect_scattering;
     Response r={};
+#ifdef VORK_LIT_DIRECTION
+    let choose_direction=lit_direction_material<P>(v);
+    DominantLight best_light={};
+    let policy=AnalyticRadiance(REG_RAY_DIFFUSE|REG_RAY_SPECULAR,true);
+#endif
     // One call site for every lobe, including the first.
     for (uint i=0u;i<max(first.lobes,1u);i++) {
         var lobe=first;
         if (i>0u) {lobe=surface_at<V,P,decode_table>(v,entering,picked.view,k,Lobe(i,0.));}
         lobe.closure.emission_luminance=0.;
+#ifdef VORK_LIT_DIRECTION
+        let terms=weighted(analytic_radiance_at<V,S,P.lit_reads_direction>(v,lobe,site,policy,scattering,indirect_scattering,false,true,best_light,choose_direction && i==0u),lobe.weight);
+#else
         let terms=weighted(shade_terms_at<V,S>(v,lobe,site,scattering,indirect_scattering),lobe.weight);
+#endif
         if(i==0u) {r=terms;}
         else {
             r.color+=terms.color;r.missing_diffuse+=terms.missing_diffuse;r.missing_scattering+=terms.missing_scattering;r.direct+=terms.direct;
@@ -681,7 +862,11 @@ SurfaceLighting lit_input<V:IVariant,S:IShadows, P:IProgram,let first_is_indexed
             r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy_world_base+=terms.baseline.glossy_world_base;r.baseline.glossy_world_coat+=terms.baseline.glossy_world_coat;
         }
     }
+#ifdef VORK_LIT_DIRECTION
+    return SurfaceLighting(r.color,first.closure.geometry_opacity,r.direct,P.lit_reads_direction ? dominant_light_direction(best_light,v.world) : float3(0.));
+#else
     return SurfaceLighting(r.color,first.closure.geometry_opacity,r.direct);
+#endif
 }
 Surface lit_surface<V:IVariant,S:IShadows, P:IProgram>(Varying v, bool entering, Coordinates k, Surface picked, LightSite site) {
     Surface first;

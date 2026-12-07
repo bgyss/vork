@@ -149,7 +149,8 @@ fn measure(r: &Renderer, encode: &mut Encode<'_>, bands: &[(usize, std::ops::Ran
     rx.recv()??;
     let host_ms = start.elapsed().as_secs_f64() * 1000.;
     let mapped = read.get_mapped_range(..);
-    let ticks: &[u64] = bytemuck::cast_slice(&mapped);
+    // A mapped range is only as aligned as its allocation; copy rather than cast.
+    let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped);
     let mut costs = [0f64; 2];
     for (index, (region, _)) in bands.iter().enumerate() {
         // Broken or zero counters never imply free work. The completed host

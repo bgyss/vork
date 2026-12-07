@@ -8,21 +8,20 @@ fn native_callable(program: &Program) -> Result<Native> {
     native(&abi, std::slice::from_ref(program), program.capabilities.physical_hair, false)
 }
 
-/// Compose the same slot-indexed evaluators as the callable bank. Only the
-/// selected payload enters this stage; other call sites keep their SBT entries.
-pub(crate) fn direct_dispatch(
-    shell: &mut Native,
-    units: &[Option<Native>],
-    payload_module: &str,
-    payload: &str,
-) -> Result<()> {
-    let mut imports = format!("import {payload_module};\n");
-    let mut cases = String::new();
-    let entry = "[shader(\"callable\")] void path_material";
-    let signature = format!("{entry}(inout {payload} ");
-    for (slot, unit) in units.iter().enumerate() {
-        let unit = unit.as_ref().context("direct dispatch requires the full callable bank")?;
-        if !unit.code.contains(&signature) { continue; }
+/// Assemble direct and SBT declarations from the same evaluator source.
+pub(crate) struct DirectDispatch {
+    imports: String,
+    cases: String,
+    payload: &'static str,
+}
+
+impl DirectDispatch {
+    pub(crate) fn new(module: &str, payload: &'static str) -> Self {
+        Self { imports: format!("import {module};\n"), cases: String::new(), payload }
+    }
+
+    pub(crate) fn add(&mut self, shell: &mut Native, unit: &Native, slot: usize,
+        source: impl FnOnce(&str) -> String) -> Result<()> {
         for (name, source) in &unit.modules {
             if !shell.modules.iter().any(|(id, _)| id == name) {
                 shell.modules.push((name.clone(), source.clone()));
@@ -32,17 +31,24 @@ pub(crate) fn direct_dispatch(
         shell.inputs.extend(unit.inputs.iter().cloned());
         shell.identities.extend(unit.identities.clone());
         let name = format!("direct_path_slot_{slot}");
-        let body = unit.code.replacen(entry, &format!("public void {name}"), 1);
+        let body = source(&format!("public void {name}"));
         let body = crate::forward_variant::variant_module(0, false, false, true, None, &body);
         shell.modules.push((name.clone(), body));
-        writeln!(imports, "import {name};")?;
-        writeln!(cases, "case {slot}: {name}(data); break;")?;
+        writeln!(self.imports, "import {name};")?;
+        writeln!(self.cases, "case {slot}: {name}(data); break;")?;
+        Ok(())
     }
-    ensure!(!cases.is_empty(), "stage has no {payload} callable");
-    writeln!(imports, "public void direct_path_call(uint slot, inout {payload} data) {{switch(slot) {{{cases} default: CallShader(slot,data);}}}}")?;
-    shell.modules.push(("direct_dispatch".into(), imports));
-    Ok(())
+
+    pub(crate) fn finish(self, shell: &mut Native) -> Result<()> {
+        let Self { mut imports, cases, payload } = self;
+        ensure!(!cases.is_empty(), "stage has no {payload} callable");
+        writeln!(imports, "public void direct_path_call(uint slot, inout {payload} data) {{switch(slot) {{{cases} default: CallShader(slot,data);}}}}")?;
+        shell.modules.push(("direct_dispatch".into(), imports));
+        Ok(())
+    }
 }
+
+pub(crate) const CALLABLE_ENTRY: &str = r#"[shader("callable")] void path_material"#;
 
 impl Programs {
     fn callable_variants(&self) -> (Vec<usize>, Vec<usize>) {
@@ -86,7 +92,7 @@ impl Programs {
         slots
     }
 
-    pub(crate) fn path_stages(&self, slots: Option<&[usize]>, direct_surface: bool) -> Result<(Native, Vec<Option<Native>>)> {
+    pub(crate) fn path_stages(&self, slots: Option<&[usize]>, direct_surface: bool, lit_reads_direction: bool) -> Result<(Native, Vec<Option<Native>>)> {
         let mut abi = abi();
         abi.aov_count = 0;
         let c = abi.context_vec4s();
@@ -123,12 +129,14 @@ impl Programs {
             public MeshEmissionCall sample;
             public float4 rows[3];
         }};");
-        let lit_bank = (c + 2).max(k);
-        // AMD's Vulkan compiler returns a raygen's largest callable payload in registers
-        // at every call. The lit request therefore matches SurfaceCall: the surface
-        // request and two lighting vectors go in, and the closure comes back.
-        let lit_mesh_bank = k.max(11);
-        let lit_payload = format!("public struct LitCall {{
+        let lit_payload = |direction: bool| {
+            let direction_slot = usize::from(direction);
+            let lit_bank = (c + 2 + direction_slot).max(k);
+            // AMD's Vulkan compiler returns a raygen's largest callable payload in registers
+            // at every call. The lit request therefore matches SurfaceCall: the surface
+            // request and lighting vectors go in, and the closure comes back.
+            let lit_mesh_bank = k.max(11 + direction_slot);
+            format!("public struct LitCall {{
             // One vector in both thread-local and structured-buffer payload layouts.
             public uint4 header;
             #ifdef VORK_MESH_SURFACE_CALLS
@@ -146,7 +154,8 @@ impl Programs {
             // The input context and lighting have been consumed when the closure returns.
             public float4 bank[{lit_bank}];
             #endif
-        }};");
+        }};")
+        };
         // Both material entry points receive the same shape, ray and world position.
         let callable_triangle = r#"    HitTriangle triangle;
     var bary=data.bank[1].xy;
@@ -180,11 +189,14 @@ impl Programs {
         let mut shell = native(&shell_abi, &[], self.physical_hair, false)?;
         let pack = pack_surface_context(&abi);
         let lit_pack = pack.replace("s.closure.geometry_normal", "s.normal");
-        let lit_unpack = abi.unpack_closure_slang("o.closure");
-        let unpack = abi.unpack_closure_slang("o.closure") + CLAMPS;
+        let lit_unpack = abi.unpack_closure_slang("o.closure", "v.object");
+        let unpack = abi.unpack_closure_slang("o.closure", "v.object") + CLAMPS;
         let (coverage_units, emission_units) = self.callable_variants();
+        shell.capabilities.lit_reads_direction = lit_reads_direction;
         shell.modules.push(("surface_call".into(),payload.clone()));
-        shell.modules.push(("lit_call".into(), lit_payload.clone()));
+        shell.modules.push(("lit_call".into(), lit_payload(lit_reads_direction)));
+        let mesh_direction = if lit_reads_direction { "data.bank[11]=float4(lighting.direct_direction,0.);" } else { "" };
+        let context_direction = if lit_reads_direction { format!("data.bank[{}]=float4(lighting.direct_direction,0.);", c + 2) } else { String::new() };
         shell.code = format!(r#"import vork_constants;
 import material;
 import frame;
@@ -236,6 +248,9 @@ struct Programs : IProgram {{
     static const bool lobes = true;
     static const bool lit = false;
     static const bool lit_reflects = false;
+#ifdef VORK_LIT_DIRECTION
+    static const bool lit_reads_direction = {lit_reads_direction};
+#endif
     static bool gradient_material(uint object) {{ return (material_records[material_record(object)].tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u; }}
     static bool lit_material(Varying v) {{
         let record=material_records[material_record(v.object)];
@@ -256,6 +271,7 @@ struct Programs : IProgram {{
         data.bank[8]=float4(v.world,float(s.front_facing));
         data.bank[9]=float4(lighting.color,lighting.alpha);
         data.bank[10]=float4(lighting.direct,0.);
+        {mesh_direction}
         #else
         surface_material_context(v,k);
         let true_normal=coordinates_true_normal(k,s.geometric)*select(s.front_facing,1.,-1.);
@@ -282,9 +298,10 @@ struct Programs : IProgram {{
         #endif
         data.bank[{c}]=float4(lighting.color,lighting.alpha);
         data.bank[{c}+1]=float4(lighting.direct,0.);
+        {context_direction}
         #endif
         let packed=(record.tag.z&REG_FLAG_CONSTANT_SURFACE)!=0u ? 4u*{k}u : 0u;
-        let optical=(record.tag.z&REG_FLAG_CONSTANT_BOUNDARY)!=0u ? 8u : 0u;
+        let optical=(record.tag.z&REG_FLAG_CONSTANT_BOUNDARY)!=0u ? OPTICAL_WORDS : 0u;
         CallShader(material_words[record.tag.w-3u-packed-optical],data);
         float4 r[{k}];
         [ForceUnroll] for(uint i=0;i<{k};++i) r[i]=data.bank[i];
@@ -303,7 +320,7 @@ struct Programs : IProgram {{
         // including unordered coordinates, execute the original material.
         if ((record.tag.z & REG_FLAG_CONSTANT_SURFACE) != 0u && all(abs(v.world)<={position_limit:e}f)) {{
             float4 r[{k}];
-            let optical=(record.tag.z & REG_FLAG_CONSTANT_BOUNDARY) != 0u ? 8u : 0u;
+            let optical=(record.tag.z & REG_FLAG_CONSTANT_BOUNDARY) != 0u ? OPTICAL_WORDS : 0u;
             let base=record.tag.w-2u-optical-4u*{k}u;
             [unroll] for(uint i=0;i<{k}u;++i) {{
                 let w=base+4u*i;
@@ -341,7 +358,11 @@ struct Programs : IProgram {{
         }}
         #endif
         #endif
+        #ifdef VORK_DIRECT_SURFACE
+        direct_path_call(record.tag.x-1u,data);
+        #else
         CallShader(record.tag.x-1u,data);
+        #endif
         var o = s;
         [ForceUnroll] for (uint i=0; i<{aov_count}; ++i) o.aovs[i] = data.bank[{k}+i];
         if (data.request.x == 3u) {{
@@ -366,6 +387,7 @@ struct Programs : IProgram {{
 "#);
         let mut units = Vec::with_capacity(self.compiled.len());
         let requested = |index: usize| slots.is_none_or(|slots| slots.contains(&(index + 1)));
+        let mut dispatch = direct_surface.then(|| DirectDispatch::new("surface_call", "SurfaceCall"));
         for program in &self.compiled {
             if !requested(units.len()) { units.push(None); continue; }
             let mut unit = native_callable(program)?;
@@ -378,8 +400,8 @@ struct Programs : IProgram {{
                 let first_local = program.inputs.words - program.inputs.aov_count();
                 for (local, field) in program.inputs.fields.iter().filter(|f| f.ty == vork_slang::Type::Aov).enumerate() {
                     writeln!(eval,"{{let dst=material_words[base+{}u]; if(material_words[base+{}u]=={local}u) {{
-                        if ((data.request.w&0x80000000u)==0u) film_aovs[data.request.w-1u+dst]=outputs[{local}];
-                        else {{ uint at=(data.request.w&0x7fffffffu)+4u*dst; for(uint c=0u;c<4u;++c) batch_fields[at+c]=asuint(outputs[{local}][c]); }}
+                        if ((data.request.w&PATH_BATCH_AOV_OFFSET)==0u) film_aovs[data.request.w-1u+dst]=outputs[{local}];
+                        else {{ uint at=(data.request.w&PATH_BATCH_AOV_ADDRESS)+4u*dst; for(uint c=0u;c<4u;++c) batch_fields[at+c]=asuint(outputs[{local}][c]); }}
                     }} }}",field.offset, first_local+local)?;
                 }
                 eval.push_str("}\n");
@@ -398,7 +420,8 @@ struct Programs : IProgram {{
             unit.modules.push(("surface_call".into(), payload.clone()));
             let gradient = program.capabilities.dependencies.surface_differentials;
             let uses_trace = u8::from(program.capabilities.dependencies.trace);
-            unit.code = format!(r#"import surface_call;
+            let source = |entry: &str| {
+                let mut code = format!(r#"import surface_call;
 import program_{tag};
 import material;
 import frame;
@@ -417,9 +440,10 @@ import stream;
 #if defined(VORK_MESH_SURFACE_CALLS) || {uses_trace}
 import hit;
 import vork_constants;
+#include "path_uniform_flags.slang"
 {geometry}
 #endif
-[shader("callable")] void path_material(inout SurfaceCall data) {{
+{entry}(inout SurfaceCall data) {{
     float4 a[{c}] = {{}};
     uint base=data.request.x;
     #ifdef VORK_MESH_SURFACE_CALLS
@@ -482,8 +506,14 @@ import vork_constants;
     #endif
 }}
 "#);
-            if program.capabilities.dependencies.trace {
-                unit.code.push_str(QUERY_PROVIDER);
+                if program.capabilities.dependencies.trace {
+                    code.push_str(QUERY_PROVIDER);
+                }
+                code
+            };
+            unit.code = source(CALLABLE_ENTRY);
+            if let Some(dispatch) = &mut dispatch {
+                dispatch.add(&mut shell, &unit, units.len(), source)?;
             }
             units.push(Some(unit));
         }
@@ -552,13 +582,18 @@ import surface_call;
         }
         // Lit units receive the original receiver context and resolved local lighting.
         // The caller preserves coverage and applies the returned closure.
+        let callee_payload = std::cell::LazyCell::new(|| lit_payload(self.has_lit_direction()));
         for index in self.lit_units() {
             if !requested(units.len()) { units.push(None); continue; }
             let program = &self.compiled[index];
             let mut unit = native_callable(program)?;
             let tag = program.surface.strip_prefix("vork_surface_").context("surface export")?
                 .split("_0_").next().context("surface tag")?;
-            unit.modules.push(("lit_call".into(), lit_payload.clone()));
+            unit.modules.push(("lit_call".into(), callee_payload.clone()));
+            let reads_direction = program.capabilities.lit_reads_direction;
+            let light_slots = if reads_direction { 3 } else { 2 };
+            let mesh_direction = if reads_direction { ",data.bank[11]" } else { "" };
+            let context_direction = if reads_direction { format!(",data.bank[{}]", c + 2) } else { String::new() };
             let gradient = program.capabilities.dependencies.surface_differentials;
             let uses_trace = u8::from(program.capabilities.dependencies.trace);
             unit.code = format!(r#"import lit_call;
@@ -615,7 +650,7 @@ import vork_constants;
     s.normal=data.bank[6].xyz;
     let true_normal=coordinates_true_normal(k,s.geometric)*select(s.front_facing,1.,-1.);
     {lit_pack}
-    float4 light[2]={{data.bank[9],data.bank[10]}};
+    float4 light[{light_slots}]={{data.bank[9],data.bank[10]{mesh_direction}}};
     float4 result[{k}];
     vork_lit_{tag}(a,data.header.x,light,result);
     #else
@@ -639,7 +674,7 @@ import vork_constants;
     material_texture_scale=asfloat(data.header.y);
     float4 context[{c}];
     [ForceUnroll] for(uint i=0u;i<{c}u;i++) context[i]=data.bank[i];
-    float4 light[2]={{data.bank[{c}],data.bank[{c}+1]}};
+    float4 light[{light_slots}]={{data.bank[{c}],data.bank[{c}+1]{context_direction}}};
     float4 result[{k}];
     vork_path_wavelength=vork_shading_context(context).wavelength;
     vork_lit_{tag}(context,data.header.x,light,result);
@@ -652,6 +687,7 @@ import vork_constants;
             }
             units.push(Some(unit));
         }
+        if let Some(dispatch) = dispatch { dispatch.finish(&mut shell)?; }
         Ok((shell,units))
     }
 }

@@ -4,7 +4,7 @@ import closure;
 import vork_material_table;
 import material_layout;
 import variant;
-#ifdef VORK_CAMERA_SPLIT
+#if defined(VORK_CAMERA_SPLIT) || defined(VORK_MEDIUM_CAMERA_COVERAGE)
 Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3 tangent) {
     var c=closure_defaults(normal,tangent);
     c.base_weight=material_value(r,0u);
@@ -42,7 +42,7 @@ Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3
     c.transmission_dispersion_scale=material_value(r,60u);
     c.transmission_dispersion_abbe_number=material_value(r,61u);
     // Runtime sockets share one texture evaluator; no per-input lighting or shader variants.
-    [loop] for(uint input=0u;input<=MATERIAL_OPACITY;input++) {
+    [loop] for(uint input=0u;input<=37u;input++) {
         let b=material_byte<V>(r,input);if((b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {continue;}
         if((input==6u && !V.has_anisotropy) || (input==19u && !V.has_coat_anisotropy) || (input==27u && !V.has_film)) {continue;}
         let texel=material_sample(material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m));

@@ -1,0 +1,54 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    endTimeCode = 24
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+def Xform "Root"
+{
+    def SkelRoot "SR"
+    {
+        def Skeleton "Skel" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            uniform matrix4d[] bindTransforms = [( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )]
+            uniform token[] joints = ["j0"]
+            uniform matrix4d[] restTransforms = [( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )]
+            rel skel:animationSource = </Root/SR/Skel/Anim>
+
+            def SkelAnimation "Anim"
+            {
+                uniform token[] blendShapes = ["up"]
+                float[] blendShapeWeights.timeSamples = {
+                    0: [0],
+                    24: [1],
+                }
+            }
+        }
+
+        def Mesh "cube" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7]
+            point3f[] points = [(-0.5, 0, -0.5), (0.5, 0, -0.5), (0.5, 0, 0.5), (-0.5, 0, 0.5), (-0.5, 1, -0.5), (0.5, 1, -0.5), (0.5, 1, 0.5), (-0.5, 1, 0.5)]
+            uniform token[] skel:blendShapes = ["up"]
+            rel skel:blendShapeTargets = </Root/SR/cube/up>
+            rel skel:skeleton = </Root/SR/Skel>
+            uniform token subdivisionScheme = "none"
+
+            def BlendShape "up"
+            {
+                uniform vector3f[] offsets = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)]
+                uniform int[] pointIndices = [4, 5, 6, 7]
+            }
+        }
+    }
+}
+

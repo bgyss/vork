@@ -14,17 +14,42 @@ use std::fmt::Write;
 pub const COMPILER_FLAGS: &[&str] = &["-fp-mode", "precise"];
 #[allow(dead_code)] // Used by build_slang.rs.
 pub fn binning_entry(stage: &str) -> bool {
-    matches!(stage, "index" | "classify" | "prefix" | "scatter")
+    matches!(stage, "index" | "classify" | "classify_opaque" | "prefix" | "scatter" | "scatter_opaque")
 }
-pub const CONFIG_BINDING:u32=11;
+pub const COMPOSITION_ENTRIES: &[&str] = &[
+    "combine", "combine_diffusion", "combine_unfiltered", "combine_centroid",
+    "combine_opaque", "combine_opaque_unfiltered", "combine_opaque_color",
+    "combine_environment", "combine_environment_unfiltered",
+];
+
+pub fn composition_entry(entry: &str) -> bool {
+    COMPOSITION_ENTRIES.contains(&entry)
+}
+
+// Triangle ray candidates use table scalars and texture/vertex alpha. The
+// fixed interface has no authored casters, refraction, or fibre transport.
+pub const SCALAR_COVERAGE_ENTRY: &str = "evaluate_opaque_scalar_coverage";
+pub const CONFIG_BINDING:u32=10;
+/// Metal argument buffer for group 3, binding 0, for both camera hit layouts.
+pub const HIT_REGISTER_DEFINE: &str = "VORK_HIT_REGISTER=b19";
 /// Shared camera cache covers triangle-only scenes; fields compile at install.
 #[allow(dead_code)] // Used by build_slang.rs.
-pub fn defines(rays:bool)->Vec<String> {
+pub fn defines(rays:bool, stage:&str)->Vec<String> {
     let mut defines=vec!["VORK_NO_IMPLICIT".to_owned(),"VORK_CAMERA_SPLIT".to_owned(),"VORK_ATTRIBUTES=8".into(),
-        "VORK_PROBES".into(),"VORK_PROBE_BINDING=9".into(),"VORK_PROBE_IRRADIANCE_REGISTER=t16".into(),
-        "VORK_PROBE_VISIBILITY_REGISTER=t17".into(),"VORK_PROBE_GRID_REGISTER=u18".into(),
-        "VORK_FIBRE".into(),"VORK_FIBRE_BINDING=4".into()];
-    if rays {defines.extend(["VORK_RAY_BINDINGS".into(),"VORK_RAY_REFRACTION".into()]);}
+        HIT_REGISTER_DEFINE.into(),"VORK_PROBES".into(),"VORK_PROBE_BINDING=9".into(),"VORK_PROBE_IRRADIANCE_REGISTER=t16".into(),
+        "VORK_PROBE_VISIBILITY_REGISTER=t17".into(),"VORK_PROBE_GRID_REGISTER=u18".into()];
+    if stage != SCALAR_COVERAGE_ENTRY { defines.push("VORK_FIBRE".into()); }
+    defines.push("VORK_FIBRE_BINDING=4".into());
+    if rays { defines.push("VORK_RAY_BINDINGS".into()); }
+    if rays && stage != SCALAR_COVERAGE_ENTRY {
+        defines.push("VORK_RAY_REFRACTION".into());
+    }
+    if matches!(stage, "evaluate_opaque" | SCALAR_COVERAGE_ENTRY) {
+        defines.push("VORK_CAMERA_OPAQUE".into());
+    }
+    if stage == SCALAR_COVERAGE_ENTRY {
+        defines.extend(["VORK_NO_CONNECTION_TRANSMISSION".into(), "VORK_NO_SHADOW_CONTAINMENT".into()]);
+    }
     defines
 }
 #[allow(dead_code)] // Used by build_slang.rs.
@@ -134,21 +159,39 @@ float evaluation_ray_distance(uint index) {let p=evaluation_place(index);return 
         .replace("#include \"incident_gather.slangh\"", include_str!("../shaders/incident_gather.slangh"))
 }
 
+pub fn compose_body(policy: &str, opaque: bool) -> String {
+    let shade = format!("shade_pixel<{policy},NoPrograms,CameraTransmittance,CameraDiffusion,3>(gid);");
+    if opaque {
+        shade
+    } else {
+        format!("if(camera_config.screen!=0u && camera_config.lit!=0u) {{composite_pixel<{policy},NoPrograms,CameraTransmittance,3>(gid);}} else {{{shade}}}")
+    }
+}
+
 /// Shipped camera entries: classification, composition and generic table evaluators.
 #[allow(dead_code)] // Build-time entry generation; runtime uses the embedded entries.
 pub fn entry_source(stage:&str)->String {
+    let stage = match stage {
+        "classify_opaque" => "classify",
+        "scatter_opaque" => "scatter",
+        _ => stage,
+    };
+    let compose;
     let body=match stage {
         "evaluate"|"evaluate_opaque"=>"evaluate_material<CameraPolicy,NoPrograms>(gid);",
+        SCALAR_COVERAGE_ENTRY=>"evaluate_material<CameraPolicy,NoPrograms,true,NoPrograms,0>(gid);",
         "index"=>"index_evaluation_slots(gid,lane);",
         "classify"=>"classify_evaluations(gid,lane,false);",
         "prefix"=>"if(all(gid==uint3(0u))) {prefix_evaluations();}",
         "scatter"=>"classify_evaluations(gid,lane,true);",
-        "combine_centroid"=>"shade_pixel<CameraPolicy,NoPrograms,CameraTransmittance,CameraDiffusion,3>(gid);",
-        "combine"=>"if(camera_config.screen!=0u && camera_config.lit!=0u) {composite_pixel<CameraPolicy,NoPrograms,CameraTransmittance,3>(gid);} else {shade_pixel<CameraPolicy,NoPrograms,CameraTransmittance,CameraDiffusion,3>(gid);}",
+        stage if composition_entry(stage) => {
+            compose = compose_body("CameraPolicy", stage == "combine_centroid" || stage.starts_with("combine_opaque"));
+            &compose
+        },
         _=>panic!("unknown camera stage"),
     };
-    let threads=if matches!(stage,"evaluate"|"evaluate_opaque") {"REG_CAMERA_BIN_GROUP_WIDTH,1,1"} else {"8,8,1"};
+    let threads=if stage.starts_with("evaluate") {"REG_CAMERA_BIN_GROUP_WIDTH,1,1"} else {"8,8,1"};
     let lane=if matches!(stage,"index"|"classify"|"scatter") {",uint lane:SV_GroupIndex"} else {""};
-    let stage=match stage {"evaluate_opaque"=>"evaluate","combine_centroid"=>"combine",_=>stage};
+    let stage=match stage {s if s.starts_with("evaluate")=>"evaluate",s if composition_entry(s)=>"combine",_=>stage};
     format!("import camera_config;\nimport vork_constants;\nimport surface;\nimport decoupled;\n[shader(\"compute\")][numthreads({threads})] void camera_{stage}(uint3 gid:SV_DispatchThreadID{lane}) {{{body}}}\n")
 }

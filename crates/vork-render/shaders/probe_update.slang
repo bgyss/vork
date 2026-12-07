@@ -9,6 +9,7 @@ import curve_geometry;
 // rays and writes the probe's L1 record and moments after the last batch.
 // No workgroup barriers: each thread owns its output.
 import vork_constants;
+import loop_bound;
 import vork_prelude;
 import openpbr_core;
 import frame;
@@ -23,6 +24,7 @@ import surface;
 import hit;
 import ray_coverage;
 import hit_lighting;
+import light_connection;
 import emitter_mesh;
 import surface_lighting;
 import subsurface_transport;
@@ -76,11 +78,15 @@ struct ProbeShadows<V:IVariant,P:IProgram> : IShadows {
     }
 #endif
     static const bool probe_rays=true;
+    override static bool rough_sheet_direct() {return true;}
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
     static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
     static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
     static uint sample_count() {return probe_sample_count();}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ProbeGeometry,V>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,position_error,direction,distance,index,count,true);}
+    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
+        return visibility_by_lobe(world,normal,record,light,direction,distance,position_error,index,count,fibre).diffuse;
+    }
+    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ProbeGeometry,V>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,position_error,direction,distance,index,count,true);}
     static const bool subsurface=true;
     static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(ray_scene,object,world,direction);}
 };
@@ -127,7 +133,8 @@ float3 probe_source<P:IProgram>(uint probe,uint ray,float3 from,out float3 direc
     let budget=probe_sample_count();let sample=probe_sample_index(ray);
     let uv=sample_2d(uint2(probe_identity(probe),0u),sample,budget,REG_SAMPLING_STREAM_PROBE_EMITTER);
     let extra=sample_2d(uint2(probe_identity(probe),0u),sample,budget,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
-    let selected=emitter_mesh_sample<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),base,float3(extra.x,uv),probe_emitter_weights);
+    let primitiveBits=screen_ray_hash(uint2(probe_identity(probe),0u),sample,REG_SAMPLING_STREAM_POINT_PRIMITIVE);
+    let selected=emitter_mesh_sample<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),base,float3(extra.x,uv),primitiveBits,probe_emitter_weights);
     if ((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u) {return float3(0.);}
     let inverse=(float3x4)object_normal(selected.object);
     let geometry=hit_emitter<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics);
@@ -147,7 +154,7 @@ float3 probe_source<P:IProgram>(uint probe,uint ray,float3 from,out float3 direc
     let end=surface_ray_origin(geometry.point,surface_position_error(selected.object,geometry.point),source.face,-direction);
     let connection=end-from;let extent=length(connection);if(extent==0.) {return float3(0.);}
     RayDesc desc;desc.Origin=from;desc.Direction=connection/extent;desc.TMin=0.;desc.TMax=extent;
-    if(diffuse_ray_occluded<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,desc,REG_RAY_GI_OCCLUDER,float2(0.))) {return float3(0.);}
+    if(diffuse_ray_occluded<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,desc,REG_RAY_DIFFUSE,float2(0.))) {return float3(0.);}
     let uniform=1./(4.*REG_PI);
     var radiance=emitted;
     return radiance*probe_mis(pdf,uniform)*uniform/pdf;
@@ -166,7 +173,8 @@ ProbeSurfaceHit probe_surface_hit<P:IProgram,let directional:bool>(RayDesc desc,
         RayQuery<RAY_FLAG_NONE> query;
         let cull=side==0u ? RAY_FLAG_CULL_BACK_FACING_TRIANGLES : RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
         query.TraceRayInline(ray_scene,RAY_FLAG_FORCE_NON_OPAQUE|cull,directional ? REG_RAY_SPECULAR : REG_RAY_GI_OCCLUDER,desc);
-        while(query.Proceed()) {
+        for(uint candidates=0u;query.Proceed();candidates++) {
+            if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_PROBE_BOUNDARY)) return (ProbeSurfaceHit)0;
             // Double-sided instance flags disable hardware culling. These two
             // searches still own disjoint geometric sides for boundary ordering.
             if(query.CandidateTriangleFrontFace()!=(side==0u)) continue;

@@ -1327,10 +1327,6 @@ impl DegradedEngine {
                             Some((ranges, next_cursor)) => {
                                 bidi_cursor = Some(next_cursor);
                                 let measurer = MeasurerRef(&mut inner);
-                                let measurer = JustifiedMeasurer {
-                                    inner: &measurer,
-                                    space_px: justify_px,
-                                };
                                 crate::bidi_visual::visual_line(
                                     bidi,
                                     &para_text,
@@ -1338,6 +1334,7 @@ impl DegradedEngine {
                                     line,
                                     line_start_x + ind.left_offset_px,
                                     &measurer,
+                                    justify_px,
                                 )
                             }
                             None => {
@@ -1404,22 +1401,14 @@ impl DegradedEngine {
                 // positions and returns ABSOLUTE x's (base 0).
                 let (rects, rect_base_x) = match &visual {
                     Some(v) => {
-                        let inner_measurer = MeasurerRef(&mut inner);
-                        let measurer = JustifiedMeasurer {
-                            inner: &inner_measurer,
-                            space_px: justify_px,
-                        };
+                        let measurer = MeasurerRef(&mut inner);
                         let mut r = crate::bidi_visual::compute_visual_underline_rects(
-                            &v.line,
-                            &v.order,
-                            &v.positions,
+                            v,
                             baseline_y_abs,
                             &measurer,
                         );
                         r.extend(crate::bidi_visual::compute_visual_strikethrough_rects(
-                            &v.line,
-                            &v.order,
-                            &v.positions,
+                            v,
                             baseline_y_abs,
                             &measurer,
                         ));
@@ -1727,7 +1716,10 @@ impl DegradedEngine {
         }
         let aliases = inner.family_aliases.clone();
         let mut missing = String::new();
-        for run in paragraphs.iter().flat_map(|p| &p.runs) {
+        for (run, css_tabs) in paragraphs.iter().flat_map(|p| {
+            let css_tabs = p.tab_stops.as_ref().is_some_and(|stops| stops.is_css());
+            p.runs.iter().map(move |run| (run, css_tabs))
+        }) {
             if !run.style.font_variations.is_empty() {
                 return Err("font-variation-settings are not supported by the degraded text lane".to_string());
             }
@@ -1748,15 +1740,18 @@ impl DegradedEngine {
                 }
             }
             let attrs = attrs_for_style(&run.style, &aliases);
-            let list = attrs_list_for(&inner.font_system, &run.text, &attrs);
-            let shape = ShapeLine::new(&mut inner.font_system, &run.text, &list, Shaping::Advanced, 8);
-            for glyph in shape.spans.iter().flat_map(|s| &s.words).flat_map(|w| &w.glyphs) {
-                let outside_face = self.authored_fonts.is_some() && matched_face(inner.font_system.db(), &attrs)
-                    .is_some_and(|face| face.id != glyph.font_id);
-                if glyph.glyph_id == 0 || outside_face {
-                    for ch in run.text[glyph.start..glyph.end].chars() {
-                        if !missing.contains(ch) {
-                            missing.push(ch);
+            // Tab advances come from layout, outside the shaped pieces.
+            for text in run.text.split(|ch| css_tabs && ch == '\t').filter(|text| !text.is_empty()) {
+                let list = attrs_list_for(&inner.font_system, text, &attrs);
+                let shape = ShapeLine::new(&mut inner.font_system, text, &list, Shaping::Advanced, 8);
+                for glyph in shape.spans.iter().flat_map(|s| &s.words).flat_map(|w| &w.glyphs) {
+                    let outside_face = self.authored_fonts.is_some() && matched_face(inner.font_system.db(), &attrs)
+                        .is_some_and(|face| face.id != glyph.font_id);
+                    if glyph.glyph_id == 0 || outside_face {
+                        for ch in text[glyph.start..glyph.end].chars() {
+                            if !missing.contains(ch) {
+                                missing.push(ch);
+                            }
                         }
                     }
                 }
@@ -1808,6 +1803,7 @@ impl DegradedEngine {
         }
         if let Some(fonts) = &self.authored_fonts {
             for paragraph in &mut paragraphs {
+                let css_tabs = paragraph.tab_stops.as_ref().is_some_and(|stops| stops.is_css());
                 let mut resolved = Vec::new();
                 for run in std::mem::take(&mut paragraph.runs) {
                     let Some(families) = fonts.families(&run.style.font_family).filter(|_| run.style.emoji.is_none()) else {
@@ -1818,7 +1814,7 @@ impl DegradedEngine {
                         "bold" => 700.,
                         weight => weight.parse().unwrap_or(400.),
                     };
-                    let chunks = fonts.resolve(families, &run.text, weight, &run.style.font_style, &run.style.font_features)?;
+                    let chunks = fonts.resolve(families, &run.text, weight, &run.style.font_style, &run.style.font_features, css_tabs)?;
                     let mut offset = 0;
                     for (range, key) in chunks {
                         let text = run.text[range].to_owned();
@@ -4224,6 +4220,60 @@ mod tests {
                 "lines reach the box's right edge: {justified:?}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(vork_private_tests)] // Reads the private world-type fonts.
+    fn justified_soft_wrap_excludes_hanging_spaces_in_both_directions() {
+        let engine = test_engine();
+        let measure = 112.0;
+        let ink_edges = |dir: &str, font: &str, words: &str, last_word: &str| {
+            let html = format!(
+                "<p dir='{dir}' style='font-family: {font}; font-size: 20px; line-height: 2; \
+                 white-space: pre-wrap; text-align: justify; color: #000'>\
+                 {words}  <span style='color: #00f'>{last_word}</span></p>"
+            );
+            let node = spec(&html, measure, 100.0);
+            let paragraphs = engine.font_paragraphs(&html).expect("paragraph");
+            {
+                let mut inner = engine.inner.lock().unwrap();
+                let lines =
+                    layout_para_canvas2d(&mut inner, &paragraphs[0], measure, node.line_height_policy);
+                assert_eq!(lines.len(), 2);
+                assert!(lines[0].soft_wrap);
+                let tail = &lines[0].segments[lines[0].aligned_segments().len()..];
+                assert_eq!(tail.iter().map(|seg| seg.text.as_str()).collect::<String>(), "  ");
+                let width = measure_line_width(&lines[0], &MeasurerRef(&mut inner));
+                assert!(justify_space_px("justify", &lines[0], width, measure) > 5.0);
+            }
+
+            let raster = engine.render_node(&node).expect("raster");
+            let (dx, _) = raster_offset(&node, raster.logical_w, raster.logical_h);
+            let columns = raster.rgba.chunks_exact(4).enumerate().filter_map(|(i, px)| {
+                // The second line is blue. Measure only the first line's black ink.
+                (px[3] > 64 && px[2] == 0).then_some(i % raster.width as usize)
+            });
+            let left = columns.clone().min().expect("first line ink");
+            let right = columns.max().expect("first line ink");
+            (
+                dx + left as f64 / raster.quality_scale,
+                dx + (right + 1) as f64 / raster.quality_scale,
+            )
+        };
+        let ltr = ink_edges("ltr", "Inter", "west east", "west");
+        let rtl = ink_edges("rtl", "Noto Sans Hebrew", "שלום עולם", "שלום");
+
+        // CSS Text §4.1.2: preserved pre-wrap spaces hang at a soft break. The
+        // visible words fill the measure, with the start edge mirrored in RTL.
+        // Allow for the two fonts' ink side bearings and raster rounding.
+        let tolerance = 3.0;
+        assert!(ltr.0.abs() <= tolerance && (ltr.1 - measure).abs() <= tolerance, "{ltr:?}");
+        assert!((rtl.1 - measure).abs() <= tolerance, "RTL start edge: {rtl:?}");
+        assert!(
+            (rtl.0 - (measure - ltr.1)).abs() <= tolerance
+                && (rtl.1 - (measure - ltr.0)).abs() <= tolerance,
+            "RTL ink {rtl:?} should mirror LTR ink {ltr:?} across the {measure}px measure"
+        );
     }
 
     /// Paragraphs aligned to different edges in one node each align in the node's box: a left paragraph under a

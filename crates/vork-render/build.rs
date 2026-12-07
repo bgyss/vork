@@ -1,3 +1,5 @@
+#[path = "src/path_queue_tail.rs"]
+mod path_queue_tail;
 #[path = "src/object_abi.rs"]
 #[allow(dead_code)]
 mod object_abi;
@@ -9,25 +11,9 @@ use std::{fs, path::Path};
 mod slang;
 #[path = "build_shader_cache.rs"]
 mod shader_cache;
-fn hash_tree(path: &Path, hash: &mut blake3::Hasher) {
-    let mut entries: Vec<_> = fs::read_dir(path)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            hash_tree(&path, hash);
-        } else {
-            let name = path.to_string_lossy();
-            let bytes = fs::read(&path).unwrap();
-            hash.update(&(name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(&bytes);
-        }
-    }
-}
+#[path = "build_simulation.rs"]
+mod simulation;
+use simulation::hash_tree;
 #[path = "../vork-media/build_avformat.rs"]
 mod avformat;
 fn build_hwdecode() {
@@ -75,6 +61,27 @@ fn build_hwdecode() {
     decoder.file("native/hwdecode/reference.c").file("native/hwdecode/nvdec.c").compile("vork_nvdecode");
     println!("cargo:rustc-cfg=vork_nvdecode");
     println!("cargo:rustc-env=VORK_NATIVE_FOOTAGE_READER=nvdec:60");
+}
+/// Identity of the code that determines retained simulation state. Track
+/// whole trees so a new module or include is covered immediately. Cargo
+/// watches those same directories, including new files, and the build does
+/// not depend on dep-info from a previous compilation.
+fn simulation_identity() {
+    let mut hash = blake3::Hasher::new();
+    for tree in [
+        "src", "../vork-slang/src",
+        "../../vendor/wgpu", "../../vendor/wgpu-core", "../../vendor/wgpu-hal", "../../vendor/wgpu-types",
+    ] {
+        println!("cargo:rerun-if-changed={tree}");
+        hash_tree(Path::new(tree), &mut hash);
+    }
+    let lock = fs::read_to_string("../../Cargo.lock").unwrap();
+    for package in lock.split("[[package]]") {
+        if package.lines().any(|line| line.starts_with("name = \"wgpu") || line == "name = \"naga\"") {
+            hash.update(package.as_bytes());
+        }
+    }
+    println!("cargo:rustc-env=VORK_SIMULATION_ID={}", hash.finalize());
 }
 fn main() {
     build_hwdecode();
@@ -177,6 +184,10 @@ fn main() {
     // Reflected programs and generated native code depend on these sources,
     // not the host executable's target, optimization level or GPU adapter.
     println!("cargo:rustc-env=VORK_PORTABLE_ID={}", hash.finalize());
+    let portable = blake3::Hasher::new()
+        .update(hash.finalize().as_bytes())
+        .update(shaders.finalize().as_bytes()).finalize();
+    println!("cargo:rustc-env=VORK_PORTABLE_CATALOGUE={portable}");
     for variable in ["TARGET", "OPT_LEVEL", "CARGO_ENCODED_RUSTFLAGS"] {
         println!("cargo:rerun-if-env-changed={variable}");
         let value = std::env::var(variable).unwrap_or_default();
@@ -184,6 +195,15 @@ fn main() {
         hash.update(value.as_bytes());
     }
     println!("cargo:rustc-env=VORK_BUILD_ID={}", hash.finalize());
+    // Naga translates the validated shader-module path. A passthrough module
+    // already contains the target program and does not depend on this compiler.
+    let lock = fs::read_to_string("../../Cargo.lock").unwrap();
+    let naga = lock.split("[[package]]").filter(|package| {
+        package.lines().any(|line| line == r#"name = "naga""#)
+    }).collect::<Vec<_>>();
+    assert_eq!(naga.len(), 1, "identify the Naga compiler used by wgpu");
+    println!("cargo:rustc-env=VORK_NAGA_COMPILER={}", blake3::hash(naga[0].trim().as_bytes()));
+    simulation_identity();
 
     // Export proof also covers local edits to the canvas, sound and output
     // implementations. These sources are separate from renderer cache inputs.
@@ -211,4 +231,11 @@ fn main() {
         hash_tree(Path::new(tree), &mut hash);
     }
     println!("cargo:rustc-env=VORK_EXPORT_BUILD_ID={}", hash.finalize());
+    // Solver includes and callback adapters can be supplied to Slang from the
+    // executable, without a filesystem observation in the program receipt.
+    for tree in ["../../libraries/sim", "../vork-take/src"] {
+        println!("cargo:rerun-if-changed={tree}");
+        hash_tree(Path::new(tree), &mut hash);
+    }
+    println!("cargo:rustc-env=VORK_REPLAY_BUILD_ID={}", hash.finalize());
 }

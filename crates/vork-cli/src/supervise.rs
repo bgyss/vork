@@ -183,7 +183,7 @@ pub fn record_terminal(reason: &str) {
         if let Err(error) = std::fs::write(&pending, reason)
             .and_then(|_| std::fs::rename(pending, path.join(TERMINAL)))
         {
-            eprintln!("could not record terminal GPU loss: {error}");
+            let _ = writeln!(std::io::stderr(), "could not record terminal GPU loss: {error}");
         }
     }
 }
@@ -298,7 +298,9 @@ impl SessionWorker {
             != 0
         {
             let reply = vork_scene::diagnostics::read_value(self.reply.as_bytes()).context("decode worker reply")?;
-            let len = usize::try_from(reply["result"]["pixels"]["bytes"].as_u64().unwrap_or(0))?;
+            // Binary replies (RGBA8, then object IDs) follow the line.
+            let len = usize::try_from(reply["result"]["pixels"]["bytes"].as_u64().unwrap_or(0)
+                + reply["result"]["object_index"]["bytes"].as_u64().unwrap_or(0))?;
             let mut pixels = vec![0; len];
             self.output.read_exact(&mut pixels).context("read worker pixels")?;
             return Ok((reply, pixels));
@@ -390,6 +392,8 @@ mod tests {
     /// exited 139 with nothing printed.
     #[test]
     fn render_worker_signal_without_active_creation_is_reported() -> Result<()> {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
         let journal = Journal::new()?;
         let path = journal.path();
         std::fs::write(path.join("adapter"), "\"Apple M5\" (Metal, vendor 0x0000)")?;
@@ -405,8 +409,20 @@ mod tests {
         // An interrupted render keeps its signal status.
         let mut worker = Command::new("sh");
         worker.args(["-c", "kill -INT $$"]);
+        // Detached shell jobs can inherit SIG_IGN for these signals. Restore
+        // the defaults in the child before exec, where sh would inherit them.
+        unsafe {
+            worker.pre_exec(|| {
+                for signal in [libc::SIGINT, libc::SIGQUIT] {
+                    if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
         let status = check(worker.status()?, path, Operation::Render)?;
-        assert!(!status.success());
+        assert_eq!(status.signal(), Some(libc::SIGINT));
         Ok(())
     }
 }

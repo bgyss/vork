@@ -16,6 +16,7 @@ import material;
 import stream;
 import surface;
 import shadows;
+import light_connection;
 import rays;
 import vork_shadow_visibility;
 import bsdf;
@@ -67,10 +68,13 @@ struct RasterShadows<V:IVariant> : IShadows {
     static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
     static uint sample_count() {return uint(frame.temporal.y)*max(frame.sampling.w,1u);}
     static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
+        return visibility_by_lobe(world,normal,record,light,direction,distance,position_error,index,count,fibre).diffuse;
+    }
+    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
 #ifdef VORK_RAY_BINDINGS
         if(V.ray_shadows && V.has_shadow_rays) {return ray_visibility_direction(ray_scene,ReceiverGeometry(ray_alpha,ray_hit_buffers),world,normal,light,direction,distance,position_error,index,count,fibre);}
 #endif
-        return float3(1.);
+        return RasterShadowVisibility(float3(1.));
     }
     static float thickness(uint object,float3 world,float3 direction) {
         if (V.subsurface) {return ray_subsurface_exit(ray_scene,object,world,direction);}

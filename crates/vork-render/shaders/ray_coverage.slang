@@ -150,10 +150,14 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
     for(uint i=0u;i<fields.y;i++) {
         let at=fields.x+i*3u;let object=g.word(at+1u);
         if((objects[object].metadata.y&mask)==0u || collapsed_endpoint(objects[object].model)) continue;
+        let descriptor=g.word(at+2u);
+        if(mask==REG_RAY_DIFFUSE && !field_gi_occluder(g,descriptor)) continue;
         var minimum=ray.TMin;
-        for(;;) {
-            let root=field_intersection<G>(g,g.word(at+2u),object,ray.Origin,ray.Direction,minimum,ray.TMax);
+        let limit=field_root_limit(g,descriptor);
+        for(uint crossing=0u;;crossing++) {
+            let root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
             if(!root.found) break;
+            if(loop_exhausted(crossing,limit,REG_LOOP_SITE_DIFFUSE_FIELD)) return true;
             let h=field_surface<Unspecialized,P>(object,root,ray.Direction,pixel,Lobe(0u,0.));
             if(!h.s.discarded && h.s.closure.geometry_opacity>=1. && material_covers_side<Unspecialized>(h.v,h.entering)) return true;
             minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));if(minimum>=ray.TMax) break;
@@ -164,20 +168,27 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
 #else
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
 #endif
-    // Fields above retain the logical mask. Only the triangle TLAS has the
-    // pruned GI bit and the per-install proof of equivalent memberships.
+    // Installed GI membership also filters the triangle traversal for diffuse connections.
     let equivalent=P.coverage && mask!=0u && (mask & ~frame.field_geometry.w)==0u;
-    query.TraceRayInline(scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,select(equivalent,REG_RAY_GI_OCCLUDER,mask),ray);
+    let traversal_mask=select(mask==REG_RAY_DIFFUSE || equivalent,REG_RAY_GI_OCCLUDER,mask);
+    query.TraceRayInline(scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,traversal_mask,ray);
     float2 pending=float2(ray.TMax,0.);
     RayIntersection c={};
     // Bounded walk (loop_bound.slang); an exhausted walk refuses the frame.
-    // A retried curve crossing counts as one more candidate.
+    // Each delivered curve candidate can yield one deferred far crossing.
+    // Budget both visits, saturating at the representable loop count.
+    let candidates_allowed=ray_query_candidate_allowance();
+#ifdef VORK_NATIVE_CURVES
+    let visits_allowed=candidates_allowed+min(candidates_allowed,0xffffffffu-candidates_allowed);
+#else
+    let visits_allowed=candidates_allowed;
+#endif
     for(uint candidates=0u;pending.x<ray.TMax || query.Proceed();candidates++) {
-        if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_DIFFUSE_CANDIDATES)) break;
+        if(loop_exhausted(candidates,visits_allowed,REG_LOOP_SITE_DIFFUSE_CANDIDATES)) break;
 #ifdef VORK_NATIVE_CURVES
         if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE) {
             float t;
-            if(!next_surface_crossing(g,scene,query,select(equivalent,REG_RAY_GI_OCCLUDER,mask),ray,pending,c,t)) continue;
+            if(!next_surface_crossing(g,scene,query,traversal_mask,ray,pending,c,t)) continue;
             DielectricHit h={};
             h.object=c.instance_custom_data;h.instance=c.instance_index;h.primitive=c.primitive_index;
             h.world_to_object=query.CandidateWorldToObject3x4();h.barycentrics=c.barycentrics;
@@ -202,5 +213,5 @@ public bool probe_connection_visible<P:IProgram,G:IHitGeometry>(G g,RaytracingAc
     if (distance==0.) {return true;}
     let direction=delta/distance;
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=distance;
-    return !diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_GI_OCCLUDER,float2(0.));
+    return !diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_DIFFUSE,float2(0.));
 }

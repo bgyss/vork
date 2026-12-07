@@ -7,6 +7,7 @@
     not(any(target_os = "linux", target_os = "macos")),
     allow(irrefutable_let_patterns)
 )]
+use std::io::Write as _;
 mod constants;
 mod ffmpeg;
 mod rate;
@@ -18,6 +19,7 @@ mod pipe;
 pub use vork_time::Time;
 use anyhow::{Context, Result, ensure};
 use constants::*;
+use vork_limits::encode::{MAX_GOP_FRAMES, MAX_SOFTWARE_CRF};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -125,6 +127,7 @@ pub struct Encoder {
     path: PathBuf,
     next: u64,
     sink: Sink,
+    backend_name: String,
     closed: bool,
     staging: Option<tempfile::TempDir>,
     #[cfg(target_os = "linux")]
@@ -217,7 +220,7 @@ impl PreparedEncoder {
                 match nvidia::Prepared::new(&health.session) {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
-                        if !health.session.is_lost() { eprintln!("GPU NVENC unavailable; using readback: {error:#}"); }
+                        if !health.session.is_lost() { let _ = writeln!(std::io::stderr(), "GPU NVENC unavailable; using readback: {error:#}"); }
                         None
                     }
                 }
@@ -317,7 +320,7 @@ impl PreparedEncoder {
                 ring_depth,
             ) {
                 Ok(session) => {
-                    eprintln!("Video encoder: native NVENC (GPU); FFmpeg muxing");
+                    let _ = writeln!(std::io::stderr(), "Video encoder: native NVENC (GPU); FFmpeg muxing");
                     return Ok(Encoder {
                         health,
                         gpu,
@@ -326,6 +329,7 @@ impl PreparedEncoder {
                         path,
                         next: 0,
                         sink: Sink::Nvidia(session),
+                        backend_name: "native-nvenc".into(),
                         closed: false,
                         staging: Some(staging),
                         #[cfg(target_os = "linux")]
@@ -336,7 +340,7 @@ impl PreparedEncoder {
                     health.observe_error(&error);
                     health.check()?;
                     if error.is::<wgpu::PollError>() { return Err(error); }
-                    eprintln!("GPU NVENC unavailable; using readback: {error:#}");
+                    let _ = writeln!(std::io::stderr(), "GPU NVENC unavailable; using readback: {error:#}");
                 }
             }
         }
@@ -353,6 +357,7 @@ impl PreparedEncoder {
                         path,
                         next: 0,
                         sink: Sink::Metal(session),
+                        backend_name: "native-videotoolbox".into(),
                         closed: false,
                         staging: Some(staging),
                         #[cfg(target_os = "linux")]
@@ -362,7 +367,7 @@ impl PreparedEncoder {
                 Err(error) => {
                     health.observe_error(&error);
                     health.check()?;
-                    eprintln!("VideoToolbox output unavailable; using software encoding: {error:#}")
+                    { let _ = writeln!(std::io::stderr(), "VideoToolbox output unavailable; using software encoding: {error:#}"); }
                 }
             }
         }
@@ -378,7 +383,7 @@ impl PreparedEncoder {
             None
         };
         let format = if conversion.is_some() { ffmpeg::Input::Yuv420p } else { ffmpeg::Input::Rgba };
-        eprintln!("Video encoder: FFmpeg {codec} ({} readback)", format.pixel_format());
+        let _ = writeln!(std::io::stderr(), "Video encoder: FFmpeg {codec} ({} readback)", format.pixel_format());
         let mut child = ffmpeg::readback_command(width, height, fps, frames, settings, codec, format, gop_frames, &staged_output)?
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -415,6 +420,7 @@ impl PreparedEncoder {
                 input,
                 stderr,
             },
+            backend_name: format!("ffmpeg-{codec}"),
             closed: false,
             staging: Some(staging),
                         #[cfg(target_os = "linux")]
@@ -486,7 +492,7 @@ fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device
                 Err(error) => {
                     health.check()?;
                     ensure!(!matches!(backend, Backend::HardwareReadback), "hardware H.264 unavailable: {error:#}");
-                    eprintln!("Hardware H.264 unavailable; using software libx264: {error:#}");
+                    let _ = writeln!(std::io::stderr(), "Hardware H.264 unavailable; using software libx264: {error:#}");
                 }
             }
         } else {
@@ -503,7 +509,7 @@ fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device
             Err(error) => {
                 health.check()?;
                 ensure!(!matches!(backend, Backend::HardwareReadback), "{error:#}");
-                eprintln!("FFmpeg NVENC unavailable; using software libx264: {error:#}");
+                let _ = writeln!(std::io::stderr(), "FFmpeg NVENC unavailable; using software libx264: {error:#}");
             }
         }
     }
@@ -591,6 +597,11 @@ fn validate_device_limits(limits: &wgpu::Limits, width: u32, height: u32) -> Res
     Ok(())
 }
 impl Encoder {
+    /// Stable identity of the encoder selected for this output.
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
     /// Open an output for a selected clip of `frames` frames.
     pub fn open(
         gpu: DeviceInfo,
@@ -626,11 +637,18 @@ impl Encoder {
         if !matches!(backend, Backend::Auto) {
             rate::validate_ffmpeg_rate(fps, path.as_ref())?;
         }
-        let gop_frames = u32::try_from((vork_time::exact::decimal(&fps.to_string())? * vork_time::exact::Rational::from_integer(settings.gop_seconds.into())).ceil().to_integer())?;
-        ensure!(gop_frames > 0 && gop_frames <= i32::MAX as u32, "keyframe interval must fit a positive signed 32-bit frame count");
+        ensure!(settings.gop_seconds > 0,
+            "keyframe interval is zero; set gop_seconds to a positive duration in seconds");
+        let gop_frames = (fps.exact()
+            * vork_time::exact::Rational::from_integer(settings.gop_seconds.into()))
+            .ceil()
+            .to_integer();
+        ensure!(gop_frames <= MAX_GOP_FRAMES.into(),
+            "keyframe interval exceeds {MAX_GOP_FRAMES} frames; shorten EncodeSettings::gop_seconds in Rust or lower the scene frame rate (render.fps or --set fps=VALUE)");
+        let gop_frames = u32::try_from(gop_frames)?;
         ensure!(
             settings.hardware_bitrate > 0 && settings.software_crf <= MAX_SOFTWARE_CRF,
-            "bitrate must be positive; software CRF must be 0..51"
+            "bitrate must be positive; software CRF must be 0..{MAX_SOFTWARE_CRF}"
         );
         let path = path.as_ref().to_owned();
         #[cfg(target_os = "linux")]
@@ -652,7 +670,7 @@ impl Encoder {
             ) {
                 Ok(session) => Some(session),
                 Err(error) => {
-                    eprintln!("VideoToolbox unavailable; using software encoding: {error:#}");
+                    let _ = writeln!(std::io::stderr(), "VideoToolbox unavailable; using software encoding: {error:#}");
                     None
                 }
             }
@@ -757,10 +775,13 @@ impl Encoder {
                     .device
                     .as_hal::<wgpu::hal::api::Metal>()
                     .context("native encoder requires a Metal device")?;
+                let admission = device.admit_memory(Some("encoder IOSurface"), ||
+                    (u64::from(self.width) * 4).next_multiple_of(256) * u64::from(self.height))?;
                 let raw =
                     session
                         .acquire(objc2::rc::Retained::as_ptr(device.raw_device())
                             as *mut std::ffi::c_void)?;
+                drop(admission);
                 let raw = objc2::rc::Retained::<
                     objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
                 >::retain(raw.cast())
@@ -1173,6 +1194,25 @@ mod native {
     impl Drop for Session {
         fn drop(&mut self) {
             unsafe { enc_drop(self.0) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyframe_interval_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_keyframe_intervals_report_recovery_before_codec_setup() {
+        let over_limit = "keyframe interval exceeds 2147483647 frames; shorten EncodeSettings::gop_seconds in Rust or lower the scene frame rate (render.fps or --set fps=VALUE)";
+        for (gop_seconds, expected) in [
+            (0, "keyframe interval is zero; set gop_seconds to a positive duration in seconds"),
+            (100_000_000, over_limit),
+            (200_000_000, over_limit),
+        ] {
+            let settings = EncodeSettings { gop_seconds, ..EncodeSettings::default() };
+            let result = Encoder::prepare(Backend::Auto, 16, 16, Time::integer(24), settings, "clip.mp4");
+            assert_eq!(result.err().expect("invalid keyframe interval").to_string(), expected);
         }
     }
 }

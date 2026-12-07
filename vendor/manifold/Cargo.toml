@@ -1,0 +1,16 @@
+[package]
+name = "vork-manifold"
+version = "3.5.5"
+edition = "2021"
+license = "Apache-2.0 AND MIT AND Zlib AND BSD-3-Clause AND SunPro"
+repository = "https://github.com/elalish/manifold/tree/32271a1a999ce721ffaf5ab10e9746ceeb696547"
+publish = false
+links = "manifoldc"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+bnum = "0.12.1"
+anyhow = "1"
+vork-limits = { path = "../../crates/vork-limits" }

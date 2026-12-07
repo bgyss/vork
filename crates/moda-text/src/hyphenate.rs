@@ -340,22 +340,4 @@ mod tests {
         assert_eq!(hyphenate("\u{AD}word\u{AD}"), "word");
     }
 
-    /// The words of `crates/moda-text/tests/fixtures/hyphenation-languages.json`, shared with the TS lane's test.
-    pub(crate) fn language_cases() -> Vec<(HyphLang, String, String)> {
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/hyphenation-languages.json")
-            ).unwrap())
-                .unwrap();
-        let mut out = Vec::new();
-        for (tag, words) in json["cases"].as_object().unwrap() {
-            let lang = HyphLang::from_tag(tag).unwrap();
-            for (word, want) in words.as_object().unwrap() {
-                out.push((lang, word.clone(), want.as_str().unwrap().to_string()));
-            }
-        }
-        out
-    }
-
 }

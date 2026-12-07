@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "render": {"resolution": [320, 180]},
+  "programs": {"stripes": {"file": "stripes.slang"}},
+  "materials": {
+    "paint": {"program": "stripes", "inputs": {"paint": [0.85, 0.32, 0.08], "frequency": 4}}
+  },
+  "nodes": [
+    {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}, "materials": ["paint"]},
+    {"type": "light", "shape": "rectangle", "translation": [-3, 4, 4],
+     "target": [0, 0, 0], "energy": 720, "size": 4},
+    {"type": "light", "shape": "rectangle", "translation": [3, 1, 2],
+     "target": [0, 0, 0], "energy": 280, "size": 2},
+    {"type": "camera", "translation": [0, 0.7, 5.5], "target": [0, 0, 0]}
+  ]
+}

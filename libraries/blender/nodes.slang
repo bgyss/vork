@@ -69,6 +69,9 @@ float math_remainder(float a,float b) {
 // too, instead of allowing a fused multiply/subtract to leave a whole-period
 // residual for large quotients.
 [noinline] float math_rounded_product(float a,float b) { return a*b; }
+// Slang honours `precise` (no contraction) only on SPIR-V. Metal and WGSL
+// ignore it and warn (E56005) on every compile, so it is named only for SPIR-V.
+[ForceInline] float math_exact_difference(float a,float b) {__target_switch {case spirv: {precise float r=a-b; return r;} default: return a-b;}}
 
 // Duplicate Blender Value labels receive positional suffixes in legal identifiers.
 // Fold authored constant operations before the native driver sees the full dispatcher.
@@ -106,7 +109,7 @@ float math_remainder(float a,float b) {
         case MathOperation.EXPONENT:r=exp(a);break;
         case MathOperation.ROUND:r=floor(a+.5);break;
         case MathOperation.MODULO:r=b==0.?0.:math_remainder(a,b);break;
-        case MathOperation.FLOORED_MODULO: { precise float value=b==0.?0.:a-math_rounded_product(floor(a/b),b);r=value;break; }
+        case MathOperation.FLOORED_MODULO:r=b==0.?0.:math_exact_difference(a,math_rounded_product(floor(a/b),b));break;
         case MathOperation.COMPARE:r=abs(a-b)<=max(c,1.1920928955078125e-7)?1.:0.;break;
         case MathOperation.LOGARITHM:r=a>0. && b>0. && b!=1.?log(a)/log(b):0.;break;
         case MathOperation.INVERSE_SQRT:r=a>0.?rsqrt(a):0.;break;
@@ -119,7 +122,7 @@ float math_remainder(float a,float b) {
         }
         case MathOperation.WRAP: {
             let range=b-c;
-            precise float value=range!=0.?a-math_rounded_product(range,floor((a-c)/range)):c;r=value;
+            r=range!=0.?math_exact_difference(a,math_rounded_product(range,floor((a-c)/range))):c;
             break;
         }
         case MathOperation.SNAP:r=b==0.?0.:floor(a/b)*b;break;

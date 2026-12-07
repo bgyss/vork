@@ -45,6 +45,8 @@ pub struct View {
 pub struct ViewState {
     recorded: std::sync::Arc<View>,
     pub(crate) queries: wgpu::QuerySet,
+    /// Captures share the frame query set and number their own samples.
+    pub(crate) reports_frame_timing: bool,
     pub(crate) output_bind: wgpu::BindGroup,
     /// Tonemapped GPU output for downstream encoding.
     pub output: wgpu::Texture,
@@ -96,6 +98,7 @@ impl ViewLighting {
 pub(crate) struct SharedBindings<'a> {
     pub compute: Option<&'a wgpu::Buffer>,
     pub points: &'a wgpu::Buffer,
+    pub point_commands: Option<&'a wgpu::Buffer>,
     pub objects: &'a wgpu::Buffer,
     pub deforms: &'a [Option<EvaluatedGeometry>],
     pub materials: &'a Option<materials::FrameMaterials>,
@@ -104,6 +107,12 @@ pub(crate) struct SharedBindings<'a> {
     pub rays: Option<&'a crate::rt::FrameRays>,
 }
 impl ViewState {
+    pub(crate) fn uses_studio_visibility_controls(&self) -> bool {
+        self.color_enabled
+            && self.decoupled.as_ref().is_some_and(|view| view.studio_visibility_controls)
+            && !self.readback_outputs.has_controls()
+    }
+
     pub(crate) fn sample_budget(&self) -> usize {
         self.sequence_budget.unwrap_or(self.sample_count)
     }
@@ -126,7 +135,7 @@ impl ViewState {
         passes::path::record(s, r, &lights.uniform, &lights.lights, &lights.analytic_light_tree,
             &lights.cluster_config, &lights.cluster_lights, objects, rays, materials,
             &targets.resolved, &targets.aov_values, targets, &targets.catcher, &view.post.pixels,
-            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs)?;
+            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs,None)?;
         let steps = view.graph.record(false, work)?;
         view.steps.splice(index..index, steps.into_iter().filter(|step| step.pass == crate::graph::Pass::Path));
         Ok(())
@@ -151,8 +160,7 @@ impl ViewState {
         subset: Option<&crate::render_images::Subset>,
     ) -> Result<Self> {
         let capture = desc.passes == crate::views::PassSet::Image;
-        let (mut dependencies,_)=crate::compositor::dependencies(&s.compositor,&settings.compositor);
-        if !capture {dependencies=s.main_outputs;}
+        let mut dependencies = desc.outputs;
         dependencies.images &= s.graph.views.image_renders().next().is_some();
         let view_graph=crate::graph::Graph::for_view(&s.plan,!capture && s.readback.any(),dependencies,&settings.settings)?;
         use crate::graph::Pass;
@@ -173,6 +181,7 @@ impl ViewState {
             crate::views::ViewKind::Image { render, .. } => (render.exposure_samples, render.visibility_samples),
             _ => crate::plan::sampling_counts(settings, true),
         };
+        let visibility_samples=dependencies.visibility_samples(&settings.settings,visibility_samples);
         let d = &r.device;
         let [w, h] = desc.extent;
         let internal = settings.resolution;
@@ -325,6 +334,7 @@ impl ViewState {
             camera_instances: Some(&camera_cull.instances),
             transparent_instances: transparent_instances.as_ref(),
             compute: shared.compute,
+            point_commands: shared.point_commands,
             included: subset.map(|s| s.draws.as_slice()),
             included_objects: subset.map(|s| s.objects.as_slice()),
             fibre_capture: None,
@@ -393,11 +403,7 @@ impl ViewState {
                 wgpu::BufferUsages::STORAGE,
             );
             let clusters = if enabled {
-                let pipeline = s
-                    .pipelines
-                    .cluster_pipeline
-                    .get()
-                    .filter(|_| s.plan.cluster)
+                let pipeline = r.pipelines.cluster_pipeline.get()
                     .context("incomplete installed cluster plan")?;
                 Some((
                     pipeline.clone(),
@@ -432,33 +438,16 @@ impl ViewState {
         let control_materials = frame_materials.as_ref().map_or_else(|| s.material_table.records(), |m| &m.records);
         let mut targets = Targets::new(s, r, internal, aov_bytes, &uniform, &lighting.lights,
             control_materials, &view_graph, &mut work, capture_owner)?;
-        // Cuts may change the primary camera while this recording is retained.
-        // Check every reachable primary camera, or just the capture's fixed one.
-        let mut spatial_lighting=decoupled_enabled && !settings.settings.center_lighting && exposure_samples==1 && visibility_samples>1
-            && visibility_samples<=constants::REFLECTION_BATCH_SAMPLES
-            && settings.settings.filtering == vork_scene::RasterFiltering::SpatialGather
-            && settings.settings.integrator.denoiser().is_some()
-            && crate::plan::effective_shutter(settings).is_none_or(|m|m.shutter==0.)
-            && (!view_graph.runs(Pass::Ao) || s.plan.effects.ray_indirect) && !view_graph.runs(Pass::Path)
-            && !s.has_catchers && !s.plan.effects.implicit && !s.plan.effects.fibre;
-        if spatial_lighting {
-            let animated=materials::animated_inputs(&s.scene)?;
-            for camera in &s.camera_programs {
-                if let crate::views::ViewKind::Image {render,..}=&desc.kind {
-                    if render.camera!=camera.node {continue;}
-                }
-                let optics=s.nodes[camera.node].camera.as_ref().context("installed camera optics")?;
-                spatial_lighting &= camera.standard_camera && camera.unit_weight && !camera.spectral
-                    && !camera.sensor && !animated.contains_key(&camera.material)
-                    && optics.calibration(iw as f32/ih as f32)?.is_some_and(|c|c[2][0]==0.);
-            }
-        }
-        let decoupled = visibility_passes.zip(fragments).map(|(passes, fragments)| passes::decoupled::View::new(s, r, spatial_lighting, view_graph.runs(Pass::Ao), [iw, ih], visibility.as_ref().unwrap(), &mut targets, passes, fragments, deforms,
+        let fixed_camera = match &desc.kind {
+            crate::views::ViewKind::Image { render, .. } => Some(render.camera),
+            _ => None,
+        };
+        let decoupled = visibility_passes.zip(fragments).map(|(passes, fragments)| passes::decoupled::View::new(s, r, settings, &view_graph, exposure_samples, fixed_camera, [iw, ih], visibility.as_ref().unwrap(), &mut targets, passes, fragments, deforms,
             [forward_global.clone(), recorder.material_bind.clone(), shadow_bind.clone()],frame_materials.as_ref().map(|m|&m.shader_errors),shared.rays.and_then(|r|r.emitter_weights.as_ref().map(|w|&w.buffer)), !capture)).transpose()?;
         let lighting_resolved=decoupled.as_ref().is_some_and(|v|v.lighting_resolved);
         let subsurface = if view_graph.runs(Pass::SubsurfaceDiffuse) {
             let visibility=decoupled.as_ref().context("subsurface visibility")?;
-            Some(passes::subsurface::Resources::new(s, r, internal, settings.settings.samples, &uniform, &targets.resolved, &targets.post_ambient, &visibility.slots, &visibility.subsurface_records, visibility.refraction_source.as_ref(), &mut work)?)
+            Some(passes::subsurface::Resources::new(s, r, internal, settings.settings.samples, &uniform, &targets.resolved, &targets.post_ambient, &visibility.slots, &frame_materials.as_ref().unwrap_or_else(||s.material_table.shared_frame()).shader_errors, &visibility.subsurface_records, visibility.refraction_source.as_ref(), &mut work)?)
         } else {
             None
         };
@@ -494,6 +483,7 @@ impl ViewState {
             fragments_geometry: fragments_geometry.clone(),
             shadow_bind: shadow_bind.clone(),
             compute: shared.compute.cloned(),
+            point_commands: shared.point_commands.cloned(),
             subset: subset.map(|s| (s.draws.clone(), s.objects.clone())),
             deforms: deforms.to_vec(),
             material_bind: recorder.material_bind.clone(),
@@ -569,7 +559,7 @@ impl ViewState {
         } else {
             None
         };
-        let path_recording = (!r.release_preparation && view_graph.runs(Pass::Path)).then(|| PathRecording {
+        let path_recording = (!r.noop() && view_graph.runs(Pass::Path)).then(|| PathRecording {
             view_index: s.graph.views.entries.iter().position(|entry| std::ptr::eq(entry, desc)).expect("installed path view"),
             targets: targets.clone(),
             catcher_base: output_planes.saturating_sub(4 + if capture { 0 } else { 4 }),
@@ -629,6 +619,7 @@ impl ViewState {
         let recorded = std::sync::Arc::new(result);
         Ok(Self {
             queries: queries.clone(),
+            reports_frame_timing: !capture,
             recorded,
             output_bind,
             output,
@@ -664,6 +655,7 @@ pub(crate) struct Rerecord {
     fragments: Option<wgpu::BindGroup>,
     fragments_geometry: Option<wgpu::BindGroup>,
     compute: Option<wgpu::Buffer>,
+    point_commands: Option<wgpu::Buffer>,
     subset: Option<(Vec<bool>, Vec<bool>)>,
     deforms: Vec<Option<EvaluatedGeometry>>,
     material_bind: wgpu::BindGroup,
@@ -738,6 +730,7 @@ impl View {
             camera_instances: Some(&self.camera_cull.instances),
             transparent_instances: self.transparent_instances.as_ref(),
             compute: p.compute.as_ref(),
+            point_commands: p.point_commands.as_ref(),
             included: p.subset.as_ref().map(|s| s.0.as_slice()),
             included_objects: p.subset.as_ref().map(|s| s.1.as_slice()),
             fibre_capture: None,
@@ -798,7 +791,7 @@ pub(crate) fn global(
             entry(6, wgpu::BindingResource::TextureView(&s.environment.brdf)),
             entry(
                 9,
-                wgpu::BindingResource::TextureView(&s.environment.ltc),
+                wgpu::BindingResource::TextureView(&s.scattering_fits),
             ),
         ],
     })
@@ -811,6 +804,7 @@ pub(crate) struct Targets {
     pub depth: wgpu::TextureView,
     pub resolved: wgpu::TextureView,
     pub aov_values: wgpu::Buffer,
+    pub coverage: Option<passes::coverage::Coverage>,
     pub catcher: wgpu::Buffer,
     pub nonfinite: wgpu::Buffer,
     pub ids: wgpu::TextureView,
@@ -966,7 +960,7 @@ impl Targets {
         Ok(Self {
             depth,
             resolved,
-            aov_values, catcher, nonfinite,
+            aov_values, coverage:None, catcher, nonfinite,
             ids,
             motion,
             normals,
@@ -1009,6 +1003,153 @@ fn light_grid(
             slices = (slices / 2).max(1);
         }
     }
+}
+
+#[cfg(test)]
+mod path_guide_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn render_guides(renderer: &Renderer, document: &serde_json::Value, time: f32) -> Result<Vec<[f32; 4]>> {
+        let scene = crate::test_scene(document.clone(), Path::new("."))?;
+        let mut installed = renderer.install_media_for_test(scene, Path::new("."))?;
+        let mut slot = installed.create_frame_slot(renderer, Default::default())?;
+        installed.render_frame(renderer, &mut slot, time)?;
+
+        let guides = slot.view.path_recording.as_ref().context("path recording")?
+            .targets.denoising_guides.as_ref().context("OIDN guides")?;
+        let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OIDN guide readback"),
+            size: guides.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(guides, 0, &readback, 0, guides.size());
+        let (send, receive) = std::sync::mpsc::channel();
+        encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+            let _ = send.send(result);
+        });
+        let submission = renderer.queue.submit([encoder.finish()]);
+        renderer.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission), timeout: None,
+        })?;
+        receive.recv()??;
+        let mapped = readback.get_mapped_range(..);
+        Ok(bytemuck::cast_slice(&mapped).to_vec())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and OIDN; set VORK_GPU_TESTS=1"]
+    fn empty_medium_carrier_preserves_oidn_guides() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let mut document = json!({
+            "version": 2,
+            "render": {
+                "resolution": [32, 24], "background": [0.2, 0.3, 0.4],
+                "settings": {"integrator": "path", "samples": 8, "denoiser": {}}
+            },
+            "materials": {
+                "receiver": {"inputs": {"base_color": [0.5, 0.25, 0.125]}},
+                "puff": {"program": {"source": r#"
+                    import vork;
+                    struct Inputs {}
+                    MediumCoefficients medium(MediumContext ctx, Inputs inputs) {
+                        MediumCoefficients m;
+                        if (ctx.time > 1.) m.scattering = float3(saturate(ctx.position.x));
+                        return m;
+                    }
+                "#}, "extinction_majorant": 2.6}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4]},
+                {"type": "mesh", "name": "receiver", "geometry": {
+                    "attributes": {"POSITION": {"type": "vec3", "data": [
+                        [-0.75, -0.75, 0], [0.75, -0.75, 0], [0.75, 0.75, 0], [-0.75, 0.75, 0]
+                    ]}},
+                    "indices": {"type": "u32", "data": [0, 1, 2, 0, 2, 3]}
+                 },
+                 "materials": ["receiver"], "translation": [0.65, 0, -1.5]},
+                {"type": "mesh", "name": "carrier", "geometry": {"std": "sphere", "radius": 1},
+                 "materials": ["puff"]}
+            ]
+        });
+        let mut control = document.clone();
+        control["nodes"].as_array_mut().unwrap().pop();
+        let without_carrier = render_guides(&renderer, &control, 0.)?;
+        assert!(without_carrier.chunks_exact(2).any(|pixel| pixel[0][3] == 0.));
+        assert!(without_carrier.chunks_exact(2).any(|pixel| pixel[1][2] > 0.));
+        // Keep the authored default (125/12 seconds) as well as the old favorable split
+        // and a shot where the first half includes both empty and scattering samples.
+        for duration in [None, Some(2), Some(4)] {
+            if let Some(duration) = duration {
+                document["render"]["duration"] = duration.into();
+            }
+            let with_carrier = render_guides(&renderer, &document, 0.)?;
+            assert_eq!(with_carrier.len(), without_carrier.len());
+            for (index, (with, without)) in with_carrier.iter().zip(&without_carrier).enumerate() {
+                assert_eq!(with, without, "duration {duration:?}, pixel {} guide {}", index / 2, index % 2);
+            }
+        }
+        let scattering = render_guides(&renderer, &document, 2.)?;
+        assert!(scattering.chunks_exact(2).zip(without_carrier.chunks_exact(2))
+            .any(|(with, without)| with[0][3] == 1. && without[0][3] == 0.));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and OIDN; set VORK_GPU_TESTS=1"]
+    fn escaping_absorbing_medium_keeps_oidn_coverage() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let mut document = json!({
+            "version": 2,
+            "render": {
+                "resolution": [16, 16], "background": "environment",
+                "settings": {"integrator": "path", "samples": 1, "denoiser": {}}
+            },
+            "materials": {
+                "pocket": {"program": {"source": r#"
+                    import vork;
+                    struct Inputs {}
+                    MediumCoefficients medium(MediumContext ctx, Inputs inputs) {
+                        MediumCoefficients m;
+                        m.absorption = float3(0.12 + 0.07 * saturate(ctx.position.x), 0.08, 0.04);
+                        return m;
+                    }
+                "#}, "extinction_majorant": 0.2}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 0.5}}},
+                {"type": "light", "shape": "environment", "color": [1, 0.65, 0.4], "energy": 2},
+                {"type": "mesh", "name": "carrier", "geometry": {"std": "sphere", "radius": 1},
+                 "materials": ["pocket"]}
+            ]
+        });
+        let guides = render_guides(&renderer, &document, 0.)?;
+        assert_eq!(guides.len(), 16 * 16 * 2);
+        for (pixel, guide) in guides.chunks_exact(2).enumerate() {
+            assert_eq!(guide[0], [0., 0., 0., 1.], "pixel {pixel} albedo and coverage");
+            assert_eq!(guide[1], [0.; 4], "pixel {pixel} normal");
+        }
+
+        document["render"]["settings"]["denoiser"] = serde_json::Value::Null;
+        let render_raw = |document: &serde_json::Value| -> Result<Vec<[f32; 4]>> {
+            let scene = crate::test_scene(document.clone(), Path::new("."))?;
+            let mut installed = renderer.install_media_for_test(scene, Path::new("."))?;
+            let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            installed.render_frame(&renderer, &mut slot, 0.)?.linear_rgba.context("linear RGB environment")
+        };
+        let with_pocket = render_raw(&document)?;
+        document["nodes"].as_array_mut().unwrap().pop();
+        let environment = render_raw(&document)?;
+        let escaped = with_pocket.iter().zip(&environment).filter(|(pocket, sky)| {
+            sky[0] > 0. && pocket[..3] == sky[..3]
+        }).count();
+        assert!(escaped > 0 && escaped < environment.len(), "{escaped} unmodified environment samples");
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]

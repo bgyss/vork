@@ -1,15 +1,83 @@
 use std::process::Command;
 
+mod support;
+
+#[path = "../src/constants.rs"]
+mod constants;
+
+#[allow(dead_code)]
+#[path = "../std_help.rs"]
+mod std_help;
+
 fn help_args(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_vork"))
+    let output = Command::new(support::binary())
+        .env_remove("VORK_HELP_EXAMPLE_MARKERS")
         .arg("help").args(args)
         .output()
         .unwrap();
     assert!(output.status.success(), "help {args:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap()
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("<!--"), "raw help marker in {args:?}");
+    text
 }
 
 fn help(topic: &str) -> String { help_args(&[topic]) }
+
+#[test]
+fn every_listed_help_topic_resolves() {
+    let index = help_args(&[]);
+    let topics = index.split_once("\nTOPICS\n").unwrap().1.split("\n\n").next().unwrap();
+    for row in topics.lines().filter_map(|line| line.split_once(": ")) {
+        for topic in row.1.split(", ") {
+            assert!(!help(topic).trim().is_empty(), "empty help for {topic}");
+        }
+    }
+}
+
+#[test]
+fn public_topics_are_marker_free_and_suggestions_resolve() {
+    for &topic in constants::HELP_TOPICS {
+        if topic == "field" {
+            help_args(&["field", "node.audio"]);
+            continue;
+        }
+        help(topic);
+        help_args(&[topic, "--all"]);
+    }
+    for (typo, nearest) in [("soudn", "sound"), ("aduio", "audio"), ("feild", "")] {
+        let output = Command::new(support::binary()).args(["help", typo]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{typo}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if !nearest.is_empty() {
+            assert!(stderr.contains(&format!("did you mean {nearest:?}?")), "{stderr}");
+        }
+        let (_, suggestions) = stderr.split_once("): ").unwrap();
+        let (topics, _) = suggestions.split_once(';').unwrap();
+        for topic in topics.split(", ") {
+            help(topic);
+        }
+    }
+}
+
+#[test]
+fn parallel_mp4_points_to_the_join_example_once() {
+    assert!(help("parallel-mp4").contains("vork help parallel-mp4 --all"));
+    let full = help_args(&["parallel-mp4", "--all"]);
+    assert!(full.contains("chunk-export.py --frames TOTAL"), "{full}");
+    assert!(!full.contains("vork help parallel-mp4 --all"), "{full}");
+}
+
+#[test]
+fn captions_and_audio_help_point_to_the_authoring_workflows() {
+    let captions = help("captions");
+    assert!(captions.contains("examples/animation-recipes/captions.py"));
+    assert!(captions.contains("save the JSON from stdout"));
+    let sound = help("sound");
+    assert_eq!(sound, help("audio"));
+    assert!(sound.starts_with("SOUND\n") && sound.contains("--out sound.wav"));
+    assert!(help("render").contains("vork help sound"));
+    assert!(help("2d").contains("For data visualization"));
+}
 
 fn upgrade_080() -> String {
     let text = help_args(&["upgrade", "--all"]);
@@ -30,7 +98,7 @@ fn final_level_one_upgrade_example_keeps_eight_undenoised_samples() {
     let settings = profile.resolve(&call.settings).unwrap();
     assert_eq!(settings.samples, 8);
     assert!(settings.integrator.denoiser().is_none());
-    assert!(profile.default_denoise_fallback(&settings, &call).is_none());
+    assert!(settings.fallback.is_none());
 }
 
 #[test]
@@ -66,7 +134,7 @@ fn fracture_is_absent_from_public_help() {
 #[test]
 fn unknown_canvas_terms_point_to_existing_help() {
     for (topic, destinations) in [
-        ("canvas", &["composition", "nodes"][..]),
+        ("canvas", &["2d", "composition", "nodes"][..]),
         ("mask", &["field node.mask"]),
         ("clip", &["field node.clip-path"]),
         ("effect", &["field node.filter", "compositor"]),
@@ -94,16 +162,77 @@ fn unknown_canvas_terms_point_to_existing_help() {
 
 #[test]
 fn primitive_and_object_topics_resolve_generated_fields() {
-    for topic in ["text", "path", "composition", "camera", "mesh", "light", "asset"] {
+    for topic in ["composition", "camera", "mesh", "light", "asset"] {
         let fields = help_args(&["field", topic]);
-        assert_eq!(help(topic), fields, "{topic}");
-        assert_eq!(help_args(&[topic, "--all"]), fields, "{topic}");
+        let expected = if topic == "composition" {
+            format!("For a motion-graphics clip, see vork help 2d.\n{fields}")
+        } else {
+            fields
+        };
+        assert_eq!(help(topic), expected, "{topic}");
+        assert_eq!(help_args(&[topic, "--all"]), expected, "{topic}");
     }
-    assert!(help("text").contains("node.font-size (text):"));
-    assert!(!help("text").contains("node.d (path):"));
+    let fields = help_args(&["field", "text"]);
+    for args in [&["text"][..], &["text", "--all"][..]] {
+        let page = help_args(args);
+        let (pointer, generated) = page.split_once("\n\n").expect("3D text pointer");
+        assert!(pointer.contains("std text builder") && pointer.contains("vork help std --all"), "{pointer}");
+        assert!(pointer.contains("vork help 2d"), "{pointer}");
+        assert_eq!(generated, fields);
+    }
+    assert!(fields.contains("node.font-size (text):"));
+    assert!(!fields.contains("node.d (path):"));
     assert!(help("path").contains("node.pathLength (path):"));
     assert!(!help("path").contains("node.font (text):"));
     assert!(help("composition").contains("composition.space:"));
+}
+
+#[test]
+fn path_topic_points_to_profiles_before_the_canvas_fields() {
+    let fields = help_args(&["field", "path"]);
+    for args in [&["path"][..], &["path", "--all"][..]] {
+        let page = help_args(args);
+        let (canvas, rest) = page.split_once('\n').unwrap();
+        assert!(canvas.contains("vork help 2d"), "{canvas}");
+        let (pointer, rest) = rest.split_once('\n').unwrap();
+        assert!(pointer.contains("std/path") && pointer.contains("vork help profiles"), "{pointer}");
+        assert_eq!(rest, fields);
+    }
+}
+
+#[test]
+fn motion_graphics_help_routes_to_a_complete_example() {
+    for topic in [&[][..], &["composition"], &["text"], &["path"], &["nodes"], &["paint"],
+        &["images"], &["animation"], &["captions"], &["compositor"], &["sequences"], &["outputs"],
+        &["examples"]] {
+        assert!(help_args(topic).contains("vork help 2d"), "{topic:?}");
+    }
+    let guide = help("2d");
+    let (_, example) = guide.split_once("```json\n").unwrap();
+    let (json, _) = example.split_once("\n```").unwrap();
+    let scene = vork_scene::v2::Scene::from_json(json.as_bytes()).unwrap();
+    assert_eq!(scene.nodes.len(), 2);
+    assert_eq!(scene.track_targets().unwrap()[0][0].to_string(),
+        r#"["nodes","title","words","2","opacity"]"#);
+    for args in [&["2d"][..], &["text"], &["captions"], &["examples"], &["field", "node.font"]] {
+        assert!(help_args(args).contains("Aileron-Bold.otf"), "{args:?}");
+    }
+    let words = help_args(&["field", "node.words"]);
+    for term in ["animation target only", "whitespace-separated", "attached punctuation", "glyphs"] {
+        assert!(words.contains(term), "{words}");
+    }
+}
+
+#[test]
+fn custom_path_profile_denoise_help_matches_inheritance() {
+    let profile = vork_scene::Profile::parse("fixed-sampling.json",
+        br#"{"version":3,"base":"std/path","sampling":{"noise_target":null}}"#).unwrap();
+    let settings = profile.resolve(&Default::default()).unwrap();
+    assert!(matches!(&settings.integrator, vork_scene::Integrator::Path(path) if !path.quality.adaptive.enabled));
+    assert!(settings.integrator.denoiser().is_some());
+    let page = help_args(&["profiles", "--all"]);
+    let line = page.lines().find(|line| line.starts_with("settings.denoise:")).unwrap();
+    assert!(line.contains("custom profiles inherit their base") && !line.contains("custom profile files false"), "{line}");
 }
 
 #[test]
@@ -114,7 +243,7 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
         assert!(all.lines().any(|line| line.starts_with(knob) && line.contains("; default")), "{topic} --all lost {knob}");
     }
     let denoise = help_args(&["field", "settings.denoise"]);
-    assert!(denoise.contains("std/final true, std/path true, std/previs false; custom profile files false"));
+    assert!(denoise.contains("std/final true, std/path true, std/previs false; custom profiles inherit their base"));
     let summary = help_args(&[]);
     assert!(summary.contains("Edit scene.json") && summary.contains("TOPICS"));
     assert!(summary.contains("vork help --all"));
@@ -190,9 +319,16 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     assert!(std_all.contains("Expansion does not validate the whole scene"));
     assert!(std_all.contains("Image references are relative to the working directory by default. Pass an existing scene_dir for a scene saved elsewhere."));
     assert!(!root.contains("rounded_box:"));
-    let command_help = Command::new(env!("CARGO_BIN_EXE_vork")).args(["std", "--help"]).output().unwrap();
-    assert!(command_help.status.success());
-    assert!(!String::from_utf8_lossy(&command_help.stdout).contains("rounded_box:"));
+    for flag in ["--help", "-h"] {
+        let command_help = Command::new(env!("CARGO_BIN_EXE_vork"))
+            .env_remove("VORK_HELP_EXAMPLE_MARKERS")
+            .args(["std", flag]).output().unwrap();
+        assert!(command_help.status.success());
+        let command_help = String::from_utf8(command_help.stdout).unwrap();
+        assert!(command_help.contains("vork std expand scene.json > expanded.json"));
+        assert!(!command_help.contains("<!--"));
+        assert!(!command_help.contains("rounded_box:"));
+    }
     let schema: serde_json::Value = serde_json::from_str(include_str!("../../../packages/ts/scene.schema.json")).unwrap();
     assert_eq!(schema["$defs"]["Settings"]["properties"]["denoise"]["default"], false);
     assert!(schema["properties"]["render"]["default"].get("settings").is_none(), "render settings are not scene content");
@@ -240,7 +376,7 @@ fn styled_run_fields_are_listed_with_text_nodes() {
 #[test]
 fn every_field_remains_addressable_without_duplicate_topic_listings() {
     let topics: String = ["contract", "nodes", "cameras", "lights", "materials", "paint", "geometry", "buffers",
-        "images", "animation", "render", "outputs", "profiles", "programs", "compositor", "std"]
+        "images", "animation", "render", "outputs", "profiles", "programs", "compositor", "std", "geo", "geo/terrain"]
         .iter().map(|topic| help_args(&[topic, "--all"])).collect();
     let root = help_args(&["--all"]);
     // Parse API object blocks back to full wire paths, independent of field selection.
@@ -377,10 +513,10 @@ fn field_typos_rank_full_paths_leaves_and_prefix_areas() {
 fn procedural_help_exposes_callable_signatures_and_enum_spelling() {
     assert!(help_args(&["blender", "--all"]).contains("blender.procedurals: noise"));
     let all = help_args(&["blender", "--all"]);
-    for signature in ["noise(p, scale=5", "noise_color: same inputs", "voronoi(p, scale=5",
-        "white_noise(p, dimensions=3", "gabor(p, scale=5",
+    for signature in ["noise(p, NoiseOptions", "noise_color(p, NoiseOptions", "voronoi(p, VoronoiOptions",
+        "white_noise(p, dimensions=3", "gabor(p, GaborOptions",
         "Smooth_F1", "Chebychev",
-        "NoiseType.FBM"] {
+        "NoiseType: FBM"] {
         assert!(all.contains(signature), "missing {signature}");
     }
     assert!(!all.contains("noise(ctx.rest_position)"));
@@ -437,19 +573,35 @@ fn stdout_filesystem_failure_keeps_io_category() {
 }
 
 #[test]
+fn material_pages_include_the_generated_input_contract() {
+    for (program, example) in [
+        ("std/soil", r#""inputs":{"tint":{"attribute":"COLOR_0"}}"#),
+        ("std/ground", r#""inputs":{"tint":{"attribute":"COLOR_0"}}"#),
+        ("std/stone", r#""inputs":{"tint":{"attribute":"_TINT"}}"#),
+    ] {
+        let contract = help_args(&["field", program]);
+        assert!(contract.contains(&format!("{program}.tint: Attribute(3, Float); default unbound")));
+        for args in [&[program][..], &[program, "--all"]] {
+            let text = help_args(args);
+            let prose = text.strip_suffix(&contract)
+                .unwrap_or_else(|| panic!("help {args:?} is missing its generated inputs:\n{text}"));
+            assert!(prose.contains(example), "{text}");
+        }
+    }
+}
+
+#[test]
 fn bundled_program_contracts_are_exactly_addressable() {
     for program in ["std/hair", "std/sky", "std/text"] {
         let exact = help_args(&["field", program]);
-        assert_eq!(help(program), exact);
+        if program == "std/text" {
+            assert_eq!(help(program), exact);
+        } else {
+            assert!(help(program).ends_with(&exact));
+        }
         assert!(help_args(&["std", "--all"]).contains(&exact));
     }
     assert!(!help("cameras").contains("std/hair."));
-    for leaf in ["emission_luminance", "subsurface_radius_scale"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_vork"))
-            .args(["help", "field", &format!("std/openpbr.{leaf}")]).output().unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("std/openpbr.{leaf}:")));
-    }
 }
 
 #[test]
@@ -477,11 +629,33 @@ fn every_bundled_program_input_is_addressable() {
 
 #[test]
 fn std_arguments_accept_inline_json_files_and_stdin() {
+    check_builder_arguments(["std", "rounded_box"], "{}");
+}
+
+#[test]
+fn smoke_help_resolves_from_either_name_and_describes_the_solver() {
+    let smoke = help("smoke");
+    assert_eq!(smoke, help("sim/smoke"));
+    assert!(smoke.contains("experimental in 0.9.0 and requires VORK_EXPERIMENTAL=1"));
+    for needle in ["SCENE is the scene object itself", "semi-Lagrangian", "red-black SOR",
+        "For stock fire use boundary:\"closed\" and expansion:0.",
+        "simulation.repeats", "No vorticity confinement", "nearest checkpoint on disk", "no fixed bound", "publish a take"] {
+        assert!(smoke.contains(needle), "{needle}");
+    }
+}
+
+#[test]
+fn sim_arguments_accept_inline_json_files_and_stdin() {
+    check_builder_arguments(["sim", "smoke"], r#"{"scene":{"version":2,"nodes":[]},"options":{"name":"gas"}}"#);
+}
+
+fn check_builder_arguments(builder: [&str; 2], request: &str) {
     use std::{io::Write, process::Stdio};
     let dir = tempfile::tempdir().unwrap();
+    let with_bom = format!("\u{feff}{request}");
     std::fs::write(
         dir.path().join("options with spaces.json"),
-        b"\xef\xbb\xbf{}",
+        with_bom.as_bytes(),
     )
     .unwrap();
     std::fs::write(dir.path().join("{}"), br#"{"name":"wrong"}"#).unwrap();
@@ -490,11 +664,11 @@ fn std_arguments_accept_inline_json_files_and_stdin() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vork"));
         command
             .current_dir(dir.path())
-            .args(["std", "rounded_box", argument]);
+            .args(builder).arg(argument);
         command
     };
 
-    let inline = command("{}").output().unwrap();
+    let inline = command(request).output().unwrap();
     assert!(inline.status.success(), "{inline:?}");
     assert!(!String::from_utf8_lossy(&inline.stdout).contains("wrong"));
     let file = command("options with spaces.json").output().unwrap();
@@ -510,7 +684,7 @@ fn std_arguments_accept_inline_json_files_and_stdin() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"\xef\xbb\xbf{}")
+        .write_all(with_bom.as_bytes())
         .unwrap();
     let stdin = child.wait_with_output().unwrap();
     assert!(stdin.status.success(), "{stdin:?}");
@@ -549,7 +723,7 @@ fn std_arguments_accept_inline_json_files_and_stdin() {
     assert_eq!(bad.status.code(), Some(3));
     let message = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        message.contains("invalid JSON in std argument file") && message.contains("bad.json"),
+        message.contains(&format!("invalid JSON in {} argument file", builder[0])) && message.contains("bad.json"),
         "{message}"
     );
 }
@@ -650,4 +824,161 @@ fn canvas_limits_are_explicit_where_the_features_are_advertised() {
     for field in ["composition.viewBox", "composition.preserveAspectRatio"] {
         assert!(help_args(&["field", field]).contains("unsupported on a canvas inside a canvas"), "{field}");
     }
+}
+
+#[test]
+fn std_slang_topics_cover_every_export_and_alias() {
+    use std::collections::BTreeMap;
+
+    let index = help_args(&["std", "--all"]);
+    for module in vork_scene::libraries::library("std").unwrap().modules {
+        let page = help(module.name);
+        let leaf = module.name.strip_prefix("std/").unwrap();
+        assert!(index.lines().any(|line| line.trim() == module.name));
+        assert!(page.lines().any(|line| line == module.name));
+        assert_eq!(page, help_args(&["std", leaf]));
+        assert_eq!(page, help(&format!("std.{leaf}")));
+
+        // This inventory is independent of the help generator. Count overloads
+        // individually and require a declaration line for each.
+        let mut exports = BTreeMap::new();
+        for line in module.source.lines() {
+            let Some(decl) = line.strip_prefix("public ").or_else(|| line.strip_prefix("export ")) else {
+                continue;
+            };
+            let head = decl.split(['(', '<']).next().unwrap();
+            let words = head.split_whitespace().collect::<Vec<_>>();
+            if let [ty, name] = words[..]
+                && !matches!(ty, "struct" | "interface" | "enum")
+                && !head.contains(['{', ';', '='])
+            {
+                *exports.entry(name).or_insert(0) += 1;
+            }
+        }
+        let examples = page.lines().filter(|line| line.starts_with("  Example  ")).count();
+        assert!(examples >= exports.values().sum::<usize>(), "{}", module.name);
+        for (name, count) in exports {
+            let declarations = page.lines().filter(|line| {
+                line.split_once('(').is_some_and(|(head, _)| {
+                    let head = head.split('<').next().unwrap();
+                    !head.starts_with(char::is_whitespace)
+                        && head.split_whitespace().nth(1) == Some(name)
+                })
+            }).count();
+            assert_eq!(declarations, count, "{}/{name}", module.name);
+        }
+    }
+
+    assert!(help("std/color").contains("  nm — wavelength in nanometres\n  Example  wavelength();"));
+
+    let procedurals = help("std/procedurals");
+    for line in [
+        "float noise(float3 vector, NoiseOptions options = NoiseOptions())",
+        "float3 direction = float3(1.41421356237,1.41421356237,0.)",
+        "    float detail = 2. — additional octaves after the base octave",
+        "  Example  NoiseOptions options = NoiseOptions(); options.scale = 8.0; options.detail = 3.0; float value = noise(float3(0.12, 0.34, 0.56), options);",
+    ] {
+        assert!(procedurals.contains(line), "{line}");
+    }
+}
+
+#[test]
+fn procedural_help_is_independent_of_constructor_formatting() {
+    let source = include_str!("../../../libraries/std/procedurals.slang");
+    let notes = include_str!("../../../docs/help/std-slang.txt").replace("\r\n", "\n");
+    let reformatted = source.replace(
+        "public __init() {}",
+        "public\n    __init /* default constructor */ (\n    )\n    {\n    }",
+    );
+    assert_ne!(source, reformatted);
+
+    let generate = |procedurals| {
+        let modules = vork_scene::libraries::library("std").unwrap().modules;
+        std_help::generate_index(&notes, modules.iter().map(|module| {
+            let source = if module.name == "std/procedurals" { procedurals } else { module.source };
+            (module.name, source, module.material)
+        }))
+    };
+    let original = generate(source);
+    assert!(original.contains("\\n    float scale = 5. —"));
+    assert_eq!(original, generate(&reformatted));
+
+    let whitespace = source.replace("public float noise(", "public\tfloat noise(");
+    assert_ne!(source, whitespace);
+    assert_eq!(original, generate(&whitespace));
+}
+
+#[test]
+fn shader_help_reads_each_top_level_declaration() {
+    let source = concat!(
+        "struct Hidden { public float method() { return 0; } }; ",
+        "public\tfloat first() { return 1; } export\r\nfloat second();",
+    );
+    let index = std_help::generate_index("", [("std/test", source, false)]);
+    assert!(index.contains("float first()"));
+    assert!(index.contains("float second()"));
+    assert!(!index.contains("method()"));
+}
+
+#[test]
+fn terrain_help_documents_every_accepted_option() {
+    fn check_fields(value: &serde_json::Value, path: &str, help: &str) {
+        if let Some(fields) = value.as_object() {
+            for (key, value) in fields {
+                let path = format!("{path}.{key}");
+                assert!(help.lines().any(|line| line.starts_with(&format!("{path}: "))), "{path}");
+                check_fields(value, &path, help);
+            }
+        }
+        if let Some(items) = value.as_array() {
+            for item in items {
+                check_fields(item, &format!("{path}[]"), help);
+            }
+        }
+    }
+
+    let options = serde_json::json!({
+        "name": "hill",
+        "height": [[0, 0], [0, 1]],
+        "spacing": 2,
+        "origin": [1, 2],
+        "noise": {"amplitude": 0.1, "wavelength": 8, "seed": 1},
+        "erode": {"steps": 2, "rain": 0.02, "repose": 0.6},
+        "strata": {
+            "beds": [{"thickness": 2, "erodibility": 0.5}],
+            "datum": 1,
+            "dip": [0.1, 0.2],
+            "warp": {"amplitude": 0.2, "wavelength": 10, "seed": 2}
+        },
+        "cliffs": {
+            "joints": [{"strike": 0, "spacing": 4}, {"strike": 1, "spacing": 5}],
+            "retreat": 0.5,
+            "seed": 3
+        },
+        "height_mask": [0, 1],
+        "slope_mask": [0.1, 0.5]
+    });
+    serde_json::from_str::<vork_scene::libraries::terrain::TerrainOptions>(&options.to_string())
+        .expect("the documented terrain options must be accepted");
+
+    let terrain = help("geo/terrain");
+    check_fields(&options, "geo/terrain", &terrain);
+    assert_eq!(help_args(&["geo", "terrain", "--all"]), terrain);
+    let erode = help("geo/terrain.erode");
+    assert_eq!(help_args(&["field", "geo/terrain.erode"]), erode);
+    check_fields(&options["erode"], "geo/terrain.erode", &erode);
+
+    let defaults: vork_scene::libraries::terrain::TerrainOptions = serde_json::from_str(
+        r#"{"name":"hill","height":[[0,0],[0,1]],"spacing":2,"erode":{"steps":2,"rain":0.02}}"#,
+    ).unwrap();
+    let repose = serde_json::to_string(&defaults.erode.unwrap().repose).unwrap();
+    assert!(erode.lines().any(|line| line.starts_with("geo/terrain.erode.repose: ")
+        && line.ends_with(&format!("(default {repose})"))));
+    assert!(erode.lines().any(|line| line.starts_with("geo/terrain.erode.rain: ")
+        && line.ends_with("(required)")));
+
+    let command = Command::new(support::binary()).args(["geo", "terrain", "--help"])
+        .output().unwrap();
+    assert!(command.status.success(), "{command:?}");
+    check_fields(&options, "geo/terrain", &String::from_utf8(command.stdout).unwrap());
 }

@@ -510,48 +510,54 @@
     },
     "cloth_a4895eb44afc_contact_key": {
       "type": "vec4",
-      "file": "rim-patch.bin",
-      "offset": 53760,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_ids": {
       "type": "vec4",
-      "file": "rim-patch.bin",
-      "offset": 53760,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_weights": {
       "type": "vec4",
-      "file": "rim-patch.bin",
-      "offset": 53760,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_plane": {
       "type": "vec4",
-      "file": "rim-patch.bin",
-      "offset": 53760,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_kind": {
       "type": "f32",
-      "file": "rim-patch.bin",
-      "offset": 86528,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_lambda": {
       "type": "f32",
-      "file": "rim-patch.bin",
-      "offset": 86528,
-      "count": 2048
-    },
-    "cloth_a4895eb44afc_contact_owner": {
-      "type": "f32",
-      "file": "rim-patch.bin",
-      "offset": 86528,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_count": {
-      "type": "f32",
+      "type": "u32",
       "data": [
         0,
         0,
@@ -561,15 +567,19 @@
     },
     "cloth_a4895eb44afc_contact_motion": {
       "type": "vec3",
-      "file": "rim-patch.bin",
-      "offset": 94720,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_contact_tangent_lambda": {
       "type": "vec3",
-      "file": "rim-patch.bin",
-      "offset": 94720,
-      "count": 2048
+      "dims": [
+        1,
+        1,
+        1
+      ]
     },
     "cloth_a4895eb44afc_uv": {
       "type": "vec2",
@@ -675,6 +685,15 @@
       "file": "rim-patch.bin",
       "offset": 94720,
       "count": 2048
+    },
+    "cloth_a4895eb44afc_contact_start": {
+      "type": "u32",
+      "data": [
+        0,
+        0,
+        0,
+        0
+      ]
     }
   },
   "geometry": {
@@ -706,14 +725,344 @@
         "NORMAL": "cloth_a4895eb44afc_normal",
         "TANGENT": "cloth_a4895eb44afc_tangent"
       },
-      "indices": "cloth_a4895eb44afc_indices",
-      "status": {
-        "buffer": "cloth_a4895eb44afc_contact_status",
-        "message": "cloth node 'patch': self-contact capacity exceeded (512 slots per vertex; reported value is a lower bound on required slots). Reduce collision_margin or initial intersections; reduce dt for fast motion or extreme folding"
-      }
+      "indices": "cloth_a4895eb44afc_indices"
     }
   },
   "materials": {
+    "cloth_a4895eb44afc_body_generate": {
+      "program": "cloth_a4895eb44afc_body_generate",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_count_body_contacts": {
+      "program": "cloth_a4895eb44afc_count_body_contacts",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
     "glass": {
       "inputs": {
         "base_weight": 0,
@@ -749,120 +1098,165 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
-      }
-    },
-    "cloth_a4895eb44afc_solve": {
-      "program": "cloth_a4895eb44afc_solve",
-      "inputs": {
-        "body": {
-          "geometry": "bowl"
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
       }
     },
     "cloth_a4895eb44afc_publish": {
@@ -871,59 +1265,165 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
       }
     },
     "cloth_a4895eb44afc_refit": {
@@ -932,59 +1432,165 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
       }
     },
     "cloth_a4895eb44afc_snapshot": {
@@ -993,59 +1599,165 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
       }
     },
     "cloth_a4895eb44afc_self_refit": {
@@ -1054,59 +1766,165 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
       }
     },
     "cloth_a4895eb44afc_self_generate": {
@@ -1115,59 +1933,1352 @@
         "body": {
           "geometry": "bowl"
         },
-        "p": {"buffer": "cloth_a4895eb44afc_p"},
-        "normal": {"buffer": "cloth_a4895eb44afc_normal"},
-        "tangent": {"buffer": "cloth_a4895eb44afc_tangent"},
-        "old": {"buffer": "cloth_a4895eb44afc_old"},
-        "velocity": {"buffer": "cloth_a4895eb44afc_velocity"},
-        "predicted": {"buffer": "cloth_a4895eb44afc_predicted"},
-        "triangles_raw": {"buffer": "cloth_a4895eb44afc_triangles"},
-        "mass": {"buffer": "cloth_a4895eb44afc_mass"},
-        "edges_raw": {"buffer": "cloth_a4895eb44afc_edges"},
-        "rest": {"buffer": "cloth_a4895eb44afc_rest"},
-        "lambda": {"buffer": "cloth_a4895eb44afc_lambda"},
-        "edge_colors_raw": {"buffer": "cloth_a4895eb44afc_edge_colors"},
-        "stretch_compliance": {"buffer": "cloth_a4895eb44afc_stretch_compliance"},
-        "hinges_raw": {"buffer": "cloth_a4895eb44afc_hinges"},
-        "bend_rest": {"buffer": "cloth_a4895eb44afc_bend_rest"},
-        "bend_lambda": {"buffer": "cloth_a4895eb44afc_bend_lambda"},
-        "bend_colors_raw": {"buffer": "cloth_a4895eb44afc_bend_colors"},
-        "bend_compliance": {"buffer": "cloth_a4895eb44afc_bend_compliance"},
-        "incident_offsets_raw": {"buffer": "cloth_a4895eb44afc_incident_offsets"},
-        "incidents_raw": {"buffer": "cloth_a4895eb44afc_incidents"},
-        "neighbour_offsets_raw": {"buffer": "cloth_a4895eb44afc_neighbour_offsets"},
-        "neighbours_raw": {"buffer": "cloth_a4895eb44afc_neighbours"},
-        "self_order_raw": {"buffer": "cloth_a4895eb44afc_self_order"},
-        "snapshot": {"buffer": "cloth_a4895eb44afc_snapshot"},
-        "rest_position": {"buffer": "cloth_a4895eb44afc_rest_position"},
-        "self_lo": {"buffer": "cloth_a4895eb44afc_self_lo"},
-        "self_hi": {"buffer": "cloth_a4895eb44afc_self_hi"},
-        "contact_status": {"buffer": "cloth_a4895eb44afc_contact_status"},
-        "contact_key": {"buffer": "cloth_a4895eb44afc_contact_key"},
-        "contact_ids": {"buffer": "cloth_a4895eb44afc_contact_ids"},
-        "contact_weights": {"buffer": "cloth_a4895eb44afc_contact_weights"},
-        "contact_plane": {"buffer": "cloth_a4895eb44afc_contact_plane"},
-        "contact_kind": {"buffer": "cloth_a4895eb44afc_contact_kind"},
-        "contact_lambda": {"buffer": "cloth_a4895eb44afc_contact_lambda"},
-        "contact_owner": {"buffer": "cloth_a4895eb44afc_contact_owner"},
-        "contact_count": {"buffer": "cloth_a4895eb44afc_contact_count"},
-        "contact_motion": {"buffer": "cloth_a4895eb44afc_contact_motion"},
-        "contact_tangent_lambda": {"buffer": "cloth_a4895eb44afc_contact_tangent_lambda"},
-        "uv": {"buffer": "cloth_a4895eb44afc_uv"},
-        "collider_offsets_raw": {"buffer": "cloth_a4895eb44afc_collider_offsets"},
-        "collider_faces_raw": {"buffer": "cloth_a4895eb44afc_collider_faces"},
-        "collider_triangles": {"buffer": "cloth_a4895eb44afc_collider_triangles"},
-        "collider_current": {"buffer": "cloth_a4895eb44afc_collider_current"},
-        "collider_previous": {"buffer": "cloth_a4895eb44afc_collider_previous"},
-        "collider_normal": {"buffer": "cloth_a4895eb44afc_collider_normal"},
-        "body_a": {"buffer": "cloth_a4895eb44afc_body_a"},
-        "body_b": {"buffer": "cloth_a4895eb44afc_body_b"},
-        "body_c": {"buffer": "cloth_a4895eb44afc_body_c"},
-        "body_old_a": {"buffer": "cloth_a4895eb44afc_body_old_a"},
-        "body_old_b": {"buffer": "cloth_a4895eb44afc_body_old_b"},
-        "body_old_c": {"buffer": "cloth_a4895eb44afc_body_old_c"},
-        "body_lo": {"buffer": "cloth_a4895eb44afc_body_lo"},
-        "body_hi": {"buffer": "cloth_a4895eb44afc_body_hi"}
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_stretch_0": {
+      "program": "cloth_a4895eb44afc_stretch_0",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "first": 0,
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_stretch_1": {
+      "program": "cloth_a4895eb44afc_stretch_1",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "first": 2,
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_stretch_2": {
+      "program": "cloth_a4895eb44afc_stretch_2",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "first": 3,
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_bend_0": {
+      "program": "cloth_a4895eb44afc_bend_0",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "first": 0,
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_contacts": {
+      "program": "cloth_a4895eb44afc_contacts",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_apply_contacts": {
+      "program": "cloth_a4895eb44afc_apply_contacts",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_count_contacts": {
+      "program": "cloth_a4895eb44afc_count_contacts",
+      "inputs": {
+        "body": {
+          "geometry": "bowl"
+        },
+        "p": {
+          "buffer": "cloth_a4895eb44afc_p"
+        },
+        "normal": {
+          "buffer": "cloth_a4895eb44afc_normal"
+        },
+        "tangent": {
+          "buffer": "cloth_a4895eb44afc_tangent"
+        },
+        "old": {
+          "buffer": "cloth_a4895eb44afc_old"
+        },
+        "velocity": {
+          "buffer": "cloth_a4895eb44afc_velocity"
+        },
+        "predicted": {
+          "buffer": "cloth_a4895eb44afc_predicted"
+        },
+        "triangles_raw": {
+          "buffer": "cloth_a4895eb44afc_triangles"
+        },
+        "mass": {
+          "buffer": "cloth_a4895eb44afc_mass"
+        },
+        "edges_raw": {
+          "buffer": "cloth_a4895eb44afc_edges"
+        },
+        "rest": {
+          "buffer": "cloth_a4895eb44afc_rest"
+        },
+        "lambda": {
+          "buffer": "cloth_a4895eb44afc_lambda"
+        },
+        "edge_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_edge_colors"
+        },
+        "stretch_compliance": {
+          "buffer": "cloth_a4895eb44afc_stretch_compliance"
+        },
+        "hinges_raw": {
+          "buffer": "cloth_a4895eb44afc_hinges"
+        },
+        "bend_rest": {
+          "buffer": "cloth_a4895eb44afc_bend_rest"
+        },
+        "bend_lambda": {
+          "buffer": "cloth_a4895eb44afc_bend_lambda"
+        },
+        "bend_colors_raw": {
+          "buffer": "cloth_a4895eb44afc_bend_colors"
+        },
+        "bend_compliance": {
+          "buffer": "cloth_a4895eb44afc_bend_compliance"
+        },
+        "incident_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_incident_offsets"
+        },
+        "incidents_raw": {
+          "buffer": "cloth_a4895eb44afc_incidents"
+        },
+        "neighbour_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbour_offsets"
+        },
+        "neighbours_raw": {
+          "buffer": "cloth_a4895eb44afc_neighbours"
+        },
+        "self_order_raw": {
+          "buffer": "cloth_a4895eb44afc_self_order"
+        },
+        "snapshot": {
+          "buffer": "cloth_a4895eb44afc_snapshot"
+        },
+        "rest_position": {
+          "buffer": "cloth_a4895eb44afc_rest_position"
+        },
+        "self_lo": {
+          "buffer": "cloth_a4895eb44afc_self_lo"
+        },
+        "self_hi": {
+          "buffer": "cloth_a4895eb44afc_self_hi"
+        },
+        "contact_status": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        },
+        "contact_key": {
+          "buffer": "cloth_a4895eb44afc_contact_key"
+        },
+        "contact_ids": {
+          "buffer": "cloth_a4895eb44afc_contact_ids"
+        },
+        "contact_weights": {
+          "buffer": "cloth_a4895eb44afc_contact_weights"
+        },
+        "contact_plane": {
+          "buffer": "cloth_a4895eb44afc_contact_plane"
+        },
+        "contact_kind": {
+          "buffer": "cloth_a4895eb44afc_contact_kind"
+        },
+        "contact_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_lambda"
+        },
+        "contact_count": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "contact_motion": {
+          "buffer": "cloth_a4895eb44afc_contact_motion"
+        },
+        "contact_tangent_lambda": {
+          "buffer": "cloth_a4895eb44afc_contact_tangent_lambda"
+        },
+        "uv": {
+          "buffer": "cloth_a4895eb44afc_uv"
+        },
+        "collider_offsets_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_offsets"
+        },
+        "collider_faces_raw": {
+          "buffer": "cloth_a4895eb44afc_collider_faces"
+        },
+        "collider_triangles": {
+          "buffer": "cloth_a4895eb44afc_collider_triangles"
+        },
+        "collider_current": {
+          "buffer": "cloth_a4895eb44afc_collider_current"
+        },
+        "collider_previous": {
+          "buffer": "cloth_a4895eb44afc_collider_previous"
+        },
+        "collider_normal": {
+          "buffer": "cloth_a4895eb44afc_collider_normal"
+        },
+        "body_a": {
+          "buffer": "cloth_a4895eb44afc_body_a"
+        },
+        "body_b": {
+          "buffer": "cloth_a4895eb44afc_body_b"
+        },
+        "body_c": {
+          "buffer": "cloth_a4895eb44afc_body_c"
+        },
+        "body_old_a": {
+          "buffer": "cloth_a4895eb44afc_body_old_a"
+        },
+        "body_old_b": {
+          "buffer": "cloth_a4895eb44afc_body_old_b"
+        },
+        "body_old_c": {
+          "buffer": "cloth_a4895eb44afc_body_old_c"
+        },
+        "body_lo": {
+          "buffer": "cloth_a4895eb44afc_body_lo"
+        },
+        "body_hi": {
+          "buffer": "cloth_a4895eb44afc_body_hi"
+        },
+        "contact_start": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        }
+      }
+    },
+    "cloth_a4895eb44afc_reserve_contacts": {
+      "program": "cloth_a4895eb44afc_reserve_contacts",
+      "inputs": {
+        "counts": {
+          "buffer": "cloth_a4895eb44afc_contact_count"
+        },
+        "offsets": {
+          "buffer": "cloth_a4895eb44afc_contact_start"
+        },
+        "required": {
+          "buffer": "cloth_a4895eb44afc_contact_status"
+        }
       }
     }
   },
@@ -1236,40 +3347,85 @@
     ]
   },
   "programs": {
-    "cloth_a4895eb44afc_integrate": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_integrate(ctx,inputs);}\n",
+    "cloth_a4895eb44afc_body_generate": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){if(contact_count_load(ctx.id.x)>0)cloth_body_contacts(ctx.id.x);}\n",
       "schedule": "simulation",
       "dispatch": 4
     },
-    "cloth_a4895eb44afc_solve": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_solve(ctx,inputs);}\n",
+    "cloth_a4895eb44afc_count_body_contacts": {
+      "source": "#define CLOTH_COUNT_ONLY\nuint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_body_contacts(ctx.id.x);}\n",
       "schedule": "simulation",
-      "dispatch": 64
+      "dispatch": 4
+    },
+    "cloth_a4895eb44afc_integrate": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_integrate(ctx,inputs);}\n",
+      "schedule": "simulation",
+      "dispatch": 4
     },
     "cloth_a4895eb44afc_publish": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_publish(ctx,inputs);}\n",
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_publish(ctx,inputs);}\n",
       "schedule": "simulation",
       "dispatch": 4
     },
     "cloth_a4895eb44afc_refit": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_collider_update(ctx.id.x,inputs,ctx.dt==0);}\n",
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_collider_update(ctx.id.x,inputs,ctx.dt==0);}\n",
       "schedule": "simulation",
       "dispatch": 64
     },
     "cloth_a4895eb44afc_snapshot": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){float3 p=p_load(ctx.id.x);if(all((asuint(p)&uint3(0x7f800000u))!=uint3(0x7f800000u)))snapshot_store(ctx.id.x,p);}\n",
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){float3 p=p_load(ctx.id.x);if(all((asuint(p)&uint3(0x7f800000u))!=uint3(0x7f800000u)))snapshot_store(ctx.id.x,p);}\n",
       "schedule": "simulation",
       "dispatch": 4
     },
     "cloth_a4895eb44afc_self_refit": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_self_refit(ctx.id.x);}\n",
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_self_refit(ctx.id.x);}\n",
       "schedule": "simulation",
       "dispatch": 64
     },
     "cloth_a4895eb44afc_self_generate": {
-      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\nstatic const uint CLOTH_VERTICES=4u;\nstatic const uint CLOTH_EDGES=5u;\nstatic const uint CLOTH_HINGES=1u;\nstatic const uint CLOTH_EDGE_COLORS=3u;\nstatic const uint CLOTH_BEND_COLORS=1u;\nstatic const uint CLOTH_ITERATIONS=32u;\nstatic const uint CLOTH_ROUNDS=8u;\nstatic const uint CLOTH_FACES=2u;\nstatic const uint SELF_LEAVES=2u;\nstatic const uint CONTACT_CAPACITY=512u;\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"cloth/solver.slang\"\n#include \"cloth/body.slang\"\n#include \"cloth/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_self_generate(ctx.id.x);}\n",
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){if(contact_count_load(ctx.id.x)>0)cloth_self_generate(ctx.id.x);}\n",
       "schedule": "simulation",
       "dispatch": 4
+    },
+    "cloth_a4895eb44afc_stretch_0": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_stretch(inputs.first+ctx.id.x,ctx.dt);}\n",
+      "schedule": "simulation",
+      "dispatch": 2
+    },
+    "cloth_a4895eb44afc_stretch_1": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_stretch(inputs.first+ctx.id.x,ctx.dt);}\n",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "cloth_a4895eb44afc_stretch_2": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_stretch(inputs.first+ctx.id.x,ctx.dt);}\n",
+      "schedule": "simulation",
+      "dispatch": 2
+    },
+    "cloth_a4895eb44afc_bend_0": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_bend(inputs.first+ctx.id.x,ctx.dt);}\n",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
+    "cloth_a4895eb44afc_contacts": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_contacts_jacobi(ctx.id.x);}\n",
+      "schedule": "simulation",
+      "dispatch": 4
+    },
+    "cloth_a4895eb44afc_apply_contacts": {
+      "source": "uint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){if(contact_count_load(ctx.id.x)>0)p_store(ctx.id.x,p_load(ctx.id.x)+snapshot_load(ctx.id.x));}\n",
+      "schedule": "simulation",
+      "dispatch": 4
+    },
+    "cloth_a4895eb44afc_count_contacts": {
+      "source": "#define CLOTH_COUNT_ONLY\nuint triangles_load(uint i){return uint(triangles_raw_load(i));}\nuint edges_load(uint i){return uint(edges_raw_load(i));}\nuint edge_colors_load(uint i){return uint(edge_colors_raw_load(i));}\nuint hinges_load(uint i){return uint(hinges_raw_load(i));}\nuint bend_colors_load(uint i){return uint(bend_colors_raw_load(i));}\nuint incident_offsets_load(uint i){return uint(incident_offsets_raw_load(i));}\nuint incidents_load(uint i){return uint(incidents_raw_load(i));}\nuint neighbour_offsets_load(uint i){return uint(neighbour_offsets_raw_load(i));}\nuint neighbours_load(uint i){return uint(neighbours_raw_load(i));}\nuint self_order_load(uint i){return uint(self_order_raw_load(i));}\nuint collider_offsets_load(uint i){return uint(collider_offsets_raw_load(i));}\nuint collider_faces_load(uint i){return uint(collider_faces_raw_load(i));}\nstatic const bool CLOTH_HAS_UV=true;\nfloat2 cloth_uv(uint i){return uv_load(i);}\n#define CLOTH_VERTICES p_count\n#define CLOTH_EDGES (edges_raw_count / 2u)\n#define CLOTH_HINGES (hinges_raw_count / 4u)\n#define CLOTH_FACES (triangles_raw_count / 3u)\n#define SELF_LEAVES (self_lo_count / 2u)\nstatic const float DAMPING=0.8;\nstatic const float SELF_MARGIN=0.0045;\nstatic const uint COLLIDER_VERTICES=1920u;\nstatic const uint BODY_TRIANGLES=640u;\nstatic const uint BODY_LEAVES=1024u;\nstatic const float THICKNESS=0.0015;\nstruct Inputs {Geometry body; uint first=0;};\nfloat3 cloth_force(uint i,float3 p,float3 v,float time){return float3(0,-9.81,0);}\n#include \"sim/soft/solver.slang\"\n#include \"sim/soft/body.slang\"\n#include \"sim/soft/self.slang\"\n\nvoid compute(ComputeContext ctx,Inputs inputs){cloth_self_generate(ctx.id.x);}\n",
+      "schedule": "simulation",
+      "dispatch": 4
+    },
+    "cloth_a4895eb44afc_reserve_contacts": {
+      "program": "sim/sparse_reserve_rows",
+      "schedule": "simulation",
+      "dispatch": 64
     }
   },
   "simulation": {
@@ -1311,7 +3467,7 @@
       "cloth_a4895eb44afc_contact_plane",
       "cloth_a4895eb44afc_contact_kind",
       "cloth_a4895eb44afc_contact_lambda",
-      "cloth_a4895eb44afc_contact_owner",
+      "cloth_a4895eb44afc_contact_start",
       "cloth_a4895eb44afc_contact_count",
       "cloth_a4895eb44afc_contact_motion",
       "cloth_a4895eb44afc_contact_tangent_lambda",
@@ -1341,37 +3497,52 @@
       "cloth_a4895eb44afc_refit",
       "cloth_a4895eb44afc_snapshot",
       "cloth_a4895eb44afc_self_refit",
+      "cloth_a4895eb44afc_count_contacts",
+      "cloth_a4895eb44afc_reserve_contacts",
       "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
+      "cloth_a4895eb44afc_stretch_0",
+      "cloth_a4895eb44afc_stretch_1",
+      "cloth_a4895eb44afc_stretch_2",
+      "cloth_a4895eb44afc_bend_0",
+      "cloth_a4895eb44afc_contacts",
+      "cloth_a4895eb44afc_apply_contacts",
       "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
-      "cloth_a4895eb44afc_snapshot",
-      "cloth_a4895eb44afc_self_refit",
-      "cloth_a4895eb44afc_self_generate",
-      "cloth_a4895eb44afc_solve",
+      "cloth_a4895eb44afc_count_body_contacts",
+      "cloth_a4895eb44afc_reserve_contacts",
+      "cloth_a4895eb44afc_body_generate",
+      "cloth_a4895eb44afc_contacts",
+      "cloth_a4895eb44afc_apply_contacts",
       "cloth_a4895eb44afc_publish"
+    ],
+    "repeats": [
+      {
+        "start": 7,
+        "end": 13,
+        "iterations": 32
+      },
+      {
+        "start": 17,
+        "end": 19,
+        "iterations": 32
+      },
+      {
+        "start": 19,
+        "end": 20,
+        "iterations": 1,
+        "grow": {
+          "count": "cloth_a4895eb44afc_contact_status",
+          "buffers": [
+            "cloth_a4895eb44afc_contact_key",
+            "cloth_a4895eb44afc_contact_ids",
+            "cloth_a4895eb44afc_contact_weights",
+            "cloth_a4895eb44afc_contact_plane",
+            "cloth_a4895eb44afc_contact_kind",
+            "cloth_a4895eb44afc_contact_lambda",
+            "cloth_a4895eb44afc_contact_motion",
+            "cloth_a4895eb44afc_contact_tangent_lambda"
+          ]
+        }
+      }
     ]
   }
 }

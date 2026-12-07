@@ -54,7 +54,7 @@ pub(crate) fn target(destinations: &[OutputDestination]) -> Result<Target> {
         let mut shared = None;
         for destination in destinations {
             destination.validate()?;
-            let raw = !crate::shot::directory_marked(&destination.file) && destination.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"));
+            let raw = crate::shot::exr_destination(&destination.file);
             ensure!(!raw || (destination.display.is_none() && destination.peak_luminance.is_none() && destination.reference_white.is_none()),
                 "EXR output is not encoded for a display; omit output.display and its luminance fields (output.color_space names its storage)");
             ensure!(raw || destination.color_space.is_none(), "output.color_space is the storage space of raw EXR output; a viewed output takes output.display");

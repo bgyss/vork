@@ -1,20 +1,54 @@
 //! Mesh-bounded media use the same compiled point evaluator and transport.
 use super::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
+use std::sync::Arc;
 use vork_slang::registry::{
     MEDIUM_CEILING_BINDING_BACK, MEDIUM_CEILING_FLAG, MEDIUM_CEILING_VALUE_BACK,
-    MEDIUM_TRACKING_BOUND_BACK,
+    MEDIUM_SPATIAL_DIRECTORY_BACK, MEDIUM_TRACKING_BOUND_BACK, MEDIUM_VACUUM_END_BACK, MEDIUM_VACUUM_START_BACK,
 };
+
+const UNKNOWN_VACUUM_INTERVAL: [f32; 2] = [f32::INFINITY, f32::NEG_INFINITY];
+
+pub(crate) struct VacuumCertificate {
+    evaluator: Arc<vork_slang::MediumBoundsEvaluator>,
+    emission_free: bool,
+    words: Vec<Option<u32>>,
+    slots: std::ops::Range<usize>,
+    offset: f32,
+    position: [[f32; 2]; 3],
+    world: Option<[[f32; 2]; 3]>,
+    destination: usize,
+}
+
+impl VacuumCertificate {
+    pub(crate) fn upload(&self, plan: &animation::Plan, time: f32, records: &wgpu::Buffer,
+        changes: &mut values::ChangeTracker,
+    ) {
+        let times = [time; 2];
+        let ranges = plan.medium_input_ranges(self.slots.clone(), times, self.offset);
+        let interval = if self.evaluator.proves_vacuum(
+            &self.words, &ranges, self.position, self.world, times, self.emission_free,
+        ) {
+            times
+        } else {
+            UNKNOWN_VACUUM_INTERVAL
+        };
+        changes.upload(records, (self.destination * 4) as u64, bytemuck::bytes_of(&interval));
+    }
+}
 
 fn append_input_record(
     words: &mut Vec<u32>, inputs: &[u32], tracking: bool, ceiling: Option<(u32, u32)>,
 ) -> u32 {
-    let prefix = if ceiling.is_some() { MEDIUM_CEILING_BINDING_BACK }
-        else if tracking { MEDIUM_TRACKING_BOUND_BACK }
+    let prefix = if tracking { MEDIUM_SPATIAL_DIRECTORY_BACK } else if ceiling.is_some() { MEDIUM_CEILING_BINDING_BACK }
         else { 0 };
     let base = words.len() + prefix;
     words.resize(base, 0);
+    if tracking {
+        words[base - MEDIUM_VACUUM_START_BACK..=base - MEDIUM_VACUUM_END_BACK]
+            .copy_from_slice(&UNKNOWN_VACUUM_INTERVAL.map(f32::to_bits));
+    }
     if let Some((binding, value)) = ceiling {
         words[base - MEDIUM_CEILING_BINDING_BACK] = binding;
         words[base - MEDIUM_CEILING_VALUE_BACK] = value;
@@ -31,9 +65,9 @@ fn medium_input_encoder_preserves_the_packed_record() {
     let value = 0.75f32.to_bits();
     assert_eq!(append_input_record(&mut words, &[23, 42], false, Some((7, value))), 4);
     assert_eq!(words, [99, 7, value, 0, 23, 42]);
-    assert_eq!(append_input_record(&mut words, &[], true, None), 7);
-    assert_eq!(append_input_record(&mut words, &[13], false, None), 8);
-    assert_eq!(words, [99, 7, value, 0, 23, 42, 0, 0, 13]);
+    assert_eq!(append_input_record(&mut words, &[], true, None), 12);
+    assert_eq!(append_input_record(&mut words, &[13], false, None), 13);
+    assert_eq!(&words[6..], &[0, f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 0, 0, 0, 0, 13]);
 }
 
 #[test]
@@ -50,26 +84,42 @@ fn staged_medium_reads_the_shared_record_offsets() {
     }
 }
 
+#[test]
+fn streamed_phase_samples_use_slot_storage_across_density_calls() {
+    let shader = include_str!("../shaders/staged_medium.slang");
+    assert!(!shader.contains("local_phase_samples"));
+    assert!(shader.contains("let at=phase_sample_address(slot)"));
+    assert!(shader.contains("let at=phase_sample_address(i)"));
+}
+
 // Small convex carriers retain their plane fast path; all others use the BVH.
 #[path = "medium_convex.rs"]
 mod convex_spike;
 
+#[path = "medium_spatial.rs"]
+mod spatial;
+pub(crate) use spatial::init_dense;
+
 pub(crate) struct Installed {
+    spatial_reservations: BTreeMap<u32, usize>,
+    emission: BTreeMap<u32, (u32,[u32;3])>,
     domains: BTreeMap<String, ((Vec3, Vec3), Option<(Vec3, Vec3)>)>,
     names: BTreeMap<String, (u32, u32)>,
     programs: BTreeMap<String, (vork_slang::MediumProgram, Vec<u32>)>,
+    motion_inputs: BTreeMap<u32, crate::dense::MotionInputs>,
 }
 /// The proofs needed to replace a finite medium without revisiting its carrier mesh.
 pub(crate) struct EditLayout {
     names: BTreeMap<String, (u32, u32)>,
     domains: BTreeMap<String, ((Vec3, Vec3), Option<(Vec3, Vec3)>)>,
     layouts: BTreeMap<String, (serde_json::Value, bool)>,
+    spatial_candidates: Vec<u32>,
     prefix: Vec<u32>,
 }
 
 impl super::Installed {
     pub(crate) fn edit_layout(&self) -> Result<Option<EditLayout>> {
-        if self.words[2] != u32::MAX || !self.inputs.is_empty()
+        if self.native.spatial_majorants || self.words[2] != u32::MAX || !self.inputs.is_empty()
             || self.instances.programs.values().any(|(program, _)| program.inputs.fields.iter()
                 .any(|field| !matches!(field.ty, vork_slang::Type::Float | vork_slang::Type::Int |
                     vork_slang::Type::Uint | vork_slang::Type::Bool | vork_slang::Type::Vector(_)))) {
@@ -77,13 +127,13 @@ impl super::Installed {
         }
         let mut prefix = self.words[..self.words[16] as usize + self.native.point_entries.len()].to_vec();
         // The immutable carrier descriptor and callable offsets are assigned after packing.
-        for i in [0, 1, 14, 15, 17] { prefix[i] = 0; }
+        for i in [0, 1, 14, 15, 17, vork_slang::registry::MEDIUM_INTERVAL_LIMIT] { prefix[i] = 0; }
         let layouts = self.instances.programs.iter().map(|(name, (p, words))| {
             let inputs = p.inputs.varying_words(words, &Default::default());
             let spectral = p.needs_spectral(&programs::abi(), &inputs)?;
             Ok((name.clone(), (serde_json::to_value(&p.inputs)?, spectral)))
         }).collect::<Result<_>>()?;
-        Ok(Some(EditLayout { names: self.instances.names.clone(), domains: self.instances.domains.clone(), layouts, prefix }))
+        Ok(Some(EditLayout { names: self.instances.names.clone(), domains: self.instances.domains.clone(), layouts, spatial_candidates: self.instances.spatial_reservations.keys().copied().collect(), prefix }))
     }
 }
 
@@ -91,7 +141,7 @@ impl EditLayout {
     pub(crate) fn contains(&self, name: &str) -> bool { self.names.contains_key(name) }
 
     pub(crate) fn replacement(&self, r: &Renderer, scene: &v2::Scene, base: &Path,
-        animation: &animation::Plan, offset: u32) -> Result<Option<(Native, Vec<(usize, u32)>)>> {
+        animation: &animation::Plan, offset: u32) -> Result<Option<(Native, Vec<(usize, u32)>, Vec<VacuumCertificate>)>> {
         let mut next = install(r, scene, None, base, &self.names.keys().cloned().collect())?;
         next.prepare_point_work(scene)?;
         let Some(layout) = next.edit_layout()? else { return Ok(None) };
@@ -99,13 +149,22 @@ impl EditLayout {
             return Ok(None);
         }
         next.instances.domains.clone_from(&self.domains);
+        // Reuse the installed admission candidates. A replacement can turn an
+        // unused reservation into a table and require a different stage key.
+        for &base in &self.spatial_candidates {
+            let directory = next.words.len();
+            next.words.resize(directory + spatial::TABLE_WORDS, 0);
+            next.instances.spatial_reservations.insert(base, directory);
+        }
         let mut words = std::mem::take(&mut next.words);
-        next.certify_inputs(scene, animation, offset, &mut words)?;
-        let writes = self.domains.keys().map(|name| {
-            let slot = self.names[name].1 as usize - MEDIUM_TRACKING_BOUND_BACK;
-            (offset as usize + slot, words[slot])
+        let (_, _, _, vacuum) = next.certify_inputs(scene, animation, offset, &mut words)?;
+        if next.native.spatial_majorants { return Ok(None); }
+        let writes = self.domains.keys().flat_map(|name| {
+            let base = self.names[name].1 as usize;
+            [MEDIUM_VACUUM_START_BACK, MEDIUM_VACUUM_END_BACK, MEDIUM_TRACKING_BOUND_BACK]
+                .map(|back| (offset as usize + base - back, words[base - back]))
         }).collect();
-        Ok(Some((next.native, writes)))
+        Ok(Some((next.native, writes, vacuum)))
     }
 }
 
@@ -141,6 +200,7 @@ pub(super) fn install(
     }
     // Header: descriptor offset/count, world program/base. All offsets are relative
     // to frame.medium.x so material records and program words stay in one table.
+    // Word MEDIUM_WORLD_GROUPS holds the world carrier's link groups once links are relocated.
     let mut words = vec![0, 0, u32::MAX, 0];
     let mut input_bindings = Vec::new();
     let animated = crate::materials::animated_inputs(scene)?;
@@ -174,7 +234,7 @@ pub(super) fn install(
     native.world_only=finite.is_empty();
     native.homogeneous=compiled.values().all(|(p,_)|p.homogeneous);
     native.finite_analytic=finite.iter().all(|name| compiled[name].0.homogeneous || scene.materials[name].program == "std/height_fog");
-    native.dense_grids_only=scene.buffers.values().any(|b|b.dims.is_some()) && scene.buffers.values().all(|b|b.grid.is_none());
+    native.dense_grids_only=!scene.geometry.values().any(v2::Geometry::publishes_sparse_grids) && scene.buffers.values().any(|b|b.dims.is_some()) && scene.buffers.values().all(|b|b.grid.is_none());
     native.scattering_free=compiled.values().all(|(p,_)|p.scattering_free);
     native.emission_free=compiled.values().all(|(p,_)|p.emission_free);
     native.time_dependent=compiled.values().any(|(p,_)|p.time_dependent);
@@ -187,7 +247,8 @@ pub(super) fn install(
     words.push(u32::from(height_fog.is_some()) | (u32::from(analytic_absorption) << 1));
     // Store reflected locations so animated inputs and stills use the same table.
     let declared = names.keys().any(|name| scene.materials[name].extinction_majorant.is_some());
-    words.resize(MEDIUM_CEILING_FLAG + 1, 0); // Callable bases, boundary encoding and program table.
+    words.resize(vork_slang::registry::MEDIUM_INTERVAL_LIMIT + 1, 0); // Callable bases, boundary encoding and program table.
+    words[vork_slang::registry::MEDIUM_INTERVAL_LIMIT] = 2;
     words[MEDIUM_CEILING_FLAG] = u32::from(declared);
     words[5] = words.len() as u32;
     for field in ["density", "falloff", "base_height", "density2", "falloff2", "base_height2", "color", "absorption_color", "color2", "absorption_color2"] {
@@ -247,7 +308,7 @@ pub(super) fn install(
     Ok(super::Installed {
         native,
         words,
-        instances: Installed { names, programs: compiled, domains: BTreeMap::new() },
+        instances: Installed { spatial_reservations: BTreeMap::new(), names, programs: compiled, domains: BTreeMap::new(), emission: BTreeMap::new(), motion_inputs: BTreeMap::new() },
         inputs: input_bindings,
     })
 }
@@ -264,6 +325,7 @@ impl super::Installed {
         source: impl Fn(u32) -> Option<&'a v2::Geometry>,
         stages: &BTreeMap<String, programs::Stages>,
         allow_convex: bool,
+        volume_motion: bool,
     ) -> Result<()> {
         let bounded=&mut self.instances;
         let bindings: BTreeMap<_, _> = materials
@@ -293,8 +355,14 @@ impl super::Installed {
                 }
             }
         }
+        // The bounded-domain endpoint and the final world endpoint may differ.
+        let mut interval_limit = 2u64;
         let mut descriptors = Vec::new();
+        let mut homogeneous_bindings = BTreeSet::new();
+        let mut emission_domains = Vec::new();
+        let mut emitting_materials = BTreeMap::new();
         let mut phased = BTreeMap::new();
+        let mut endpoints = crate::dense::Endpoints::default();
         self.native.convex = allow_convex;
         for draw in draws {
             let Some(&(material_name, (program, inputs))) = bindings.get(&draw.material) else {
@@ -310,7 +378,9 @@ impl super::Installed {
                 !draw.evaluated(),
                 "stage 1 fog does not support deformed carrier boundaries; bake a closed triangle mesh first"
             );
-            let sphere = draw.procedural_points.as_ref().is_some_and(|p| p.sphere);
+            ensure!(draw.procedural_points.as_ref().is_none_or(|p| p.primitive != crate::procedural_points::Primitive::Disc),
+                "point_shape disc is an open sheet and cannot carry a medium; use sphere points or a closed mesh");
+            let sphere = draw.procedural_points.as_ref().is_some_and(|p| p.primitive == crate::procedural_points::Primitive::Sphere);
             let mesh_triangles = if sphere {
                 None
             } else {
@@ -324,6 +394,13 @@ impl super::Installed {
                 );
                 Some(boundary_triangles(geometry)?)
             };
+            // Surface-owned media follow the optical stack for this entire leg.
+            // Each sphere has two roots, and each triangle has at most one.
+            let crossings = if interior { 0 } else if sphere {
+                2 * u64::from(draw.vertex_count)
+            } else { u64::from(draw.count / 3) };
+            interval_limit = crossings.checked_mul(u64::from(draw.instances.end - draw.instances.start))
+                .and_then(|n| interval_limit.checked_add(n)).context("medium interval limit overflows u64")?;
             let root = self.words.len() as u32;
             // A zero end offset tags a plane record. BVH records always have
             // a nonzero exclusive end.
@@ -376,26 +453,53 @@ impl super::Installed {
                     self.words.len() as u32
                 }
             };
+            let grid_box = !interior && source(draw.object).is_some_and(|g|
+                matches!(g.topology,v2::Topology::Volume) && !g.publishes_sparse_grids() && g.attributes.values().all(|name|scene.buffers[name].dims.is_some()));
+            let dims=if self.native.tracking && grid_box {
+                let entry=match emitting_materials.entry(material_name) {
+                    std::collections::btree_map::Entry::Occupied(entry)=>entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry)=>entry.insert(emitting_grid_dims(
+                        scene,material_name,&bounded.programs[material_name],animated.get(material_name))?),
+                };
+                *entry
+            } else {None};
             for object in draw.instances.clone() {
                 let time_offset=roots[object as usize].time_offset;
-                let input=if time_offset == 0. || !animated.contains_key(material_name) {inputs} else if let Some(&base)=phased.get(&(program,inputs,time_offset.to_bits())) {base} else {
-                    let (name,_,layout,_)=self.inputs.iter().find(|(name,base,_,offset)|name == material_name && *base==inputs as usize && *offset==0.).context("medium input binding")?;
-                    {
-                        let (name,layout)=(name.clone(),layout.clone());
-                        let compiled=&bounded.programs[&name];
-                        let input_base = inputs as usize;
-                        let ceiling = (self.words[MEDIUM_CEILING_FLAG] != 0).then(|| (
-                            self.words[input_base - MEDIUM_CEILING_BINDING_BACK],
-                            self.words[input_base - MEDIUM_CEILING_VALUE_BACK],
-                        ));
-                        let base = append_input_record(
-                            &mut self.words, &compiled.1, self.native.tracking && !compiled.0.homogeneous, ceiling,
-                        );
-                        self.inputs.push((name,base as usize,layout,time_offset));
-                        phased.insert((program,inputs,time_offset.to_bits()),base);
-                        base
+                let velocity = source(object)
+                    .filter(|geometry| matches!(geometry.topology, v2::Topology::Volume) && geometry.take.is_none() && volume_motion && self.native.tracking)
+                    .and_then(|geometry| geometry.attributes.get("velocity").map(|velocity| (geometry, velocity)))
+                    .filter(|(_, velocity)| scene.is_simulation_state(velocity));
+                let phase = if time_offset != 0. && animated.contains_key(material_name) { time_offset.to_bits() } else { 0 };
+                let key = (inputs, phase, velocity.map(|(geometry, velocity)| (velocity, &geometry.attributes, geometry.tile_grid.as_ref().and_then(|g|g.domain_size).map(|s|s.map(f32::to_bits)))));
+                let input = if phase == 0 && velocity.is_none() { inputs } else if let Some(&base) = phased.get(&key) {
+                    base
+                } else {
+                    let (compiled, values) = &bounded.programs[material_name];
+                    let input_base = inputs as usize;
+                    let ceiling = (self.words[MEDIUM_CEILING_FLAG] != 0).then(|| (
+                        self.words[input_base - MEDIUM_CEILING_BINDING_BACK],
+                        self.words[input_base - MEDIUM_CEILING_VALUE_BACK],
+                    ));
+                    let record = if velocity.is_some() { &values[..compiled.inputs.words] } else { values };
+                    let base = append_input_record(
+                        &mut self.words, record, self.native.tracking && !compiled.homogeneous, ceiling,
+                    );
+                    if let Some((geometry, velocity)) = velocity {
+                        let motion = crate::dense::MotionInputs::pack(
+                            scene, geometry, &scene.materials[material_name], &compiled.inputs,
+                            values, velocity, base, inputs, &mut endpoints, &mut self.words,
+                        )?;
+                        self.native.motion_grids |= motion.is_active();
+                        bounded.motion_inputs.insert(base, motion);
                     }
+                    self.inputs.push((material_name.to_owned(), base as usize, compiled.inputs.clone(), f32::from_bits(phase)));
+                    phased.insert(key, base);
+                    base
                 };
+                if self.native.homogeneous && !homogeneous_bindings.insert((program, input)) {
+                    self.native.repeated_homogeneous_binding = true;
+                }
+                emission_domains.push(dims.map(|dims|(input,dims)));
                 descriptors.extend([
                     object,
                     root,
@@ -406,10 +510,53 @@ impl super::Installed {
                 ]);
             }
         }
+        self.words[vork_slang::registry::MEDIUM_INTERVAL_LIMIT] = u32::try_from(interval_limit)
+            .context("medium carrier crossings exceed the u32 interval limit; reduce carrier geometry or instances")?;
         self.words[15]=u32::from(self.native.convex);
         self.words[0] = self.words.len() as u32;
         self.words[1] = (descriptors.len() / constants::MEDIUM_BOUND_WORDS) as u32;
         self.words.extend(descriptors);
+        self.native.volume_emitters=emission_domains.iter().any(Option::is_some);
+        if self.native.volume_emitters {
+            // Parallel directory immediately follows the carrier descriptors.
+            let directory=self.words.len();
+            self.words.resize(directory+emission_domains.len(),0);
+            for (i,entry) in emission_domains.into_iter().enumerate() {
+                let Some((input,dims))=entry else {continue};
+                let (address,_)=*bounded.emission.entry(input).or_insert_with(|| {
+                    let address=self.words.len() as u32;
+                    let width=crate::volume_emission::tile_width(dims);
+                    let tiles=dims.map(|n|n.div_ceil(width)).into_iter().product::<u32>();
+                    self.words.extend([0,dims[0],dims[1],dims[2],width]);
+                    self.words.resize(self.words.len()+2*tiles as usize,0);
+                    (address,dims)
+                });
+                self.words[directory+i]=address;
+            }
+        }
+        // Reserve stable addresses before binding. Numeric rates are installed
+        // once; dense rates are written with the corresponding grid generation.
+        let copies = bounded.names.iter().map(|(name, (_, base))| (name, *base))
+            .chain(self.inputs.iter().map(|(name,base,_,_)| (name,*base as u32)));
+        for (name,base) in copies {
+            if bounded.spatial_reservations.len() >= 32 || bounded.spatial_reservations.contains_key(&base) || !bounded.domains.contains_key(name) {continue;}
+            let (program,_) = &bounded.programs[name];
+            let mut grid = false;
+            let mut dense = false;
+            let numeric = program.inputs.fields.iter().all(|field| match field.ty {
+                vork_slang::Type::Float | vork_slang::Type::Uint | vork_slang::Type::Int | vork_slang::Type::Bool | vork_slang::Type::Vector(_) => true,
+                vork_slang::Type::FloatGrid | vork_slang::Type::VectorGrid => {
+                    grid = true;
+                    dense |= matches!(scene.materials[name].inputs.get(&field.name), Some(v2::Input::Grid(b)) if scene.buffers[&b.grid].dims.is_some());
+                    true
+                }
+                _ => false,
+            });
+            if !numeric || (grid && !dense) { continue; }
+            let address = self.words.len();
+            self.words.resize(address + spatial::TABLE_WORDS, 0);
+            bounded.spatial_reservations.insert(base,address);
+        }
         Ok(())
     }
 }
@@ -528,6 +675,45 @@ fn boundary_triangles(geometry: &geometry::Geometry) -> Result<Vec<[Vec3; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carriers_share_a_validated_medium_module() -> Result<()> {
+        let scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "render": {"settings": {"integrator": "path", "denoiser": null}},
+            "programs": {"fog": {"source": r#"
+                import vork;
+                struct Inputs { float density; };
+                MediumCoefficients medium(MediumContext ctx, Inputs inputs) {
+                    MediumCoefficients m;
+                    if (ctx.time > 1.) {
+                        m.absorption = float3(inputs.density * saturate(ctx.position.x));
+                    }
+                    return m;
+                }
+            "#}},
+            "materials": {
+                "thin": {"program": "fog", "inputs": {"density": 0.25}, "extinction_majorant": 1.},
+                "thick": {"program": "fog", "inputs": {"density": 0.75}, "extinction_majorant": 1.}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 6]},
+                {"type": "mesh", "name": "thin_carrier", "geometry": {"std": "sphere", "radius": 1},
+                 "materials": ["thin"], "translation": [-1.5, 0, 0]},
+                {"type": "mesh", "name": "thick_carrier", "geometry": {"std": "sphere", "radius": 1},
+                 "materials": ["thick"], "translation": [1.5, 0, 0]}
+            ]
+        }), Path::new("."))?;
+        let renderer = Renderer::new()?;
+        let installed = renderer.install_media_for_test(scene, Path::new("."))?;
+        let [first, second] = installed.medium_vacuum.as_slice() else {
+            bail!("expected a vacuum certificate for each carrier");
+        };
+        assert_ne!(first.words, second.words);
+        assert_ne!(first.destination, second.destination);
+        assert!(Arc::ptr_eq(&first.evaluator, &second.evaluator));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires GPU and pinned Slang"]
@@ -791,49 +977,173 @@ mod tests {
 
 
 impl super::Installed {
+    pub(crate) fn motion_inputs(&self) -> impl Iterator<Item = &crate::dense::MotionInputs> {
+        self.instances.motion_inputs.values()
+    }
+
+    pub(crate) fn needs_time_certificate(&self, scene: &v2::Scene) -> bool {
+        self.instances.domains.keys().any(|name| scene.materials[name].extinction_majorant.is_none())
+    }
+
     pub(crate) fn certify_inputs(
-        &self, scene: &v2::Scene, plan: &animation::Plan, medium_base: u32, table: &mut [u32],
-    ) -> Result<(Vec<(String, u32)>, Vec<crate::dense::Certificate>)> {
+        &mut self, scene: &v2::Scene, plan: &animation::Plan, medium_base: u32, table: &mut [u32],
+    ) -> Result<(Vec<(String, u32)>, Vec<crate::dense::Certificate>, Vec<crate::dense::TileCertificate>, Vec<VacuumCertificate>)> {
         let mut destinations = Vec::new();
         let mut certificates = Vec::new();
+        let mut emitters = Vec::new();
+        let mut majorants = Vec::new();
+        let mut vacuum = Vec::new();
+        let mut evaluators = HashMap::new();
+        let abi = programs::abi();
+        let mut evaluator_for = |name: &str| {
+            let (program, _) = &self.instances.programs[name];
+            // The compiled WGSL includes the coefficient entry name. All
+            // certificates in this installation use the same ABI.
+            let evaluator = match evaluators.entry(program.wgsl.as_str()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Arc::new(program.bounds_evaluator(&abi)?)),
+            };
+            Ok::<_, anyhow::Error>(Arc::clone(evaluator))
+        };
         let times = bound::certification_times(scene);
         let animated = crate::materials::animated_inputs(scene)?;
         let copies = self.instances.names.iter().map(|(name, (_, base))| (name, *base, 0.))
-            .chain(self.inputs.iter().filter(|(_, _, _, time)| *time != 0.)
+            .chain(self.inputs.iter().filter(|(_, base, _, time)| *time != 0. || self.instances.motion_inputs.contains_key(&(*base as u32)))
                 .map(|(name, base, _, time)| (name, *base as u32, *time)));
         for (name, base, offset) in copies {
             let (program, inputs) = &self.instances.programs[name];
             let (proof, proof_slots) = grid_proof_words(program, inputs, &animated.get(name).cloned().unwrap_or_default())?;
             let mut grids = Vec::new();
+            let mut temporal_slots = BTreeSet::new();
             for field in &program.inputs.fields {
                 if !matches!(field.ty, vork_slang::Type::FloatGrid | vork_slang::Type::VectorGrid) { continue; }
                 let Some(v2::Input::Grid(binding)) = scene.materials[name].inputs.get(&field.name) else { continue; };
                 if scene.buffers[&binding.grid].dims.is_none() { continue; }
                 let slot = inputs[field.offset];
-                destinations.push((binding.grid.clone(), medium_base + base + slot + 4));
-                grids.push((binding.grid.clone(), proof_slots[&field.name]));
+                let grid_base = self.instances.motion_inputs.get(&base).map_or(base, |motion| motion.left_base);
+                destinations.push((binding.grid.clone(), medium_base + grid_base + slot + 4));
+                let proof_slot = proof_slots[&field.name];
+                // MotionInputs::pack redirects only advected handles to a pair of snapshots.
+                let descriptor = base.wrapping_add(table[base as usize + field.offset]);
+                if table[descriptor as usize] == vork_slang::registry::TEMPORAL_GRID_TAG {
+                    temporal_slots.insert(proof_slot);
+                }
+                grids.push((binding.grid.clone(), proof_slot));
             }
             if let Some(&(bounds, world)) = self.instances.domains.get(name) {
-                if let Some(ceiling) = scene.materials[name].extinction_majorant {
-                    table[base as usize - MEDIUM_TRACKING_BOUND_BACK] = ceiling.to_bits();
-                    continue;
+                if let Some(&(directory,dims))=self.instances.emission.get(&base) {
+                    let start=(medium_base+base) as usize;
+                    emitters.push(crate::dense::TileCertificate {
+                        extinction:false, material:name.clone(), report_failure:std::sync::Once::new(),
+                        evaluator:evaluator_for(name)?, cache:Default::default(), words:proof.clone(),
+                        ranges:plan.medium_input_ranges(start..start+program.inputs.words,times,offset),
+                        grids:grids.clone(), temporal_slots:temporal_slots.clone(), destination:medium_base+directory,dims,world,times,
+                    });
                 }
                 let start = (medium_base + base) as usize;
                 let ranges = plan.medium_input_ranges(start..start + program.inputs.words, times, offset);
-                let majorant = bound::certify(program, &proof, &ranges, bounds, world, times)
-                    .with_context(|| if world.is_none() { "carrier has no certified world-space extent over its motion" } else { "finite carrier domain" })
-                    .with_context(|| format!("medium shader {:?} (material {name:?}): cannot certify extinction majorant; use supported shader operations", scene.materials[name].program))?;
+                // Grid publications can change independently of the installed inputs.
+                // Keep their support conservative until a proof covers those updates.
+                if !program.homogeneous && scene.materials[name].program != "std/height_fog" && grids.is_empty() {
+                    let position = std::array::from_fn(|i| [bounds.0[i], bounds.1[i]]);
+                    let world = world.map(|(lo, hi)| std::array::from_fn(|i| [lo[i], hi[i]]));
+                    if let Ok(evaluator) = evaluator_for(name) {
+                        let destination = base as usize - MEDIUM_VACUUM_START_BACK;
+                        if program.time_dependent || animated.contains_key(name) {
+                            vacuum.push(VacuumCertificate {
+                                evaluator, emission_free: program.emission_free, words: proof.clone(),
+                                slots: start..start + program.inputs.words, offset, position, world,
+                                destination: medium_base as usize + destination,
+                            });
+                        } else if evaluator.proves_vacuum(
+                            &proof, &ranges, position, world, [f32::MIN, f32::MAX], program.emission_free,
+                        ) {
+                            table[destination..=base as usize - MEDIUM_VACUUM_END_BACK]
+                                .copy_from_slice(&[f32::NEG_INFINITY.to_bits(), f32::INFINITY.to_bits()]);
+                        }
+                    }
+                }
+                let shader = &scene.materials[name].program;
+                let declared = scene.materials[name].extinction_majorant;
+                let majorant = match declared {
+                    Some(bound) => bound,
+                    None => bound::certify(name, shader, program, &proof, &ranges, bounds, world, times)?,
+                };
                 table[base as usize - MEDIUM_TRACKING_BOUND_BACK] = majorant.to_bits();
+                majorants.push((name.clone(), majorant));
+                // Build the spatial engine only when a normal carrier crossing
+                // offers at least four proposals per knot. This admission
+                // estimate affects cost only. The carrier ceiling is always valid.
+                let thick = world.is_some_and(|(lo, hi)| majorant * (hi - lo).min_element() > 4. * 64.);
+                if thick && let Some(&directory) = self.instances.spatial_reservations.get(&base) {
+                    // A declared ceiling applies to arbitrary seeks. When a
+                    // binding is animated, prove its spatial subbounds for all
+                    // finite times and unconstrained animated inputs as well.
+                    let unrestricted = BTreeMap::new();
+                    let (ranges, times) = if declared.is_some() && (program.time_dependent || animated.contains_key(name)) {
+                        (&unrestricted, [-f32::MAX, f32::MAX])
+                    } else { (&ranges, times) };
+                    let dense_dims = grids.iter().find_map(|(name,slot)| (!temporal_slots.contains(slot)).then(||scene.buffers[name].dims).flatten());
+                    if let Some(dims) = dense_dims && let Ok(evaluator) = evaluator_for(name) {
+                        let dst = &mut table[directory..directory+spatial::TABLE_WORDS];
+                        spatial::init_dense(dst);
+                        emitters.push(crate::dense::TileCertificate {
+                            extinction:true, material:name.clone(), report_failure:std::sync::Once::new(),
+                            evaluator, cache:Default::default(), words:proof.clone(),
+                            ranges:ranges.clone(), grids:grids.clone(), temporal_slots:temporal_slots.clone(),
+                            destination:medium_base+directory as u32+spatial::HEADER as u32, dims, world, times,
+                        });
+                        table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK]=directory as u32;
+                    } else if grids.is_empty() && let Ok(evaluator) = evaluator_for(name) && spatial::bake(&evaluator, &proof, ranges, bounds, world, times, majorant, &mut table[directory..directory+spatial::TABLE_WORDS]) {
+                        table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] = directory as u32;
+                    }
+                    self.native.spatial_majorants |= table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] != 0;
+                }
+                if declared.is_some() {continue;}
+                if grids.is_empty() {
+                    let cells = self.instances.spatial_reservations.get(&base)
+                        .filter(|_| table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] != 0)
+                        .map(|&dir| &table[dir..dir + spatial::TABLE_WORDS]);
+                    bound::warn_if_loose(name, shader, program, &proof, &ranges, bounds, world, times, majorant, cells);
+                }
                 if !grids.is_empty() {
                     certificates.push(crate::dense::Certificate {
-                        program: program.clone(), words: proof, ranges, grids,
+                        material: name.clone(), shader: shader.clone(), program: program.clone(), words: proof, ranges, grids,
                         destination: medium_base + base - MEDIUM_TRACKING_BOUND_BACK as u32, bounds, world, times,
+                        loose_checked: std::sync::Once::new(), certified: Default::default(),
                     });
                 }
             }
         }
-        Ok((destinations, certificates))
+        vork_slang::progress::medium_majorants(majorants);
+        Ok((destinations, certificates, emitters, vacuum))
     }
+}
+
+fn emitting_grid_dims(scene:&v2::Scene, name:&str, program:&(vork_slang::MediumProgram,Vec<u32>),
+    animated:Option<&BTreeSet<String>>) -> Result<Option<[u32;3]>> {
+    let (medium,words)=program;
+    if medium.homogeneous || medium.emission_free { return Ok(None); }
+    let (mut proof,slots)=grid_proof_words(medium,words,animated.unwrap_or(&BTreeSet::new()))?;
+    let mut dims=None;
+    for (field,slot) in slots {
+        let Some(v2::Input::Grid(binding))=scene.materials[name].inputs.get(&field) else {continue};
+        let Some(grid_dims)=scene.buffers[&binding.grid].dims else {continue};
+        dims.get_or_insert(grid_dims);
+        let immutable=scene.simulation.is_none() && scene.buffers[&binding.grid].data.is_some() &&
+            !scene.programs.values().any(|program|program.dispatch.is_some()) &&
+            scene.geometry.values().all(|geometry|geometry.take.is_none());
+        if !immutable {
+            // A zero over every finite grid publication remains zero after replay.
+            proof[slot+4]=Some((-f32::MAX).to_bits());
+            proof[slot+5]=Some(f32::MAX.to_bits());
+        }
+    }
+    if dims.is_some() && medium.carrier_emission_bound_with_inputs(&programs::abi(),&proof,
+        &BTreeMap::new(),[[-1.,1.];3],None,bound::certification_times(scene)).is_ok_and(|bound|bound==0.) {
+        return Ok(None);
+    }
+    Ok(dims)
 }
 
 /// The certificate consumes grid ranges, never voxel payloads. Remap only its
@@ -869,7 +1179,7 @@ fn grid_proof_words(program:&vork_slang::MediumProgram,inputs:&[u32],dynamic:&st
 // The relative allowance covers normal rounding; an absolute term per operation
 // also encloses gradual underflow and backends that flush tiny results to zero.
 // Compute the allowance in f64 and round both endpoints outward in f32.
-fn sparse_sample_range(lo:f32,hi:f32)->(f32,f32) {
+pub(crate) fn sparse_sample_range(lo:f32,hi:f32)->(f32,f32) {
     let rounding=16.*f32::EPSILON as f64*(lo.abs().max(hi.abs()) as f64)
         +32.*f32::MIN_POSITIVE as f64;
     (((lo as f64-rounding) as f32).next_down(),((hi as f64+rounding) as f32).next_up())

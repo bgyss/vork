@@ -70,7 +70,9 @@ void offsets(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     // CPU-owned and excluded ranges retain their uploaded counts.
     if(records[dispatch.blocks.w+draw*REG_CAMERA_CULL_DRAW_VEC4S+1u].z!=0u) {return;}
     let record=records[dispatch.blocks.w+draw*REG_CAMERA_CULL_DRAW_VEC4S];var total=0u;
-    for(uint first=0u;first<record.y;first+=REG_CAMERA_CULL_GROUP) {
+    let tiles=record.y/REG_CAMERA_CULL_GROUP+uint(record.y%REG_CAMERA_CULL_GROUP!=0u);
+    for(uint tile=0u;tile<tiles;tile++) {
+        let first=tile*REG_CAMERA_CULL_GROUP;
         let block=record.x+first+lane;let active=first+lane<record.y;
         let value=active?scratch[dispatch.blocks.z+block*2u]:0u;
         let sum=prefix(value,lane);

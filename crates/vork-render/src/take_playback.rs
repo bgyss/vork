@@ -5,6 +5,7 @@ use crate::{
     buffers::ProgramBuffers,
     compute::Cursor,
     install::{Draw, EvalNode, MeshRoot},
+    rigid_publication::ArchivePose,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -13,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vork_scene::{BufferType, NodeKind, Scene, Topology};
-use vork_take::{Playback, Snapshot};
+use vork_take::{Array, Playback, Snapshot};
 use vork_time::{Request, Time, exact::Germ};
 
 /// Point gathering and its history already consume a named count. Give a
@@ -34,6 +35,33 @@ pub(crate) fn prepare_counts(scene: &mut Scene) {
         });
         geometry.count = Some(count);
     }
+}
+
+/// Raster playback uses the shared sphere topology and the take's live point rows.
+pub(crate) fn point_shape(
+    source: &vork_scene::v2::Geometry,
+    buffers: &crate::buffers::SceneBuffers,
+    sides: usize,
+) -> Result<crate::geometry::Geometry> {
+    use crate::Vec3;
+    let centers = buffers.data[&source.attributes["POSITION"]].floats::<3>()?;
+    let widths = buffers.data[source.widths.as_ref().context("points require widths")?]
+        .floats::<1>()?.into_iter().map(|[width]| width).collect::<Vec<_>>();
+    ensure!(!centers.is_empty() && centers.len() == widths.len(), "point widths must match POSITION");
+    ensure!(centers.iter().flatten().all(|value| value.is_finite())
+        && widths.iter().all(|width| width.is_finite() && *width >= 0.),
+        "point positions must be finite and widths finite and nonnegative");
+    let mut shape = crate::points::shape(sides)?;
+    shape.bounds = centers.iter().zip(&widths).fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), (&center, &width)| {
+            let center = Vec3::from_array(center);
+            (lo.min(center - width * 0.5), hi.max(center + width * 0.5))
+        });
+    shape.point_centers = centers;
+    shape.point_widths = widths;
+    shape.shared_point_shape = true;
+    Ok(shape)
 }
 
 struct Target {
@@ -106,10 +134,21 @@ impl Drop for PendingUpload {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidTake(String);
+
+impl std::fmt::Display for InvalidTake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for InvalidTake {}
+
 struct Output {
+    volume: bool,
+    node_name: String,
     node: usize,
     name: String,
-    reader: Mutex<Playback>,
+    reader: Arc<Mutex<Playback>>,
+    instances: bool,
     columns: BTreeMap<String, Target>,
     count: Option<Target>,
     dims: Option<[u32; 3]>,
@@ -117,16 +156,128 @@ struct Output {
     residency: Arc<Mutex<Residency>>,
 }
 
+impl Output {
+    fn target(&self, semantic: &str) -> Result<&Target> {
+        // The implicit surface takes its sole scalar grid by role.
+        if self.dims.is_some() {
+            self.columns.values().next()
+        } else {
+            self.columns.get(semantic)
+        }.context("unknown take attribute")
+    }
+
+    /// Say when the take cannot show what its producer showed at this time.
+    fn warn_unfaithful_hold(&self, reader: &Playback, at: &Germ) -> Result<()> {
+        let problem = match reader.hold(&self.name, at)? {
+            vork_take::Hold::Faithful => return Ok(()),
+            vork_take::Hold::PastEnd { last } => format!(
+                "after the take ends at {}s, so it holds the last sample. Publish the take with a render.duration \
+                 that covers this render", last.as_f64()),
+            vork_take::Hold::Unrecorded { held } => format!(
+                "which the take did not record, so it holds the sample at {}s. This output is exact only at its \
+                 recorded times, because something other than the simulation changes it between ticks or the take \
+                 predates per-tick recording. Where motion blur needs it between those times, render its producer \
+                 live instead of playing the take",
+                held.as_f64()),
+        };
+        crate::warnings::first_approximation("take_sample_held",
+            serde_json::json!({"node": self.node_name, "output": self.name}),
+            format!("Node {:?} plays take output {:?} at t={}s, {problem}.", self.node_name, self.name, at.numeric()?));
+        Ok(())
+    }
+
+    fn is_indices(&self, array: &Array) -> bool {
+        !self.instances && array.semantic == "indices"
+    }
+
+    fn admit_columns<'a>(
+        &self,
+        topology: &vork_take::Topology,
+        columns: impl ExactSizeIterator<Item = &'a Array> + Clone,
+    ) -> Result<u64> {
+        use vork_take::Topology;
+        match (topology, self.dims, &self.indices, self.instances) {
+            (Topology::Grid { dimensions, .. }, Some(dims), None, false) => {
+                ensure!(*dimensions == dims, "take grid dimensions differ for {}", self.name);
+            }
+            (Topology::Points, None, None, false)
+            | (Topology::Triangles, None, Some(_), false)
+            | (Topology::Instances { .. }, None, None, true) => {}
+            _ => anyhow::bail!("take topology differs for {}", self.name),
+        }
+        ensure!(
+            columns.len() == self.columns.len() + usize::from(self.indices.is_some()),
+            "take column count differs for {}", self.name
+        );
+        let live = columns.clone().find(|array| !self.is_indices(array))
+            .context("empty take sample")?.count;
+        let mut seen = BTreeSet::new();
+        for array in columns {
+            if self.is_indices(array) {
+                let indices = self.indices.as_ref().context("unexpected take triangle indices")?;
+                ensure!(
+                    seen.insert(array.semantic.as_str()) && array.scalar == vork_take::Scalar::U32
+                        && array.components == 1 && array.count == indices.len() as u64,
+                    "take index topology differs from installed mesh {}", self.name
+                );
+                continue;
+            }
+            ensure!(
+                array.count == live && seen.insert(array.semantic.as_str()),
+                "inconsistent take columns"
+            );
+            let target = self.target(&array.semantic)?;
+            ensure!(
+                array.scalar == crate::take_capture::scalar_type(target.element)
+                    && usize::from(array.components) == target.element.width(),
+                "take type differs for {}", target.name
+            );
+            if self.dims.is_some() || self.indices.is_some() || self.instances {
+                ensure!(live == u64::from(target.capacity), "incomplete take geometry");
+            } else {
+                ensure!(live <= u64::from(target.capacity),
+                    "take count or stride differs from buffer {}", target.name);
+            }
+        }
+        Ok(live)
+    }
+
+    fn invalid_take(&self, attribute: &str, time: Time, problem: &str, detail: impl std::fmt::Display) -> anyhow::Error {
+        crate::failure::scene(InvalidTake(format!(
+            "node {:?}, attribute {attribute:?}: the simulation produced {problem} at t={}s ({detail}). Republish after fixing simulation output {:?}",
+            self.node_name, time.as_f64(), self.name
+        )).into())
+    }
+
+    fn check_column(&self, array: &vork_take::Array, bytes: &[u8], time: Time) -> Result<()> {
+        if let Some((element, component, value)) = array.invalid_component(bytes) {
+            let problem = if value.is_finite() { "a negative width" } else { "non-finite values" };
+            return Err(self.invalid_take(&array.semantic, time, problem,
+                format_args!("element {element}, component {component}")));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Takes {
     animation: Arc<animation::Plan>,
     outputs: Vec<Output>,
     names: BTreeSet<String>,
     pub canonical_inputs: bool,
+    load_ns: std::sync::atomic::AtomicU64,
 }
+/// Columns that can supply canonical simulation input during replay.
+pub(crate) fn simulation_bindings(scene: &Scene) -> impl Iterator<Item = &String> {
+    scene.compute_materials()
+        .filter(|(_, _, program)| program.schedule == Some(vork_scene::v2::ComputeSchedule::Simulation))
+        .flat_map(|(_, material, _)| material.buffer_inputs().map(|(_, name)| name))
+}
+
 impl Takes {
     pub fn install(
         scene: &Scene,
         base: &Path,
+        opened: &crate::footage::Opened,
         buffer_data: &crate::buffers::SceneBuffers,
         nodes: &[EvalNode],
         roots: &[MeshRoot],
@@ -136,80 +287,135 @@ impl Takes {
     ) -> Result<Option<Self>> {
         let mut outputs = Vec::new();
         let mut names = BTreeSet::new();
-        for draw in draws {
-            let root = &roots[draw.object as usize];
-            let NodeKind::Mesh { geometry, .. } = &nodes[root.node].node.kind else {
-                continue;
+        let mut load_ns = 0;
+        let mut readers = BTreeMap::new();
+        for node in draws.iter().map(|draw| roots[draw.object as usize].node).collect::<BTreeSet<_>>() {
+            let mesh = &nodes[node].node;
+            let NodeKind::Mesh { geometry, instances, .. } = &mesh.kind else { continue; };
+            let Some(g) = scene.geometry.get(geometry) else { continue; };
+            let mut add = |spec: (&str, &Option<String>, &Option<String>),
+                           columns: Vec<(&str, &String)>, count: Option<&String>,
+                           dims, indices, instances| -> Result<()> {
+                let (file, generation, name) = spec;
+                let path = base.join(file);
+                let generation = generation.as_deref().context("take generation")?;
+                let name = name.as_deref().context("take output")?;
+                let start = std::time::Instant::now();
+                let reader = match readers.entry((path.clone(), generation.to_owned())) {
+                    std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let reader = if opened.held(&path)?.is_some() {
+                            let archive = opened.take(&path)?;
+                            ensure!(archive.generation() == generation, "take generation mismatch");
+                            Playback::Native(archive)
+                        } else {
+                            ensure!(scene.export_snapshot.is_none(), "take {} was not admitted for export", path.display());
+                            Playback::open(&path, generation)?
+                        };
+                        Arc::clone(entry.insert(Arc::new(Mutex::new(reader))))
+                    }
+                };
+                {
+                    let reader = reader.lock().unwrap();
+                    let zero = Germ::point(Time::ZERO.exact());
+                    reader.held_time(name, &zero)?;
+                    if instances {
+                        let Playback::Native(archive) = &*reader else {
+                            anyhow::bail!("rigid instance playback requires a native .vtake archive");
+                        };
+                        ensure!(matches!(archive.topology(name, &zero)?, vork_take::Topology::Instances { .. }),
+                            "take output {name:?} does not contain rigid instances");
+                        ensure!(archive.has_column(name, &zero, "turn")?,
+                            "take output {name:?}: this take was published before rigid takes recorded per-tick turn; publish it again");
+                    }
+                }
+                load_ns += start.elapsed().as_nanos() as u64;
+                let mut target = |name: &String| -> Result<Target> {
+                    ensure!(names.insert(name.clone()), "take playback destinations must be distinct: {name}");
+                    let binding = buffers.bindings.get(name)
+                        .with_context(|| format!("missing GPU destination {name}"))?;
+                    let pages = binding.spans.iter()
+                        .map(|s| (buffers.storage[s.page as usize].clone(), s.clone())).collect();
+                    Ok(Target {
+                        name: name.clone(),
+                        element: scene.buffers[name].element_type,
+                        capacity: binding.count,
+                        pages,
+                    })
+                };
+                let columns = columns.into_iter().map(|(key, name)| Ok((key.to_owned(), target(name)?)))
+                    .collect::<Result<_>>()?;
+                let count = count.map(target).transpose()?;
+                outputs.push(Output {
+                    node_name: mesh.name.clone(),
+                    volume: !instances && matches!(g.topology,Topology::Volume),
+                    node, name: name.into(), reader, columns, count, dims, indices, instances,
+                    residency: Default::default(),
+                });
+                Ok(())
             };
-            let Some(g) = scene.geometry.get(geometry) else {
-                continue;
-            };
-            let Some(path) = &g.take else {
-                continue;
-            };
-            if outputs.iter().any(|o: &Output| o.node == root.node) {
-                continue;
+            if let Some(file) = &g.take {
+                let dims = matches!(g.topology, Topology::Implicit)
+                    .then(|| scene.buffers[g.attributes.values().next().unwrap()].dims).flatten();
+                let indices = matches!(g.topology, Topology::Triangles)
+                    .then(|| crate::take_capture::triangle_indices(g, buffer_data)).transpose()?;
+                add((file, &g.generation, &g.output), g.take_columns().collect(), g.count.as_ref(), dims, indices, false)
+                    .with_context(|| format!("node {:?}, take {}", mesh.name, base.join(file).display()))?;
             }
-            let mut target = |name: &String| -> Result<Target> {
-                ensure!(
-                    names.insert(name.clone()),
-                    "take playback destinations must be distinct: {name}"
-                );
-                let binding = buffers
-                    .bindings
-                    .get(name)
-                    .with_context(|| format!("missing GPU destination {name}"))?;
-                let pages = binding
-                    .spans
-                    .iter()
-                    .map(|s| (buffers.storage[s.page as usize].clone(), s.clone()))
-                    .collect();
-                Ok(Target {
-                    name: name.clone(),
-                    element: scene.buffers[name].element_type,
-                    capacity: binding.count,
-                    pages,
-                })
-            };
-            let columns = g.take_columns()
-                .map(|(semantic, name)| Ok((semantic.to_owned(), target(name)?)))
-                .collect::<Result<_>>()?;
-            let dims = if matches!(g.topology, Topology::Implicit) {
-                scene.buffers[g.attributes.values().next().unwrap()].dims
-            } else {
-                None
-            };
-            let count = g.count.as_ref().map(target).transpose()?;
-            let reader = Playback::open(
-                &base.join(path),
-                g.generation.as_deref().context("take generation")?,
-            )?;
-            let name = g.output.clone().context("take output")?;
-            reader.held_time(&name, &Germ::point(Time::ZERO.exact()))?;
-            outputs.push(Output {
-                node: root.node,
-                name,
-                reader: Mutex::new(reader),
-                columns,
-                count,
-                dims,
-                indices: matches!(g.topology, Topology::Triangles)
-                    .then(|| crate::take_capture::triangle_indices(g, buffer_data))
-                    .transpose()?,
-                residency: Default::default(),
-            });
+            if let Some(inst) = instances && let Some(file) = &inst.take {
+                add((file, &inst.generation, &inst.output), inst.take_columns().collect(), None, None, None, true)
+                    .with_context(|| format!("node {:?}, take {}", mesh.name, base.join(file).display()))?;
+            }
         }
         let canonical_inputs = scene.compute_materials().any(|(_, material, _)| {
             material.buffer_inputs().any(|(_, buffer)| names.contains(buffer))
                 || material.inputs.values().any(|input| matches!(input, vork_scene::Input::Geometry(binding)
-                    if outputs.iter().any(|o| nodes[o.node].node.name == binding.geometry)))
+                    if outputs.iter().any(|o| !o.instances && nodes[o.node].node.name == binding.geometry)))
         });
         Ok((!outputs.is_empty()).then_some(Self {
             canonical_inputs,
             animation,
             outputs,
             names,
+            load_ns: load_ns.into(),
         }))
+    }
+
+    pub fn volume_channels(&self,time:&Request) -> Result<Vec<(String,crate::sparse_volume::Channel)>> {
+        let mut result=Vec::new();
+        self.visit(time,|o,at| {
+            if !o.volume {return Ok(());}
+            let mut reader=o.reader.lock().unwrap();
+            o.warn_unfaithful_hold(&reader,at)?;
+            let sample=reader.read(&o.name,at)?;
+            ensure!(matches!(sample.topology,vork_take::Topology::SparseVolume{..}),"take output {} requires sparse volume channels",o.name);
+            ensure!(sample.arrays.len()==o.columns.len(),"sparse take channel count differs for {}",o.name);
+            let mut seen=BTreeSet::new();
+            for (array,bytes) in sample.arrays {
+                let name=array.semantic;
+                ensure!(seen.insert(name.clone()) && array.scalar==vork_take::Scalar::U32 && array.components==1,
+                    "invalid sparse take column {name}");
+                let target=o.columns.get(&name).context("unknown sparse take channel")?;
+                let grid = crate::vdb::Grid::raw(&bytes, &name, target.element.width() as u32)
+                    .map_err(|error| match error.downcast_ref::<crate::vdb::NonFinite>() {
+                        Some(cause) => o.invalid_take(&name, sample.time, "non-finite values", cause),
+                        None => error,
+                    })?;
+                result.push((target.name.clone(),crate::sparse_volume::Channel{name,words:grid.words.to_vec(),range:grid.range}));
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    pub fn load_ms(&self) -> f64 {
+        self.load_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_000_000.
+    }
+
+    pub fn has_destination(&self, name: &str) -> bool { self.names.contains(name) }
+
+    pub fn has_instance_destination(&self, name: &str) -> bool {
+        self.outputs.iter().any(|output| output.instances && output.columns.values().any(|target| target.name == name))
     }
 
     pub fn varies(&self, names: &BTreeSet<String>) -> bool {
@@ -219,6 +425,9 @@ impl Takes {
     pub fn publish_sources(&self, cursor: &mut Cursor) {
         for name in &self.names {
             cursor.publish_source(name);
+        }
+        if self.outputs.iter().any(|o| o.instances) {
+            cursor.publish_placement();
         }
     }
 
@@ -251,6 +460,62 @@ impl Takes {
             Ok(())
         })
     }
+    /// Stage the certified upper endpoints for this shutter sample. The
+    /// held tick stays in the ordinary take destinations and pose history.
+    pub fn rigid_upper(
+        &self,
+        time: &Request,
+        enabled: bool,
+        poses: &BTreeMap<usize, ArchivePose>,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        upper: &wgpu::Buffer,
+    ) -> Result<()> {
+        for pose in poses.values() {
+            encoder.clear_buffer(upper, pose.weight * 4, Some(4));
+        }
+        if !enabled {
+            return Ok(());
+        }
+        self.visit(time, |output, at| {
+            let Some(pose) = poses.get(&output.node).filter(|_| output.instances) else { return Ok(()); };
+            let mut reader = output.reader.lock().unwrap();
+            let Playback::Native(reader) = &mut *reader else { unreachable!("native take admitted at install"); };
+            let Some((next, weight)) = reader.interval(&output.name, at)? else { return Ok(()); };
+            let next_time = next;
+            let next = Germ::point(next_time.exact());
+            let vork_take::Topology::Instances { certified } = reader.topology(&output.name, &next)? else {
+                anyhow::bail!("take topology differs for {}", output.name);
+            };
+            if !certified {
+                return Ok(());
+            }
+            let start = std::time::Instant::now();
+            for endpoint in [at, &next] {
+                let sample = reader.sample(&output.name, endpoint)?;
+                output.admit_columns(sample.topology(), sample.columns())?;
+            }
+            let held_ids = reader.read_column(&output.name, at, "id")?;
+            let next_ids = reader.read_column(&output.name, &next, "id")?;
+            ensure!(held_ids.1 == next_ids.1, "rigid take {} changed row identities during an advance", output.name);
+            // The interpolation reads the upper centre and the advance's turn.
+            // The placement bridge checks both, as it does for live poses.
+            let mut bytes = Vec::with_capacity((1 + pose.rows as usize * 6) * 4);
+            bytes.extend_from_slice(&weight.to_le_bytes());
+            for (key, width) in [("POSITION", 3), ("turn", 3)] {
+                let (array, data) = reader.read_column(&output.name, &next, key)?;
+                ensure!(array.scalar == vork_take::Scalar::F32 && array.components == width
+                    && array.count == u64::from(pose.rows), "take {} has invalid upper {key} rows", output.name);
+                output.check_column(&array, &data, next_time)?;
+                bytes.extend_from_slice(&data);
+            }
+            let staging = crate::init(device, "rigid take shutter pose", &bytes, wgpu::BufferUsages::COPY_SRC);
+            encoder.copy_buffer_to_buffer(&staging, 0, upper, pose.weight * 4, bytes.len() as u64);
+            self.load_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
     pub fn upload(
         &self,
         time: &Request,
@@ -259,92 +524,111 @@ impl Takes {
         cursor: &mut Cursor,
     ) -> Result<()> {
         self.visit(time, |o, at| {
+            if o.volume {return Ok(());}
             let mut reader = o.reader.lock().unwrap();
+            o.warn_unfaithful_hold(&reader, at)?;
             let held = reader.held_time(&o.name, at)?;
             {
                 let residency = o.residency.lock().unwrap();
                 if residency.pending == 0 && residency.submitted == Some(held) { return Ok(()); }
             }
-            let Snapshot {
-                time,
-                topology,
-                arrays,
-            } = reader.read(&o.name, at)?;
-            match (topology, o.dims, &o.indices) {
-                (vork_take::Topology::Grid { dimensions, .. }, Some(d), None) => ensure!(
-                    dimensions == d,
-                    "take grid dimensions differ for {}",
-                    o.name
-                ),
-                (vork_take::Topology::Points, None, None)
-                | (vork_take::Topology::Triangles, None, Some(_)) => {}
-                _ => anyhow::bail!("take topology differs for {}", o.name),
-            }
-            let live = arrays
-                .iter()
-                .find(|(column, _)| column.semantic != "indices")
-                .context("empty take sample")?
-                .0
-                .count;
-            ensure!(
-                arrays.len() == o.columns.len() + usize::from(o.indices.is_some()),
-                "take column count differs for {}",
-                o.name
-            );
-            let mut seen = BTreeSet::new();
-            for (array, bytes) in arrays {
-                if array.semantic == "indices" {
-                    let indices = o
-                        .indices
-                        .as_ref()
-                        .context("unexpected take triangle indices")?;
-                    ensure!(
-                        seen.insert(array.semantic)
-                            && array.scalar == vork_take::Scalar::U32
-                            && array.components == 1
-                            && array.count == indices.len() as u64
-                            && bytes
-                                .chunks_exact(4)
-                                .zip(indices.iter())
-                                .all(|(b, &index)| b == index.to_le_bytes()),
-                        "take index topology differs from installed mesh {}",
-                        o.name
-                    );
-                    continue;
+            let start = std::time::Instant::now();
+            let mut upload = |arrays: &mut dyn Iterator<Item = Result<(Array, Vec<u8>)>>| -> Result<()> {
+                for column in arrays {
+                    let (array, bytes) = column?;
+                    if o.is_indices(&array) {
+                        let indices = o.indices.as_ref().context("unexpected take triangle indices")?;
+                        ensure!(
+                            bytes.chunks_exact(4).zip(indices.iter()).all(|(b, &index)| b == index.to_le_bytes()),
+                            "take index topology differs from installed mesh {}", o.name
+                        );
+                        continue;
+                    }
+                    let target = o.target(&array.semantic)?;
+                    o.check_column(&array, &bytes, held)?;
+                    target.upload(device, encoder, &bytes, array.count)?;
+                    cursor.publish_source(&target.name);
                 }
-                ensure!(
-                    array.count == live && seen.insert(array.semantic.clone()),
-                    "inconsistent take columns"
-                );
-                // The implicit surface consumes its sole scalar grid by role,
-                // including when the destination gives that grid another name.
-                let target = if o.dims.is_some() {
-                    o.columns.values().next()
-                } else {
-                    o.columns.get(&array.semantic)
-                }.context("unknown take attribute")?;
-                let scalar = crate::take_capture::scalar_type(target.element);
-                ensure!(
-                    array.scalar == scalar
-                        && usize::from(array.components) == target.element.width(),
-                    "take type differs for {}",
-                    target.name
-                );
-                if o.dims.is_some() || o.indices.is_some() {
-                    ensure!(
-                        live == u64::from(target.capacity),
-                        "incomplete take geometry"
-                    );
+                Ok(())
+            };
+            let live = match &mut *reader {
+                Playback::Native(reader) => {
+                    let mut sample = reader.sample(&o.name, at)?;
+                    let live = o.admit_columns(sample.topology(), sample.columns())?;
+                    upload(&mut sample.read_columns())?;
+                    live
                 }
-                target.upload(device, encoder, &bytes, live)?;
-                cursor.publish_source(&target.name);
-            }
+                Playback::Interchange(reader) => {
+                    let Snapshot { topology, arrays, .. } = reader.read(&o.name, at)?;
+                    let live = o.admit_columns(&topology, arrays.iter().map(|(array, _)| array))?;
+                    upload(&mut arrays.into_iter().map(Ok))?;
+                    live
+                }
+            };
             if let Some(target) = &o.count {
                 target.upload(device, encoder, &u32::try_from(live)?.to_le_bytes(), 1)?;
                 cursor.publish_source(&target.name);
             }
-            PendingUpload::record(&o.residency, encoder, time);
+            if o.instances {
+                cursor.publish_placement();
+            }
+            PendingUpload::record(&o.residency, encoder, held);
+            self.load_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vork_take::{Scalar, Topology, Writer};
+
+    #[test]
+    fn native_point_columns_are_admitted_before_reading_payloads() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("points.vtake");
+        let mut writer = Writer::new(directory.path(), "generation".into())?;
+        let position = Array { scalar: Scalar::F32, components: 3, count: 1, semantic: "POSITION".into() };
+        let width = Array { scalar: Scalar::F32, components: 1, count: 1, semantic: "width".into() };
+        writer.append("points", Time::ZERO, Topology::Points, &[
+            (position.clone(), &[0; 12]),
+            (width.clone(), &[0; 4]),
+        ])?;
+        writer.append("points", Time::integer(1), Topology::Points, &[
+            (position.clone(), &[0; 12]),
+            (position.clone(), &[0; 12]),
+        ])?;
+        writer.append("points", Time::integer(2), Topology::Points, &[
+            (Array { count: 2, ..position }, &[0; 24]),
+            (Array { count: 2, ..width }, &[0; 8]),
+        ])?;
+        writer.publish(&path)?;
+
+        let reader = Arc::new(Mutex::new(Playback::open(&path, "generation")?));
+        let target = |name: &str, element| Target {
+            name: name.into(), element, capacity: 1, pages: Vec::new(),
+        };
+        let output = Output {
+            volume: false, node_name: "node".into(), node: 0, name: "points".into(),
+            reader: Arc::clone(&reader), instances: false, count: None, dims: None,
+            indices: None, residency: Default::default(),
+            columns: BTreeMap::from([
+                ("POSITION".into(), target("position", BufferType::Vec3)),
+                ("width".into(), target("width", BufferType::F32)),
+            ]),
+        };
+        let mut reader = reader.lock().unwrap();
+        let Playback::Native(reader) = &mut *reader else { unreachable!() };
+        let at = |tick| Germ::point(Time::integer(tick).exact());
+        let mut sample = reader.sample("points", &at(0))?;
+        assert_eq!(output.admit_columns(sample.topology(), sample.columns())?, 1);
+        assert_eq!(sample.read_columns().next().unwrap()?.0.semantic, "POSITION");
+        for (tick, expected) in [(1, "inconsistent take columns"), (2, "take count or stride")] {
+            let sample = reader.sample("points", &at(tick))?;
+            let error = output.admit_columns(sample.topology(), sample.columns()).unwrap_err();
+            assert!(error.to_string().starts_with(expected), "{error:#}");
+        }
+        Ok(())
     }
 }

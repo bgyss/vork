@@ -7,6 +7,21 @@ use vork_scene::{NodeKind, v2};
 
 pub(super) type Bounds = (Vec3, Vec3);
 
+/// What a mesh node draws, as CPU answers see it.
+pub(super) enum Surface {
+    /// Triangle corners, three per triangle.
+    Triangles(Vec<[f32; 3]>),
+    /// Corners of boxes enclosing geometry without CPU triangles, named by its kind.
+    Enclosed(&'static str, Vec<[f32; 3]>),
+}
+impl Surface {
+    fn points(self) -> Vec<[f32; 3]> {
+        match self {
+            Self::Triangles(points) | Self::Enclosed(_, points) => points,
+        }
+    }
+}
+
 pub(super) fn include(bounds: &mut Option<Bounds>, p: Vec3) -> Result<()> {
     ensure!(
         p.is_finite(),
@@ -171,7 +186,7 @@ fn read_skin_columns(
 impl CpuScene {
     fn authored_buffer(&self, name: &str) -> Result<&buffers::AttributeData> {
         ensure!(
-            !crate::compute::writes_buffer(&self.scene, name),
+            !self.scene.writes_buffer(name),
             "not built yet: this answer needs the GPU program writing buffer {name:?}"
         );
         self.buffers
@@ -207,10 +222,8 @@ impl CpuScene {
         pose: &Pose,
         instance: Option<usize>,
     ) -> Result<Vec<(Mat4, f32)>> {
-        let NodeKind::Mesh {
-            instances: Some(definition),
-            ..
-        } = &pose.nodes[node].node.kind
+        let (NodeKind::Mesh { instances: Some(definition), .. }
+            | NodeKind::Node { instances: Some(definition) }) = &pose.nodes[node].node.kind
         else {
             ensure!(
                 instance.is_none(),
@@ -226,7 +239,21 @@ impl CpuScene {
             self.authored_buffer(name)?;
         }
         let transforms = buffers::instance_transforms(definition, &self.buffers)?;
-        let capacity = transforms.len();
+        let count = self.live_instance_count(definition, transforms.len())?;
+        if let Some(i) = instance {
+            ensure!(i < count, "ask: instance is outside the live count");
+        }
+        let offsets = self.instance_offsets(definition)?;
+        Ok(transforms
+            .into_iter()
+            .take(count)
+            .enumerate()
+            .filter(|(i, _)| instance.is_none_or(|wanted| wanted == *i))
+            .map(|(i, m)| (m, offsets.as_ref().map_or(0., |v| v[i][0])))
+            .collect())
+    }
+
+    fn live_instance_count(&self, definition: &vork_scene::Instances, capacity: usize) -> Result<usize> {
         let count = definition
             .count
             .as_ref()
@@ -237,24 +264,46 @@ impl CpuScene {
             count <= capacity,
             "ask: instance count exceeds capacity; reduce the authored count"
         );
-        if let Some(i) = instance {
-            ensure!(i < count, "ask: instance is outside the live count");
-        }
-        let offsets = definition
+        Ok(count)
+    }
+
+    fn instance_offsets(&self, definition: &vork_scene::Instances) -> Result<Option<Vec<[f32; 1]>>> {
+        definition
             .attributes
             .get("time_offset")
             .map(|name| self.authored_buffer(name)?.floats::<1>())
-            .transpose()?;
-        Ok(transforms
-            .into_iter()
-            .take(count)
-            .enumerate()
-            .filter(|(i, _)| instance.is_none_or(|wanted| wanted == *i))
-            .map(|(i, m)| (m, offsets.as_ref().map_or(0., |v| v[i][0])))
-            .collect())
+            .transpose()
+    }
+
+    /// Candidate rows in their own clocks, before asking for placement data.
+    pub(super) fn ray_instance_times(&self, definition: &vork_scene::Instances) -> Result<Vec<(usize, f32)>> {
+        let capacity = buffers::instance_count(definition, &self.buffers)?;
+        let offsets = self.instance_offsets(definition)?;
+        // With shifted clocks, the capacity is enough to rule out a wholly hidden
+        // mesh even if only the GPU knows its live count.
+        let count = if offsets.is_some()
+            && definition.count.as_ref().is_some_and(|name| self.scene.writes_buffer(name))
+        {
+            capacity
+        } else {
+            self.live_instance_count(definition, capacity)?
+        };
+        Ok((0..count).map(|i| (i, offsets.as_ref().map_or(0., |v| v[i][0]))).collect())
+    }
+
+    pub(super) fn ray_instance_transforms(&self, definition: &vork_scene::Instances) -> Result<buffers::InstanceTransforms<'_>> {
+        if let Some(name) = &definition.count {
+            self.authored_buffer(name)?;
+        }
+        buffers::InstanceTransforms::new(definition, |name| self.authored_buffer(name))
     }
 
     fn native_points(&self, node: usize, pose: &Pose, plans: &mut std::collections::HashMap<String, vork_mesh::Plan>) -> Result<Vec<[f32; 3]>> {
+        Ok(self.native_surface(node, pose, plans)?.points())
+    }
+
+    /// What a mesh node draws, in its own space; nothing for other nodes.
+    pub(super) fn native_surface(&self, node: usize, pose: &Pose, plans: &mut std::collections::HashMap<String, vork_mesh::Plan>) -> Result<Surface> {
         let NodeKind::Mesh {
             geometry: name,
             skin: binding,
@@ -263,7 +312,7 @@ impl CpuScene {
             ..
         } = &pose.nodes[node].node.kind
         else {
-            return Ok(Vec::new());
+            return Ok(Surface::Triangles(Vec::new()));
         };
         for material in materials {
             self.displacement(material)?;
@@ -277,12 +326,13 @@ impl CpuScene {
             // extraction or a claim about occupied voxels.
             for buffer in source.attributes.values() {
                 ensure!(
-                    !crate::compute::writes_buffer(&self.scene, buffer),
+                    !self.scene.writes_buffer(buffer),
                     "not built yet: this answer needs the GPU program writing buffer {buffer:?}"
                 );
             }
             let geometry = buffers::geometry_v2(&self.scene, name, &self.buffers, &[], 0, None)?;
-            return Ok(corners(geometry.bounds).map(|p| p.to_array()).to_vec());
+            let kind = if matches!(source.topology, v2::Topology::Implicit) { "implicit" } else { "volume" };
+            return Ok(Surface::Enclosed(kind, corners(geometry.bounds).map(|p| p.to_array()).to_vec()));
         }
         for name in source
             .attributes
@@ -296,9 +346,9 @@ impl CpuScene {
         if matches!(source.topology, v2::Topology::Curves) {
             self.authored_buffer(source.curve_vertex_counts.as_deref().context("missing curve counts")?)?;
             let curves = buffers::curve_geometry(source, &self.buffers)?;
-            return Ok(curves.span_bounds().flat_map(|(lo, hi)|
+            return Ok(Surface::Enclosed("curves", curves.span_bounds().flat_map(|(lo, hi)|
                 corners((Vec3::from_array(lo), Vec3::from_array(hi))).map(|v| v.to_array())
-            ).collect());
+            ).collect()));
         }
         if !matches!(source.topology, v2::Topology::Triangles) {
             // Widths describe diameter. Their enclosing cubes conservatively contain the
@@ -320,7 +370,7 @@ impl CpuScene {
                 .transpose()?
                 .unwrap_or(positions.len());
             ensure!(count <= positions.len(), "point count exceeds capacity");
-            return Ok(positions
+            return Ok(Surface::Enclosed("points", positions
                 .into_iter()
                 .zip(widths)
                 .take(count)
@@ -329,7 +379,7 @@ impl CpuScene {
                     corners((p - Vec3::splat(w[0] * 0.5), p + Vec3::splat(w[0] * 0.5)))
                         .map(|v| v.to_array())
                 })
-                .collect());
+                .collect()));
         }
         let mut positions = self
             .authored_buffer(&source.attributes["POSITION"])?
@@ -409,7 +459,11 @@ impl CpuScene {
                     #[cfg(test)]
                     CAGE_BUILDS.set(CAGE_BUILDS.get() + 1);
                     let rest = buffers::geometry_v2(&self.scene, name, &self.buffers, &[], 0, None)?;
-                    let (plan, _) = crate::subdivision::control_plan(&self.buffers, source, &rest, &indices)?;
+                    let room = vork_limits::host::Budget::new(
+                        usize::try_from(crate::subdivision::host_budget()).unwrap_or(usize::MAX),
+                    );
+                    let admission = crate::subdivision::plan_admission(&room);
+                    let (plan, _) = crate::subdivision::control_plan(&self.buffers, source, &rest, &indices, &admission)?;
                     entry.insert(plan)
                 }
             };
@@ -420,10 +474,23 @@ impl CpuScene {
             indices.len() % 3 == 0 && indices.iter().all(|&i| (i as usize) < positions.len()),
             "invalid triangle indices"
         );
-        Ok(indices.into_iter().map(|i| positions[i as usize]).collect())
+        Ok(Surface::Triangles(indices.into_iter().map(|i| positions[i as usize]).collect()))
     }
 
     fn imported_points(&self, asset: usize, local: usize, pose: &Pose) -> Result<Vec<[f32; 3]>> {
+        if self.imports[asset].document.nodes().nth(local).context("unknown imported node")?.mesh().is_none() {
+            return Ok(Vec::new());
+        }
+        self.imported_triangles(asset, local, &self.asset_pose(asset, pose))
+    }
+
+    /// An asset's own nodes, sampled with the scene pose.
+    pub(super) fn asset_pose(&self, asset: usize, pose: &Pose) -> std::sync::Arc<crate::animation::Pose> {
+        self.assets[asset].scene_pose(&pose.samples, &self.animation, &pose.worlds, &pose.nodes[self.assets[asset].owner].node)
+    }
+
+    /// Triangle corners of an imported node's mesh, in its asset's space.
+    pub(super) fn imported_triangles(&self, asset: usize, local: usize, sampled: &crate::animation::Pose) -> Result<Vec<[f32; 3]>> {
         let imported = &self.imports[asset];
         let source = imported
             .document
@@ -433,22 +500,19 @@ impl CpuScene {
         let Some(mesh) = source.mesh() else {
             return Ok(Vec::new());
         };
-        if let NodeKind::Asset { materials, .. } = &self.nodes[imported.root].node.kind {
-            for material in materials.values() {
-                self.displacement(material)?;
-            }
-        }
-        let sampled = self.assets[asset].pose_with_plan(&pose.samples, &self.animation);
         let palette = source
             .skin()
-            .map(|skin| self.assets[asset].matrices(&sampled, local, Some(skin.index())));
+            .map(|skin| self.assets[asset].matrices(sampled, local, Some(skin.index())));
         let transform = if palette.is_some() {
             Mat4::IDENTITY
         } else {
             sampled.worlds[local]
         };
         let mut result = Vec::new();
-        for primitive in mesh.primitives() {
+        for primitive in mesh.primitives().filter(crate::import::is_triangle_primitive) {
+            if let Some(name) = imported.material_slots.on_node(local, primitive.material().index()) {
+                self.displacement(name)?;
+            }
             let mut primitive = ImportedPrimitive::read(primitive, &imported.buffers)?;
             let (points, indices) = primitive.points(
                 &imported.buffers,
@@ -464,6 +528,49 @@ impl CpuScene {
         Ok(result)
     }
 
+    /// A Gaussian capture asset's installed support bounds, including its tails, in its node's space.
+    pub(super) fn splat_bounds(&self, node: usize) -> Result<Option<Bounds>> {
+        let NodeKind::Asset {file, materials, ..} = &self.nodes[node].node.kind else { return Ok(None) };
+        if !crate::splats::is_file(file) {
+            return Ok(None);
+        }
+        for material in materials.values() { self.displacement(material)?; }
+        let cloud=crate::splats::read(&self.base.join(file),u64::MAX)?;
+        let mut local=None;
+        for point in 0..cloud.metadata.count as usize {
+            let (lo,hi)=cloud.shape(point).bounds(3.)?;
+            include(&mut local,lo)?;include(&mut local,hi)?;
+        }
+        Ok(local)
+    }
+
+    pub(super) fn for_subtree_placement(
+        &self,
+        node: usize,
+        pose: &Pose,
+        instance: Option<usize>,
+        mut visit: impl FnMut(Mat4, Option<usize>) -> Result<()>,
+    ) -> Result<()> {
+        let Some((frame, relative, definition)) = buffers::subtree_placement(&self.nodes, node) else {
+            return visit(pose.worlds[node], None);
+        };
+        let count = buffers::instance_count(definition, &self.buffers)?;
+        let transforms = self.ray_instance_transforms(definition)?;
+        let range = if let Some(i) = instance {
+            ensure!(i < count, "node {:?}: instance {i} is outside {count} placements", self.nodes[frame].node.name);
+            i..i + 1
+        } else {
+            0..count
+        };
+        for i in range {
+            let world = pose.worlds[frame] * transforms.at(i)? * relative;
+            if world.as_dmat4().determinant() != 0. {
+                visit(world, Some(i))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn bounds(
         &self,
         root: usize,
@@ -471,9 +578,11 @@ impl CpuScene {
         request: &vork_time::Request,
         instance: Option<usize>,
     ) -> Result<Option<Bounds>> {
-        if instance.is_some() {
+        let subtree = matches!(self.nodes[root].node.kind, NodeKind::Node { instances: Some(_) });
+        if instance.is_some() && !subtree {
             self.placements(root, pose, instance)?;
         }
+        let group_instance = instance.filter(|_| subtree);
         let mut plans = std::collections::HashMap::new();
         let mut bounds = None;
         for node in 0..self.nodes.len() {
@@ -481,29 +590,21 @@ impl CpuScene {
                 continue;
             }
             if let Some((asset, local, owner, _)) = self.nodes[node].embedded {
-                for p in self.imported_points(asset, local, pose)? {
-                    include(
-                        &mut bounds,
-                        pose.worlds[owner].transform_point3(Vec3::from_array(p)),
-                    )?;
-                }
-            } else if let NodeKind::Asset {file, materials, ..} = &self.nodes[node].node.kind
-                && crate::splats::is_file(file)
-            {
-                for material in materials.values() { self.displacement(material)?; }
-                let cloud=crate::splats::read(&self.base.join(file),u64::MAX)?;
-                let mut local=None;
-                for point in 0..cloud.metadata.count as usize {
-                    let (lo,hi)=cloud.shape(point).bounds(3.)?;
-                    include(&mut local,lo)?;include(&mut local,hi)?;
-                }
-                // The installed capture's support bounds, including its tails.
-                // Object transforms act on the same domain used by rendering.
-                if let Some(local)=local {
-                    for point in corners(local) {
-                        include(&mut bounds,pose.worlds[node].transform_point3(point))?;
+                let points = self.imported_points(asset, local, pose)?;
+                self.for_subtree_placement(owner, pose, group_instance, |world, _| {
+                    for &p in &points {
+                        include(&mut bounds, world.transform_point3(Vec3::from_array(p)))?;
                     }
-                }
+                    Ok(())
+                })?;
+            } else if let Some(local) = self.splat_bounds(node)? {
+                // Object transforms act on the same domain used by rendering.
+                self.for_subtree_placement(node, pose, group_instance, |world, _| {
+                    for point in corners(local) {
+                        include(&mut bounds, world.transform_point3(point))?;
+                    }
+                    Ok(())
+                })?;
             } else if matches!(self.nodes[node].node.kind, NodeKind::Mesh { .. }) {
                 let mut placements = self.placements(node, pose, if node == root { instance } else { None })?;
                 placements.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
@@ -518,10 +619,13 @@ impl CpuScene {
                     };
                     let points = self.native_points(node, pose, &mut plans)?;
                     for &(local, _) in group {
-                        let matrix = pose.worlds[node] * local;
-                        for &p in &points {
-                            include(&mut bounds, matrix.transform_point3(Vec3::from_array(p)))?;
-                        }
+                        self.for_subtree_placement(node, pose, group_instance, |world, _| {
+                            let matrix = world * local;
+                            for &p in &points {
+                                include(&mut bounds, matrix.transform_point3(Vec3::from_array(p)))?;
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
             }

@@ -78,19 +78,13 @@ impl Cloud {
         }
     }
 
+    /// Columns start empty and grow with decoded points, so a header that
+    /// declares more points than its payload holds costs only what was read.
     fn allocate(metadata: Metadata, available: u64) -> Result<Self> {
         metadata.admit(available)?;
-        fn column<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(n).context("Gaussian splat attributes do not fit host memory; use a smaller capture")?;
-            v.resize(n, T::default());
-            Ok(v)
-        }
-        let n = metadata.count as usize;
         Ok(Self {
-            positions: column(n)?, scales: column(n)?, rotations: column(n)?,
-            opacities: column(n)?,
-            harmonics: (0..metadata.coefficient_count()).map(|_| column(n)).collect::<Result<_>>()?,
+            positions: Vec::new(), scales: Vec::new(), rotations: Vec::new(), opacities: Vec::new(),
+            harmonics: (0..metadata.coefficient_count()).map(|_| Vec::new()).collect(),
             metadata,
         })
     }
@@ -114,6 +108,18 @@ impl Cloud {
         }
         Ok(())
     }
+}
+
+/// Append one decoded point to a column of `total`. Capacity doubles up to
+/// the declared total, so growth tracks the payload and ends exactly there.
+fn push<T>(column: &mut Vec<T>, total: usize, value: T) -> Result<()> {
+    ensure!(column.len() < total, "Gaussian splat payload exceeds its declared count; re-export the capture");
+    if column.len() == column.capacity() {
+        let more = column.capacity().max(4096).min(total - column.len());
+        column.try_reserve_exact(more).context("Gaussian splat attributes do not fit host memory; use a smaller capture")?;
+    }
+    column.push(value);
+    Ok(())
 }
 
 /// Header inspection does not expand point attributes. It enables device

@@ -9,13 +9,16 @@ fn source(x: f32, y: f32, power: f64) -> Source {
         bounds: (Vec3::new(x, y, 2.), Vec3::new(x, y, 2.)),
         power,
         infinite: false,
+        emission_cone: None,
+        cone: None,
+        run: None,
     }
 }
 fn branch(a: &Node, b: &Node, p: glam::DVec3) -> f64 {
     let weight = |n: &Node| {
         let lo = Vec3::from_slice(&n.lower_power).as_dvec3();
         let hi = Vec3::from_slice(&n.upper_infinite).as_dvec3();
-        let distance = if n.upper_infinite[3] != 0. {
+        let distance = if n.infinite() {
             1.
         } else {
             (p - (lo + hi) * 0.5)
@@ -97,7 +100,7 @@ fn dispatch(r: &Renderer, tree: &Tree, body: &str, count: u32) -> Result<Vec<[f3
             wgpu::BufferBindingType::Storage { read_only: false },
         ),
     ];
-    let pipeline = medium::test_pipeline(r, &source, &native, &entries, (1, 1, 1))?;
+    let (pipeline,errors) = medium::test_loop_pipeline(r, &source, &native, &entries, (1, 1, 1))?;
     let nodes = init(
         &r.device,
         "light tree",
@@ -122,7 +125,7 @@ fn dispatch(r: &Renderer, tree: &Tree, body: &str, count: u32) -> Result<Vec<[f3
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
             entry(0, nodes.as_entire_binding()),
-            entry(1, output.as_entire_binding()),
+            entry(1, output.as_entire_binding()),entry(2,errors.as_entire_binding()),
         ],
     });
     let mut encoder = r.device.create_command_encoder(&Default::default());
@@ -368,6 +371,60 @@ float3 center(uint n) {{return .5*nodes[n].lower_power.xyz+.5*nodes[n].upper_inf
                 std::path::Path::new(&dir)
                     .join(format!("scene-{scene}-tree-uniform-reference.png")),
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Leaves of spread area lights carry an emission cone in the same record
+/// words that mark infinite subtrees and right children. The Rust accessors and
+/// the shader's light_tree_infinite / light_tree_emission_cone read one layout:
+/// a cone leaf is finite, its decoded cone encloses the authored one, and the
+/// shader decodes the bytes Rust wrote to the same axis and angle.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn emission_cone_leaves_share_one_record_layout() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let axes = [Vec3::new(0., 0., -1.), Vec3::new(0.3, -0.8, 0.52).normalize(), Vec3::new(-1., 0., 0.)];
+    let mut sources: Vec<Source> = axes.iter().enumerate().map(|(i, &axis)| Source {
+        emission_cone: Some((axis, 0.01 * (i as f32 + 1.))),
+        ..source(i as f32 * 3., 1., 1.)
+    }).collect();
+    sources.push(source(10., 0., 1.));
+    sources.push(Source { infinite: true, ..source(0., 0., 1.) });
+    let tree = Tree::build(&sources)?;
+    for (id, s) in sources.iter().enumerate() {
+        let leaf = &tree.nodes[tree.leaves[id] as usize];
+        assert_eq!(leaf.infinite(), s.infinite, "source {id}");
+        match (s.emission_cone, leaf.emission_cone()) {
+            (Some((axis, angle)), Some((decoded, widened))) => {
+                assert!(axis.angle_between(decoded) + angle <= widened, "source {id}: {axis} {angle} vs {decoded} {widened}");
+                assert!(widened < angle + 1e-3, "source {id}: cone widened to {widened}");
+            }
+            (None, None) => {}
+            other => panic!("source {id}: cone {other:?}"),
+        }
+    }
+    let body = format!(r#"
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
+    if(id.x>={}u) return;
+    float3 axis;float angle;
+    let cone=light_tree_emission_cone(nodes[id.x],axis,angle);
+    output[2u*id.x]=float4(axis,angle);
+    output[2u*id.x+1u]=float4(float(cone),float(light_tree_infinite(nodes[id.x])),0.,0.);
+}}
+"#, tree.nodes.len());
+    let values = dispatch(&r, &tree, &body, 2 * tree.nodes.len() as u32)?;
+    for (i, node) in tree.nodes.iter().enumerate() {
+        let (shader, flags) = (values[2 * i], values[2 * i + 1]);
+        assert_eq!(flags[1] != 0., node.infinite(), "node {i}");
+        match node.emission_cone() {
+            Some((axis, angle)) => {
+                assert_eq!(flags[0], 1., "node {i}");
+                assert!((Vec3::new(shader[0], shader[1], shader[2]) - axis).length() < 1e-5
+                    && (shader[3] - angle).abs() < 1e-7, "node {i}: shader {shader:?} vs {axis} {angle}");
+            }
+            None => assert_eq!(flags[0], 0., "node {i}"),
         }
     }
     Ok(())

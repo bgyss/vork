@@ -186,22 +186,71 @@ struct Inputs { float mode = 0.; };
 Closure surface(ShadingContext ctx, Inputs inputs) {
     float3 p = ctx.POSITION;
     float n = noise(p);
-    for(int d=1;d<=4;d++) for(int t=0;t<5;t++)
-        n += noise(p,5.,2.5,0.5,2.,1.,true,NoiseType(t),d,0.7,0.5,1.);
+    NoiseOptions fractal = NoiseOptions();
+    fractal.detail = 2.5;
+    fractal.distortion = 1.;
+    fractal.w = 0.7;
+    fractal.offset = 0.5;
+    for(int d=1;d<=4;d++) for(int t=0;t<5;t++) {
+        fractal.dimensions = d;
+        fractal.type = NoiseType(t);
+        n += noise(p, fractal);
+    }
     n += noise_color(p).g;
     n += white_noise(p,4,0.7).value + magic(p).factor + gabor(p).value;
-    for(int d=1;d<=4;d++)
-        n += voronoi(p,5.,1.,VoronoiFeature.Smooth_F1,DistanceMetric.Euclidean,1.,0.5,d,0.7,2.5).distance;
-    n += gabor(p,5.,2.,0.5,3).intensity;
+    VoronoiOptions cells = VoronoiOptions();
+    cells.feature = VoronoiFeature.Smooth_F1;
+    cells.w = 0.7;
+    cells.detail = 2.5;
+    for(int d=1;d<=4;d++) {
+        cells.dimensions = d;
+        n += voronoi(p, cells).distance;
+    }
+    GaborOptions carrier = GaborOptions();
+    carrier.anisotropy = 0.5;
+    carrier.dimensions = 3;
+    n += gabor(p, carrier).intensity;
     n += wave(p) + voronoi(p).distance + brick(p).factor;
-    n += voronoi(p,5.,1.,VoronoiFeature.Smooth_F1).distance;
-    n += voronoi(p,5.,1.,VoronoiFeature.Distance_To_Edge).distance;
-    n += voronoi(p,5.,1.,VoronoiFeature.N_Sphere_Radius).radius;
+    cells = VoronoiOptions();
+    cells.feature = VoronoiFeature.Smooth_F1;
+    n += voronoi(p, cells).distance;
+    cells.feature = VoronoiFeature.Distance_To_Edge;
+    n += voronoi(p, cells).distance;
+    cells.feature = VoronoiFeature.N_Sphere_Radius;
+    n += voronoi(p, cells).radius;
     Closure c = {}; c.base_color = float3(n); return c;
 }"#;
     for home in ["blender", "std"] {
         let source = source.replace("import blender.procedurals;", &format!("import {home}.procedurals;"));
         Compiler::discover().compile_surface(&abi(), &source, Path::new("procedurals.slang"), "proc").unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Slang toolchain"]
+fn procedural_calls_reject_positional_controls() {
+    let compiler = Compiler::discover();
+    let abi = abi();
+    for (function, options, member) in [
+        ("noise", "NoiseOptions", ""),
+        ("noise_color", "NoiseOptions", ".x"),
+        ("voronoi", "VoronoiOptions", ".distance"),
+        ("gabor", "GaborOptions", ".value"),
+        ("wave", "WaveOptions", ""),
+        ("brick", "BrickOptions", ".factor"),
+        ("magic", "MagicOptions", ".factor"),
+    ] {
+        let source = format!(
+            "import vork; import std.procedurals; struct Inputs {{}};
+             Closure surface(ShadingContext ctx, Inputs i) {{
+                 return unlit(float3({function}(ctx.POSITION, 5.){member}));
+             }}"
+        );
+        let error = compiler
+            .compile_surface(&abi, &source, Path::new("positional-procedural.slang"), function)
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains(options), "{function}: {diagnostic}");
     }
 }
 
@@ -748,17 +797,17 @@ fn geometric_queries_require_bounded_caller_loops() {
 #[ignore = "requires pinned Slang toolchain"]
 fn geometric_queries_admit_finite_procedural_helpers() {
     let compiler=Compiler::discover();
-    for (index,expr) in [
-        "noise(ctx.POSITION)",
-        "noise(ctx.POSITION,5.,2.5)",
-        "noise(ctx.POSITION,5.,2.,0.5,2.,1.,true,NoiseType.FBM,1)",
-        "noise(ctx.POSITION,5.,2.,0.5,2.,1.,true,NoiseType.FBM,2)",
-        "noise(ctx.POSITION,5.,2.,0.5,2.,1.,true,NoiseType.FBM,4)",
-        "noise_color(ctx.POSITION).x", "voronoi(ctx.POSITION).distance",
-        "white_noise(ctx.POSITION).value", "gabor(ctx.POSITION).value",
-        "magic(ctx.POSITION).factor", "wave(ctx.POSITION)",
+    for (index,(setup, expr)) in [
+        ("", "noise(ctx.POSITION)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = 2.5;", "noise(ctx.POSITION, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 1;", "noise(ctx.POSITION, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 2;", "noise(ctx.POSITION, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 4;", "noise(ctx.POSITION, o)"),
+        ("", "noise_color(ctx.POSITION).x"), ("", "voronoi(ctx.POSITION).distance"),
+        ("", "white_noise(ctx.POSITION).value"), ("", "gabor(ctx.POSITION).value"),
+        ("", "magic(ctx.POSITION).factor"), ("", "wave(ctx.POSITION)"),
     ].iter().enumerate() {
-        let source=format!("import vork; import blender.procedurals; struct Inputs {{}}; Closure surface(ShadingContext ctx,Inputs inputs) {{let h=trace(ctx.POSITION,ctx.NORMAL,0.,1.);Closure c={{}};c.base_color=float3({expr})+float3(h.hit?0.:.1);return c;}}");
+        let source=format!("import vork; import blender.procedurals; struct Inputs {{}}; Closure surface(ShadingContext ctx,Inputs inputs) {{let h=trace(ctx.POSITION,ctx.NORMAL,0.,1.);{setup} Closure c={{}};c.base_color=float3({expr})+float3(h.hit?0.:.1);return c;}}");
         eprintln!("admitting {expr}");
         compiler.compile_surface(&abi(),&source,Path::new("finite-procedurals.slang"),&format!("finiteProcedural{index}")).unwrap_or_else(|e|panic!("{expr}: {e:#}"));
     }
@@ -975,30 +1024,31 @@ fn medium_work_admits_std_procedurals() {
     let compiler = Compiler::discover();
     let abi = abi();
     let cases = [
-        "tex_random(int3(p))",
-        "noise(p, 5., i.detail)",
-        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Multifractal, 1, p.z)",
-        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Hybrid_Multifractal, 2)",
-        "noise(p, 5., i.detail, .5, 2., 1., true, NoiseType.Ridged_Multifractal, 4, p.z, 1.)",
-        "noise(p, 5., i.detail, .5, 2., 0., true, NoiseType.Hetero_Terrain)",
-        "noise_color(p, 5., i.detail).x",
-        "voronoi(p).distance",
+        ("", "tex_random(int3(p))"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail;", "noise(p, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.distortion = 1.; o.type = NoiseType.Multifractal; o.dimensions = 1; o.w = p.z;", "noise(p, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.distortion = 1.; o.type = NoiseType.Hybrid_Multifractal; o.dimensions = 2;", "noise(p, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.distortion = 1.; o.type = NoiseType.Ridged_Multifractal; o.dimensions = 4; o.w = p.z; o.offset = 1.;", "noise(p, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail; o.type = NoiseType.Hetero_Terrain;", "noise(p, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = i.detail;", "noise_color(p, o).x"),
+        ("", "voronoi(p).distance"),
         // The smooth 2D neighborhood covers this mode within the medium work budget.
-        "voronoi(p, 5., 1., VoronoiFeature.Smooth_F1, DistanceMetric.Euclidean, 1., .5, 2, 0., i.detail).distance",
-        "voronoi(p, 5., 1., VoronoiFeature.Distance_To_Edge).distance",
-        "wave(p, 5., 1., i.detail)",
-        "gabor(p, 5., 2., 1., i.dimensions).value",
-        "magic(p, 5., 1., i.depth).factor",
-        "white_noise(p, i.dimensions).value",
-        "brick(p).factor",
+        ("VoronoiOptions o = VoronoiOptions(); o.feature = VoronoiFeature.Smooth_F1; o.dimensions = 2; o.detail = i.detail;", "voronoi(p, o).distance"),
+        ("VoronoiOptions o = VoronoiOptions(); o.feature = VoronoiFeature.Distance_To_Edge;", "voronoi(p, o).distance"),
+        ("WaveOptions o = WaveOptions(); o.distortion = 1.; o.detail = i.detail;", "wave(p, o)"),
+        ("GaborOptions o = GaborOptions(); o.dimensions = i.dimensions;", "gabor(p, o).value"),
+        ("MagicOptions o = MagicOptions(); o.depth = i.depth;", "magic(p, o).factor"),
+        ("", "white_noise(p, i.dimensions).value"),
+        ("", "brick(p).factor"),
     ];
 
-    for (index, expr) in cases.into_iter().enumerate() {
+    for (index, (setup, expr)) in cases.into_iter().enumerate() {
         let source = format!(
             "import std.procedurals;
              struct Inputs {{ float detail=2.5; int dimensions=3; int depth=10; }};
              MediumCoefficients medium(MediumContext ctx, Inputs i) {{
                  float3 p=ctx.position;
+                 {setup}
                  MediumCoefficients m={{}};
                  m.absorption=float3(saturate({expr}));
                  return m;
@@ -1017,5 +1067,30 @@ fn medium_work_admits_std_procedurals() {
             .unwrap_or_else(|error| panic!("{expr}: {error:#}"));
         assert!(work > 0, "{expr}");
         eprintln!("{expr}: {work} operations");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Slang toolchain"]
+fn lit_direction_gate_follows_reachable_field_reads() {
+    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let compiler = Compiler::discover();
+    for (expression, expected) in [
+        ("rgb(lighting)", false),
+        ("lighting.direct_direction", true),
+        ("direction(lighting)", true),
+    ] {
+        let source = format!(r#"
+import vork;
+struct Inputs {{}};
+Closure surface(ShadingContext ctx, Inputs inputs) {{ return unlit(float3(1.)); }}
+float3 direction(Lighting l) {{ return l.direct_direction; }}
+float3 rgb(Lighting l) {{ return l.direct; }}
+Closure lit(ShadingContext ctx, Inputs inputs, Lighting lighting) {{ return unlit({expression}); }}
+"#);
+        let program = compiler.compile_surface(&abi, &source, Path::new("lit-direction.slang"), "direction").unwrap();
+        assert_eq!(program.capabilities.lit_reads_direction, expected, "{expression}\n{}", program.wgsl);
+        let slots = if expected { 3 } else { 2 };
+        assert!(program.slang.contains(&format!("float4 light[{slots}]")));
     }
 }

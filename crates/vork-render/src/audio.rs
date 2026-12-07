@@ -549,7 +549,7 @@ impl Mix {
     }
 }
 
-fn has_audio(nodes: &[Node]) -> bool {
+pub(crate) fn has_audio(nodes: &[Node]) -> bool {
     nodes
         .iter()
         .any(|n| n.audio.is_some() || has_audio(&n.children))
@@ -1115,13 +1115,13 @@ mod tests {
         }
         .render()?;
         assert_eq!(shot.report["samples"], 3200);
-        assert!(shot.into_retained().is_none());
+        assert!(shot.into_retained_state().is_none());
         assert_eq!(Clip::load(&output)?.frames, source[1600..]);
         std::fs::remove_dir_all(base)?;
         Ok(())
     }
     #[test]
-    fn a_failed_wav_rerender_withdraws_the_previous_completion_record() -> Result<()> {
+    fn a_failed_wav_rerender_keeps_the_previous_completion_record() -> Result<()> {
         // audit-core 9: WAV delivery takes the output run picture delivery takes.
         let base = std::env::temp_dir().join(format!("vork-wav-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1133,17 +1133,17 @@ mod tests {
         let render = |out: Vec<std::path::PathBuf>, frame_end: usize| {
             crate::shot::Shot { scene: path.clone(), out: out.into_iter().map(Into::into).collect(), outputs: Vec::new(), frame_start: Some(0), frame_end: Some(frame_end), ..Default::default() }.render().map(|_| ())
         };
-        let meta = crate::shot::sidecar(&first, "meta.json");
-        let timings = crate::shot::sidecar(&first, "timings.json");
+        let meta = crate::output_run::sidecar(&first, "meta.json", None);
+        let timings = crate::output_run::sidecar(&first, "timings.json", None);
         render(vec![first.clone()], 2)?;
         assert!(meta.exists() && timings.exists());
-        assert!(!crate::shot::sidecar(&first, "meta.json.pending").exists());
+        assert!(!crate::output_run::sidecar(&first, "meta.json.pending", None).exists());
         assert_eq!(Clip::load(&first)?.frames.len(), 4800);
         // A destination that cannot be replaced leaves no completion record.
         let blocked = base.join("out").join("c.wav");
         std::fs::create_dir_all(blocked.join("kept"))?;
         assert!(render(vec![first.clone(), blocked.clone()], 0).is_err());
-        assert!(!meta.exists());
+        assert!(meta.exists());
         // One destination named twice is one namespace, as for pictures.
         let error = render(vec![first.clone(), first.clone()], 2).map_err(|e| format!("{e:#}")).unwrap_err();
         assert!(error.contains("overlapping output namespaces"), "{error}");

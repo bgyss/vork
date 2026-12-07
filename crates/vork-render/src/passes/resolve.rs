@@ -45,17 +45,7 @@ impl Resources {
         let needs_source=dependencies.beauty;
         let denoiser=denoiser.filter(|_|needs_source);
         let reconstruct=reconstruct && needs_source;
-        // Delivery of a composed image has no scene/medium bindings of its own.
-        let (pipelines,effects)=if needs_source {(s.pipelines.clone(),s.plan.effects)} else {
-            let effects=crate::plan::EffectPlan {compositor:!s.plan.effects.fuse_controls(),
-                outputs:Some(crate::compositor::Dependencies {color:dependencies.color,..Default::default()}),..Default::default()};
-            let pipelines=r.cached_pipelines(s.pipelines.raster_samples);
-            (pipelines,effects)
-        };
-        pipelines.ensure_output(r,effects)?;
-        let resolve_pipeline = pipelines.output_resolve(effects)
-            .get()
-            .context("base pipelines installed")?;
+        let resolve_pipeline = &view_desc.output_resolve;
         let d = &r.device;
         let [w,h] = view_desc.extent;
         let crate::view::Targets {
@@ -90,7 +80,7 @@ impl Resources {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let catcher_base=planes.saturating_sub(4 + if !capture {4} else {0});
         // Offline preparation compiled the portable stages during install. Only a draw records transport.
-        if !r.release_preparation && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
+        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies,None)?;}
         let accumulation = buffer(
             "linear sample accumulation",
             if needs_source && (exposure_samples > 1 || !compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {
@@ -172,7 +162,12 @@ impl Resources {
                 dependencies.beauty,
             )?;
         }
+        let [surface_bytes, caster_bytes] = view_desc.studio_workspace.unwrap_or([4, 4]);
+        let studio_depth = buffer("studio observations and receiver guides", surface_bytes, wgpu::BufferUsages::STORAGE);
+        let studio_casters = buffer("studio caster hierarchy", caster_bytes, wgpu::BufferUsages::STORAGE);
         let resolve_entries = vec![
+                entry(72, studio_casters.as_entire_binding()),
+                entry(71, studio_depth.as_entire_binding()),
                 entry(47, targets.nonfinite.as_entire_binding()),
                 entry(70, shader_errors.context("radiance diagnostics")?.as_entire_binding()),
                 entry(51, wgpu::BindingResource::TextureView(&targets.depth)),
@@ -223,9 +218,18 @@ impl Resources {
         };
         let full = [w.div_ceil(8), h.div_ceil(8), 1];
         let mut dispatches = Vec::new();
+        if view_desc.studio_workspace.is_some() {
+            dispatches.push(crate::graph::Dispatch::new(
+                &pipeline(&s.pipelines.studio_bounds_pipeline)?, resolve_bind.clone(),
+                [w.div_ceil(32),h.div_ceil(32),1],
+            ));
+            dispatches.push(crate::graph::Dispatch::new(
+                &pipeline(&s.pipelines.studio_trace_pipeline)?, resolve_bind.clone(), full,
+            ));
+        }
         if needs_source && (!compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {
             dispatches.push(crate::graph::Dispatch::new(
-                &pipeline(&pipelines.post_source_pipeline)?,
+                &pipeline(&s.pipelines.post_source_pipeline)?,
                 resolve_bind.clone(),
                 full,
             ));
@@ -257,6 +261,24 @@ impl Resources {
     }
 }
 
+pub(crate) fn studio_workspace(limits: &wgpu::Limits, [w, h]: [u32; 2], samples: u32) -> Result<[u64; 2]> {
+    let words = |block| u64::from(w.div_ceil(block)) * u64::from(h.div_ceil(block));
+    let multisampled = samples > 1;
+    let receiver = words(1).saturating_mul(if multisampled {16} else {4});
+    crate::gpu_memory::storage_binding(limits, "studio observations and receiver guides", receiver, "reduce resolution")?;
+    let caster = 4 * (if multisampled {words(1)} else {0} + words(4) + words(32));
+    crate::gpu_memory::storage_binding(limits, "studio caster hierarchy", caster, "reduce resolution")?;
+    Ok([receiver, caster])
+}
+
+#[cfg(test)]
+#[test]
+fn studio_workspace_admits_uhd() {
+    let limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..Default::default() };
+    assert_eq!(studio_workspace(&limits, [3840, 2160], 4).unwrap(), [132710400, 35283840]);
+    assert_eq!(studio_workspace(&limits, [3840, 2160], 1).unwrap(), [33177600, 2106240]);
+}
+
 /// Original API bindings; native sources map these to Vulkan's dense indices.
 pub(crate) fn layout_entries(entry: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
     use wgpu::{BindingType as T, BufferBindingType as B};
@@ -286,7 +308,7 @@ pub(crate) fn layout_entries(entry: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
             view_dimension: if binding == 24 {wgpu::TextureViewDimension::D2Array} else {
                 wgpu::TextureViewDimension::D2
             },
-            multisampled: (51..=55).contains(&binding) && entry != "resolve_fused_single",
+            multisampled: (51..=55).contains(&binding) && !crate::resolve_native::single_sample(entry),
         },
     };
     crate::resolve_native::bindings(entry)
@@ -299,47 +321,30 @@ pub(crate) fn layout_entries(entry: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
         })
         .collect()
 }
-/// Lookup tables used by the shared straight-segment closure evaluator.
-pub(crate) fn shaders() -> [&'static crate::native::Compiled; 4] {
+pub(crate) fn output_shader(samples: u32, resolve: pipelines::OutputResolve) -> &'static crate::native::Compiled {
     use crate::native::*;
-    [
-        &RESOLVE_RESOLVE_COLOR,
-        &RESOLVE_POST_SOURCE,
-        &RESOLVE_RESOLVE_FUSED,
-        &RESOLVE_RESOLVE_FUSED_SINGLE,
-    ]
+    use pipelines::OutputResolve::{Color, Fused};
+    match (resolve, samples > 1) {
+        (Color, true) => &RESOLVE_RESOLVE_COLOR,
+        (Color, false) => &RESOLVE_RESOLVE_COLOR_SINGLE,
+        (Fused, true) => &RESOLVE_RESOLVE_FUSED,
+        (Fused, false) => &RESOLVE_RESOLVE_FUSED_SINGLE,
+    }
 }
-pub(crate) fn pipeline(
-    r: &Renderer,
-    _source: &str,
-    entry: &str,
-    installed_layout: Option<&wgpu::PipelineLayout>,
-) -> wgpu::ComputePipeline {
-    let entry = if entry == "main" {
-        "resolve_color"
-    } else {
-        entry
-    };
-    let d = &r.device;
-    let local_layout = installed_layout.is_none().then(|| {
-        let bind = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(entry),
-            entries: &layout_entries(entry),
-        });
-        d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(entry),
-            bind_group_layouts: &[Some(&bind)],
-            immediate_size: 0,
-        })
-    });
-    let shader = shaders().into_iter().find(|s| s.entry == entry).expect("registered resolve entry");
-    let module = crate::native::shader_module(d, shader);
-    r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: installed_layout.or(local_layout.as_ref()),
-        module: &module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: r.compiler.cache(),
-    })
+
+#[cfg(test)]
+pub(crate) fn shaders() -> [&'static crate::native::Compiled; 10] {
+    use pipelines::OutputResolve::{Color, Fused};
+    [
+        &crate::native::RESOLVE_STUDIO_BOUNDS,
+        &crate::native::RESOLVE_STUDIO_BOUNDS_SINGLE,
+        &crate::native::RESOLVE_STUDIO_TRACE,
+        &crate::native::RESOLVE_STUDIO_TRACE_SINGLE,
+        output_shader(1, Color),
+        output_shader(2, Color),
+        &crate::native::RESOLVE_POST_SOURCE,
+        &crate::native::RESOLVE_POST_SOURCE_SINGLE,
+        output_shader(2, Fused),
+        output_shader(1, Fused),
+    ]
 }

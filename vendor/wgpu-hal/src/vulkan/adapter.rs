@@ -144,6 +144,7 @@ pub struct PhysicalDeviceFeatures {
     vulkan_memory_model: Option<vk::PhysicalDeviceVulkanMemoryModelFeaturesKHR<'static>>,
 
     shader_draw_parameters: Option<vk::PhysicalDeviceShaderDrawParametersFeatures<'static>>,
+    pipeline_creation_cache_control: Option<vk::PhysicalDevicePipelineCreationCacheControlFeatures<'static>>,
 }
 
 impl PhysicalDeviceFeatures {
@@ -173,6 +174,9 @@ impl PhysicalDeviceFeatures {
         mut info: vk::DeviceCreateInfo<'a>,
     ) -> vk::DeviceCreateInfo<'a> {
         info = info.enabled_features(&self.core);
+        if let Some(ref mut feature) = self.pipeline_creation_cache_control {
+            info = info.push_next(feature);
+        }
         if let Some(ref mut feature) = self.descriptor_indexing {
             info = info.push_next(feature);
         }
@@ -307,6 +311,10 @@ impl PhysicalDeviceFeatures {
             requested_features.intersects(wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY);
 
         Self {
+            pipeline_creation_cache_control: phd_features.pipeline_creation_cache_control.filter(|feature|
+                feature.pipeline_creation_cache_control == vk::TRUE
+                    && (device_api_version >= vk::API_VERSION_1_3
+                        || enabled_extensions.contains(&ext::pipeline_creation_cache_control::NAME))),
             // vk::PhysicalDeviceFeatures is a struct composed of Bool32's while
             // Features is a bitfield so we need to map everything manually
             core: vk::PhysicalDeviceFeatures::default()
@@ -1222,6 +1230,11 @@ impl PhysicalDeviceProperties {
         {
             extensions.push(ext::pipeline_creation_feedback::NAME);
         }
+        if self.device_api_version < vk::API_VERSION_1_3
+            && self.supports_extension(ext::pipeline_creation_cache_control::NAME)
+        {
+            extensions.push(ext::pipeline_creation_cache_control::NAME);
+        }
 
         if self.device_api_version < vk::API_VERSION_1_1 {
             // Require `VK_KHR_maintenance1`
@@ -1948,6 +1961,13 @@ impl super::InstanceShared {
             let core = vk::PhysicalDeviceFeatures::default();
             let mut features2 = vk::PhysicalDeviceFeatures2KHR::default().features(core);
 
+            if capabilities.device_api_version >= vk::API_VERSION_1_3
+                || capabilities.supports_extension(ext::pipeline_creation_cache_control::NAME)
+            {
+                features2 = features2.push_next(features.pipeline_creation_cache_control
+                    .insert(vk::PhysicalDevicePipelineCreationCacheControlFeatures::default()));
+            }
+
             // `VK_KHR_multiview` is promoted to 1.1
             if capabilities.device_api_version >= vk::API_VERSION_1_1
                 || capabilities.supports_extension(khr::multiview::NAME)
@@ -2243,6 +2263,10 @@ impl super::Instance {
             workarounds.set(
                 super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
                 phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
+            );
+            workarounds.set(
+                super::Workarounds::QUERY_COPY_COMPUTE_BARRIER,
+                needs_query_copy_compute_barrier(phd_capabilities.driver),
             );
         };
 
@@ -2827,6 +2851,8 @@ impl super::Adapter {
             physical_device: self.raw,
             pipeline_creation_feedback: self.phd_capabilities.device_api_version >= vk::API_VERSION_1_3
                 || enabled_extensions.contains(&ext::pipeline_creation_feedback::NAME),
+            pipeline_creation_cache_control: self.physical_device_features(enabled_extensions, features)
+                .pipeline_creation_cache_control.is_some(),
             enabled_extensions: enabled_extensions.into(),
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
@@ -2882,10 +2908,18 @@ impl super::Adapter {
 
         let buffer_device_address = enabled_extensions.contains(&khr::buffer_device_address::NAME);
 
+        let allocation_budget_threshold = self.instance.memory_budget_thresholds.for_resource_creation
+            .filter(|_| enabled_extensions.contains(&ext::memory_budget::NAME)
+                && self.instance.get_physical_device_properties.is_some());
+        let allocator_device = if crate::worker_memory::limit().is_some() || allocation_budget_threshold.is_some() {
+            super::allocation_budget::allocator_device(&shared.raw)
+        } else {
+            shared.raw.clone()
+        };
         let mem_allocator =
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: self.instance.raw.clone(),
-                device: shared.raw.clone(),
+                device: allocator_device,
                 physical_device: self.raw,
                 debug_settings: Default::default(),
                 buffer_device_address,
@@ -2902,10 +2936,14 @@ impl super::Adapter {
 
         let device = super::Device {
             shared,
+            software_adapter: self.phd_capabilities.properties.device_type == vk::PhysicalDeviceType::CPU,
+            budget_blocks: Default::default(),
+            external_bytes: Default::default(),
             mem_allocator: Mutex::new(mem_allocator),
             desc_allocator: Mutex::new(desc_allocator),
             valid_ash_memory_types,
             max_shared_memory_block_size,
+            allocation_budget_threshold,
             naga_options,
             #[cfg(feature = "renderdoc")]
             render_doc: Default::default(),
@@ -3483,4 +3521,43 @@ fn query_cooperative_matrix_properties(
         result.len()
     );
     result
+}
+
+fn needs_query_copy_compute_barrier(
+    driver: Option<vk::PhysicalDeviceDriverPropertiesKHR<'_>>,
+) -> bool {
+    matches!(
+        driver.map(|driver| driver.driver_id),
+        Some(vk::DriverId::AMD_PROPRIETARY | vk::DriverId::AMD_OPEN_SOURCE)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_copy_compute_barrier_matches_amd_pal_drivers() {
+        let with_id = |driver_id| {
+            let mut props = vk::PhysicalDeviceDriverPropertiesKHR::default();
+            props.driver_id = driver_id;
+            Some(props)
+        };
+        assert!(needs_query_copy_compute_barrier(with_id(
+            vk::DriverId::AMD_PROPRIETARY
+        )));
+        assert!(needs_query_copy_compute_barrier(with_id(
+            vk::DriverId::AMD_OPEN_SOURCE
+        )));
+        assert!(!needs_query_copy_compute_barrier(with_id(
+            vk::DriverId::MESA_RADV
+        )));
+        assert!(!needs_query_copy_compute_barrier(with_id(
+            vk::DriverId::NVIDIA_PROPRIETARY
+        )));
+        assert!(!needs_query_copy_compute_barrier(with_id(
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS
+        )));
+        assert!(!needs_query_copy_compute_barrier(None));
+    }
 }

@@ -1,0 +1,32 @@
+#usda 1.0
+( metersPerUnit = 1 )
+def Material "StandIn" {}
+def Material "Render" {}
+def Material "Face" {}
+def Xform "Model" (prepend apiSchemas = ["MaterialBindingAPI"])
+{
+    rel material:binding = </StandIn>
+    rel material:binding:full = </Render>
+    def Mesh "Part"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [3, 3]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 1]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        def GeomSubset "Face" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [1]
+            rel material:binding:full = </Face>
+        }
+    }
+}
+def Mesh "AllPurpose" (prepend apiSchemas = ["MaterialBindingAPI"])
+{
+    rel material:binding = </StandIn>
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+}

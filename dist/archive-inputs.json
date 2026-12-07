@@ -14,8 +14,28 @@
     "destination": "README.md"
   },
   {
-    "source": "benchmarks/2d-export.md",
-    "destination": "benchmarks/2d-export.md"
+    "source": "benchmarks/birds/README.md",
+    "destination": "benchmarks/birds/README.md"
+  },
+  {
+    "source": "benchmarks/birds/measurements",
+    "destination": "benchmarks/birds/measurements"
+  },
+  {
+    "source": "benchmarks/vs-eevee/README.md",
+    "destination": "benchmarks/vs-eevee/README.md"
+  },
+  {
+    "source": "benchmarks/vs-eevee/measurements",
+    "destination": "benchmarks/vs-eevee/measurements"
+  },
+  {
+    "source": "benchmarks/vs-remotion/README.md",
+    "destination": "benchmarks/vs-remotion/README.md"
+  },
+  {
+    "source": "benchmarks/vs-remotion/measurements",
+    "destination": "benchmarks/vs-remotion/measurements"
   },
   {
     "source": "dist/licenses",
@@ -57,17 +77,5 @@
     "source": "dist/release.json",
     "destination": "vork-release.json",
     "registry_runtime": true
-  },
-  {
-    "source": "libraries/std/profiles/previs.json",
-    "destination": "libraries/std/profiles/previs.json"
-  },
-  {
-    "source": "libraries/std/profiles/final.json",
-    "destination": "libraries/std/profiles/final.json"
-  },
-  {
-    "source": "libraries/std/profiles/path.json",
-    "destination": "libraries/std/profiles/path.json"
   }
 ]

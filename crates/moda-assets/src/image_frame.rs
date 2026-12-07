@@ -1,5 +1,6 @@
 //! An immutable associated RGBA16F picture. A sampled frame keeps its upload
 //! alive across workers. Sampler and placement belong to the consumer.
+use std::io::Write as _;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, Weak,
@@ -105,8 +106,7 @@ impl ImageFrame {
             view_formats: &[],
         });
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-            eprintln!(
-                "canvas paint texture upload {width}x{height} bytes={}",
+            let _ = writeln!(std::io::stderr(), "canvas paint texture upload {width}x{height} bytes={}",
                 self.texels.len() * 4
             );
         }

@@ -37,7 +37,8 @@ impl Compiler {
                         Ok(Input::Texture(t))=>format!("image:{}",t.image),
                         Ok(Input::Step(n))=>format!("step:{}",n.step),
                         Ok(Input::Channel(c))=>c.channel.token().to_owned(),
-                        Ok(Input::Aov(a))=>format!("aov:{}",a.aov),
+                        Ok(Input::Coverage(c))=>c.image_key(),
+                        Ok(Input::Aov(a))=>a.image_key(),
                         _=>anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"channel\": ...}}, {{\"aov\": ...}} or {{\"image\": ...}}; got {value}"),
                     };
                     let channel=channel.as_str();
@@ -80,6 +81,22 @@ mod tests {
         ] {assert_eq!(effects::composite_reads(source,"root",&abi)?,expected);}
         Ok(())
     }
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn ranked_coverage_reads_only_the_used_image() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let program = Compiler::discover().compile_composite_bound(
+            &abi,
+            "struct Inputs { Image ids; Image unused; }; float4 composite(CompositeContext c, Inputs i) { let pair=compositor_coverage(i.ids,int2(c.uv*c.size),2u); return float4(float(pair.id),pair.coverage,0.,1.); }",
+            Path::new("coverage.slang"), "ranked", &BTreeMap::from([
+                ("ids".into(), serde_json::json!({"channel":"object_index_coverage"})),
+                ("unused".into(), serde_json::json!({"coverage":{"object_index":[12,13]}})),
+            ]),
+        )?;
+        assert_eq!(program.image_reads, Some(vec![1]), "{}", program.wgsl);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires pinned Slang"]
     fn reflected_composite_reads_image_and_defaults() -> Result<()> {

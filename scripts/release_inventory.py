@@ -1,10 +1,13 @@
 """Select shipped source inputs and native registry files for a release."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
+from example_inventory import parse_example_payload
 from runtime_platform import redundant_library_names
+from package_native import native_executables, verify_native_executables
 
 DIST = Path(__file__).resolve().parents[1] / 'dist'
 RELEASE_MANIFEST = 'vork-release.json'
@@ -15,14 +18,53 @@ def archive_inputs():
 
 
 def example_payload():
-    lines = (DIST / 'example-payload.txt').read_text(encoding='utf-8').splitlines()
-    return [line for line in lines if line and not line.startswith('#')]
+    return parse_example_payload((DIST / 'example-payload.txt').read_text(encoding='utf-8'))
 
 
-def library_inputs(binary):
-    """Read the program registry's exact external file paths."""
+def export_targets(exports):
+    if isinstance(exports, str):
+        yield exports
+    elif isinstance(exports, dict):
+        for target in exports.values():
+            yield from export_targets(target)
+    elif isinstance(exports, list):
+        for target in exports:
+            yield from export_targets(target)
+
+
+def registry_sdk(tree, exports):
+    """Return the SDK manifest and the checked inputs for the main npm package."""
+    sdk = tree.resolve() / 'sdk'
+    if sdk.is_symlink() or not sdk.is_dir():
+        raise ValueError(f'expected an extracted SDK directory: {sdk}')
+
+    def checked(path):
+        target = path.resolve()
+        if not target.is_relative_to(sdk):
+            raise ValueError(f'SDK path escapes extracted SDK: {path.relative_to(sdk)}')
+        if not target.is_file():
+            raise ValueError(f'expected an SDK regular file: {path.relative_to(sdk)}')
+        return target
+
+    manifest = checked(sdk / 'package.json')
+    paths = {name: checked(sdk / name) for name in ('LICENSE', 'scene.schema.json')}
+    for path in sdk.rglob('*'):
+        name = path.relative_to(sdk).as_posix()
+        if name in ('LICENSE', 'scene.schema.json', 'package.json'):
+            continue
+        if path.is_symlink() or path.is_file():
+            paths['dist/' + name] = checked(path)
+    for target in export_targets(exports):
+        if target.removeprefix('./') not in paths:
+            raise ValueError(f'archive SDK is missing declared package entry {target}')
+    return json.loads(manifest.read_text(encoding='utf-8')), paths
+
+
+def library_inputs(binary, source_root):
+    """Read the program registry and std recipe external file paths."""
     try:
-        inputs = json.loads(subprocess.check_output([str(binary), 'release-library-inputs']))
+        env = dict(os.environ, VORK_RELEASE_LIBRARY_SOURCE=str(source_root.resolve()))
+        inputs = json.loads(subprocess.check_output([str(binary), 'release-library-inputs'], env=env))
     except subprocess.CalledProcessError as error:
         raise ValueError(f'could not list library program inputs from {binary}') from error
     return library_paths(inputs, binary)
@@ -42,8 +84,8 @@ def library_paths(inputs, source):
 
 
 def stage_library_inputs(binary, source_root, stage):
-    """Stage the program registry's external files, preserving runtime paths."""
-    paths = sorted(library_inputs(binary))
+    """Stage external library files, preserving runtime paths."""
+    paths = sorted(library_inputs(binary, source_root))
     for path in paths:
         source, target = source_root / path, stage / path
         if not source.is_file():
@@ -62,15 +104,13 @@ def registry_runtime(tree, platform):
     archive_only.update(Path(Path(name).parts[0]) for name in example_payload())
     # These paths are generated during packaging, along with any platform
     # signing metadata and pipeline seeds sealed into the shader directory.
-    suffix = '.exe' if platform == 'windows-x64' else ''
-    binary = tree / ('vork' + suffix)
-    runtime_paths.update(map(Path, (binary.name, 'vork-slang-filesystem' + suffix,
-                                    'slang', 'oidn', 'shaders')))
+    executables = native_executables(platform)
+    runtime_paths.update(map(Path, (*executables, *(d for d in executables.values() if d),
+                                   'slang', 'oidn', 'shaders')))
     for path in sorted(runtime_paths | {Path('sdk'), Path('python')}):
         if not (tree / path).exists():
             raise ValueError(f'incomplete release tree: missing {path.as_posix()}')
-    if not binary.is_file() or not binary.resolve().is_relative_to(tree):
-        raise ValueError(f'invalid runtime executable: {binary}')
+    verify_native_executables(tree, platform)
     manifest = tree / RELEASE_MANIFEST
     if not manifest.is_file() or manifest.is_symlink():
         raise ValueError(f'invalid release manifest: {manifest}')

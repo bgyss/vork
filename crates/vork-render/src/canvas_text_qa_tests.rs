@@ -10,6 +10,151 @@
         Document::new(&scene, Path::new(env!("CARGO_MANIFEST_DIR")))
     }
 
+    const FONT_COLLECTION: &str = "../vork-std/tests/fonts/FontCollection.ttc";
+
+    #[test]
+    fn font_collection_selects_bold_and_falls_back_to_arabic() -> Result<()> {
+        use serde_json::json;
+        let bold = document("Collection", json!({"font":"../vork-std/tests/fonts/LiberationSans-Bold.ttf"}))?;
+        let collection = document("Collection", json!({
+            "content":[{"content":"Collection", "font":FONT_COLLECTION, "font-weight":"bold"}]
+        }))?;
+        let bold = bold.text_item(&bold.items[0]).unwrap();
+        let collection = collection.text_item(&collection.items[0]).unwrap();
+        assert_eq!(collection.layout.metrics, bold.layout.metrics);
+        let outlines = collection.layout.vector.as_ref().expect("outlined collection face");
+        assert!(outlines.code_point_boxes(10).iter().all(Option::is_some));
+
+        let arabic = document("مرحبا", json!({"font":"../vork-std/tests/fonts/NotoSansArabic-Regular.ttf", "direction":"rtl"}))?;
+        let collection = document("مرحبا", json!({"font":FONT_COLLECTION, "direction":"rtl"}))?;
+        let arabic = arabic.text_item(&arabic.items[0]).unwrap();
+        let collection = collection.text_item(&collection.items[0]).unwrap();
+        assert!(collection.layout.metrics[0][0] > 0.);
+        assert_eq!(collection.layout.metrics, arabic.layout.metrics);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_selected_collection_face_warns_with_source_and_reason() -> Result<()> {
+        use serde_json::json;
+        let fixture = include_bytes!("../../vork-std/tests/fonts/FontCollection.ttc");
+        let directory = tempfile::tempdir()?;
+        for (index, weight, tag, other_weight) in [
+            (1, "bold", b"prep", "normal"),
+            (0, "normal", b"gasp", "bold"),
+        ] {
+            let mut bytes = fixture.to_vec();
+            let index_offset = 12 + index * 4;
+            let face_offset = u32::from_be_bytes(bytes[index_offset..index_offset + 4].try_into()?) as usize;
+            let count = u16::from_be_bytes(bytes[face_offset + 4..face_offset + 6].try_into()?) as usize;
+            let records = face_offset + 12;
+            let table = bytes[records..records + count * 16].chunks_exact_mut(16)
+                .find(|record| &record[..4] == tag).expect("optional table in fixture");
+            table[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+            let path = directory.path().join(format!("malformed-{index}.ttc"));
+            std::fs::write(&path, bytes)?;
+
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            let other = document("Collection", json!({"font": &path, "font-weight": other_weight}))?;
+            assert!(other.text_item(&other.items[0]).unwrap().layout.vector.is_some());
+            assert!(collector.snapshot().is_empty());
+
+            let copy = directory.path().join(format!("copy-{index}.ttc"));
+            std::fs::copy(&path, &copy)?;
+            let selected = document("Collection", json!({"font": &path, "font-weight": weight}))?;
+            let selected_copy = document("Collection", json!({"font": &copy, "font-weight": weight}))?;
+            let warnings = collector.snapshot();
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            for (warning, path) in warnings.iter().zip([&path, &copy]) {
+                assert_eq!(warning.code, "font_collection_face_invalid");
+                assert_eq!(warning.requested["node"], "title");
+                let detail = &warning.dropped;
+                assert!(detail.contains(&path.display().to_string()), "{detail}");
+                assert!(detail.contains(&format!("collection face {index}")), "{detail}");
+                assert!(detail.contains("truncated font"), "{detail}");
+            }
+            for doc in [&selected, &selected_copy] {
+                let layout = &doc.text_item(&doc.items[0]).unwrap().layout;
+                assert!(layout.vector.is_none());
+                assert!(layout.metrics[0][0] > 0.);
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_collection_warnings_per_node(extraction_failure: bool, reason: &str) -> Result<()> {
+        use serde_json::json;
+        let mut bytes = include_bytes!("../../vork-std/tests/fonts/FontCollection.ttc").to_vec();
+        let face = u32::from_be_bytes(bytes[16..20].try_into()?) as usize;
+        let count = u16::from_be_bytes(bytes[face + 4..face + 6].try_into()?) as usize;
+        let records = face + 12;
+        let tag = if extraction_failure { b"prep" } else { b"GPOS" };
+        let table = bytes[records..records + count * 16].chunks_exact_mut(16)
+            .find(|record| &record[..4] == tag).expect("table in bold fixture face");
+        if extraction_failure {
+            table[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        } else {
+            let offset = u32::from_be_bytes(table[8..12].try_into()?) as usize;
+            bytes[offset..offset + 4].copy_from_slice(&[0, 2, 0, 0]);
+        }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("malformed.ttc");
+        std::fs::write(&path, bytes)?;
+
+        let node = |name, content| json!({
+            "name": name, "type": "text", "content": content, "font": path,
+            "font-size": 40, "font-weight": "bold",
+        });
+        let collector = crate::warnings::Collector::default();
+        let _scope = collector.enter();
+        let doc = emoji_doc(json!([
+            node("first", "Collection"),
+            node("second", "Collection"),
+            node("different_layout", "CollectionCollection"),
+        ]), json!([]))?;
+        let layouts: Vec<_> = doc.items.iter().map(|item| &doc.text_item(item).unwrap().layout).collect();
+        assert!(Arc::ptr_eq(layouts[0], layouts[1]));
+        assert!(!Arc::ptr_eq(layouts[0], layouts[2]));
+        assert!(layouts.iter().all(|layout| layout.vector.is_none() && layout.metrics[0][0] > 0.));
+
+        let warnings = collector.snapshot();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for (warning, name) in warnings.iter().zip(["first", "second", "different_layout"]) {
+            assert_eq!(warning.code, "font_collection_face_invalid");
+            assert_eq!(warning.requested["node"], name);
+            for detail in [path.to_str().unwrap(), "collection face 1", reason] {
+                assert!(warning.dropped.contains(detail), "{warning:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn collection_extraction_failure_warns_for_each_node() -> Result<()> {
+        assert_collection_warnings_per_node(true, "truncated font")
+    }
+
+    #[test]
+    fn collection_vector_parse_failure_warns_for_each_node() -> Result<()> {
+        assert_collection_warnings_per_node(false, "Unsupported GSUB/GPOS table version 2.0")
+    }
+
+    #[test]
+    fn font_collection_missing_style_names_available_faces() -> Result<()> {
+        let collector = crate::warnings::Collector::default();
+        let _scope = collector.enter();
+        let doc = document("Collection", serde_json::json!({"font":FONT_COLLECTION, "font-style":"italic"}))?;
+        let warnings = collector.snapshot();
+        assert!(doc.text_item(&doc.items[0]).unwrap().layout.metrics[0][0] > 0.);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "font_collection_face_unavailable");
+        for name in ["Vork Fixture Sans Regular", "Vork Fixture Sans Bold", "Vork Fixture Arabic Regular"] {
+            assert!(warnings[0].dropped.contains(name), "{:?}", warnings[0].dropped);
+        }
+        Ok(())
+    }
+
     #[test]
     fn blank_lines_keep_base_typography_and_source_indices() -> Result<()> {
         use serde_json::json;
@@ -36,6 +181,83 @@
         assert_eq!(blank.code_points, 6);
         assert_eq!(blank.units[&TextUnit::Glyphs], [vec![1], vec![4]]);
         assert_eq!(blank.units[&TextUnit::Lines], [vec![], vec![1], vec![], vec![4], vec![]]);
+        Ok(())
+    }
+
+    fn check_whitespace_positions(
+        mode: &str, align: &str, width: f64, expected: &[(f64, f64)], lines: usize,
+    ) -> Result<()> {
+        use serde_json::json;
+        let control = document("X", json!({"line-height":1}))?;
+        let text = control.text_item(&control.items[0]).unwrap();
+        let ink = text.layout.vector.as_ref().unwrap().code_point_boxes(1)[0].unwrap();
+        let doc = document("  X  X\tX             X\n\n X  \n", json!({
+            "line-height":1,"white-space":mode,"text-align":align,"width":width
+        }))?;
+        let text = doc.text_item(&doc.items[0]).unwrap();
+        let points = text.layout.vector.as_ref().unwrap().code_point_boxes(text.code_points);
+        let glyphs: Vec<_> = points.iter().flatten().collect();
+        assert_eq!(text.layout.metrics.len(), lines, "{mode}");
+        assert_eq!(glyphs.len(), expected.len(), "{mode}");
+        for (glyph, &(x, row)) in glyphs.iter().zip(expected) {
+            let offset = (glyph[0] - ink[0], glyph[1] - ink[1]);
+            assert!((offset.0 - x).abs() < 0.01, "{mode}: {offset:?} expected x={x}");
+            assert!((offset.1 - row * 40.).abs() < 0.01, "{mode}: {offset:?} expected row {row}");
+        }
+        Ok(())
+    }
+
+    // Liberation Sans advances at 40 px, from the font's 2048-unit em.
+    const X: f64 = 1366. * 40. / 2048.;
+    const SPACE: f64 = 569. * 40. / 2048.;
+
+    #[test]
+    fn pre_preserves_spaces_tabs_and_hard_lines_with_no_wrap() -> Result<()> {
+        check_whitespace_positions("pre", "left", 210., &[
+            (2. * SPACE, 0.), (X + 4. * SPACE, 0.), (16. * SPACE, 0.),
+            (X + 29. * SPACE, 0.), (SPACE, 2.),
+        ], 3)
+    }
+
+    #[test]
+    fn pre_wrap_preserves_spaces_and_tabs_and_hangs_at_soft_breaks() -> Result<()> {
+        let shift = 210. - X - 16. * SPACE;
+        check_whitespace_positions("pre-wrap", "right", 210., &[
+            (shift + 2. * SPACE, 0.), (shift + X + 4. * SPACE, 0.), (210. - X, 0.),
+            (210. - X, 1.), (210. - X - 2. * SPACE, 3.),
+        ], 4)
+    }
+
+    #[test]
+    fn existing_white_space_modes_keep_their_glyph_positions() -> Result<()> {
+        let step = X + SPACE;
+        check_whitespace_positions("normal", "left", 110., &[
+            (0., 0.), (step, 0.), (2. * step, 0.), (0., 1.), (step, 1.),
+        ], 2)?;
+        check_whitespace_positions("nowrap", "left", 110., &[
+            (0., 0.), (step, 0.), (2. * step, 0.), (3. * step, 0.), (4. * step, 0.),
+        ], 1)?;
+        check_whitespace_positions("pre-line", "left", 110., &[
+            (0., 0.), (step, 0.), (2. * step, 0.), (0., 1.), (0., 3.),
+        ], 5)
+    }
+
+    #[test]
+    fn css_tabs_use_the_block_font_and_skip_stops_closer_than_half_a_ch() -> Result<()> {
+        use serde_json::json;
+        for (tab_size, tab_end) in [(json!(8), 8. * SPACE), (json!("55px"), 110.), (json!(0), 2. * X)] {
+            let doc = document("", json!({
+                "white-space":"pre","tab-size":tab_size,
+                "content":[{"content":"X\t","font-size":80},{"content":"X"}]
+            }))?;
+            let text = doc.text_item(&doc.items[0]).unwrap();
+            let boxes = text.layout.vector.as_ref().unwrap().code_point_boxes(text.code_points);
+            let control = document("X", json!({}))?;
+            let control = control.text_item(&control.items[0]).unwrap();
+            let ink = control.layout.vector.as_ref().unwrap().code_point_boxes(1)[0].unwrap();
+            assert!((boxes[2].unwrap()[0] - ink[0] - tab_end).abs() < 0.01, "{tab_size}: {boxes:?}");
+            assert_eq!(text.units[&TextUnit::Lines], [vec![0,1,2]]);
+        }
         Ok(())
     }
 

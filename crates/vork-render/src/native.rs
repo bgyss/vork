@@ -13,6 +13,8 @@ pub(crate) struct Compiled {
     pub entry: &'static str,
     spirv: &'static [u8],
     msl: &'static str,
+    #[cfg(any(target_os = "macos", test))]
+    metal_needs_array_sizes: bool,
     /// Exact shipped-entry identities, computed with the immutable code at build time.
     input_keys: [[u8; 32]; 2],
     /// Compute threadgroup size (Metal reads it from the module descriptor); zero otherwise.
@@ -33,6 +35,14 @@ impl Compiled {
 
 /// The shader module for `shader` on this device's backend.
 pub(crate) fn shader_module(device: &wgpu::Device, shader: &Compiled) -> wgpu::ShaderModule {
+    #[cfg(target_os = "macos")]
+    if let Some(directory) = crate::metal_libraries::source_dir()
+        && !shader.msl.is_empty()
+        && !shader.metal_needs_array_sizes
+    {
+        crate::metal_libraries::capture(&directory, &invariant_vertex_positions(shader.msl))
+            .expect("stage fixed Metal source for package preparation");
+    }
     // An Apple build embeds no SPIR-V; hand wgpu only code that exists. Metal
     // source is always passed: its capture refuses an empty module by name.
     module(device, shader.name, Some(shader.spirv).filter(|code| !code.is_empty()), Some(shader.msl), shader.threads)
@@ -275,13 +285,23 @@ import bsdf;
     }
 
     #[test]
+    fn metal_capture_requires_sizes_for_live_runtime_arrays() {
+        if OPAQUE_CONTROLS_GENERIC_A8_D1.msl.is_empty() {
+            return;
+        }
+        assert!(OPAQUE_CONTROLS_GENERIC_A8_D1.metal_needs_array_sizes);
+        assert!(!DECOUPLED_VISIBILITY_FS.metal_needs_array_sizes);
+        assert!(!RESOLVE_RESOLVE_FUSED.metal_needs_array_sizes);
+    }
+
+    #[test]
     fn installed_metal_capture_rejects_empty_implicit_modules() -> anyhow::Result<()> {
         const CHILD: &str = "VORK_TEST_EMPTY_IMPLICIT_MSL";
         if std::env::var_os(CHILD).is_some() {
             let (device, _) = wgpu::Device::noop(&Default::default());
             let shader = Compiled {
                 name: "empty implicit witness", entry: "main", spirv: &[], msl: "",
-                input_keys: [[0; 32]; 2],
+                input_keys: [[0; 32]; 2], metal_needs_array_sizes: false,
                 threads: (1, 1, 1), stage: "compute",
                 spirv_reflection: "", msl_reflection: "",
             };
@@ -308,13 +328,13 @@ import bsdf;
     #[test]
     fn late_surface_artifacts_keep_dispatch_sizes_and_accept_capabilities() -> anyhow::Result<()> {
         use crate::{forward_variant::*,surface_native::SurfaceKernel};
-        use std::collections::BTreeSet;
+        use std::collections::HashSet;
 
-        let mut interfaces = BTreeSet::new();
-        for &(family,rays,probes,coverage,boundaries,shader) in SURFACES {
-            assert!(interfaces.insert((family.name(), rays, probes, coverage, boundaries)),
+        let mut interfaces = HashSet::new();
+        for &(interface, shader) in SURFACES {
+            assert!(interfaces.insert(interface),
                 "duplicate surface interface {}", shader.name);
-            let threads=match family {
+            let threads=match interface.family {
                 SurfaceKernel::Gi=>GI_RAY_COMPUTE.threads,
                 SurfaceKernel::Reflections=>REFLECTIONS_HITS_COMPUTE.threads,
                 SurfaceKernel::Probes=>PROBE_UPDATE_TRACE.threads,
@@ -331,36 +351,47 @@ import bsdf;
             assert_ne!(minimal,complete,"{} has no late capabilities",shader.name);
         }
 
-        let mut expected = BTreeSet::new();
+        let mut expected = HashSet::new();
         for family in SurfaceKernel::ALL {
             for coverage in [false, true] {
+                let base = SurfaceInterface {
+                    family, rays: false, probes: false, coverage, boundaries: 0, packed_attributes: false,
+                };
                 match family {
                     SurfaceKernel::Evaluate => {
                         for probes in [false, true] {
-                            expected.insert((family.name(), true, probes, coverage, 0));
+                            expected.insert(SurfaceInterface { rays: true, probes, ..base });
                             if !coverage {
-                                expected.insert((family.name(), false, probes, false, 0));
+                                expected.insert(SurfaceInterface { probes, ..base });
+                                for rays in [false, true] {
+                                    expected.insert(SurfaceInterface {
+                                        rays, probes, packed_attributes: true, ..base
+                                    });
+                                }
                             }
                         }
                     }
                     SurfaceKernel::Indirect => {
-                        expected.insert((family.name(), true, true, coverage, 0));
+                        expected.insert(SurfaceInterface { rays: true, probes: true, ..base });
                     }
                     SurfaceKernel::Occupancy => {}
                     SurfaceKernel::Gi | SurfaceKernel::Reflections => {
                         for probes in [false, true] {
-                            expected.insert((family.name(), false, probes, coverage, 0));
+                            expected.insert(SurfaceInterface { probes, ..base });
                         }
+                        expected.insert(SurfaceInterface { coverage: false, packed_attributes: true, ..base });
                     }
                     SurfaceKernel::Probes | SurfaceKernel::Directional => {
-                        expected.insert((family.name(), false, true, coverage, 0));
+                        expected.insert(SurfaceInterface { probes: true, ..base });
                     }
                 }
             }
         }
         // Boundary-aware entries require ray bindings, probes and coverage.
         for family in [SurfaceKernel::Evaluate, SurfaceKernel::Occupancy] {
-            expected.insert((family.name(), true, true, true, 1));
+            expected.insert(SurfaceInterface {
+                family, rays: true, probes: true, coverage: true, boundaries: 1, packed_attributes: false,
+            });
         }
         assert_eq!(interfaces, expected);
         Ok(())
@@ -656,6 +687,30 @@ import bsdf;
         }
     }
 
+    #[test]
+    fn installed_engine_loops_have_progress_on_every_back_edge() {
+        let mut failures = Vec::new();
+        let mut count = 0;
+        for shader in ALL.iter().filter(|s| !s.spirv.is_empty()) {
+            match vork_slang::spirv::check_engine_loop_bounds(shader.spirv) {
+                Ok(loops) => count += loops,
+                Err(error) => failures.push(format!("{}: {error}", shader.name)),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn installed_query_loops_have_a_counted_back_edge() {
+        let mut count = 0;
+        for shader in ALL.iter().filter(|s| !s.spirv.is_empty()) {
+            count += vork_slang::spirv::check_query_loop_bounds(shader.spirv)
+                .unwrap_or_else(|e| panic!("{}: {e}", shader.name));
+        }
+        assert!(count > 0, "qualification did not visit any query loops");
+    }
+
     // Exported resource accessors can leave false-positive "used" flags in
     // Slang reflection after linking. The emitted SPIR-V is authoritative.
     /// Single-operand OpDecorate instructions: (target, decoration, operand).
@@ -685,6 +740,20 @@ import bsdf;
             }
         }
         bindings.into_iter().map(|(id, binding)| (sets[&id], binding)).collect()
+    }
+
+    pub(crate) fn check_named_buffers(shader: &Compiled, entries: &[(&str, BindGroupLayoutEntry)]) {
+        let reflection: Value = serde_json::from_str(shader.spirv_reflection).unwrap();
+        for parameter in reflection["parameters"].as_array().unwrap() {
+            let name = parameter["name"].as_str().unwrap();
+            let (_, entry) = entries.iter().find(|(entry, _)| *entry == name)
+                .unwrap_or_else(|| panic!("{}: no host role for {name}", shader.name));
+            assert_eq!(parameter["binding"]["index"].as_u64(), Some(u64::from(entry.binding)), "{}: {name}", shader.name);
+            if let BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, .. } = entry.ty {
+                let writes = matches!(parameter["type"]["access"].as_str(), Some("readWrite" | "write"));
+                assert_eq!(!writes, read_only, "{}: {name} storage access", shader.name);
+            }
+        }
     }
 
     /// Check `shader` against the pipeline layout it runs with.
@@ -871,10 +940,11 @@ import bsdf;
             for stage in [Stage::OpaqueControls, Stage::Controls] {
                 let key = ForwardKey::generic(stage);
                 let name = format!("runtime_{}_field_{field}", key.name());
-                let defines: &[&str] = if field {&["-DVORK_IMPLICIT_CONTROLS", "-DVORK_FIELD_OUTLINE"]} else {&["-DVORK_NO_IMPLICIT"]};
+                let mut defines = if field {vec!["-DVORK_IMPLICIT_CONTROLS", "-DVORK_FIELD_OUTLINE"]} else {vec!["-DVORK_NO_IMPLICIT"]};
+                defines.extend(crate::forward_variant::raster_film_flag(&name, Some(key.entry().0)));
                 let groups: &[&[BindGroupLayoutEntry]] = if field {&retained} else {&depth};
                 let required: &[&str] = if field {&["frame", "fragment_hit_buffers", "fragment_draw_table", "fragment_object_draws"]} else {&["frame"]};
-                check(&name, &key.module_with(None), key.entry(), defines, groups, required)?;
+                check(&name, &key.module_with(None), key.entry(), &defines, groups, required)?;
             }
         }
         check("runtime_masked", r#"
@@ -965,7 +1035,7 @@ import bsdf;
         use crate::passes::path::TraceLayout;
         use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY};
 
-        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let scene = crate::slang_forward::SlangScene::queued_mesh();
         let programs = crate::programs::Programs::default();
         let capacity = (MATERIAL_TEXTURE_CAPACITY, MATERIAL_SAMPLER_CAPACITY);
@@ -1035,6 +1105,9 @@ import bsdf;
         let deform: &[&[BindGroupLayoutEntry]] = &[&crate::passes::deform::LAYOUT];
         let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
         let mut checked = vec![(&CLUSTERS_CULL, cluster_groups), (&MIP_VS, mip), (&MIP_FS, mip), (&DEFORM_EVALUATE, deform), (&DEFORM_CHAIN_EVALUATE, deform)];
+        let terrain = crate::terrain_erosion::layout_entries();
+        let terrain_groups: &[&[BindGroupLayoutEntry]] = &[&terrain];
+        checked.extend(crate::terrain_erosion::SHADERS.map(|shader| (shader, terrain_groups)));
         let movie: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::LAYOUT];
         checked.push((&MOVIE_UPLOAD_CONVERT, movie));
         let paint_movie: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::PAINT_LAYOUT];
@@ -1078,6 +1151,7 @@ import bsdf;
             for shader in [
                 &DEPTH_MAIN_VS,
                 &DEPTH_OPAQUE_SINGLE_DEPTH_VS,
+                &DEPTH_OPAQUE_DEPTH_FS,
                 &DEPTH_OPAQUE_SINGLE_DEPTH_FS,
                 &DEPTH_SHADOW_VS,
             ] {
@@ -1138,16 +1212,15 @@ import bsdf;
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_VS, &composite_groups[..]),
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_COMPOSE, &composite_groups[..]),
         ]);
-        let camera_layouts:Vec<_>=CAMERAS.iter().map(|(msaa,ray,_,_)| {
+        let camera_layouts:Vec<_>=CAMERAS.iter().map(|(msaa,ray,stage,_)| {
             let shadow=crate::pipelines::camera_shadow_entries(*ray!=0);
-            vec![global.clone(),crate::pipelines::material_entries(*ray!=0),shadow,crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(if *msaa!=0 {crate::constants::RASTER_MSAA_SAMPLES} else {1})]
+            vec![global.clone(),crate::pipelines::material_entries(*ray!=0),shadow,crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(crate::camera_native::composition_entry(stage).then_some(if *msaa!=0 {crate::constants::RASTER_MSAA_SAMPLES} else {1}))]
         }).collect();
         let camera_groups:Vec<Vec<&[BindGroupLayoutEntry]>>=camera_layouts.iter().map(|groups|groups.iter().map(Vec::as_slice).collect()).collect();
         for ((_,_,_,shader),groups) in CAMERAS.iter().zip(&camera_groups) {checked.push((*shader,&groups[..]));}
-        let surface_layouts:Vec<Vec<Vec<BindGroupLayoutEntry>>>=SURFACES.iter().map(|(family,rays,probes,_,_,_)| {
-            use crate::surface_native::SurfaceKernel;
+        let surface_layouts:Vec<Vec<Vec<BindGroupLayoutEntry>>>=SURFACES.iter().map(|&(SurfaceInterface { family, rays, probes, .. }, _)| {
             if family.camera() {
-                vec![global.clone(),ray_material.clone(),crate::pipelines::camera_shadow_entries(*rays),crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(1)]
+                vec![global.clone(),ray_material.clone(),crate::pipelines::camera_shadow_entries(rays),crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(None)]
             } else {
                 let entries=match family {
                     SurfaceKernel::Gi=>gi.clone(),
@@ -1155,7 +1228,7 @@ import bsdf;
                     SurfaceKernel::Probes|SurfaceKernel::Directional=>probe_update.clone(),
                     _=>unreachable!(),
                 };
-                let reads_probes=*probes || matches!(family,SurfaceKernel::Probes|SurfaceKernel::Directional);
+                let reads_probes=probes || matches!(family,SurfaceKernel::Probes|SurfaceKernel::Directional);
                 let geometry=match family {
                     SurfaceKernel::Reflections=>reflection_fields.clone(),
                     SurfaceKernel::Gi=>gi_hits.clone(),
@@ -1165,7 +1238,7 @@ import bsdf;
             }
         }).collect();
         let surface_groups:Vec<Vec<&[BindGroupLayoutEntry]>>=surface_layouts.iter().map(|groups|groups.iter().map(Vec::as_slice).collect()).collect();
-        for ((_,_,_,_,_,shader),groups) in SURFACES.iter().zip(&surface_groups) {checked.push((*shader,&groups[..]));}
+        for ((_, shader), groups) in SURFACES.iter().zip(&surface_groups) {checked.push((*shader,&groups[..]));}
         for &(shader, groups) in &checked {
             check(shader, groups);
         }

@@ -1,0 +1,22 @@
+{
+  "schemas/physx/source/omniUsdPhysicsDeformableSchema/plugInfo.json": {
+    "destination": "lib/usd/omniUsdPhysicsDeformableSchema/resources/plugInfo.json",
+    "sha256": "cc9f05fe87c44a0c8b3c43ad65f7dae7c09613726eaea70aaf77f1492c7f7f92"
+  },
+  "schemas/physx/source/omniUsdPhysicsDeformableSchema/generatedSchema.usda": {
+    "destination": "lib/usd/omniUsdPhysicsDeformableSchema/resources/generatedSchema.usda",
+    "sha256": "5bb07ec8a9650c87d1e7d8a9753f9dafb27b1580d5c27a8f25350d5b8032d2fc"
+  },
+  "schemas/physx/source/physxSchema/plugInfo.json": {
+    "destination": "lib/usd/physxSchema/resources/plugInfo.json",
+    "sha256": "61a3865561e03e552eca37770aa472bf93b08eeae19b70ed4ea7b620f1be0b2c"
+  },
+  "schemas/physx/source/physxSchema/generatedSchema.usda": {
+    "destination": "lib/usd/physxSchema/resources/generatedSchema.usda",
+    "sha256": "7724ca60f56b4f8faab35cd74343c85ded14360ebf1d3ae911714ae3870d7979"
+  },
+  "LICENSE.md": {
+    "destination": "licenses/NVIDIA-PhysX-BSD.txt",
+    "sha256": "eb3e67b17b48c56ef26d8bf6634c0837503fefc28a916f98d4f02272eda50011"
+  }
+}

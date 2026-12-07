@@ -11,8 +11,8 @@ pub type Origins = BTreeMap<String, Vec<String>>;
 /// A table key for an inline definition; `~` marks the name as generated.
 fn content_name(definition: &Value) -> String {
     // FNV-1a over the canonical (key-sorted) JSON text: stable across runs and platforms.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in serde_json::to_string(definition).expect("inline JSON serializes").bytes() {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in serde_json::value_to_vec(definition).expect("inline JSON serializes") {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("~{hash:016x}")
@@ -49,7 +49,7 @@ fn edges(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
         "scene" => &[("nodes.*","node",false),("composition","composition",false),("animation.*","layer",false),
             ("geometry.*","geometry",false),("materials.*","materials",false),("images.*","images",false),
             ("buffers.*","buffers",false),("programs.*","programs",false)],
-        "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),
+        "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),("nodes.*.materials.*","materials",true),
             ("instances.count","buffers",true),("instances.ids","buffers",true),("instances.attributes.*","buffers",true),
             ("skin.inverse_bind_matrices","buffers",true),("image","images",true),
             ("content.*.fill.material","materials",true),("content.*.stroke.material","materials",true),("fill.material","materials",true),("stroke.material","materials",true),("medium","materials",true),("material","materials",true),("composition","composition",false)],
@@ -61,6 +61,46 @@ fn edges(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
         "images" => &[("composition","composition",false)],
         "layer" => &[("tracks.*.keys.times","buffers",true),("tracks.*.keys.values","buffers",true)],
         _ => &[],
+    }
+}
+
+/// Every resource a scene entry of `kind` (`"geometry"`, `"materials"`,
+/// `"node"`, ...) names, as its table and name, through the same typed slots
+/// that inline definitions are lowered through. An inline definition is not
+/// a name; the names inside it are visited in turn.
+pub fn named_references<'a>(kind: &str, entry: &'a Value, visit: &mut impl FnMut(&'static str, &'a str)) {
+    for &(edge, target, resource) in edges(kind) {
+        each(entry, edge, &mut |slot| match slot {
+            Value::String(name) if resource => visit(target, name),
+            Value::Object(_) => named_references(target, slot, visit),
+            _ => {}
+        });
+    }
+}
+
+/// Every definition inside a scene entry of `kind`, with its kind: the
+/// nodes of the tree, the table entries of a scene, and each inline
+/// definition, which loading moves into its table.
+pub fn definitions<'a>(kind: &str, entry: &'a Value, visit: &mut impl FnMut(&'static str, &'a Value)) {
+    for &(edge, target, _) in edges(kind) {
+        each(entry, edge, &mut |slot| if slot.is_object() {
+            visit(target, slot);
+            definitions(target, slot, visit);
+        });
+    }
+}
+
+fn each<'a>(value: &'a Value, edge: &str, visit: &mut impl FnMut(&'a Value)) {
+    if edge.is_empty() { visit(value); return; }
+    let (head, tail) = edge.split_once('.').unwrap_or((edge, ""));
+    if head == "*" {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| each(item, tail, visit)),
+            Value::Object(items) => items.values().for_each(|item| each(item, tail, visit)),
+            _ => {}
+        }
+    } else if let Some(value) = value.get(head) {
+        each(value, tail, visit);
     }
 }
 
@@ -133,47 +173,6 @@ fn lower_resource(root: &mut Map<String, Value>, kind: &str, entry: &mut Value, 
     }
 }
 
-/// External file slots on the normalized scene. Relocation works
-/// on the normalized scene directly, preserving runtime-only state and avoiding
-/// a serialization/copy of potentially large buffer data.
-macro_rules! resource_files {
-    ($apply:ident, $scene:ident) => {
-        $apply!(string, $scene.buffers.values_mut().filter_map(|v| v.file.as_mut()));
-        $apply!(string, $scene.images.values_mut().filter_map(|v| v.file.as_mut()));
-        $apply!(string, $scene.programs.values_mut().filter_map(|v| v.file.as_mut()));
-        $apply!(string, $scene.programs.iter_mut().filter_map(|(name, program)| {
-            if program.source.is_some() {
-                Some(program.source_origin.get_or_insert_with(|| format!("programs.{name}")))
-            } else { program.source_origin.as_mut() }
-        }));
-        $apply!(string, $scene.animation.iter_mut()
-            .filter_map(|v| v.clip.as_mut()).filter_map(|v| v.file.as_mut()));
-        $apply!(string, {
-            fn files(nodes: &mut [super::Node]) -> Vec<&mut String> {
-                let mut result = Vec::new();
-                for node in nodes {
-                    result.extend(node.audio.iter_mut().filter_map(|audio| audio.file.as_mut()));
-                    result.extend(node.animation.iter_mut().filter_map(|layer| layer.clip.as_mut()).filter_map(|clip| clip.file.as_mut()));
-                    match &mut node.kind {
-                        super::NodeKind::Asset { file, .. } => result.push(file),
-                        super::NodeKind::Text { font, content, .. } => {
-                            result.extend(font.files_mut());
-                            if let super::Content::Runs(runs) = content {
-                                result.extend(runs.iter_mut().filter_map(|run| run.font.as_mut()).flat_map(|font| font.files_mut()));
-                            }
-                        }
-                        _ => {}
-                    }
-                    result.extend(files(&mut node.children));
-                }
-                result
-            }
-            files(&mut $scene.nodes)
-        });
-    };
-}
-pub(super) use resource_files;
-
 /// Lower every inline definition in a scene document to a named table entry.
 pub(super) fn lower(scene: &mut Value) -> Origins {
     let mut origins = Origins::new();
@@ -191,8 +190,9 @@ pub(super) fn lower(scene: &mut Value) -> Origins {
                 root.insert(field.into(), value);
                 continue;
             }
-            // Reserve authored resource names during collision allocation.
-            if matches!(target, "geometry" | "materials" | "images" | "buffers" | "programs") {
+            // Geometry entries hoist only buffers. No geometry name can be
+            // allocated while the geometry table is out of the root.
+            if matches!(target, "materials" | "images" | "buffers" | "programs") {
                 root.insert(field.into(), value.clone());
             }
             if let Some(entries) = value.as_object_mut().filter(|_| matches!(target, "materials" | "programs" | "geometry" | "images" | "buffers")) {

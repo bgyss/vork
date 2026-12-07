@@ -3,6 +3,109 @@
 //! receivers. Residency is not a CPU visibility or safety proof.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+pub(crate) struct PlacementCache {
+    clip: Option<[[u32; 3]; 8]>,
+    blocks: HashMap<blake3::Hash, Vec<LocalBounds>>,
+    draws: HashMap<(blake3::Hash, [u32; 16]), Vec<[i32; 3]>>,
+    budget: usize,
+}
+
+// Allow for hash table buckets (including growth) and the pruning keys.
+const CACHE_ENTRY_BYTES: usize = 1024;
+// Allow for the recording hash set, its growth, and conversion to a vector.
+const RECORDING_CELL_BYTES: usize = 64;
+
+impl Default for PlacementCache {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            blocks: HashMap::new(),
+            draws: HashMap::new(),
+            budget: 64 << 20,
+        }
+    }
+}
+
+impl PlacementCache {
+    fn charged_bytes(&self) -> usize {
+        let blocks = self.blocks.values()
+            .map(|bounds| CACHE_ENTRY_BYTES + size_of::<LocalBounds>() * bounds.capacity());
+        let draws = self.draws.values()
+            .map(|cells| CACHE_ENTRY_BYTES + size_of::<[i32; 3]>() * cells.capacity());
+        blocks.chain(draws).sum()
+    }
+}
+
+// Bounds use the same indexed positions as the fine test. Kept in local
+// coordinates, they survive camera, lattice and instance transform edits.
+const BLOCK_INDICES: usize = 32 * 3;
+
+struct LocalBounds {
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl LocalBounds {
+    fn new(indices: &[u32], geometry: &crate::geometry::Geometry) -> Self {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for &index in indices {
+            let p = Vec3::from_array(geometry.vertices[index as usize].POSITION);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        Self { lo, hi }
+    }
+
+    fn covered(&self, model: Mat4, absolute: Mat4, marked: &HashSet<[i32; 3]>) -> bool {
+        // Evaluate the affine extrema with transform_point3's own rounding.
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for corner in 0..8 {
+            let p = Vec3::new(
+                if corner & 1 == 0 { self.lo.x } else { self.hi.x },
+                if corner & 2 == 0 { self.lo.y } else { self.hi.y },
+                if corner & 4 == 0 { self.lo.z } else { self.hi.z },
+            );
+            let q = model.transform_point3(p);
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let side = constants::PROBE_SPACING;
+        let magnitude = lo.abs().max(hi.abs());
+        if !magnitude.is_finite() || (magnitude / side).max_element() >= (i32::MAX / 2) as f32
+            || (hi - lo).max_element() > side {
+            return false;
+        }
+        // Every enclosed triangle starts at level zero. Bound its exact
+        // candidate interval, including the model-dependent roundoff halo.
+        let products = absolute.transform_point3(self.lo.abs().max(self.hi.abs()));
+        let roundoff = vork_slang::registry::FP32_GAMMA7 * (magnitude + products + Vec3::splat(side));
+        let pad = Vec3::splat((constants::PROBE_NORMAL_BIAS + constants::PROBE_VIEW_BIAS) * side) + roundoff;
+        let first = ((lo - pad) / side).floor().as_ivec3();
+        let last = ((hi + pad) / side).floor().as_ivec3();
+        (first.z..=last.z).all(|z| (first.y..=last.y).all(|y|
+            (first.x..=last.x).all(|x| marked.contains(&[x, y, z]))))
+    }
+}
+
+fn geometry_digest(geometry: &crate::geometry::Geometry, indices: &[u32]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    // An install may decode a fresh allocation. Only indexed positions in
+    // this draw affect placement, even when siblings share its vertex table.
+    for chunk in indices.chunks(128) {
+        let mut positions = [[0.; 3]; 128];
+        for (position, &index) in positions.iter_mut().zip(chunk) {
+            *position = geometry.vertices[index as usize].POSITION;
+        }
+        hash.update(bytemuck::cast_slice(&positions[..chunk.len()]));
+    }
+    hash.finalize()
+}
+
 type BrickMap = BTreeMap<(u32, [i32; 3]), BTreeSet<[u32; 3]>>;
 #[cfg(test)]
 std::thread_local! {
@@ -11,6 +114,8 @@ std::thread_local! {
 #[derive(Default)]
 struct Bricks {
     cells: BrickMap,
+    recording: Option<HashSet<[i32; 3]>>,
+    recording_limit: usize,
     device: Option<wgpu::Device>,
     available: std::cell::Cell<Option<u64>>,
     binding_limit:Option<u64>,
@@ -227,6 +332,7 @@ impl Field {
         demand: bool,
         frame: Frame,
         device: &wgpu::Device,
+        cache: &std::sync::Mutex<PlacementCache>,
     ) -> Result<Self> {
         let normalized = Mat4::from_scale(Vec3::splat(1. / frame.scale))
             * Mat4::from_quat(frame.rotation.conjugate())
@@ -240,8 +346,27 @@ impl Field {
             })
             .collect::<Vec<_>>();
         let eyes=eyes.iter().map(|&p|normalized.transform_point3(p)).collect::<Vec<_>>();
-        let (bricks, nodes) = finest_fit(|opening, range| Self::enumerate(volume, draws, &objects, &eyes,
-            opening, demand, frame.clip, Some(device), range))?;
+        let mut cache = cache.lock().unwrap();
+        let clip = frame.clip.map(|corners| corners.map(|p| p.to_array().map(f32::to_bits)));
+        if demand {
+            // Demand-only installs never visit the CPU draws to prune them.
+            *cache = PlacementCache { budget: cache.budget, ..PlacementCache::default() };
+        } else if cache.clip != clip {
+            cache.draws.clear();
+            cache.clip = clip;
+        }
+        let (bricks, nodes) = finest_fit(|opening, range| {
+            let keep = opening == 0. && !demand;
+            let result = Self::enumerate(volume, draws, &objects, &eyes, opening, demand,
+                frame.clip, Some(device), range, keep.then_some(&mut *cache));
+            // Failed attempts can stop before pruning departed draws. Keep at
+            // most one installation's geometry, even under sustained pressure.
+            if keep && result.is_err() {
+                cache.draws.clear();
+                cache.blocks.clear();
+            }
+            result
+        })?;
         let field = Self::pack_admitted(volume, bricks, nodes)?;
         let mut field = field.in_world(frame);
         field.demand = frame.relative || demand;
@@ -283,7 +408,7 @@ impl Field {
     #[cfg(test)]
     fn place(volume: &vork_scene::ProbeVolume, draws: &[install::Draw], objects: &[Object], eyes: &[Vec3],
         opening: f32, demand: bool, clip: Option<[Vec3;8]>, device: Option<&wgpu::Device>) -> Result<Self> {
-        let (bricks,nodes)=Self::enumerate(volume,draws,objects,eyes,opening,demand,clip,device,&mut OpeningRange::default())?;
+        let (bricks,nodes)=Self::enumerate(volume,draws,objects,eyes,opening,demand,clip,device,&mut OpeningRange::default(),None)?;
         Self::pack(volume,bricks,nodes)
     }
     fn enumerate(
@@ -296,6 +421,7 @@ impl Field {
         clip: Option<[Vec3;8]>,
         device: Option<&wgpu::Device>,
         range: &mut OpeningRange,
+        mut cache: Option<&mut PlacementCache>,
     ) -> Result<(Bricks, BTreeSet<[i64; 4]>)> {
         let resolution = volume.resolution();
         let mut bricks = Bricks { device: device.cloned(),
@@ -311,60 +437,119 @@ impl Field {
             bricks.check_native(resident_bytes(nodes.len(), bricks.len(), resolution))?;
             return Ok((bricks,nodes));
         }
+        let clip = clip.map(crate::shadow_envelope::Clip::new);
         let mut placements = std::collections::HashSet::new();
+        let mut digests = HashMap::new();
+        let mut used = HashSet::new();
+        let mut used_blocks = HashSet::new();
+        let mut remaining = cache.as_ref().map_or(0, |cache| {
+            cache.budget.saturating_sub(cache.charged_bytes())
+        });
         for draw in draws {
             let Some(geometry) = draw.exit_geometry.as_ref() else {
                 continue;
             };
             let start = draw.primitive_start as usize * 3;
+            let indices = &geometry.indices[start..start + draw.count as usize];
             for object in draw.instances.clone() {
                 let object = &objects[object as usize];
                 // Placement is a union of geometry, independent of material or
                 // instance identity. Before draw grouping, equal placements
                 // can occupy different draw rows. Keep the geometry identity
                 // and triangle range in the key, then voxelize each union once.
-                if !placements.insert((
+                let key = (
                     std::sync::Arc::as_ptr(geometry) as usize,
                     draw.primitive_start,
                     draw.count,
                     object.model.to_cols_array().map(f32::to_bits),
-                )) {
+                );
+                if !placements.insert(key) {
+                    continue;
+                }
+                let content = cache.as_ref().map(|_| {
+                    let digest = *digests.entry((Arc::as_ptr(geometry), key.1, key.2))
+                        .or_insert_with(|| geometry_digest(geometry, indices));
+                    (digest, key.3)
+                });
+                if let Some((content, entry)) = content.and_then(|key| {
+                    cache.as_ref()?.draws.get(&key).map(|entry| (key, entry))
+                }) {
+                    used.insert(content);
+                    used_blocks.insert(content.0);
+                    // A failed replay must retry at positive openings just as
+                    // visiting the original fine triangles would.
+                    range.high = 0;
+                    for &cell in entry {
+                        mark_level_cell(resolution, 0, glam::IVec3::from_array(cell), &mut bricks, &mut nodes)?;
+                    }
                     continue;
                 }
                 let absolute_model =
                     Mat4::from_cols_array(&object.model.to_cols_array().map(f32::abs));
-                for triangle in geometry.indices[start..start + draw.count as usize].chunks_exact(3)
-                {
-                    let local = [0, 1, 2].map(|i| {
-                        Vec3::from_array(geometry.vertices[triangle[i] as usize].POSITION)
-                    });
-                    let p = local.map(|p| object.model.transform_point3(p));
-                    if (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero() == Vec3::ZERO {
-                        continue;
+                let blocks = cache.as_mut().zip(content).and_then(|(cache, (digest, _))| {
+                    use std::collections::hash_map::Entry;
+                    let bounds = match cache.blocks.entry(digest) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let bytes = CACHE_ENTRY_BYTES
+                                + indices.len().div_ceil(BLOCK_INDICES) * size_of::<LocalBounds>();
+                            remaining = remaining.checked_sub(bytes)?;
+                            entry.insert(indices.chunks(BLOCK_INDICES)
+                                .map(|chunk| LocalBounds::new(chunk, geometry)).collect())
+                        }
+                    };
+                    used_blocks.insert(digest);
+                    Some(bounds)
+                });
+                bricks.recording_limit = remaining.saturating_sub(CACHE_ENTRY_BYTES) / RECORDING_CELL_BYTES;
+                bricks.recording = (bricks.recording_limit != 0).then(HashSet::new);
+                for (i, chunk) in indices.chunks(BLOCK_INDICES).enumerate() {
+                    if let Some((blocks, marked)) = blocks.as_ref().zip(bricks.recording.as_ref()) {
+                        if blocks[i].covered(object.model, absolute_model, marked) { continue; }
                     }
-                    // CPU-known visible receivers warm the sparse field.
-                    // Off-camera support is admitted only when a ray actually
-                    // consumes it; this is an optimization, never visibility proof.
-                    if clip.as_ref().is_some_and(|corners|crate::shadow_envelope::clipped_bounds(corners,
-                        (p[0].min(p[1]).min(p[2]),p[0].max(p[1]).max(p[2]))).is_empty()) {continue;}
-                    let magnitude = p[0].abs().max(p[1].abs()).max(p[2].abs());
-                    let products = local.map(|p| absolute_model.transform_point3(p.abs()));
-                    let roundoff = vork_slang::registry::FP32_GAMMA7
-                        * (magnitude
-                            + products[0].max(products[1]).max(products[2])
-                            + Vec3::splat(constants::PROBE_SPACING));
-                    allocate_triangle(
-                        resolution,
-                        p,
-                        roundoff,
-                        eyes,
-                        opening,
-                        &mut bricks,
-                        &mut nodes,
-                        range,
-                    )?;
+                    for triangle in chunk.chunks_exact(3) {
+                        let local = [0, 1, 2].map(|i| {
+                            Vec3::from_array(geometry.vertices[triangle[i] as usize].POSITION)
+                        });
+                        let p = local.map(|p| object.model.transform_point3(p));
+                        if (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero() == Vec3::ZERO {
+                            continue;
+                        }
+                        // CPU-known visible receivers warm the sparse field.
+                        // Off-camera support is admitted only when a ray actually
+                        // consumes it; this is an optimization, never visibility proof.
+                        if clip.as_ref().is_some_and(|clip| !clip.intersects(
+                            (p[0].min(p[1]).min(p[2]),p[0].max(p[1]).max(p[2])))) {continue;}
+                        let magnitude = p[0].abs().max(p[1].abs()).max(p[2].abs());
+                        let products = local.map(|p| absolute_model.transform_point3(p.abs()));
+                        let roundoff = vork_slang::registry::FP32_GAMMA7
+                            * (magnitude
+                                + products[0].max(products[1]).max(products[2])
+                                + Vec3::splat(constants::PROBE_SPACING));
+                        allocate_triangle(
+                            resolution,
+                            p,
+                            roundoff,
+                            eyes,
+                            opening,
+                            &mut bricks,
+                            &mut nodes,
+                            range,
+                        )?;
+                    }
+                }
+                if let (Some(cache), Some(cells)) = (cache.as_mut(), bricks.recording.take()) {
+                    let cells: Vec<_> = cells.into_iter().collect();
+                    remaining -= CACHE_ENTRY_BYTES + size_of::<[i32; 3]>() * cells.capacity();
+                    let content = content.unwrap();
+                    used.insert(content);
+                    cache.draws.insert(content, cells);
                 }
             }
+        }
+        if let Some(cache) = cache {
+            cache.blocks.retain(|key, _| used_blocks.contains(key));
+            cache.draws.retain(|key, _| used.contains(key));
         }
         if bricks.is_empty() {
             let eye=eyes.first().copied().unwrap_or(Vec3::ZERO);
@@ -677,6 +862,19 @@ fn mark_level_cell(
     bricks: &mut Bricks,
     nodes: &mut BTreeSet<[i64; 4]>,
 ) -> Result<()> {
+    if let Some(recording) = &mut bricks.recording {
+        debug_assert_eq!(level, 0);
+        let cell = cell.to_array();
+        if recording.len() == bricks.recording_limit {
+            if recording.contains(&cell) {
+                return Ok(());
+            }
+            // Earlier cells are already in the shared field. Stream the rest.
+            bricks.recording = None;
+        } else if !recording.insert(cell) {
+            return Ok(());
+        }
+    }
     let step = res.map(|n| n.saturating_sub(1).max(1) as i32);
     let key = std::array::from_fn(|i| cell[i].div_euclid(step[i]));
     let base = std::array::from_fn::<_, 3, _>(|i| cell[i].rem_euclid(step[i]) as u32);
@@ -752,6 +950,142 @@ fn triangle_box(p: [Vec3; 3], centre: Vec3, half: Vec3) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn overlapping_receivers(device: &wgpu::Device, count: u32) -> (install::Draw, Vec<Object>) {
+        let side = constants::PROBE_SPACING;
+        let mut vertices = vec![crate::Vertex::zeroed(); 3];
+        vertices[0].POSITION = [0.25 * side, 0.5 * side, 0.25 * side];
+        vertices[1].POSITION = [16.25 * side, 0.5 * side, 0.25 * side];
+        vertices[2].POSITION = [0.25 * side, 0.5 * side, 16.25 * side];
+        let layout = crate::geometry::VertexLayout::for_vertices(&vertices, false);
+        let geometry = Arc::new(crate::geometry::Geometry::new(vertices, vec![0, 1, 2], 0));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let draw = install::Draw {
+            triangle_source: None,
+            curves: None,
+            curve_attribute_stride: 0,
+            procedural_points: None,
+            pulled_points: false,
+            point_placement: None,
+            implicit: None,
+            sort_order: 0,
+            vertices: buffer.clone(),
+            attributes: buffer.clone(),
+            layout,
+            uv_sets: 0,
+            exit_geometry: Some(geometry),
+            exit_bvh: None,
+            indices: buffer,
+            refit_indices: None,
+            geometry_page: None,
+            vertex_offset: 0,
+            index_offset: 0,
+            count: 3,
+            vertex_count: 3,
+            ray_nonopaque: false,
+            ray_corners: None,
+            material: 0,
+            material_slot: None,
+            object: 0,
+            instances: 0..count,
+            sort_stride: 0,
+            local: Mat4::IDENTITY,
+            gltf_node: (0, String::new()),
+            gltf_path: Default::default(),
+            primitive_start: 0,
+            center: Vec3::ZERO,
+            bounds: (Vec3::ZERO, 17. * side * Vec3::ONE),
+            generated_bounds: (Vec3::ZERO, 17. * side * Vec3::ONE),
+            computed: false,
+            deform: None,
+            displacement: None,
+            final_stage: None,
+            displacement_leader: None,
+        };
+        let objects = (0..count)
+            .map(|i| Object::new(Mat4::from_translation(Vec3::X * (i as f32 * side / 4096.))))
+            .collect();
+        (draw, objects)
+    }
+
+    #[test]
+    fn overlapping_instances_bound_placement_cache_without_changing_support() -> Result<()> {
+        let (device, _) = wgpu::Device::noop(&Default::default());
+        let (draw, objects) = overlapping_receivers(&device, 96);
+        let draws = [draw];
+        let volume = vork_scene::ProbeVolume::default();
+        let uncached = Field::place(&volume, &draws, &objects, &[], 0., false, None, None)?;
+        let budget = 16 * 1024;
+        let cache = std::sync::Mutex::new(PlacementCache { budget, ..PlacementCache::default() });
+        for _ in 0..2 {
+            let field = Field::in_frame(&volume, &draws, &objects, &[], false, Frame::default(), &device, &cache)?;
+            assert_eq!(field.metadata(), uncached.metadata());
+            let cache = cache.lock().unwrap();
+            let bytes: usize = cache.draws.values().map(|cells| cells.capacity() * size_of::<[i32; 3]>()).sum();
+            assert!(bytes <= budget, "retained {bytes} bytes for overlapping instances");
+            assert!(cache.charged_bytes() <= budget);
+            assert!(!cache.draws.is_empty() && cache.draws.len() < objects.len());
+            eprintln!("cached draws={}, cell bytes={bytes}", cache.draws.len());
+        }
+        // A draw that runs out of recording space partway through must still
+        // publish its complete support and discard the partial recording.
+        let tiny = std::sync::Mutex::new(PlacementCache {
+            budget: 4 * 1024,
+            ..PlacementCache::default()
+        });
+        let field = Field::in_frame(&volume, &draws, &objects, &[], false, Frame::default(), &device, &tiny)?;
+        assert_eq!(field.metadata(), uncached.metadata());
+        assert!(tiny.lock().unwrap().draws.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn demand_install_releases_the_previous_cpu_placement_cache() -> Result<()> {
+        let renderer = pollster::block_on(crate::Renderer::create(
+            Default::default(), crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let (draw, objects) = overlapping_receivers(&renderer.device, 1);
+        let volume = vork_scene::ProbeVolume::default();
+        let cache = &renderer.probe_placement;
+        let frame = Frame::default();
+        Field::in_frame(&volume, &[draw], &objects, &[], false, frame, &renderer.device, cache)?;
+        {
+            let cache = cache.lock().unwrap();
+            assert!(!cache.draws.is_empty() && !cache.blocks.is_empty());
+        }
+        let field = Field::in_frame(&volume, &[], &[], &[], true, frame, &renderer.device, cache)?;
+        assert_eq!(field.header.count(), 8);
+        let cache = cache.lock().unwrap();
+        assert_eq!((cache.draws.capacity(), cache.blocks.capacity()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn placement_identity_tracks_only_referenced_positions() {
+        let mut mesh = crate::geometry::Geometry::new(vec![crate::Vertex::zeroed(); 6], (0..6).collect(), 0);
+        let key = geometry_digest(&mesh, &mesh.indices[..3]);
+        mesh.vertices[4].POSITION[0] = 2.;
+        mesh.vertices[0].NORMAL[1] = 1.;
+        assert_eq!(geometry_digest(&mesh, &mesh.indices[..3]), key);
+        mesh.indices[2] = 4;
+        assert_ne!(geometry_digest(&mesh, &mesh.indices[..3]), key);
+    }
+
+    #[test]
+    fn moved_block_needs_new_cells_even_when_its_old_stencil_is_complete() {
+        let side = constants::PROBE_SPACING;
+        let bounds = LocalBounds { lo: Vec3::splat(0.45 * side), hi: Vec3::splat(0.55 * side) };
+        let marked = (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y|
+            (-1..=1).map(move |x| [x, y, z]))).collect();
+        assert!(bounds.covered(Mat4::IDENTITY, Mat4::IDENTITY, &marked));
+        let moved = Mat4::from_translation(Vec3::X * (4. * side));
+        assert!(!bounds.covered(moved, moved, &marked));
+    }
+
     #[test]
     fn exhausted_support_preserves_the_sized_limit_message() {
         let error = finest_fit::<()>(|_, _| {

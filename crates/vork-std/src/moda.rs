@@ -24,7 +24,11 @@ impl std::fmt::Display for InvalidFont {
 impl std::error::Error for InvalidFont {}
 
 pub(crate) fn parse_face<'a>(label: &str, bytes: &'a [u8]) -> Result<ttf_parser::Face<'a>> {
-    ttf_parser::Face::parse(bytes, 0)
+    parse_face_at(label, bytes, 0)
+}
+
+fn parse_face_at<'a>(label: &str, bytes: &'a [u8], index: u32) -> Result<ttf_parser::Face<'a>> {
+    ttf_parser::Face::parse(bytes, index)
         .map_err(|reason| InvalidFont { path: label.into(), reason }.into())
 }
 
@@ -37,16 +41,26 @@ fn list_family(list: usize, group: usize) -> String {
     if group == 0 { family(list) } else { format!("{}-{group}", family(list)) }
 }
 
-fn font_family_name(face: &ttf_parser::Face<'_>) -> Option<String> {
-    use ttf_parser::{name_id, Language};
-    [name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY].into_iter().find_map(|id| {
+fn font_name(face: &ttf_parser::Face<'_>, ids: &[u16]) -> Option<String> {
+    use ttf_parser::Language;
+    ids.iter().find_map(|&id| {
         face.names().into_iter()
             .filter(|name| name.name_id == id)
             .filter_map(|name| Some((name.language(), name.to_string()?)))
             .filter(|(_, name)| !name.trim().is_empty())
             .min_by_key(|(language, _)| *language != Language::English_UnitedStates)
-            .map(|(_, name)| name.trim().to_lowercase())
+            .map(|(_, name)| name.trim().to_owned())
     })
+}
+
+fn font_style(face: &ttf_parser::Face<'_>) -> &'static str {
+    if face.is_oblique() {
+        "oblique"
+    } else if face.is_italic() {
+        "italic"
+    } else {
+        "normal"
+    }
 }
 
 /// Each list's font files, read.
@@ -64,51 +78,105 @@ pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, Result<V
         .collect()
 }
 
-/// A Moda catalog, manifest and families index for the faces, installed with the faces themselves in
-/// a host-owned immutable in-memory overlay under a directory named by their
-/// bytes, and loaded as a text host. Files with the same typographic family are weight/style
-/// variants. A list registers those families in first-appearance order for both shaping lanes.
-pub fn host(lists: &[Vec<Face>]) -> Result<moda_text::TextHost> {
+/// Descriptions of the faces an authored list offers when it includes a collection.
+pub struct CollectionFaces(Vec<(String, &'static str, std::ops::RangeInclusive<f32>)>);
+
+impl CollectionFaces {
+    pub fn available_if_missing(&self, weight: f32, style: &str) -> Option<String> {
+        if self.0.iter().any(|(_, face_style, weights)| *face_style == style && weights.contains(&weight)) {
+            return None;
+        }
+        Some(self.0.iter().map(|(name, _, _)| name.as_str()).collect::<Vec<_>>().join(", "))
+    }
+}
+
+/// Canvas fonts can include collections. Match their indexed faces in file order.
+pub fn canvas_host(lists: Vec<Vec<Face>>) -> Result<(moda_text::TextHost, Vec<Option<CollectionFaces>>)> {
+    build_host(lists, true)
+}
+
+/// A text host for standalone font files.
+pub fn host(lists: Vec<Vec<Face>>) -> Result<moda_text::TextHost> {
+    build_host(lists, false).map(|(host, _)| host)
+}
+
+/// Files with the same typographic family are weight/style variants. A list
+/// registers those families in first-appearance order for both shaping lanes.
+fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::TextHost, Vec<Option<CollectionFaces>>)> {
+    use ttf_parser::{Tag, fonts_in_collection, name_id};
+
     let mut identity = blake3::Hasher::new();
-    for face in lists.iter().flatten() {
-        identity.update(blake3::hash(&face.bytes).as_bytes());
-    }
-    for list in lists {
-        identity.update(&(list.len() as u64).to_le_bytes());
-    }
-    let root = PathBuf::from(format!("/vork-fonts/{}", identity.finalize().to_hex()));
-    let key = |name: &str| root.join(name).to_string_lossy().into_owned();
     let mut overlay = HashMap::new();
     let mut families = Vec::new();
     let mut font_lists = serde_json::Map::new();
     let mut files = serde_json::Map::new();
     let mut keys = serde_json::Map::new();
-    for (index, list) in lists.iter().enumerate() {
+    let mut collection_faces = Vec::with_capacity(lists.len());
+    let list_lengths: Vec<_> = lists.iter().map(Vec::len).collect();
+
+    for (index, list) in lists.into_iter().enumerate() {
+        let mut available = (collections && list.iter().any(|face| face.bytes.starts_with(b"ttcf")))
+            .then(Vec::new);
         let mut groups: Vec<(Option<String>, Vec<serde_json::Value>)> = Vec::new();
-        for (number, face) in list.iter().enumerate() {
-            let parsed = parse_face(&face.label, &face.bytes)?;
-            let name = font_family_name(&parsed);
-            let group = name.as_ref().and_then(|_| groups.iter().position(|(key, _)| *key == name))
-                .unwrap_or_else(|| {
-                    groups.push((name, Vec::new()));
-                    groups.len() - 1
-                });
-            let style = if parsed.is_oblique() {
-                "oblique"
-            } else if parsed.is_italic() {
-                "italic"
+        let mut number = 0;
+        for Face { label, bytes } in list {
+            let is_collection = collections && bytes.starts_with(b"ttcf");
+            let hash = blake3::hash(&bytes);
+            if is_collection {
+                identity.update(b"indexed-collection");
+                // The manifest retains an authored label for each collection source.
+                // Identical collection bytes at different paths still share the overlay file.
+                identity.update(&(label.len() as u64).to_le_bytes());
+                identity.update(label.as_bytes());
+            }
+            identity.update(hash.as_bytes());
+            let extension = if is_collection { "ttc" } else { "ttf" };
+            let file = format!("/vork-font-data/{}.{extension}", hash.to_hex());
+            let count = if is_collection {
+                fonts_in_collection(&bytes)
+                    .filter(|count| *count > 0 && *count as usize <= bytes.len().saturating_sub(12) / 4)
+                    .ok_or_else(|| anyhow::anyhow!("font {label}: invalid collection face directory"))?
             } else {
-                "normal"
+                1
             };
-            let url = format!("vork-font:{index}:{number}");
-            let file = format!("/vork-font-data/{}.ttf", blake3::hash(&face.bytes).to_hex());
-            groups[group].1.push(serde_json::json!({"weight": parsed.weight().to_number(), "style": style, "msdf_ready": true,
-                "atlas_urls": ["vork:vector-lane-only"], "ttf_url": url}));
-            // Moda's store reads a manifest path joined to the host's directory, overlay first.
-            files.insert(url, serde_json::json!({"path": file}));
-            keys.insert(format!("{index}-{number}"), serde_json::json!({"family": list_family(index, group), "ttfPath": file, "order": number}));
-            overlay.insert(key(&file), face.bytes.clone());
+            for face_index in 0..count {
+                let parsed = parse_face_at(&label, &bytes, face_index).map_err(|error| {
+                    if is_collection { error.context(format!("collection face {face_index}")) } else { error }
+                })?;
+                let style = font_style(&parsed);
+                let weight = parsed.weight().to_number();
+                if let Some(available) = &mut available {
+                    let name = font_name(&parsed, &[name_id::FULL_NAME, name_id::POST_SCRIPT_NAME])
+                        .unwrap_or_else(|| {
+                            if is_collection { format!("{label} (face {face_index})") } else { label.clone() }
+                        });
+                    let weight = f32::from(weight);
+                    let weights = parsed.variation_axes().into_iter().find(|axis| axis.tag == Tag::from_bytes(b"wght"))
+                        .map_or(weight..=weight, |axis| axis.min_value..=axis.max_value);
+                    available.push((name, style, weights));
+                }
+                let name = font_name(&parsed, &[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY])
+                    .map(|name| name.to_lowercase());
+                let group = name.as_ref().and_then(|_| groups.iter().position(|(key, _)| *key == name))
+                    .unwrap_or_else(|| {
+                        groups.push((name, Vec::new()));
+                        groups.len() - 1
+                    });
+                let url = format!("vork-font:{index}:{number}");
+                groups[group].1.push(serde_json::json!({"weight": weight, "style": style, "msdf_ready": true,
+                    "atlas_urls": ["vork:vector-lane-only"], "ttf_url": url}));
+                let mut file_entry = serde_json::json!({"path": file});
+                if is_collection {
+                    file_entry["faceIndex"] = serde_json::json!(face_index);
+                    file_entry["sourceLabel"] = serde_json::json!(label);
+                }
+                files.insert(url, file_entry);
+                keys.insert(format!("{index}-{number}"), serde_json::json!({"family": list_family(index, group), "ttfPath": file, "order": number}));
+                number += 1;
+            }
+            overlay.entry(file).or_insert(bytes);
         }
+        collection_faces.push(available.map(CollectionFaces));
         let mut ordered = Vec::new();
         for (group, (_, variants)) in groups.into_iter().enumerate() {
             let name = list_family(index, group);
@@ -117,10 +185,16 @@ pub fn host(lists: &[Vec<Face>]) -> Result<moda_text::TextHost> {
         }
         font_lists.insert(family(index), serde_json::json!(ordered));
     }
+    for length in list_lengths {
+        identity.update(&(length as u64).to_le_bytes());
+    }
+    let root = PathBuf::from(format!("/vork-fonts/{}", identity.finalize().to_hex()));
+    let key = |name: &str| root.join(name).to_string_lossy().into_owned();
     overlay.insert(key("catalog.json"), serde_json::to_vec(&serde_json::json!({"platform_fonts": families}))?);
     overlay.insert(key("MANIFEST.json"), serde_json::to_vec(&serde_json::json!({"files": files, "keys": keys, "systemFonts": false, "fontLists": font_lists}))?);
     overlay.insert(key("families-index.json"), serde_json::to_vec(&serde_json::json!({"families": {}}))?);
-    moda_text::TextHost::load_with_files(Path::new(&root), overlay).map_err(|error| anyhow::anyhow!("fonts: {error}"))
+    let host = moda_text::TextHost::load_with_files(&root, overlay).map_err(|error| anyhow::anyhow!("fonts: {error}"))?;
+    Ok((host, collection_faces))
 }
 
 /// The widest line of a Moda layout (`paragraphs[].lines[].segments[]`), px.
@@ -307,7 +381,7 @@ mod tests {
         identity.update(blake3::hash(&faces[0][0].bytes).as_bytes());
         identity.update(&1u64.to_le_bytes());
         let path = PathBuf::from(format!("/vork-fonts/{}", identity.finalize().to_hex())).join("catalog.json");
-        let host = host(&faces).unwrap();
+        let host = host(faces).unwrap();
         let catalog = moda_text::catalog::Catalog::from_catalog_json(&serde_json::from_slice(&moda_text::host::read_file_bytes(&path).unwrap()).unwrap());
         let store = host.vector_font_store_lenient();
         drop(host);
@@ -321,10 +395,10 @@ mod tests {
     fn font_bytes_are_shared_between_distinct_live_sets() {
         let bytes = include_bytes!("../tests/fonts/LiberationSans-Regular.ttf");
         let face = || Face { label: "shared".into(), bytes: bytes.to_vec() };
-        let first = host(&[vec![face()]]).unwrap();
+        let first = host(vec![vec![face()]]).unwrap();
         let path = PathBuf::from(format!("/vork-font-data/{}.ttf", blake3::hash(bytes).to_hex()));
         let a = moda_text::host::read_file_shared(&path).unwrap();
-        let second = host(&[vec![face()], vec![face()]]).unwrap();
+        let second = host(vec![vec![face()], vec![face()]]).unwrap();
         let b = moda_text::host::read_file_shared(&path).unwrap();
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         drop(first);
@@ -333,12 +407,36 @@ mod tests {
     }
 
     #[test]
+    fn font_collection_keeps_one_shared_source_for_matching() {
+        let bytes = include_bytes!("../tests/fonts/FontCollection.ttc");
+        let source = PathBuf::from(format!("/vork-font-data/{}.ttc", blake3::hash(bytes).to_hex()));
+        let lists = || vec![vec![Face { label: "C:/Windows/Fonts/FontCollection.ttc".into(), bytes: bytes.to_vec() }]];
+        let (first, _) = canvas_host(lists()).unwrap();
+        let shared = moda_text::host::read_file_shared(&source).expect("authored host must retain the shared collection");
+        assert_eq!(shared.as_slice(), bytes);
+        let (second, _) = canvas_host(lists()).unwrap();
+        let again = moda_text::host::read_file_shared(&source).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&shared, &again));
+        drop(first);
+
+        let store = second.vector_font_store_lenient();
+        let spec = moda_text::ops::TextNodeSpec {
+            html: "<p style='font-family:vork-font-0;font-weight:700'>Collection</p>".into(),
+            ..Default::default()
+        };
+        let layout = moda_text::vector::accept_vector_layout(
+            &spec, &store, &second.catalog, moda_text::vector::VectorPlacement::VectorParity, true, Some(&second),
+        ).unwrap();
+        assert!(layout.code_point_boxes(10).iter().all(Option::is_some));
+    }
+
+    #[test]
     fn authored_families_select_faces_before_falling_back() {
         let face = |bytes: &[u8]| Face { label: "test".into(), bytes: bytes.to_vec() };
         let regular = include_bytes!("../tests/fonts/LiberationSans-Regular.ttf");
         let bold = include_bytes!("../tests/fonts/LiberationSans-Bold.ttf");
         let arabic = include_bytes!("../tests/fonts/NotoSansArabic-Regular.ttf");
-        let host = host(&[
+        let host = host(vec![
             vec![face(arabic), face(regular), face(bold)],
             vec![face(regular), face(arabic), face(bold)],
             vec![face(bold)],
@@ -403,7 +501,7 @@ mod tests {
 
     #[test]
     fn oblique_survives_font_resolution_and_synthesizes_slant() {
-        let host = host(&[vec![Face { label: "LiberationSans-Regular.ttf".into(),
+        let host = host(vec![vec![Face { label: "LiberationSans-Regular.ttf".into(),
             bytes: include_bytes!("../tests/fonts/LiberationSans-Regular.ttf").to_vec() }]]).unwrap();
         let html = "<p style=\"font-family: vork-font-0; font-style: oblique\">ABC</p>";
         let runs = moda_text::runs::extract_msdf_runs_by_paragraph(html, &host.catalog);

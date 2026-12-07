@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "render": {"resolution": [320, 180], "fps": 8, "duration": 1},
+  "nodes": [
+    {"name": "product", "type": "mesh", "translation": [0, 0.75, 0],
+     "geometry": {"std": "box", "size": [1, 1.5, 0.7]},
+     "materials": [{"inputs": {"base_color": [0.025, 0.25, 0.5]}}]},
+    {"type": "mesh", "geometry": {"std": "grid", "size": [20, 20]},
+     "materials": [{"inputs": {"base_color": [0.18, 0.18, 0.18]}}]},
+    {"type": "light", "shape": "rectangle", "translation": [-3, 5, 3],
+     "target": [0, 0.75, 0], "energy": 650, "size": 3},
+    {"name": "camera", "type": "camera", "translation": [-1.5, 2.1, 5], "target": [0, 0.75, 0]}
+  ],
+  "animation": [{"tracks": [
+    {"path": ["nodes", "camera", "translation"], "keys": [[0, [-1.5, 2.1, 5]], [1, [2.7, 1.7, 4.5]]]}
+  ]}]
+}

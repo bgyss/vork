@@ -559,20 +559,27 @@ fn compute_decoration_rects<M: TextMeasurer>(
     underline: bool,
 ) -> Vec<DecorationRect> {
     let mut rects = Vec::new();
+    let aligned = line.aligned_segments();
     let mut group_start: Option<usize> = None;
     let mut group_end: usize = 0;
 
     let flush =
         |group_start: &mut Option<usize>, group_end: usize, rects: &mut Vec<DecorationRect>| {
-            let Some(gs) = *group_start else { return };
-            let start_seg = &line.segments[gs];
-            let end_seg = &line.segments[group_end];
+            let Some(gs) = group_start.take() else { return };
+            // Like visual-order decoration, use aligned segments for the
+            // stroke bounds and the full group for its style.
+            if gs >= aligned.len() {
+                return;
+            }
+            let stroke_end = group_end.min(aligned.len() - 1);
+            let start_seg = &aligned[gs];
+            let end_seg = &aligned[stroke_end];
             let mut end_x = 0.0;
-            for seg in &line.segments[..gs] {
+            for seg in &aligned[..gs] {
                 end_x += crate::positioning::segment_advance(seg, measurer);
             }
             let mut start_x = end_x;
-            for seg in &line.segments[gs..=group_end] {
+            for seg in &aligned[gs..=stroke_end] {
                 end_x += crate::positioning::segment_advance(seg, measurer);
             }
             let (leading_width, _) =
@@ -584,7 +591,7 @@ fn compute_decoration_rects<M: TextMeasurer>(
             if end_x > start_x {
                 rects.push(decoration_rect_for(
                     line.segments[gs..=group_end].iter().map(|s| &s.style),
-                    &end_seg.style,
+                    &line.segments[group_end].style,
                     start_x,
                     end_x,
                     baseline_y,
@@ -592,7 +599,6 @@ fn compute_decoration_rects<M: TextMeasurer>(
                     true,
                 ));
             }
-            *group_start = None;
         };
 
     for (i, seg) in line.segments.iter().enumerate() {

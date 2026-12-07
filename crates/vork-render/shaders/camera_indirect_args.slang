@@ -12,7 +12,7 @@ void prepare(uint3 id : SV_DispatchThreadID) {
     let sampled=id.x>=config.z;
     let block=sampled ? config.w : REG_CAMERA_INDIRECT_BLOCK;
     let first=(sampled ? id.x-config.z : id.x)*block;
-    let centroids=allocator[2];let samples=allocator[4];let capacity=allocator[1];
+    let centroids=allocator[REG_CAMERA_CENTROID_COUNT];let samples=allocator[REG_CAMERA_SAMPLED_COUNT];let capacity=allocator[REG_CAMERA_EVALUATION_CAPACITY];
     let storage_short=centroids>capacity || samples>capacity-min(centroids,capacity);
     let launch_short=centroids>config.x || samples>config.y;
     // A true storage shortage still follows the frame's reservation growth.

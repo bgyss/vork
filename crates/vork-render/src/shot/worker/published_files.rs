@@ -163,6 +163,7 @@ impl PublishedFiles {
         node_files(&mut fields.nodes, &mut files);
         for file in files {
             let path = base.join(&*file);
+            if crate::import::usd::is_file(&path) { continue; }
             if !included(&path) { continue; }
             let original = std::path::absolute(&path)?;
             let Some((_, copy)) = self.assets.get(&original) else { continue };
@@ -180,6 +181,8 @@ impl PublishedFiles {
         let programs = std::mem::take(&mut scene.programs);
         scene.map_resource_paths(|file| {
             let path = base.join(&*file);
+            // USD resolves composition and textures against the authored layer names.
+            if crate::import::usd::is_file(&path) { return Ok(()); }
             if included(&path) && let Some(copy) = self.saved(&path)? {
                 *file = copy.to_str().context("revision resource path is not UTF-8")?.to_owned();
             }
@@ -201,19 +204,19 @@ impl PublishedFiles {
         let json = glb.as_ref().map_or(bytes.as_slice(), |container| container.json.as_ref());
         let mut doc: serde_json::Value = serde_json::from_slice(vork_scene::diagnostics::without_bom(json))?;
         let mut changed = false;
+        let images = crate::import::ImageIndices::for_json(&doc);
         for table in ["buffers", "images"] {
-            for entry in doc.get_mut(table).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+            for (index, entry) in doc.get_mut(table).and_then(serde_json::Value::as_array_mut).into_iter().flatten().enumerate() {
+                if table == "images" && images.slot(index).is_none() { continue; }
                 let Some(uri) = entry["uri"].as_str().filter(|u| !u.starts_with("data:")) else { continue; };
-                let source = match uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")) {
-                    Some(path) => PathBuf::from(path),
-                    None => original.parent().context("glTF directory")?.join(urlencoding::decode(uri)?.as_ref()),
-                };
+                let directory = original.parent().context("glTF directory")?;
+                let source = crate::import::external(uri, directory)?.context("external glTF sidecar requires a path")?;
                 let binding = self.assets.get(&std::path::absolute(&source)?);
                 // CPU world import reads glTF buffers. A missing optional glTF
                 // image can leave this query with only a partial publication.
                 if query_buffers_only && table == "images" && binding.is_none() { continue; }
                 let (_, blob) = binding.with_context(|| format!("missing published glTF sidecar {}", source.display()))?;
-                entry["uri"] = format!("file:{}", blob.display()).into();
+                entry["uri"] = crate::import::file_uri(blob)?.into();
                 changed = true;
             }
         }
@@ -230,7 +233,7 @@ impl PublishedFiles {
 }
 
 #[cfg(test)]
-mod fbx_publication_tests {
+mod publication_tests {
     use super::*;
 
     #[test]
@@ -242,4 +245,25 @@ mod fbx_publication_tests {
         publication.container(&original, &original, false)?;
         Ok(())
     }
+    #[test]
+    fn gltf_alternate_publication_relocates_only_admitted_uris() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = dir.path().join("core.png");
+        std::fs::write(&core, b"core")?;
+        let version = FileVersion::read(&core)?;
+        let saved = crate::asset_revision::save(&core, &version)?;
+        let mut publication = PublishedFiles::default();
+        publication.assets.insert(core.clone(), (version, saved.clone()));
+        let original = dir.path().join("source.gltf");
+        std::fs::write(&original, br#"{"asset":{"version":"2.0"},"extensionsUsed":["EXT_texture_webp"],
+            "images":[{"uri":"https://example.invalid/ignored.webp"},{"uri":"core.png"}],
+            "textures":[{"source":1,"extensions":{"EXT_texture_webp":{"source":0}}}]}"#)?;
+        let published = publication.container(&original, &original, false)?.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(published)?)?;
+        assert_eq!(doc["textures"][0]["source"], 1);
+        assert_eq!(doc["images"][1]["uri"], crate::import::file_uri(&saved)?);
+        assert_eq!(doc["images"][0]["uri"], "https://example.invalid/ignored.webp");
+        Ok(())
+    }
+
 }

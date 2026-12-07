@@ -67,6 +67,7 @@ impl RevisionFiles {
             r.borrow().as_ref().is_some_and(|files| files.get(&Query { op: 0, path }).is_some_and(Option::is_some))))
     }
     pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+        if let Some(files) = vork_inputs::ExportBytes::current() { return files.read(path).map(|bytes| bytes.to_vec()); }
         if REVISION.with(|r| r.borrow().is_none()) { return fs::read(path); }
         let query = Query { op: 0, path: std::path::absolute(path)? };
         match REVISION.with(|r| r.borrow().as_ref().and_then(|files| files.get(&query).cloned())) {
@@ -84,6 +85,19 @@ pub(super) fn observe(query: &Query) -> Option<Vec<u8>> {
     if let Some(value) = REVISION.with(|r| r.borrow().as_ref().and_then(|files| files.get(query).cloned())) {
         return value;
     }
+    if let Some(files) = vork_inputs::ExportBytes::current() {
+        return match query.op {
+            0 => files.read(&query.path).ok().map(|bytes| bytes.to_vec()),
+            1 => files.canonical(&query.path).map(|p| compiler_path(&p).into_bytes()),
+            2 => files.is_file(&query.path).map(|is_file| vec![u8::from(is_file)]),
+            _ => None,
+        };
+    }
+    if query.op == 0 { return RevisionFiles::read(&query.path).ok(); }
+    observe_local(query)
+}
+
+fn observe_local(query: &Query) -> Option<Vec<u8>> {
     match query.op {
         0 => fs::read(&query.path).ok(),
         1 => query
@@ -150,7 +164,11 @@ impl State {
             self.unobserved.push(query);
             return None;
         }
-        let value = observe(&query);
+        // The request writes its generated modules here. They have no authored
+        // pathname and a later compile gets a different private directory.
+        let generated = query.path.strip_prefix(&self.root).is_ok_and(|relative|
+            relative.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)));
+        let value = if generated { observe_local(&query) } else { observe(&query) };
         self.observations.insert(query, value.clone());
         value
     }
@@ -248,6 +266,14 @@ fn adapter_path() -> Result<PathBuf> {
             .parent()
             .context("compiler companion directory")?
             .join(name);
+    }
+    // Cargo build scripts can compile bundled programs with the same
+    // companion. Their executable lives in <profile>/build/<crate-hash>/.
+    if !packaged.is_file()
+        && executable.file_stem().and_then(|n| n.to_str()) == Some("build-script-build")
+        && let Some(build) = directory.parent().filter(|p| p.ends_with("build"))
+    {
+        packaged = build.parent().context("Cargo profile directory")?.join(name);
     }
     // Installed release packages never execute a build-machine OUT_DIR path.
     #[cfg(any(debug_assertions, test))]

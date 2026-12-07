@@ -1,4 +1,5 @@
 //! Named diagnostic spans plus a separate internal scheduling interval.
+use std::io::Write as _;
 use crate::constants;
 
 const _: () = assert!(constants::GPU_SPANS.len() <= u128::BITS as usize);
@@ -125,6 +126,13 @@ pub(crate) fn elapsed_ms(begin: u64, end: u64, period: f32) -> Option<f64> {
     Some(end.checked_sub(begin)? as f64 * period as f64 / 1e6)
 }
 
+/// A mapped readback range is only as aligned as its driver allocation (4 bytes
+/// on AMD's proprietary Vulkan driver); read a 64-bit timestamp pair without
+/// assuming 8-byte alignment.
+pub(crate) fn read_pair(bytes: &[u8]) -> [u64; 2] {
+    bytemuck::pod_read_unaligned(&bytes[..16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +171,17 @@ mod tests {
         assert_eq!(super::elapsed_ms(u64::MAX, u64::MAX, 1.), None);
         assert_eq!(super::elapsed_ms(20, 20, 1.), Some(0.));
         assert_eq!(super::elapsed_ms(20, 1_000_020, 2.), Some(2.));
+    }
+
+    #[test]
+    fn read_pair_handles_four_byte_aligned_mapped_ranges() {
+        let mut backing = [0u64; 4];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut backing);
+        let unaligned = &mut bytes[4..20];
+        assert_eq!((unaligned.as_ptr() as usize) % 8, 4);
+        unaligned[..8].copy_from_slice(&123u64.to_ne_bytes());
+        unaligned[8..16].copy_from_slice(&456u64.to_ne_bytes());
+        assert_eq!(super::read_pair(unaligned), [123, 456]);
     }
 }
 
@@ -495,7 +514,7 @@ fn trace_open_enabled() -> bool {
 }
 
 fn trace_open_phase(name: &str, duration: std::time::Duration) {
-    eprintln!("open phase {name}: {:.6}s", duration.as_secs_f64());
+    let _ = writeln!(std::io::stderr(), "open phase {name}: {:.6}s", duration.as_secs_f64());
 }
 
 /// Consecutive wall intervals within one host operation, including time waiting

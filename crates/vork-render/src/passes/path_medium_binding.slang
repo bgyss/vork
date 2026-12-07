@@ -10,7 +10,9 @@ public MediumSample path_medium_coefficients(uint id,float3 p,MediumTransportCon
     data.base=context.input_base;
     data.wavelength=vork_path_wavelength;
 
-#ifdef VORK_METAL
+#ifdef VORK_DIRECT_MEDIUM
+    VORK_DIRECT_MEDIUM(material_words[frame.medium.x+14u]+id,data);
+#elif defined(VORK_METAL)
     data=metal_path_call(material_words[frame.medium.x+14u]+id,data,vork_table_args);
 #else
     CallShader(material_words[frame.medium.x+14u]+id,data);

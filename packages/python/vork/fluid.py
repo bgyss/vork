@@ -149,24 +149,30 @@ def build(*, callbacks, extent: Sequence[float], particle_budget: int | Sequence
         config += f'static const {kind} {name} = {kind}('+','.join(map(str, values))+');\n'
     config += f'static const uint BIN_RES = {bins[0]}u;\n#include "fluid/config.slang"\n'
     programs, materials = {}, {}
-    def add(name, module, dispatch, stage=None):
-        programs[name] = dict(source=config+callbacks+'\nstruct Inputs {int stage=0;};\n#include "fluid/'+module+'.slang"\n', schedule='simulation',
-                              dispatch=dispatch)
-        inputs = {k: dict(buffer=k) for k in buffers if k != 'white_width'}
-        if stage is not None:
-            inputs['stage'] = stage
-        materials[name] = dict(program=name, inputs=inputs)
-    stages = {'init':0,'transfer_velocity':1,'divergence':2,'pressure_red':3,'pressure_black':4,'project':5,
-              'volume':9,'correct':10,'reset_correction':11,'marker_init':14,'marker_advect':15,
-              'bin_clear':16,'bin_fill':17,'marker_surface':19,'marker_publish':20,'pressure_surface':21,
-              'reduce_volume':22,'reduce_total':23,'wet_spread':24,'wet_publish':25,'film_reduce':26,'film_total':27,'mass':30,'density_mask':31,'density_mask_expand':32,'density_mask_publish':33,'distance_surface':34,'distance_reset':35,'capacity':37,'capacity_check':38}
+    def add(name, module, dispatch):
+        # The included module defines the entry; FLUID_PASS gives it one
+        # reachable pass so Vulkan only compiles the work this dispatch performs.
+        source = (config + callbacks + '\nstruct Inputs {};\n'
+                  f'#define FLUID_PASS fluid_{name}\n#include "fluid/{module}.slang"\n')
+        programs[name] = dict(source=source, schedule='simulation', dispatch=dispatch)
+        materials[name] = dict(program=name, inputs={k: dict(buffer=k) for k in buffers if k != 'white_width'})
+
+    solver_passes = (
+        'init', 'transfer_velocity', 'divergence', 'pressure_red', 'pressure_black', 'project',
+        'volume', 'correct', 'reset_correction', 'marker_init', 'marker_advect', 'bin_clear',
+        'bin_fill', 'marker_surface', 'marker_publish', 'pressure_surface', 'reduce_volume',
+        'reduce_total', 'wet_spread', 'wet_publish', 'film_reduce', 'film_total', 'mass',
+        'density_mask', 'density_mask_expand', 'density_mask_publish',
+    )
     dispatches = dict(mass=(count+255)//256,volume=surface_grid[0]*surface_grid[2], correct=1,reset_correction=1,distance_reset=1,distance_surface=surface_grid[0]*surface_grid[2],capacity=surface_grid[0]*surface_grid[2],capacity_check=1,
                       marker_init=count, marker_advect=count, bin_clear=max(math.prod(bins),count,7),bin_fill=count,
                       marker_surface=math.prod(surface_grid),marker_publish=math.prod(surface_grid),
                       reduce_volume=math.prod(buffers['volume_partial']['dims']),reduce_total=math.prod(buffers['volume_total']['dims']),
                       wet_spread=math.prod(film_grid),wet_publish=math.prod(film_grid),film_reduce=f,film_total=(f+255)//256)
-    for name, stage in stages.items():
-        add(name, 'reconstruction' if stage in (34,35,37,38) else 'solver', dispatches.get(name,math.prod(grid)), stage)
+    for name in solver_passes:
+        add(name, 'solver', dispatches.get(name, math.prod(grid)))
+    for name in ('distance_surface', 'distance_reset', 'capacity', 'capacity_check'):
+        add(name, 'reconstruction', dispatches[name])
     add('fit', 'surface', count)
     add('film_publish','film',math.prod(buffers['film_surface']['dims']))
     publication = ['bin_clear','bin_fill','wet_spread','wet_publish','film_publish','film_reduce','film_total','fit','marker_surface','reset_correction']+['volume','reduce_volume','reduce_total','correct']+['capacity','reduce_volume','reduce_total','capacity_check','distance_surface','distance_reset']+['volume','reduce_volume','reduce_total','correct']*40+['marker_publish','pressure_surface']
@@ -182,12 +188,12 @@ def build(*, callbacks, extent: Sequence[float], particle_budget: int | Sequence
         '6 film exceeds domain height (increase extent.y)')
     geometry['floor_film']['status'] = dict(geometry['water']['status'])
     if whitewater_budget:
-        for name,stage,dispatch in [
-            ('white_init',0,whitewater_budget),('white_normals',1,count),('white_step',2,whitewater_budget),
-            ('white_sources',5,proposals),('white_source_prefix',6,(proposals+255)//256),('white_source_scan',7,1),
-            ('white_free',3,(whitewater_budget+255)//256),('white_free_scan',8,1),('white_birth',4,whitewater_budget),
-            ('white_live',10,(whitewater_budget+255)//256),('white_count',11,1),('white_publish',12,whitewater_budget)]:
-            add(name,'whitewater',dispatch,stage)
+        for name, dispatch in [
+            ('white_init', whitewater_budget), ('white_normals', count), ('white_step', whitewater_budget),
+            ('white_sources', proposals), ('white_source_prefix', (proposals+255)//256), ('white_source_scan', 1),
+            ('white_free', (whitewater_budget+255)//256), ('white_free_scan', 1), ('white_birth', whitewater_budget),
+            ('white_live', (whitewater_budget+255)//256), ('white_count', 1), ('white_publish', whitewater_budget)]:
+            add(name, 'whitewater', dispatch)
         init += ['white_init','white_live','white_count','white_publish']
         steps += ['white_normals','white_step','white_sources','white_source_prefix','white_source_scan',
                   'white_free','white_free_scan','white_birth','white_live','white_count','white_publish']

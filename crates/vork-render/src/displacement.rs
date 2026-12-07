@@ -8,7 +8,7 @@ pub(crate) struct Mesh {
     attributes: wgpu::Buffer,
     topology: wgpu::Buffer,
     count: u32,
-    timed: bool,
+    pub(crate) timed: bool,
     point_vertices: u32,
     point_template: Vec<u32>,
     point_attributes: Option<wgpu::Buffer>,
@@ -47,7 +47,18 @@ impl Mesh {
             geometry.indices.len().is_multiple_of(3),
             "material displacement requires triangle geometry"
         );
-        let count = u32::try_from(geometry.vertices.len())?;
+        let repeats = if geometry.shared_point_shape { geometry.point_centers.len() } else { 1 };
+        let count = u32::try_from(geometry.vertices.len().checked_mul(repeats).context("point vertex count overflow")?)?;
+        if geometry.shared_point_shape {
+            let points = repeats as u64;
+            let limits = r.device.limits();
+            for (label, bytes) in [
+                ("displaced point attributes", points * (44 + 16 * attributes.len() as u64)),
+                ("displaced point endpoints", 2 * (8 + points * 40 + geometry.vertices.len() as u64 * 20)),
+            ] {
+                gpu_memory::storage_binding(&limits, label, bytes, "reduce the point count or the number of material attributes")?;
+            }
+        }
         let source: Vec<_> = geometry
             .vertices
             .iter()
@@ -57,36 +68,48 @@ impl Mesh {
                 TANGENT: v.TANGENT,
             })
             .collect();
-        let point_vertices = if geometry.point_centers.is_empty() { 0 } else { (geometry.vertices.len() / geometry.point_centers.len()) as u32 };
+        let point_vertices = if geometry.point_centers.is_empty() { 0 } else { count / geometry.point_centers.len() as u32 };
         let mut point_template=Vec::new();
         let point_attributes=if point_vertices!=0 {
             let capacity=geometry.point_centers.len();
             point_template.extend([capacity as u32,point_vertices]);
             point_template.resize(2+capacity*10,0);
-            for v in &geometry.vertices[..point_vertices as usize] {point_template.extend(v.NORMAL.into_iter().chain(v.TEXCOORD_0).map(f32::to_bits));}
+            for (offset,uv) in crate::points::template(geometry,point_vertices as usize)? {point_template.extend(offset.into_iter().chain(uv).map(f32::to_bits));}
             let mut rows=Vec::new();
             for (i,center) in geometry.point_centers.iter().enumerate() {
-                let v=&geometry.vertices[i*point_vertices as usize];
-                rows.extend(center.iter().copied());rows.extend([geometry.point_widths[i],0.,0.,0.]);
-                rows.extend(v.COLOR_0);
-                for name in attributes {rows.extend(geometry.attributes.get(name).map_or([0.;4],|a|a[i*point_vertices as usize]));}
+                let attribute_row = if geometry.shared_point_shape { i } else { i * point_vertices as usize };
+                let color = if geometry.shared_point_shape {
+                    geometry.attributes.get("COLOR_0").map_or([1.; 4], |rows| rows[i])
+                } else {
+                    geometry.vertices[attribute_row].COLOR_0
+                };
+                // Words 4-6 orient a disc row and stay zero for a sphere (point_disc.slang).
+                let normal=geometry.point_normals.get(i).copied().unwrap_or([0.;3]);
+                rows.extend(center.iter().copied());rows.push(geometry.point_widths[i]);rows.extend(normal);
+                rows.extend(color);
+                for name in attributes {rows.extend(geometry.attributes.get(name).map_or([0.;4],|a|a[attribute_row]));}
             }
             Some(init(&r.device,"authored point attributes",bytemuck::cast_slice(&rows),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_SRC))
         } else {None};
         let mut values = Vec::new();
-        for (i, v) in geometry.vertices.iter().enumerate().filter(|(i, _)| point_vertices == 0 || i % point_vertices as usize == 0) {
-            values.push([v.TEXCOORD_0[0], v.TEXCOORD_0[1], 0., 0.]);
+        let evaluations = count / point_vertices.max(1);
+        for i in 0..evaluations as usize {
+            let row = if geometry.shared_point_shape { i } else { i * point_vertices.max(1) as usize };
+            let uv = if geometry.shared_point_shape { geometry.vertices[0].TEXCOORD_0 } else { geometry.vertices[row].TEXCOORD_0 };
+            values.push([uv[0], uv[1], 0., 0.]);
             for name in attributes {
                 values.push(
                     geometry
                         .attributes
                         .get(name)
-                        .map_or([0.; 4], |values| values[i]),
+                        .map_or([0.; 4], |values| values[row]),
                 );
             }
         }
         let topology = if point_vertices != 0 {
-            geometry.point_centers.iter().zip(&geometry.point_widths).flat_map(|(p,w)|p.iter().chain(std::iter::once(w))).map(|v|v.to_bits()).collect()
+            // Centre and width per point, then any disc normals for its bounds.
+            geometry.point_centers.iter().zip(&geometry.point_widths).flat_map(|(p,w)|p.iter().chain(std::iter::once(w)))
+                .chain(geometry.point_normals.iter().flatten()).map(|v|v.to_bits()).collect()
         } else {
             let mut incidents = vec![Vec::new(); count as usize];
             for (face, triangle) in geometry.indices.chunks_exact(3).enumerate() {
@@ -125,8 +148,11 @@ impl Mesh {
 }
 
 fn batch_capacity(limits: &wgpu::Limits) -> usize {
-    ((u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
-        / (3 * std::mem::size_of::<Parameters>()) as u64) as usize)
+    let binding_bytes = vork_limits::storage_binding_bytes(
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size,
+    );
+    ((binding_bytes / (3 * std::mem::size_of::<Parameters>()) as u64) as usize)
         .min(limits.max_compute_workgroups_per_dimension as usize / 3)
 }
 
@@ -370,16 +396,23 @@ pub(crate) fn resources(
     let mut frames: Vec<Option<Frame>> = (0..s.draws.len()).map(|_| None).collect();
     for ((source, source_offset, source_size, previous,previous_offset,previous_size,attributes, topology, leader,evaluated), jobs) in groups {
         let (current, endpoints) = &streams[&leader];
-        for jobs in jobs.chunks(pipeline.capacity) {
-            let mesh = s.draws[jobs[0]].displacement.as_ref().unwrap();
+        let mesh = s.draws[jobs[0]].displacement.as_ref().unwrap();
+        let limits = r.device.limits();
+        let scratch_per_job = u64::from(mesh.count / mesh.point_vertices.max(1)) * 36 + 32;
+        let scratch_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let capacity = pipeline.capacity.min((scratch_limit / scratch_per_job) as usize);
+        gpu_memory::storage_binding(&limits, "displacement scratch", scratch_per_job, "reduce the vertices or points in each geometry")?;
+        for jobs in jobs.chunks(capacity) {
             let batch = Arc::new(Batch::new(r, pipeline, mesh, jobs, &source, source_offset, source_size, &previous,
                 previous_offset,previous_size,&attributes, &topology, current, endpoints,evaluated,converters.get(&attributes).cloned()));
             for (slot, &i) in jobs.iter().enumerate() {
                 let (_, offset) = ranges[i].unwrap();
                 let size = mesh.output_size();
                 if mesh.point_vertices!=0 {r.uploads.write_buffer(current,offset,bytemuck::cast_slice(&mesh.point_template));}
-                let gpu_bounds=(mesh.point_vertices!=0).then(||gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
-                    label:Some("point displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
+                // Path traversal uses the displaced vertices directly. Publish their
+                // reduced bounds to shading without fencing each shutter sample on the host.
+                let gpu_bounds=(mesh.point_vertices!=0 || s.render.settings.integrator.is_path()).then(||gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
+                    label:Some("displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
                 frames[i] = Some(Frame {
                     geometry: EvaluatedGeometry {
                         curves:None,
@@ -579,7 +612,8 @@ pub(crate) fn evaluate(
                 pose: pose as u32,
                 dispatch_width: batch.groups[0] * constants::DEFORM_GROUP,
                 reserved: u32::from(batch.evaluated),
-                object_header: [objects[s.draws[i].object as usize].metadata[2], 0, batch.attributes.as_ref().map_or(0,|a|a.pose_stride), u32::from(s.draws[i].procedural_points.is_some())],
+                object_header: [objects[s.draws[i].object as usize].metadata[2], 0, batch.attributes.as_ref().map_or(0,|a|a.pose_stride), s.draws[i].procedural_points.as_ref().map_or(0,|points| match points.primitive {
+                    crate::procedural_points::Primitive::Disc => 2, _ => 1 })],
                 to_stream,
                 from_stream,
                 addresses: [
@@ -599,7 +633,7 @@ pub(crate) fn evaluate(
             if let Some(materials)=materials {changes.append_buffer_inputs(&materials.records,&mut key);}
             changes.changed(values::ChangeKey::Displacement(i),&key)
         } else {changes.changed(values::ChangeKey::Displacement(i),bytemuck::cast_slice(&parameters[i]))};
-        active[i] = (if batch.point_vertices!=0 {!frame.published.load(std::sync::atomic::Ordering::Relaxed)} else {cached_bounds[i].is_none()}) || changed
+        active[i] = (if frame.geometry.gpu_bounds.is_some() {!frame.published.load(std::sync::atomic::Ordering::Relaxed)} else {cached_bounds[i].is_none()}) || changed
             || skin.get(i).and_then(Option::as_ref).is_some_and(|skin|
                 changes.buffer_dirty(&skin.params) || changes.buffer_dirty(&skin.previous_params));
         if active[i] { changes.publish(values::ChangeKey::DisplacedPositions(i)); }
@@ -673,19 +707,20 @@ pub(crate) fn evaluate(
     }
     let mut receipts=Vec::new();
     for batch in &batches {
-        if batch.point_vertices==0 {encoder.copy_buffer_to_buffer(&batch.scratch, batch.bounds_offset, &batch.readback, 0, batch.jobs.len() as u64 * 32);}
+        if frames[batch.jobs[0]].as_ref().unwrap().geometry.gpu_bounds.is_none() {encoder.copy_buffer_to_buffer(&batch.scratch, batch.bounds_offset, &batch.readback, 0, batch.jobs.len() as u64 * 32);}
         else {for (slot,&i) in batch.jobs.iter().enumerate().filter(|(_,i)|active[**i]) {
             let frame=frames[i].as_ref().unwrap();
             encoder.copy_buffer_to_buffer(&batch.scratch,batch.bounds_offset+slot as u64*32,frame.geometry.gpu_bounds.as_ref().unwrap(),0,32);
-            let receipt=gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("point displacement validation"),size:4,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
+            let receipt=gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("displacement validation"),size:4,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
             encoder.copy_buffer_to_buffer(&batch.scratch,batch.bounds_offset+slot as u64*32+24,&receipt,0,4);
-            receipts.push((crate::graph::PublicationDiagnostic::PointDisplacement,receipt));frame.published.store(true,std::sync::atomic::Ordering::Relaxed);
+            let diagnostic = if batch.point_vertices == 0 { crate::graph::PublicationDiagnostic::TriangleDisplacement(i) } else { crate::graph::PublicationDiagnostic::PointDisplacement };
+            receipts.push((diagnostic,receipt));frame.published.store(true,std::sync::atomic::Ordering::Relaxed);
         }}
     }
     let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
     r.errors.check()?;
     if !receipts.is_empty() {s.transients.publication_checks.lock().unwrap().push((submission.clone(),receipts));}
-    let batches:Vec<_>=batches.into_iter().filter(|b|b.point_vertices==0).collect();
+    let batches:Vec<_>=batches.into_iter().filter(|b|frames[b.jobs[0]].as_ref().unwrap().geometry.gpu_bounds.is_none()).collect();
     if batches.is_empty() {return Ok(bounds);}
     let (send, receive) = std::sync::mpsc::channel();
     for batch in &batches {

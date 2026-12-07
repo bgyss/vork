@@ -1,5 +1,56 @@
 use super::*;
 
+#[test]
+fn geometry_sampling_phase_follows_the_compiled_reference_view() -> Result<()> {
+    use serde_json::json;
+    let renderer = pollster::block_on(Renderer::create(
+        crate::DeviceNeeds::ALL,
+        crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: true }),
+    ))?;
+    let mut source = json!({
+        "version": 2,
+        "buffers": {
+            "sample": {"type": "f32", "data": [0]},
+            "history": {"type": "f32", "data": [0]},
+            "points": {"type": "vec3", "data": [[0,0,0], [1,0,0], [0,1,0]]},
+            "normals": {"type": "vec3", "data": [[0,0,1], [0,0,1], [0,0,1]]}
+        },
+        "geometry": {"surface": {"attributes": {"POSITION": "points", "NORMAL": "normals"}}},
+        "materials": {
+            "mat": {},
+            "sample": {"program": "sample", "inputs": {
+                "value": {"buffer": "sample"},
+                "body": {"geometry": "unused"},
+                "collider": {"geometry": "wall"},
+                "collider_previous": {"buffer": "history"},
+                "collider_current": {"buffer": "history"}
+            }}
+        },
+        "programs": {"sample": {"schedule": "simulation", "dispatch": 1}},
+        "simulation": {"t0": 0, "dt": "1/8", "seed": 0, "state": ["sample", "history"],
+                       "init": ["sample"], "steps": ["sample"]},
+        "nodes": [
+            {"type": "mesh", "name": "wall", "geometry": "surface", "materials": ["mat"]},
+            {"type": "mesh", "name": "unused", "geometry": "surface", "materials": ["mat"]},
+            {"type": "camera", "name": "camera", "translation": [0,0,4]}
+        ]
+    });
+    for (read, phase) in [
+        ("geometry_to_world(i.collider,geometry_POSITION_load(i.collider,0u))", tick_order::Sample::Start),
+        ("_vork_geometry_tick_end_position(i.collider,0u)", tick_order::Sample::End),
+    ] {
+        source["programs"]["sample"]["source"] = json!(format!(
+            "import vork; struct Inputs {{Geometry body; Geometry collider;}};
+            void compute(ComputeContext c,Inputs i) {{value_store(0,({read}).x);}}"
+        ));
+        let scene = renderer.install(v2::from_test_value(source.clone())?, Path::new("."))?;
+        let compute = scene.compute.as_ref().context("missing simulation compute")?;
+        let (run, _, _) = &compute.tick_runs[0];
+        assert_eq!(run.ranges[0].0, phase);
+    }
+    Ok(())
+}
+
 // Read the public interface from actual generated Slang, not a second expected
 // symbol list. Bodies, resource declarations and private implementation names
 // are deliberately excluded; return types, overloads and constants are retained.
@@ -60,7 +111,7 @@ fn interface(source: &str) -> BTreeSet<String> {
 
 #[test]
 fn catalog_matches_generated_compute_interface() -> Result<()> {
-    let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
+    let r = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
     let base = Path::new(".");
     // Every buffer element kind, dimensions, atomics, previous state, numbered
     // and semantic geometry attributes, optional streams, and Geometry overloads.
@@ -146,7 +197,7 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
     let mut scene = crate::test_scene(value, base)?;
     let decoded = buffers::SceneBuffers::decode(&scene, base)?;
     let named = ProgramBuffers::install(r, &scene, &decoded)?;
-    let declarations = stage_declarations(&scene, &scene.materials["all"])?;
+    let (declarations, _) = stage_declarations(&scene, &scene.materials["all"])?;
     let expected = prepare_program(
         r,
         &scene,
@@ -205,17 +256,6 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
         &format!("void compute(ComputeContext c,Inputs i){{{body}}}"),
     );
     scene.programs.get_mut("all").unwrap().source = Some(source);
-    let prepared = prepare_program(
-        r,
-        &scene,
-        base,
-        &named,
-        &named,
-        Some(&scene.geometry["shape"]),
-        false,
-        &scene.materials["all"],
-        &scene.programs["all"],
-    )?;
     let (source, origin) = programs::material_source(&scene, base, "all")?;
     vork_slang::Compiler::discover().compile_surface(
         &programs::abi(),
@@ -229,39 +269,73 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
         .map(|(name, source)| (name.to_string(), source.to_string()))
         .collect();
     modules.extend(abi.native_modules());
-    // This test compiles an ordinary WGSL-backed program directly for native
-    // targets, so link the same native page provider as a query pipeline.
-    let compute = prepared.artifact.slang.replacen(
-        vork_slang::COMPUTE_PAGE_INTERFACE, &prepared.native_pages, 1,
-    );
     let surface = format!(
         "import vork;\n{source}\n[[vk::binding(0,0)]] RWStructuredBuffer<float4> result; [shader(\"compute\")][numthreads(1,1,1)] void main(){{result[0]=float4(surface((ShadingContext)0,(Inputs)0).base_color,1.);}}"
     );
-    modules.push(("catalog_compute".into(), compute));
     modules.push(("catalog_surface".into(), surface));
     let modules: Vec<_> = modules
         .iter()
         .map(|(name, source)| (name.as_str(), source.as_str()))
         .collect();
-    for (_, target, options) in [
-        crate::forward_variant::SPIRV_TARGET,
-        crate::forward_variant::METAL_TARGET,
-    ] {
+    use wgpu::Features;
+    // Exercise both Vulkan page layouts. Slang's Metal target requires the
+    // integer fallback even when the fixture's Noop device offers float atomics.
+    let targets: [(_, &[Features]); 2] = [
+        (
+            crate::forward_variant::SPIRV_TARGET,
+            &[Features::SHADER_FLOAT32_ATOMIC, Features::empty()],
+        ),
+        (crate::forward_variant::METAL_TARGET, &[Features::empty()]),
+    ];
+    for ((_, target, options), page_features) in targets {
         let mut flags = vec!["-target", target, "-O2", "-matrix-layout-row-major"];
         flags.extend_from_slice(options);
-        for (module, entry) in [
-            ("catalog_compute", "vork_entry"),
-            ("catalog_surface", "main"),
-        ] {
-            let code = vork_slang::Compiler::discover().compile_modules(
-                &modules,
-                module,
-                &[(entry, "compute")],
+        let compiler = vork_slang::Compiler::discover();
+        for &features in page_features {
+            let named = ProgramBuffers::install_with_page_limit_and_features(
+                r,
+                &scene,
+                &decoded,
+                constants::SCENE_BUFFER_PAGE_BYTES,
+                features,
+            )?;
+            let prepared = prepare_program_inner(
+                r,
+                features,
+                &scene,
+                base,
+                &named,
+                &named,
+                Some(&scene.geometry["shape"]),
+                false,
+                &scene.materials["all"],
+                &scene.programs["all"],
+            )?;
+            let compute = prepared.artifact.slang.replacen(
+                vork_slang::COMPUTE_PAGE_INTERFACE, &prepared.native_pages, 1,
+            );
+            let mut compute_modules = modules.clone();
+            compute_modules.push(("catalog_compute", &compute));
+            let code = compiler.compile_modules(
+                &compute_modules,
+                "catalog_compute",
+                &[("vork_entry", "compute")],
                 &flags,
             )?;
-            assert!(!code.is_empty(), "{module} {target}");
-            eprintln!("compiled {module} -> {target}: {} bytes", code.len());
+            assert!(!code.is_empty(), "catalog_compute {target} {features:?}");
+            eprintln!(
+                "compiled catalog_compute -> {target} {features:?}: {} bytes",
+                code.len()
+            );
         }
+        let code = compiler.compile_modules(
+            &modules,
+            "catalog_surface",
+            &[("main", "compute")],
+            &flags,
+        )?;
+        assert!(!code.is_empty(), "catalog_surface {target}");
+        eprintln!("compiled catalog_surface -> {target}: {} bytes", code.len());
     }
     Ok(())
 }

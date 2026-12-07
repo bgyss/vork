@@ -4,6 +4,26 @@ mod support;
 
 #[test]
 #[ignore = "renders pictures; requires a supported GPU and pinned Slang"]
+fn short_range_reports_its_completed_frame_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene = dir.path().join("scene.json");
+    std::fs::write(&scene, r#"{"version":2,"render":{"resolution":[32,32],"fps":4,"duration":2},"nodes":[{"type":"camera"}]}"#).unwrap();
+    let frames = dir.path().join("frames");
+    let output = Command::new(support::binary())
+        .arg("render").arg(&scene)
+        .args(["--profile", "std/previs", "--set", "samples=1", "--set", "denoise=false",
+            "--frame-start", "2", "--frame-end", "5", "--out"])
+        .arg(&frames).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.lines().any(|line| line.contains(" 4/4 (100%)") && line.ends_with("; done")), "{stderr}");
+    for frame in 2..=5 {
+        assert!(frames.join(format!("{frame:06}.png")).is_file());
+    }
+}
+
+#[test]
+#[ignore = "renders pictures; requires a supported GPU and pinned Slang"]
 fn diagnostic_adapter_matches_world_and_canvas_timing_receipts() {
     let dir = std::env::temp_dir().join(format!("vork-adapter-diagnostics-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -50,6 +70,7 @@ fn decode_rgba(path: &std::path::Path) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(vork_private_tests)] // export-example-private: reads private compositor glare shader
 #[ignore = "renders images; requires a supported GPU, pinned Slang and OIDN"]
 fn implicit_still_notice_requires_written_output() {
     let dir = std::env::temp_dir().join(format!("vork-range-diagnostics-{}", std::process::id()));
@@ -60,7 +81,7 @@ fn implicit_still_notice_requires_written_output() {
         let _ = std::fs::remove_file(&image);
         std::fs::write(&scene, serde_json::json!({
             "version":2,"nodes":[{"type":"camera","name":"cam"}],
-            "materials":{"glow":{"program":{"file":concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/compositor-effects/glare.slang")},"inputs":{"size":size}}},
+            "materials":{"glow":{"program":{"file":concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/compositor-effects/glare.slang")},"inputs":{"size":size}}}, // export-example-private: cfg(vork_private_tests) fixture
             "composition":{"space":"3d","compositor":["glow"]},"render":{"duration":1,"resolution":[8,8]}
         }).to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_vork"));
@@ -163,7 +184,7 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
     }
     // Omitting clay inherits the bundled rig, which skips lit material hooks.
     let inherited_previs = dir.join("inherited-previs.json");
-    std::fs::write(&inherited_previs, r#"{"version":3,"base":"std/previs","settings":{"denoise":false}}"#).unwrap();
+    std::fs::write(&inherited_previs, r#"{"version":3,"base":"std/previs","reconstruct":"none"}"#).unwrap();
     let output = Command::new(support::binary())
         .arg("render").arg(&scene)
         .arg("--profile").arg(&inherited_previs)
@@ -173,7 +194,7 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
 
     // Clear the inherited rig so the lit hook reaches the deliberately poisoned frame.
     let lit_previs = dir.join("lit-previs.json");
-    std::fs::write(&lit_previs, r#"{"version":3,"base":"std/previs","clay":null,"settings":{"denoise":false}}"#).unwrap();
+    std::fs::write(&lit_previs, r#"{"version":3,"base":"std/previs","shading":"material","fragment":null,"reconstruct":"none"}"#).unwrap();
     let lit_previs = lit_previs.to_str().unwrap();
     for (profile, label) in [(lit_previs, "lit-previs"), ("std/final", "std-final"), ("std/path", "std-path")] {
     for diagnostics in [false, true] {
@@ -398,7 +419,6 @@ fn invalid_capture_pixels_keep_named_coordinates_after_filtering() {
     std::fs::write(&scene,serde_json::json!({
         "version":2,
         "programs":{
-            "camera":{"source":"struct Inputs {}; CameraRay camera(CameraContext c,Inputs i){CameraRay r;r.origin=c.origin;r.direction=c.forward;r.t_min=0.01;r.t_max=100.;return r;}"},
             "bad":{"source":"import vork; struct Inputs {}; Closure surface(ShadingContext c,Inputs i){return unlit(float3(0.));} Closure lit(ShadingContext c,Inputs i,Lighting l){return unlit(c.time<.1 ? float3(asfloat(0x7f800000u)) : float3(0.));}"},
             "filter":{"source":"struct Inputs {}; float4 composite(CompositeContext c,Inputs i){return compositor_sample(c.uv)*float4(.2,.5,.7,1.);}"},
             "copy":{"source":"struct Inputs {Image source;}; float4 composite(CompositeContext c,Inputs i){return compositor_sample(i.source,c.uv);}"}
@@ -407,12 +427,12 @@ fn invalid_capture_pixels_keep_named_coordinates_after_filtering() {
         "materials":{"bad":{"program":"bad"}},
         "buffers":{"p":{"type":"vec3","data":[[-100,-100,-2],[100,-100,-2],[0,100,-2]]}},
         "geometry":{"triangle":{"attributes":{"POSITION":"p"},"indices":{"type":"u32","data":[0,1,2]}}},
-        "nodes":[{"type":"camera","name":"main","target":[0,0,1]},{"type":"camera","name":"capture","material":{"program":"camera"}},
+        "nodes":[{"type":"camera","name":"main","target":[0,0,1]},{"type":"camera","name":"capture"},
             {"type":"mesh","geometry":"triangle","materials":["bad"]}],
         "composition":{"space":"3d","view":{"program":"std/standard","inputs":{}},"compositor":[{"program":"copy","inputs":{"source":{"image":"feed"}}}]},"render":{"camera":"main","fps":4,"duration":0.5,"resolution":[16,8]}
     }).to_string()).unwrap();
     let frames=dir.join("frames");
-    // The uncalibrated capture camera needs path transport.
+    // The receiver fills the capture camera's image. The main camera faces away.
     let output=Command::new(support::binary())
         .arg("render").arg(&scene).args(["--profile","std/path","--set","samples=1","--out"]).arg(&frames).output().unwrap();
     let stderr=String::from_utf8_lossy(&output.stderr);
@@ -566,4 +586,295 @@ fn openpbr_scatter_uses_path_transport_and_warns_on_raster() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "renders images; requires a GPU, pinned Slang and ffmpeg"]
+fn authored_nonfinite_normals_keep_the_unperturbed_frame_and_name_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene_path = dir.path().join("scene.json");
+    let source = r#"
+        import vork;
+        struct Inputs { bool invalid = false; };
+        Closure surface(ShadingContext c, Inputs i) {
+            Closure result = {};
+            result.base_color = float3(.27, .53, .14);
+            result.coat_weight = .3;
+            if (i.invalid && c.POSITION.y > 0.) {
+                result.geometry_normal = float3(asfloat(0x7fc00000u), 0., 1.);
+                result.geometry_coat_normal = float3(0., asfloat(0x7f800000u), 1.);
+            }
+            return result;
+        }
+    "#;
+    let scene = serde_json::json!({
+        "version": 2,
+        "programs": {"grain": {"source": source}},
+        "materials": {"varnish": {"program": "grain"}, "clean": {"program": "grain"}},
+        "nodes": [
+            {"type": "camera"},
+            {"type": "light", "shape": "environment", "color": [1,1,1]},
+            {"type": "mesh", "name": "table", "geometry": {"std": "sphere"}, "translation": [-0.65,0,-4], "materials": ["varnish"]},
+            {"type": "mesh", "name": "chair", "geometry": {"std": "sphere"}, "translation": [0.65,0,-4], "materials": ["clean"]}
+        ],
+        "render": {"resolution": [32, 24]}
+    });
+    for profile in ["std/path", "std/final"] {
+        let render = |invalid| {
+            let destination = dir.path().join(if invalid { "invalid.png" } else { "control.png" });
+            let mut scene = scene.clone();
+            scene["materials"]["varnish"]["inputs"]["invalid"] = serde_json::json!(invalid);
+            std::fs::write(&scene_path, scene.to_string()).unwrap();
+            let output = Command::new(support::binary()).arg("render").arg(&scene_path)
+                .args(["--profile", profile, "--set", "samples=1", "--set", "denoise=false", "--set", "seed=31", "--out"])
+                .arg(&destination).output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{profile}: {stderr}");
+            (decode_rgba(&destination), stderr)
+        };
+        let (control, control_stderr) = render(false);
+        assert!(!control_stderr.contains("returned a non-finite normal"), "{control_stderr}");
+        let (recovered, stderr) = render(true);
+        assert_eq!(recovered, control, "{profile}: fallback must match the unperturbed render");
+        assert!(recovered.chunks_exact(4).all(|pixel| pixel != [255, 0, 255, 255]));
+        assert_eq!(stderr.matches("returned a non-finite normal").count(), 1, "{stderr}");
+        for name in ["varnish", "grain", "table"] {
+            assert!(stderr.contains(name), "{stderr}");
+        }
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("invalid.png.meta.json")).unwrap()
+        ).unwrap();
+        assert_eq!(meta["frames"][0]["invalid_pixel_count"], 0, "{meta}");
+        let warnings: Vec<_> = meta["warnings"].as_array().unwrap().iter()
+            .filter(|warning| warning["code"] == "authored_normal_nonfinite").collect();
+        assert_eq!(warnings.len(), 1, "{meta}");
+        assert_eq!(warnings[0]["requested"], serde_json::json!({
+            "object": "table", "material": "varnish", "program": "grain"
+        }));
+    }
+}
+
+#[test]
+#[ignore = "renders images; requires a GPU and pinned Slang"]
+fn authored_normal_warning_names_the_marked_member_of_a_batched_draw() {
+    check_authored_normal_warning_sources(false, &[("right", "varnish")]);
+}
+
+#[test]
+#[ignore = "renders images; requires a GPU and pinned Slang"]
+fn authored_normal_warnings_preserve_identical_material_bindings() {
+    check_authored_normal_warning_sources(true, &[("left", "paint"), ("right", "varnish")]);
+}
+
+fn check_authored_normal_warning_sources(distinct_materials: bool, expected: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let scene_path = dir.path().join("scene.json");
+    let destination = dir.path().join("frame.png");
+    let source = r#"
+        import vork;
+        struct Inputs {};
+        Closure surface(ShadingContext c, Inputs i) {
+            Closure result = {};
+            result.base_color = float3(.27, .53, .14);
+            if (BAD_NORMAL) {
+                result.geometry_normal = float3(asfloat(0x7fc00000u), 0., 1.);
+            }
+            return result;
+        }
+    "#.replace("BAD_NORMAL", if distinct_materials { "abs(c.POSITION.x) > .1" } else { "c.POSITION.x > 0." });
+    let mut scene = serde_json::json!({
+        "version": 2,
+        "programs": {"grain": {"source": source}},
+        "materials": {"varnish": {"program": "grain"}},
+        "nodes": [
+            {"type": "camera"},
+            {"type": "light", "shape": "environment", "color": [1,1,1]},
+            {"type": "mesh", "name": "left", "geometry": {"std": "sphere", "radius": 0.45}, "translation": [-0.65,0,-4], "materials": ["varnish"]},
+            {"type": "mesh", "name": "right", "geometry": {"std": "sphere", "radius": 0.45}, "translation": [0.65,0,-4], "materials": ["varnish"]}
+        ],
+        "render": {"resolution": [32, 24]}
+    });
+    if distinct_materials {
+        scene["materials"]["paint"] = scene["materials"]["varnish"].clone();
+        scene["nodes"][2]["materials"][0] = serde_json::json!("paint");
+    }
+    std::fs::write(&scene_path, scene.to_string()).unwrap();
+    for profile in ["std/path", "std/final"] {
+        let output = Command::new(support::binary()).arg("render").arg(&scene_path)
+            .args(["--profile", profile, "--set", "samples=1", "--set", "denoise=false", "--set", "seed=31", "--out"])
+            .arg(&destination).output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{profile}: {stderr}");
+        let reported: Vec<_> = stderr.lines()
+            .filter(|line| line.contains("returned a non-finite normal")).collect();
+        assert_eq!(reported.len(), expected.len(), "{profile}: {stderr}");
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("frame.png.meta.json")).unwrap()
+        ).unwrap();
+        let warnings: Vec<_> = meta["warnings"].as_array().unwrap().iter()
+            .filter(|warning| warning["code"] == "authored_normal_nonfinite").collect();
+        assert_eq!(warnings.len(), expected.len(), "{profile}: {meta}");
+        for &(object, material) in expected {
+            assert!(reported.iter().any(|line| line.contains(
+                &format!("material {material:?}, program \"grain\", object {object:?}")
+            )), "{profile}: {stderr}");
+            assert!(warnings.iter().any(|warning| warning["requested"] == serde_json::json!({
+                "object": object, "material": material, "program": "grain"
+            })), "{profile}: {meta}");
+        }
+        std::fs::remove_file(&destination).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "publishes and renders takes; requires a supported GPU and pinned Slang"]
+fn simulation_take_refuses_nonfinite_values_at_the_producing_tick() {
+    let test = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sim_nonfinite_takes.py");
+    assert!(Command::new("python3")
+        .arg(test)
+        .env("VORK_BIN", support::binary())
+        .status().expect("run take publication checks").success());
+}
+
+// Sizzle's origami wood normalised a zero-length tangent. A NaN tangent (base or
+// coat) on an anisotropic closure must keep the unperturbed tangent like a NaN
+// normal does, instead of turning paths magenta (path) or refusing the frame (final).
+#[test]
+#[ignore = "renders images; requires a GPU, pinned Slang and ffmpeg"]
+fn authored_nonfinite_tangents_keep_the_unperturbed_frame_and_name_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene_path = dir.path().join("scene.json");
+    let source = r#"
+        import vork;
+        struct Inputs { bool invalid = false; };
+        Closure surface(ShadingContext c, Inputs i) {
+            Closure result = {};
+            result.base_color = float3(.45, .28, .15);
+            result.specular_roughness = .3;
+            result.specular_roughness_anisotropy = .6;
+            result.coat_weight = .4;
+            result.coat_roughness = .2;
+            result.coat_roughness_anisotropy = .5;
+            if (i.invalid) {
+                float3 t = c.TANGENT.xyz * 0.;
+                result.geometry_tangent = normalize(t);
+                result.geometry_coat_tangent = float3(asfloat(0x7f800000u), 0., 0.);
+            }
+            return result;
+        }
+    "#;
+    let scene = serde_json::json!({
+        "version": 2,
+        "programs": {"wood": {"source": source}},
+        "materials": {"wood": {"program": "wood"}},
+        "nodes": [
+            {"type": "camera"},
+            {"type": "light", "shape": "environment", "color": [1,1,1]},
+            {"type": "light", "shape": "point", "radius": 0.2, "energy": 40, "translation": [1,2,-2]},
+            {"type": "mesh", "name": "table", "geometry": {"std": "sphere"}, "translation": [0,0,-4], "materials": ["wood"]}
+        ],
+        "render": {"resolution": [32, 24]}
+    });
+    for profile in ["std/path", "std/final"] {
+        let render = |invalid| {
+            let destination = dir.path().join(if invalid { "invalid.png" } else { "control.png" });
+            let mut scene = scene.clone();
+            scene["materials"]["wood"]["inputs"] = serde_json::json!({"invalid": invalid});
+            std::fs::write(&scene_path, scene.to_string()).unwrap();
+            let output = Command::new(support::binary()).arg("render").arg(&scene_path)
+                .args(["--profile", profile, "--set", "samples=4", "--set", "denoise=false", "--set", "seed=31", "--out"])
+                .arg(&destination).output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{profile}: {stderr}");
+            (decode_rgba(&destination), stderr)
+        };
+        let (control, control_stderr) = render(false);
+        assert!(!control_stderr.contains("non-finite"), "{control_stderr}");
+        let (recovered, stderr) = render(true);
+        assert!(recovered.chunks_exact(4).all(|pixel| pixel != [255, 0, 255, 255]), "{profile}: magenta pixels");
+        // The fallback is the control's own tangent: the same picture within noise.
+        let mean = recovered.iter().zip(&control).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / control.len() as f64;
+        assert!(mean < 1., "{profile}: mean difference {mean} from the unperturbed render");
+        assert_eq!(stderr.matches("returned a non-finite normal or tangent").count(), 1, "{stderr}");
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("invalid.png.meta.json")).unwrap()
+        ).unwrap();
+        assert_eq!(meta["frames"][0]["invalid_pixel_count"], 0, "{meta}");
+        let warnings: Vec<_> = meta["warnings"].as_array().unwrap().iter()
+            .filter(|warning| warning["code"] == "authored_normal_nonfinite").collect();
+        assert_eq!(warnings.len(), 1, "{meta}");
+        assert_eq!(warnings[0]["requested"], serde_json::json!({
+            "object": "table", "material": "wood", "program": "wood"
+        }));
+    }
+}
+
+#[test]
+#[ignore = "publishes rigid takes; requires a supported GPU and pinned Slang"]
+fn rigid_take_reports_each_uncertified_island_in_stderr_and_index() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let walls = [0.0, 2.0].into_iter().enumerate().flat_map(|(lane, centre)| {
+        [-1.0, 1.0].into_iter().enumerate().map(move |(side, sign)| {
+            let name = format!("wall_{lane}_{side}");
+            // A shallow pinch can admit the rest of the tick after contact
+            // solving. Start with deeper overlaps so both islands spend their
+            // sweep budget.
+            let start = [centre + sign * 0.20, 0.0, 0.0];
+            let end = [centre + sign * 0.15, 0.0, 0.0];
+            json!({"type":"mesh","geometry":name,"name":name,"translation":start,
+                "animation":[{"tracks":[{"path":["translation"],"keys":[[0,start],["1/240",end]]}]}]})
+        })
+    }).collect::<Vec<_>>();
+    let mut geometry = json!({"piece":{"std":"box","size":[0.5,0.5,0.5]}});
+    let mut nodes = vec![json!({"type":"camera","name":"camera","translation":[1,1.4,4],"target":[1,0,0]})];
+    let colliders = walls.iter().map(|node| {
+        geometry[node["name"].as_str().unwrap()] = json!({"std":"box","size":[0.5,1,1]});
+        json!({"node":node["name"],"shape":{"type":"box","size":[0.5,1,1]}})
+    }).collect::<Vec<_>>();
+    nodes.extend(walls);
+    let bodies = [0, 2, 8].map(|x| json!({
+        "geometry":"piece","translation":[x,0,0],"shape":{"type":"box","size":[0.5,0.5,0.5]}
+    }));
+    let request = json!({
+        "scene":{"version":2,"geometry":geometry,"nodes":nodes,
+            "render":{"duration":"1/240","fps":240,"resolution":[64,40]}},
+        "options":{"name":"rig","gravity":[0,0,0],"sleep":false,"body":bodies,"collider":colliders}
+    });
+    let request_path = dir.path().join("request.json");
+    std::fs::write(&request_path, request.to_string()).unwrap();
+    let built = Command::new(support::binary()).current_dir(dir.path())
+        .args(["sim", "rigid"]).arg(request_path).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let reply: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let scene = dir.path().join("scene.json");
+    std::fs::write(&scene, reply["scene"].to_string()).unwrap();
+
+    let take = dir.path().join("pinched.vtake");
+    let publish = Command::new(support::binary()).args(["take", "publish"])
+        .arg(scene).arg("--output").arg(&take).output().unwrap();
+    let stderr = String::from_utf8(publish.stderr).unwrap();
+    assert!(publish.status.success(), "{stderr}");
+    let exhausted = stderr.lines().find(|line| line.contains(concat!(
+        "rigid_sweeps_exhausted: solver \"rig\", ",
+        "bodies [\"rig_pieces_0 (instance ID 0)\", \"rig_pieces_0 (instance ID 1)\"], ticks 1 through 1: advanced "
+    )));
+    assert!(exhausted.is_some_and(|line| line.ends_with("seconds uncertified")), "{stderr}");
+    assert!(!stderr.contains("rigid_unresolved_impact"), "{stderr}");
+
+    let reader = vork_take::Reader::open_archive(&take).unwrap();
+    let entry = reader.rigid_intervals().iter().find(|entry| entry.tick == 1).unwrap();
+    assert_eq!(entry.solver, "rig");
+    assert_eq!(entry.outputs, ["rig_pieces_0"]);
+    assert_eq!(entry.islands.iter().map(|island| island.id).collect::<Vec<_>>(), [0, 1]);
+    for island in &entry.islands {
+        assert_eq!(island.bodies, [island.id]);
+        assert!(island.uncertified_seconds.is_some_and(|seconds| seconds > 0.003));
+        assert!(island.limiting_elements.contains(&island.id));
+    }
+    // Capture writes only sweeps-exhausted notices; unresolved impacts are read from older takes.
+    assert!(matches!(&entry.notices[..], [
+        vork_take::RigidNotice::RigidSweepsExhausted { island: 0 },
+        vork_take::RigidNotice::RigidSweepsExhausted { island: 1 },
+    ]), "{:?}", entry.notices);
 }

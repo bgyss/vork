@@ -19,6 +19,7 @@
 //!   transform/z/clip patched on hit) + the shaping cache inside moda-text.
 //! - R6: blend-expansion tessellation rides R3 keyed by source-node hashes.
 
+use std::io::Write as _;
 /// The plan caches' and resident scene's id-keyed maps hash with FxHash (std's SipHash showed up across a
 /// first frame's plan build in wasm). Keys are the document's own ids and content hashes.
 pub type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
@@ -1216,7 +1217,7 @@ pub(crate) fn capture_key<'a>(
     opts: &RenderOptions,
 ) -> Option<u64> {
     let hashes = hashes?;
-    if crate::layer_blur::translation::eligible(group) {
+    if group.filters.drop_shadows.is_empty() && crate::layer_blur::translation::eligible(group) {
         let mut h = FxHasher::default();
         h.write(b"local-solid-capture");
         h.write_u32(group.width_px);
@@ -3216,7 +3217,7 @@ impl FramePlanIndex {
         self.written = PlanWritten::default();
         let coverage_bytes = plan_bytes(plan);
         let mut bytes = coverage_bytes;
-        if crate::prof::on() { eprintln!("coverage plan: {} items, {bytes} estimated bytes", plan.items.len()); }
+        if crate::prof::on() { let _ = writeln!(std::io::stderr(), "coverage plan: {} items, {bytes} estimated bytes", plan.items.len()); }
         let budget = self.budget();
         aux.spans.shrink_to_fit();
         let span_bytes = aux.spans.capacity() * std::mem::size_of::<crate::frame::NodeSpan>();

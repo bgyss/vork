@@ -1,4 +1,5 @@
 // Resolve, lens/shutter filtering and exact output controls. Native slots follow resolve_native.rs.
+import orthonormal_basis;
 import radiance_terms;
 import vork_constants;
 import output_diagnostics;
@@ -19,7 +20,7 @@ uint pack_unorm(float4 v) {uint4 q=uint4(round(saturate(v)*255.));return q.x|(q.
 [[vk::binding(0,1)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> output;
 [[vk::binding(4,0)]] RWStructuredBuffer<uint> pixels;
 [[vk::binding(47,0)]] RWStructuredBuffer<uint> nonfinite;
-[[vk::binding(70,0)]] RWStructuredBuffer<uint> output_errors;
+import loop_bound;
 [[vk::binding(5,0)]] ConstantBuffer<Frame> frame;
 [[vk::binding(6,0)]] Texture2D<float4> normals;
 [[vk::binding(7,0)]] Texture2D<float4> ambient;
@@ -68,7 +69,7 @@ uint4 control_ids(int2 p) {if(fused_controls) return raster_controls.ids;return 
 float4 control_normals(int2 p) {if(fused_controls) return raster_controls.normals;return normals.Load(int3(p,0));}
 float4 control_ambient(int2 p) {if(fused_controls) return raster_controls.ambient;return ambient.Load(int3(p,0));}
 float4 control_motion(int2 p) {if(fused_controls) return raster_controls.motion;return motion.Load(int3(p,0));}
-float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uint object) {
+float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uint receiver_key) {
     let coord=(float2(p)+.5)/frame.ao.w-.5;let base=int2(floor(coord));
     let view_depth=-(mul(float4(position,1.),frame.view)).z;
     let thickness=max(REG_AO_FILTER_MIN_THICKNESS,view_depth*REG_AO_FILTER_DEPTH_SCALE);
@@ -77,7 +78,9 @@ float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uin
         let q=clamp(base+int2(x,y),int2(0),int2(dimensions(ao_texture))-1);
         let tap=ao_texture.Load(int3(q,0));if (tap.y<=0.) {continue;}
         let site=ao_cell_receivers.Load(int3(q,0));
-        if(match_object && asuint(site.w)!=object) {continue;}
+        let tap_key=asuint(site.w);
+        if(match_object && ao_receiver_object(tap_key)!=ao_receiver_object(receiver_key)) {continue;}
+        if(frame.flags.w>0. && ao_receiver_world(tap_key)!=ao_receiver_world(receiver_key)) {continue;}
         let other=site.xyz;
         let other_normal=decode_octahedron(tap.zw);
         let dz=dot(other-position,n)/thickness;
@@ -99,7 +102,8 @@ float4 hemisphere(int2 p) {
         if(frame.flags.w>0.) {incident=indirect.Load(int3(p,0)).rgb;}
         return float4(incident,ao_texture.Load(int3(p,0)).x);
     }
-    return receiver_hemisphere(p,receiver.xyz,normalize(ao_normals.Load(int3(p,0)).xyz),false,0u);
+    let normal=ao_normals.Load(int3(p,0));
+    return receiver_hemisphere(p,receiver.xyz,normalize(normal.xyz),false,asuint(normal.w));
 }
 
 [[vk::binding(24,0)]] Texture2DArray<float4> reflections;
@@ -115,61 +119,284 @@ float3 screen_reflection(int2 p) {
 bool colour_requires_controls() {
     return !fused_controls && (frame.flags.w>0. || (frame.projection.z==REG_REFLECTIONS_RAY && frame.sampling.w>0u));
 }
-float studio_probe_depth(int2 p) {
-    if (!fused_controls) return depth.Load(int3(p,0)).x;
-#ifdef VORK_RESOLVE_SINGLE
-    return raster_depth.Load(int3(p,0));
+[[vk::binding(46,0)]] StructuredBuffer<Object> studio_objects;
+[[vk::binding(72,0)]] RWStructuredBuffer<float> studio_casters;
+[[vk::binding(71,0)]] RWStructuredBuffer<float> studio_depth;
+// Each workgroup writes shadow-visible depth plus the nearest depth in
+// 4x4 and 32x32 blocks. Empty blocks have far depth, including partial
+// blocks at the image edges. All three levels use the same caster decision.
+groupshared float studio_minima[64];
+#ifndef VORK_RESOLVE_SINGLE
+float3 load_studio_normal(int2 p,int sample) {
+#ifdef VORK_METAL
+    return load_ms(raster_normals,p,sample).xyz;
 #else
-    return sample_surface_depth(p,raster_depth,raster_ids,raster_samples);
+    return raster_normals.Load(p,sample).xyz;
 #endif
 }
+#endif
+struct StudioReceiver {
+    float depth;
+    uint object;
+    float3 normal;
+};
+
+#ifdef VORK_RESOLVE_SINGLE
+// Single-sample rasterization has already published exactly one receiver per
+// pixel. Keep its guides in place and use the same depth for eligible casters.
+StudioReceiver studio_receiver(int2 p, uint2 size) {
+    StudioReceiver receiver;
+    receiver.depth=raster_depth.Load(int3(p,0));
+    receiver.object=0u;
+    receiver.normal=float3(0.);
+    if ((uint(frame.projection.w)&REG_OUTPUT_STUDIO_VISIBILITY_CONTROLS)!=0u) {
+        if (receiver.depth<1.) {
+            let guide=ao_normals.Load(int3(p,0));
+            receiver.object=asuint(guide.w);
+            receiver.normal=guide.xyz;
+        }
+    } else {
+        receiver.object=raster_ids.Load(int3(p,0)).y;
+        receiver.normal=raster_normals.Load(int3(p,0)).xyz;
+    }
+    if (receiver.depth<1.) {
+        receiver.normal=decode_octahedron(unpackHalf2x16ToFloat(packHalf2x16(encode_octahedron(receiver.normal))));
+    }
+    return receiver;
+}
+float studio_caster_depth(int2 p, uint2 size) {
+    let z=raster_depth.Load(int3(p,0));
+    if (z>=1.) return 1.;
+    uint object;
+    if ((uint(frame.projection.w)&REG_OUTPUT_STUDIO_VISIBILITY_CONTROLS)!=0u) {
+        object=asuint(ao_normals.Load(int3(p,0)).w);
+    } else {
+        object=raster_ids.Load(int3(p,0)).y;
+    }
+    return casts_shadow(studio_objects[object].metadata.y) ? z : 1.;
+}
+#else
+// At a multisampled edge the closest receiver can hide an eligible sample.
+StudioReceiver studio_receiver(int2 p, uint2 size) {
+    let pixels=size.x*size.y;
+    let index=uint(p.y)*size.x+uint(p.x);
+    StudioReceiver receiver;
+    receiver.depth=studio_depth[index];
+    receiver.object=asuint(studio_depth[2u*pixels+index]);
+    receiver.normal=decode_octahedron(unpackHalf2x16ToFloat(asuint(studio_depth[pixels+index])));
+    return receiver;
+}
+float store_studio_guides(int2 p, uint2 size) {
+    let surface=sample_surface(p,raster_depth,raster_ids,raster_samples);
+    let z=surface.depth.x;
+    let object=surface.ids.y;
+    let n=load_studio_normal(p,surface.nearest);
+    var caster=1.;
+    for (int s=0;s<int(raster_samples);s++) {
+#ifdef VORK_METAL
+        let d=load_ms(raster_depth,p,s);
+        let id=load_ms(raster_ids,p,s).y;
+#else
+        let d=raster_depth.Load(p,s);
+        let id=raster_ids.Load(p,s).y;
+#endif
+        if (d<caster && casts_shadow(studio_objects[id].metadata.y)) caster=d;
+    }
+    let pixels=size.x*size.y;
+    let index=uint(p.y)*size.x+uint(p.x);
+    studio_casters[index]=caster;
+    studio_depth[index]=z;
+    studio_depth[pixels+index]=z<1. ? asfloat(packHalf2x16(encode_octahedron(n))) : 0.;
+    studio_depth[2u*pixels+index]=asfloat(object);
+    return caster;
+}
+float studio_caster_depth(int2 p, uint2 size) {
+    return studio_casters[uint(p.y)*size.x+uint(p.x)];
+}
+#endif
+uint studio_observation_index(uint index, uint2 size) {
+#ifdef VORK_RESOLVE_SINGLE
+    return index;
+#else
+    return 3u*size.x*size.y+index;
+#endif
+}
+uint studio_block_index(uint2 tile,uint level,uint2 size) {
+    let fine=(size+3u)/4u;
+#ifdef VORK_RESOLVE_SINGLE
+    let start=0u;
+#else
+    let start=size.x*size.y;
+#endif
+    if (level==4u) return start+tile.y*fine.x+tile.x;
+    return start+fine.x*fine.y+tile.y*((size.x+31u)/32u)+tile.x;
+}
+void build_studio_depth(uint2 tile,uint lane) {
+    let size=uint2(frame.display.yz);
+    var closest=1.;
+    for (uint y=0u;y<4u;y++) for (uint x=0u;x<4u;x++) {
+        let p=tile*4u+uint2(x,y);
+        if (all(p<size)) {
+#ifdef VORK_RESOLVE_SINGLE
+            let z=studio_caster_depth(int2(p),size);
+#else
+            let z=store_studio_guides(int2(p),size);
+#endif
+            closest=min(closest,z);
+        }
+    }
+    if (all(tile*4u<size)) studio_casters[studio_block_index(tile,4u,size)]=closest;
+    studio_minima[lane]=closest;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane==0u) {
+        for (uint i=1u;i<64u;i++) closest=min(closest,studio_minima[i]);
+        studio_casters[studio_block_index(tile/8u,32u,size)]=closest;
+    }
+}
+[shader("compute")] [numthreads(8,8,1)]
+void studio_bounds(uint3 gid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {build_studio_depth(gid.xy,lane);}
+[shader("compute")] [numthreads(8,8,1)]
+void studio_bounds_single(uint3 gid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {build_studio_depth(gid.xy,lane);}
 float3 studio_position(int2 p,float z) {
     let ndc=(float2(p)+.5)/frame.display.yz*float2(2.,-2.)+float2(-1.,1.);
     let h=mul(float4(ndc,z,1.),frame.inverse_vp);
     return h.xyz/h.w;
 }
-// Trace three short segments towards a broad camera-relative key. A finite
+// Trace a continuous segment towards the camera-relative studio key. A finite
 // depth slab rejects unrelated foreground silhouettes and caps shadow length.
-float studio_visibility(int2 p) {
-    let z=control_depth(p).x;
-    if (z>=1. || frame.clay_surface.z<=0. || frame.clay_surface.w<=0.) return 1.;
+float studio_observation(int2 p,float z,float3 normal) {
+    if (z>=1.) return 1.;
     let center=studio_position(p,z);
-    let normal=control_normals(p).xyz;
     let pixel_width=length(studio_position(p+int2(1,0),z)-center);
     let reach=max(1e-8,pixel_width*frame.display.z*frame.clay_surface.z);
-    var shade=0.;
-    for (int ray=-1;ray<=1;ray++) {
-        let key=normalize(normalize(frame.clay_key.xyz)+float3(.22,.12,0.)*ray);
-        let direction=mul(frame.view,float4(key,0.)).xyz;
-        let cosine=dot(normal,direction);
-        if (cosine<=0.) continue;
-        var blocked=0.;
-        for (int i=1;i<=12;i++) {
-            let t=float(i*i)/144.;
-            let probe=center+direction*(reach*t);
-            let clip=mul(float4(probe,1.),frame.vp);
-            if (clip.w<=0.) break;
-            let uv=clip.xy/clip.w*float2(.5,-.5)+.5;
-            if (any(uv<0.) || any(uv>=1.)) break;
-            let q=int2(uv*frame.display.yz);
-            let other=studio_probe_depth(q);
-            if (other>=1.) continue;
-            let delta=studio_position(q,other)-probe;
-            let front=mul(float4(delta,0.),frame.view).z;
-            let thickness=reach*.5;
-            let above=dot(normal,studio_position(q,other)-center);
-            let hit=smoothstep(pixel_width,3.*pixel_width,above)
-                *smoothstep(pixel_width,4.*pixel_width,front)
-                *saturate(1.-front/thickness);
-            blocked=max(blocked,hit*(1.-t));
+    let jitter=screen_ray_hash(uint2(p),0u,0u);
+    let phase=float2(jitter&65535u,jitter>>16u)/65536.;
+    let axis=normalize(frame.clay_key.xyz);
+    let basis=orthonormal_basis(axis);
+    let spread=length(float2(.22,.12));
+    let start=mul(float4(center,1.),frame.vp);
+    // Each 5x5 reconstruction neighborhood visits every equal-area disk
+    // stratum once. The two linear permutations are independent modulo 5.
+    // Pixel-keyed jitter decorrelates observations within each stratum.
+    let column=uint(p.x)+2u*uint(p.y);
+    let row=2u*uint(p.x)+3u*uint(p.y);
+    let angle=6.28318530718*(float(column%5u)+phase.x)/5.;
+    let radius=sqrt((float(row%5u)+phase.y)/5.);
+    let key=normalize(axis+radius*spread*(cos(angle)*basis[0]+sin(angle)*basis[1]));
+    let direction=mul(frame.view,float4(key,0.)).xyz;
+    let cosine=dot(normal,direction);
+    if (cosine<=0.) return 1.;
+    let travel=mul(float4(direction*reach,0.),frame.vp);
+    // Clip against the near plane before projecting the endpoint.
+    let limit=travel.z<0. ? min(1.,-start.z/travel.z) : 1.;
+    let end=start+limit*travel;
+    if (end.w<=0.) return 1.;
+    let span=(end.xy/end.w-start.xy/start.w)*float2(.5,-.5)*frame.display.yz;
+    let stride=1./max(abs(span),float2(1e-8));
+    let step=int2(sign(span));
+    let origin=float2(p)+.5;
+    let size=uint2(frame.display.yz);
+    let z0=start.z/start.w;
+    let z1=end.z/end.w;
+    var q=p;
+    var entry=0.;
+    var blocked=0.;
+    // Each interval before the endpoint crosses a grid boundary on at
+    // least one axis. The ray can cross at most width + height boundaries.
+    for (uint crossed=0u;crossed<size.x+size.y;crossed++) {
+        if (any(q<0) || any(q>=int2(size)) || !(entry<1.)) break;
+        // Device depth is affine along the projected segment. If its
+        // entire interval is nearer than the block minimum, no texel in
+        // the block can intersect, even a one-pixel caster.
+        var next=float2(0.);
+        var boundary=int2(0);
+        var other_depth=1.;
+        [unroll]
+        for (uint depth=0u;depth<3u;depth++) {
+            let level=depth==0u ? 32 : (depth==1u ? 4 : 1);
+            let tile=q/level;
+            boundary=(tile+int2(step.x>0,step.y>0))*level;
+            next=abs(float2(boundary)-origin)*stride;
+            if (step.x==0) next.x=1e20;
+            if (step.y==0) next.y=1e20;
+            let leave=min(1.,min(next.x,next.y));
+            if (level==1) {
+                other_depth=studio_caster_depth(q,size);
+                break;
+            }
+            let nearest=studio_casters[studio_block_index(uint2(tile),uint(level),size)];
+            if (nearest>=max(lerp(z0,z1,entry),lerp(z0,z1,leave))+2e-7 || nearest>=1.) break;
         }
-        shade+=blocked*saturate(3.*cosine);
+        let leave=max(entry,min(1.,min(next.x,next.y)));
+        let here=q;
+        let begin=entry;
+        entry=leave;
+        q=int2(floor(origin+span*leave));
+        if (next.x<=leave) q.x=boundary.x-int(step.x<0);
+        if (next.y<=leave) q.y=boundary.y-int(step.y<0);
+        // The reconstructed minor coordinate can round back across a
+        // corner just visited. Each axis must advance monotonically.
+        q=select(step>0,max(q,here),min(q,here));
+        if (other_depth>=1.) continue;
+        let u=lerp(begin,leave,phase.y);
+        let t=limit*u*start.w/lerp(end.w,start.w,u);
+        let other=studio_position(here,other_depth);
+        let front=mul(float4(other-center-direction*(reach*t),0.),frame.view).z;
+        let above=dot(normal,other-center);
+        if (above<=pixel_width || front<=pixel_width || front>=reach*.5) continue;
+        blocked=smoothstep(pixel_width,3.*pixel_width,above)
+            *smoothstep(pixel_width,4.*pixel_width,front)
+            *saturate(1.-front/(reach*.5))*(1.-t);
+        break;
     }
-    return 1.-frame.clay_surface.w*shade/3.;
+    return 1.-frame.clay_surface.w*blocked*saturate(3.*cosine);
+}
+void trace_studio_visibility(uint3 gid) {
+    let size=uint2(frame.display.yz);
+    if (any(gid.xy>=size)) return;
+    let i=gid.y*size.x+gid.x;
+    let p=int2(gid.xy);
+    let receiver=studio_receiver(p,size);
+    studio_depth[studio_observation_index(i,size)]=studio_observation(p,receiver.depth,receiver.normal);
+}
+[shader("compute")] [numthreads(8,8,1)]
+void studio_trace(uint3 gid:SV_DispatchThreadID) {trace_studio_visibility(gid);}
+[shader("compute")] [numthreads(8,8,1)]
+void studio_trace_single(uint3 gid:SV_DispatchThreadID) {trace_studio_visibility(gid);}
+
+float studio_visibility(int2 p) {
+    let size=uint2(frame.display.yz);
+    let i=uint(p.y)*size.x+uint(p.x);
+    let receiver=studio_receiver(p,size);
+    let z=receiver.depth;
+    if (z>=1.) return 1.;
+    let normal=receiver.normal;
+    let center=studio_position(p,z);
+    let width=length(studio_position(p+int2(1,0),z)-center);
+    var sum=0.;
+    var weights=0.;
+    for (int y=-2;y<=2;y++) for (int x=-2;x<=2;x++) {
+        let q=p+int2(x,y);
+        if (any(q<0) || any(q>=int2(size))) continue;
+        let j=uint(q.y)*size.x+uint(q.x);
+        let other=studio_receiver(q,size);
+        if (other.depth>=1. || other.object!=receiver.object) continue;
+        let position=studio_position(q,other.depth);
+        let distance=abs(dot(normal,position-center));
+        let weight=float((3-abs(x))*(3-abs(y)))
+            *saturate(1.-distance/max(width,1e-8))*saturate((dot(normal,other.normal)-.8)*5.);
+        sum+=weight*studio_depth[studio_observation_index(j,size)];
+        weights+=weight;
+    }
+    return weights>0. ? sum/weights : studio_depth[studio_observation_index(i,size)];
 }
 float3 linear_color(int2 p) {
     if ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u)
-        return color.Load(int3(p,0)).rgb*studio_visibility(p);
+    {
+        let studio=color.Load(int3(p,0)).rgb;
+        if ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CONTACT)==0u) return studio;
+        return studio*studio_visibility(p);
+    }
     // Spectral matching functions have signed RGB samples. Retain the signs
     // until exposure integration; clipping each sample biases their mean.
     if (!colour_requires_controls()) {return color.Load(int3(p,0)).rgb;}
@@ -182,13 +409,13 @@ float3 linear_color(int2 p) {
             let dst=4u*pixels+(index*frame.sampling.w+slot)*REG_CAMERA_HEMISPHERE_WORDS;
             let world=float3(diffuse_response[dst],diffuse_response[dst+1u],diffuse_response[dst+2u]);
             let normal=decode_octahedron(unpackHalf2x16ToFloat(asuint(diffuse_response[dst+3u])));
-            let object=asuint(diffuse_response[dst+4u]);
+            let receiver_key=asuint(diffuse_response[dst+4u]);
             let r=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+5u]));
             let g=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+6u]));
             let b=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+7u]));
             let baseline=float3(r.x,g.x,b.x);
             let response=float3(r.y,g.y,b.y);
-            let estimate=receiver_hemisphere(p,world,normal,true,object);
+            let estimate=receiver_hemisphere(p,world,normal,true,receiver_key);
             resolved+=response*estimate.rgb-baseline*(1.-estimate.a);
         }
         return resolved;
@@ -227,9 +454,14 @@ float3 display_color(float4 associated) {
 [[vk::binding(45,0)]] StructuredBuffer<float4> post_color;
 uint2 output_size() {uint w,h;output.GetDimensions(w,h);return uint2(w,h);}
 void store_color(float4 associated,float3 unassociated,float alpha,uint2 pixel,uint i,uint count,uint flags) {
-    if (!all(isfinite(associated)) || !all(isfinite(unassociated)) || !isfinite(alpha)) {InterlockedMax(output_errors[0],REG_RADIANCE_NONFINITE);}
+    if (!all(isfinite(associated)) || !all(isfinite(unassociated)) || !isfinite(alpha)) {InterlockedMax(loop_errors[0],REG_RADIANCE_NONFINITE);}
     check_nonfinite(nonfinite,REG_NONFINITE_RESOLVE,associated);
     if ((flags&REG_OUTPUT_FLOAT_COLOR)!=0u) {
+        // Keep signed matching lobes through integration and denoising.
+        // Clamp only the published scene-linear beauty, after those consumers.
+        if ((flags&REG_OUTPUT_CLAMP_SPECTRAL_BEAUTY)!=0u && (frame.camera_program.z&1u)!=0u) {
+            associated.rgb=max(associated.rgb,0.);
+        }
         for(var channel=0u;channel<4u;channel++) {
             pixels[(REG_FLOAT_COLOR_PLANE+channel)*count+i]=asuint(associated[channel]);
         }
@@ -246,9 +478,9 @@ void resolve_pixel(uint3 gid) {
     let full_i=gid.y*size.x+gid.x;
     let flags=uint(frame.projection.w);let final_sample=frame.integrator.x!=0u || frame.temporal.x+1.>=frame.temporal.z;
     let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION;
-    // Colour without post filters needs no surface guides. Output controls are
-    // already published only on the final sample; acquire their inputs then.
-    if(fused_controls && ((frame.integrator.w & REG_INTEGRATOR_STUDIO_CLAY)!=0u || colour_requires_controls() || (final_sample && (flags&controls)!=0u))) {
+    // Studio colour uses the completed shadow hierarchy. Only the final
+    // control exports consume the fused raster samples here.
+    if (fused_controls && final_sample && (flags&controls)!=0u) {
         raster_controls=sample_controls(p,raster_depth,raster_ids,raster_normals,raster_ambient,raster_motion,raster_samples);
         resolve_emitter_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
     }
@@ -257,7 +489,6 @@ void resolve_pixel(uint3 gid) {
         if (!fused_controls && frame.post.x>0.) {
             if (!final_sample) {return;}
             associated=post_color[full_i];
-            if (frame.post.x==2.) {associated/=frame.temporal.z;}
             alpha=associated.a;
             linear=display_color(associated);
         } else {
@@ -307,8 +538,7 @@ void resolve_pixel(uint3 gid) {
 }
 
 // Resolve filtering and all shutter samples before any nonlinear highlight extraction.
-[shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
-void post_source(uint3 gid : SV_DispatchThreadID) {
+void resolve_post_source(uint3 gid) {
     let size=dimensions(color);
     if (any(gid.xy>=size)) {return;}
     let p=int2(gid.xy);let i=gid.y*size.x+gid.x;
@@ -317,12 +547,21 @@ void post_source(uint3 gid : SV_DispatchThreadID) {
     // The completed sum is what the denoiser, the reconstruction and every
     // compositor read: its coverage is finalised here, once, on the mean.
     if (frame.temporal.x+1.>=frame.temporal.y) {associated.a=clamp(associated.a,0.,frame.temporal.y);}
-    if (!all(isfinite(associated))) {InterlockedMax(output_errors[0],REG_RADIANCE_NONFINITE);}
+    if (!all(isfinite(associated))) {InterlockedMax(loop_errors[0],REG_RADIANCE_NONFINITE);}
     accumulation[i]=associated;
 }
 
 [shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
+void post_source(uint3 gid : SV_DispatchThreadID) {resolve_post_source(gid);}
+
+[shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
+void post_source_single(uint3 gid : SV_DispatchThreadID) {resolve_post_source(gid);}
+
+[shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
 void resolve_color(uint3 gid : SV_DispatchThreadID) {resolve_pixel(gid);}
+
+[shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
+void resolve_color_single(uint3 gid : SV_DispatchThreadID) {resolve_pixel(gid);}
 
 [shader("compute")] [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]
 void resolve_fused(uint3 gid : SV_DispatchThreadID) {resolve_pixel(gid);}

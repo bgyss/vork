@@ -3,6 +3,9 @@
 #include <Alembic/AbcGeom/All.h>
 #include <Alembic/AbcCoreOgawa/All.h>
 #include <openvdb/openvdb.h>
+#include <nanovdb/tools/NanoToOpenVDB.h>
+#include <nanovdb/tools/CreateNanoGrid.h>
+#include <nanovdb/tools/GridValidator.h>
 #include <openvdb/io/File.h>
 #include <openvdb/tools/VolumeToMesh.h>
 #include <boost/property_tree/ptree.hpp>
@@ -57,6 +60,112 @@ static void write_mesh(const fs::path& file, const std::string& name, const std:
     abc::OArchive archive(ogawa::WriteArchive(), file.string());
     abc::OPolyMesh mesh(archive.getTop(), name, archive.addTimeSampling(abc::TimeSampling(1.0,time)));
     mesh.getSchema().set(abc::OPolyMeshSchema::Sample(positions,indices,counts));
+}
+
+template<class T>
+static openvdb::GridBase::Ptr unpack_channel(nanovdb::HostBuffer& storage) {
+    using Root=nanovdb::NanoRoot<T>;
+    using Upper=nanovdb::NanoUpper<T>;
+    using Lower=nanovdb::NanoLower<T>;
+    const auto bytes=storage.size();
+    auto grid=reinterpret_cast<nanovdb::NanoGrid<T>*>(storage.data());
+    auto tree=grid->tree().data();
+    const std::array<size_t,3> stride={sizeof(nanovdb::NanoLeaf<T>),sizeof(Lower),sizeof(Upper)};
+    std::array<size_t,4> begin;
+    for (size_t level=0;level<4;++level) {
+        const auto relative=tree->mNodeOffset[level];
+        require(relative>=0 && size_t(relative)<=bytes-sizeof(nanovdb::GridData)
+                && relative%NANOVDB_DATA_ALIGNMENT==0,"invalid sparse node offset");
+        begin[level]=sizeof(nanovdb::GridData)+size_t(relative);
+        if (level<3) require(tree->mNodeCount[level]<=(bytes-begin[level])/stride[level],
+                             "sparse node array exceeds channel");
+    }
+    require(begin[3]>=sizeof(nanovdb::GridData)+sizeof(nanovdb::TreeData)
+            && sizeof(Root)<=bytes-begin[3],"invalid sparse root");
+    const auto& root=grid->tree().root();
+    require(root.memUsage()<=bytes-begin[3],"sparse root tiles exceed channel");
+    auto child=[&](size_t parent,int64_t offset,size_t level) {
+        // Check signed relative addresses before allowing the SDK to dereference them.
+        require(offset>=-int64_t(parent) && offset<=int64_t(bytes-parent),"invalid sparse child offset");
+        size_t at=size_t(int64_t(parent)+offset);
+        require(at>=begin[level] && (at-begin[level])%stride[level]==0
+                && (at-begin[level])/stride[level]<tree->mNodeCount[level],"invalid sparse child");
+    };
+    for (uint32_t i=0;i<root.tileCount();++i) {
+        const auto tile=root.data()->tile(i);
+        if (tile->isChild()) child(begin[3],tile->child,2);
+    }
+    auto check_nodes=[&](auto first,size_t level) {
+        for (uint32_t i=0;i<tree->mNodeCount[level];++i) {
+            const auto node=first[i].data();
+            for (auto mask=node->mChildMask.beginOn();mask;++mask)
+                child(begin[level]+i*stride[level],node->mTable[mask.pos()].child,level-1);
+        }
+    };
+    check_nodes(grid->tree().getFirstUpper(),2);
+    check_nodes(grid->tree().getFirstLower(),1);
+    // Older native takes flagged row-sorted leaves as breadth-first. Their
+    // offsets are authoritative, but their sibling order differs from NanoVDB's.
+    if (grid->data()->mChecksum.isEmpty()) grid->data()->mFlags.setMaskOff(nanovdb::GridFlags::IsBreadthFirst);
+    require(nanovdb::tools::isValid(grid,nanovdb::CheckMode::Full),"invalid sparse volume tree");
+    return nanovdb::tools::nanoToOpenVDB(*grid);
+}
+
+static void sparse_volume_io(bool encode, const fs::path& base, const Tree& topology,
+                             std::vector<Column>& columns) {
+    openvdb::initialize();
+    auto matrix = numbers<double,16>(topology.get_child("grid_to_world"));
+    auto world = openvdb::math::Transform::createLinearTransform(openvdb::math::Mat4d(matrix.data()));
+    auto dims = numbers<unsigned,3>(topology.get_child("dimensions"));
+    auto local = openvdb::math::Transform::createLinearTransform();
+    require(dims[0] && dims[1] && dims[2], "invalid sparse volume dimensions");
+    openvdb::Vec3d step(2./dims[0],2./dims[1],2./dims[2]);
+    local->postScale(step);
+    local->postTranslate(0.5*step-openvdb::Vec3d(1.));
+    openvdb::io::File file(base.string()+".vdb");
+    openvdb::GridPtrVec grids;
+    if (!encode) file.open();
+    for (auto& c: columns) {
+        require(c.scalar=="U32" && c.width==1,"invalid sparse channel column");
+        if (encode) {
+            const auto bytes=c.words.size()*sizeof(uint32_t);
+            require(bytes>=sizeof(nanovdb::GridData)+sizeof(nanovdb::TreeData),"short sparse grid");
+            auto storage=nanovdb::HostBuffer::create(bytes);
+            std::memcpy(storage.data(),c.words.data(),bytes);
+            auto header=reinterpret_cast<const nanovdb::GridData*>(storage.data());
+            require(header->isValid() && header->mGridSize==bytes && header->mGridCount==1
+                    && header->mBlindMetadataCount==0 && !header->mFlags.isMaskOn(nanovdb::GridFlags::HasLongGridName)
+                    && std::memchr(header->mGridName,0,sizeof(header->mGridName)),
+                    "invalid sparse channel header");
+            openvdb::GridBase::Ptr grid;
+            if (header->mGridType==nanovdb::GridType::Float) grid=unpack_channel<float>(storage);
+            else if (header->mGridType==nanovdb::GridType::Vec3f) grid=unpack_channel<nanovdb::Vec3f>(storage);
+            else throw std::runtime_error("unsupported sparse channel type");
+            grid->setName(c.semantic);
+            grid->setTransform(world->copy());
+            if (auto ambient=topology.get_optional<double>("ambient_kelvin"))
+                grid->insertMeta("ambient_kelvin",openvdb::DoubleMetadata(*ambient));
+            grids.push_back(grid);
+        } else {
+            auto grid=file.readGrid(c.semantic);
+            require(grid && grid->transform()==*world,"sparse grid transform differs from take index");
+            grid->setTransform(local->copy());
+            nanovdb::GridHandle<> packed;
+            if (grid->isType<openvdb::FloatGrid>())
+                packed=nanovdb::tools::createNanoGrid(*openvdb::gridPtrCast<openvdb::FloatGrid>(grid));
+            else if (grid->isType<openvdb::Vec3SGrid>())
+                packed=nanovdb::tools::createNanoGrid(*openvdb::gridPtrCast<openvdb::Vec3SGrid>(grid));
+            else throw std::runtime_error("unsupported sparse channel type");
+            // Native volume carriers retain the domain bounds even at an empty tick.
+            auto* native=reinterpret_cast<nanovdb::GridData*>(packed.data());
+            native->mWorldBBox=nanovdb::Vec3dBBox(nanovdb::Vec3d(-1.),nanovdb::Vec3d(1.));
+            native->mChecksum.disable();
+            c.words.resize(packed.bufferSize()/sizeof(uint32_t));
+            std::memcpy(c.words.data(),packed.data(),packed.bufferSize());
+        }
+    }
+    if (encode) file.write(grids);
+    file.close();
 }
 
 static void grid_io(bool encode, const fs::path& base, const std::string& name, const Tree& topology,
@@ -244,6 +353,13 @@ int main(int argc,char** argv) {
         if(auto grid=topology.get_child_optional("Grid")) {
             require(columns.size()==1,"expected one grid array");
             grid_io(encode,argv[2],name,*grid,columns[0],time);
+        } else if (auto volume=topology.get_child_optional("SparseVolume")) {
+            sparse_volume_io(encode,argv[2],*volume,columns);
+            if (!encode) for (const auto& c:columns) {
+                // The standard file can have a different legal tree layout.
+                uint64_t words=c.words.size();
+                std::cout.write(reinterpret_cast<const char*>(&words),sizeof(words));
+            }
         } else {
             bool points=topology.data()=="Points";
             require(points || topology.data()=="Triangles","unknown topology");

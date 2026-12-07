@@ -2,27 +2,56 @@
 use super::*;
 #[cfg(test)]
 use glam::Quat;
+use std::borrow::Cow;
 use std::sync::Arc;
 mod tracks;
+mod retarget;
+pub(crate) mod fk;
+pub(crate) mod ik;
 pub(crate) mod style;
 use tracks::Combine;
 use tracks::{Curve, Interpolation};
-pub(crate) use tracks::{blend, fold_material_inputs,ClockNode,MaterialBinding, NodeTracks, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
+pub(crate) use tracks::{blend, fold_material_inputs, fold_material_inputs_in,ClockNode,MaterialBinding, NodeTracks, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
 pub(crate) use tracks::Combine as BlendKind;
+pub(crate) use tracks::numeric_buffer;
 
-type BindNodes = Vec<(Option<usize>, vork_scene::Transform, Vec<f32>)>;
+pub(crate) fn seed_morph_weights(scene: &vork_scene::Scene, nodes: &mut [EvalNode]) {
+    for node in nodes {
+        if let vork_scene::NodeKind::Mesh { geometry, morph_weights, .. } = &mut node.node.kind
+            && let Some(geometry) = scene.geometry.get(geometry.as_str())
+        {
+            for name in geometry.morphs.keys() {
+                morph_weights.entry(name.clone()).or_insert(0.);
+            }
+        }
+    }
+}
+
+/// Per node: its parent, its canonical bind locals, its rest morph weights,
+/// and the exact local matrix its channels cannot express (see `fk`).
+type BindNodes = Vec<(Option<usize>, vork_scene::Transform, Vec<f32>, Option<Mat4>)>;
 type SkinBindings = Vec<Vec<(usize, Mat4)>>;
 type ClipFile = (gltf::Document, Vec<gltf::buffer::Data>);
 #[derive(Default)]
 pub(super) struct SourceCache {
+    inputs: crate::asset_revision::SourceFiles,
     binds: std::collections::HashMap<String, (Arc<BindNodes>, Arc<SkinBindings>)>,
-    clips: std::collections::HashMap<(String, Option<PathBuf>, usize), Arc<Vec<Track>>>,
+    clips: std::collections::HashMap<(String, Option<PathBuf>, usize, bool), Arc<Vec<Track>>>,
     files: std::collections::HashMap<PathBuf, Arc<ClipFile>>,
+}
+
+impl SourceCache {
+    pub(super) fn new(inputs: crate::asset_revision::SourceFiles) -> Self {
+        Self { inputs, ..Default::default() }
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Asset {
     fbx: bool,
+    rig: Vec<ik::Record>,
+    pub(crate) owner: usize,
+    retargets: std::collections::BTreeMap<usize, Arc<retarget::Map>>,
     layers: Arc<Vec<Layer>>,
     native: Option<(Arc<Plan>, usize)>,
     native_asset: Option<usize>,
@@ -45,14 +74,23 @@ struct Track {
 }
 pub(super) struct Pose {
     pub collapsed: Vec<bool>,
+    /// Affine worlds W, relative to the asset node (see `fk`).
     pub worlds: Vec<Mat4>,
     pub weights: Vec<Vec<f32>>,
     pub visibility: Vec<u32>,
 }
-pub(super) fn rest_weights<'a>(node: &gltf::Node<'a>) -> &'a [f32] {
-    node.weights()
-        .or_else(|| node.mesh().and_then(|mesh| mesh.weights()))
-        .unwrap_or(&[])
+pub(super) fn rest_weights<'a>(node: &gltf::Node<'a>) -> Cow<'a, [f32]> {
+    let Some(mesh) = node.mesh() else {
+        return Cow::Borrowed(&[]);
+    };
+    let count = mesh.primitives().next().map_or(0, |p| p.morph_targets().len());
+    let defaults = node.weights().or_else(|| mesh.weights()).unwrap_or(&[]);
+    if let Some(weights) = defaults.get(..count) {
+        return Cow::Borrowed(weights);
+    }
+    let mut weights = defaults.to_vec();
+    weights.resize(count, 0.);
+    Cow::Owned(weights)
 }
 
 fn clip_node_indices(doc: &gltf::Document, fbx: bool) -> std::collections::HashMap<std::borrow::Cow<'_, str>, Option<usize>> {
@@ -82,16 +120,8 @@ impl Asset {
             let mut nodes: Vec<_> = doc
                 .nodes()
                 .map(|n| {
-                    let (translation, rotation, scale) = n.transform().decomposed();
-                    (
-                        None,
-                        vork_scene::Transform {
-                            translation,
-                            rotation: Some(rotation),
-                            scale,
-                        },
-                        rest_weights(&n).to_vec(),
-                    )
+                    let imported = fk::gltf_local(&n);
+                    (None, imported.local, rest_weights(&n).into_owned(), imported.exact)
                 })
                 .collect();
             for n in doc.nodes() {
@@ -102,6 +132,7 @@ impl Asset {
             Arc::new(nodes)
         };
         let mut layers = Vec::new();
+        let mut retargets = std::collections::BTreeMap::new();
         for &(index, clip) in clips {
             let external_path = clip.file.as_ref().map(|p| base.join(p));
             let external = external_path
@@ -111,9 +142,13 @@ impl Asset {
                         return Ok(Arc::clone(file));
                     }
                     // Parse an external clip file once, even when its clips/playbacks differ.
-                    let gltf = crate::import::open(path)
+                    let gltf = if crate::import::usd::is_file(path) {
+                        crate::import::open_published(path, Some(&cache.inputs))
+                    } else {
+                        crate::import::open_with(path, || cache.inputs.source(path).open_regular())
+                    }
                         .with_context(|| format!("load clip {}", path.display()))?;
-                    let buffers = crate::import::buffers(&gltf.document, path.parent(), gltf.blob)?;
+                    let buffers = crate::import::buffers_in(&gltf.document, path.parent(), gltf.blob, &cache.inputs)?;
                     let file = Arc::new((gltf.document, buffers));
                     cache.files.insert(path.clone(), Arc::clone(&file));
                     Ok::<_, anyhow::Error>(file)
@@ -153,8 +188,18 @@ impl Asset {
                 source_doc.animations().nth(index)
             };
             let external_fbx = external_path.as_deref().is_some_and(crate::import::fbx::is_file);
+            let mapped = clip.retarget.is_some();
+            if let Some(record) = &clip.retarget {
+                let target_fbx = crate::import::fbx::is_file(source_key.as_ref());
+                let map = retarget::Map::bind(record, source_doc, if external.is_some() {external_fbx} else {target_fbx}, doc, target_fbx)
+                    .with_context(|| match &clip.file {
+                        Some(file) => format!("clip retarget from {file:?} onto {:?}", clip.target),
+                        None => format!("clip retarget on {:?}", clip.target),
+                    })?;
+                retargets.insert(index, Arc::new(map));
+            }
             let clip = selected.expect("clip selection was checked");
-            let clip_key = (source_key.to_owned(), external_path, clip.index());
+            let clip_key = (source_key.to_owned(), external_path, clip.index(), mapped);
             if let Some(tracks) = cache.clips.get(&clip_key) {
                 layers.push(Layer {
                     layer: index,
@@ -162,12 +207,13 @@ impl Asset {
                 });
                 continue;
             }
-            let names = external.as_ref().map(|_| (
+            let names = external.as_ref().filter(|_| !mapped).map(|_| (
                 clip_node_indices(source_doc, external_fbx),
                 clip_node_indices(doc, crate::import::fbx::is_file(source_key.as_ref())),
             ));
             let mut tracks = Vec::new();
             for c in clip.channels() {
+                if mapped && c.target().property() == gltf::animation::Property::MorphTargetWeights { continue; }
                 let target = if let Some((sources, targets)) = &names {
                     let name = crate::import::identity::clip_node_name(c.target().node().name(), external_fbx)
                         .context("external animation target needs a node name")?;
@@ -178,6 +224,9 @@ impl Asset {
                 } else {
                     c.target().node().index()
                 };
+                if !mapped && c.target().property() != gltf::animation::Property::MorphTargetWeights && nodes[target].3.is_some() {
+                    anyhow::bail!("{}", fk::exact_edit(doc.nodes().nth(target).and_then(|n| n.name()).unwrap_or("<unnamed>"), "clip channel"));
+                }
                 let reader = c.reader(|b| Some(&buffers[b.index()]));
                 let times: Vec<_> = reader.read_inputs().context("animation inputs")?.collect();
                 let property = c.target().property();
@@ -281,6 +330,8 @@ impl Asset {
             .or_insert_with(|| (Arc::clone(&nodes), Arc::clone(&skins)));
         let mut asset = Self {
             fbx: crate::import::fbx::is_file(source_key.as_ref()),
+            rig: Vec::new(), owner: 0,
+            retargets,
             layers: Arc::new(layers),
             native: None,
             native_asset: None,
@@ -326,13 +377,60 @@ impl Asset {
         }
         Ok(self)
     }
+    /// Bind each record's joints. Goals and poles bind later, from the target
+    /// plan, once the complete scene name table exists.
+    pub fn bind_rig(
+        mut self,
+        doc: &gltf::Document,
+        owner: usize,
+        node: &vork_scene::Node,
+    ) -> Result<Self> {
+        self.owner = owner;
+        if node.rig.is_empty() {
+            return Ok(self);
+        }
+        let ids = crate::import::identity::nodes(doc, self.fbx)?;
+        for (index, record) in node.rig.iter().enumerate() {
+            let bound = (|| {
+                let bound = ik::Record::bind(index, &node.name, record, |j| self.nodes[j].0, |selector| {
+                    ids.resolve(selector).with_context(|| format!(
+                        "IK joint {selector:?}: use a joint selector relative to the asset"
+                    ))
+                })?;
+                if let Some(&joint) = bound.joints.iter().find(|&&j| self.nodes[j].3.is_some()) {
+                    let name = doc.nodes().nth(joint).and_then(|n| n.name()).unwrap_or("<unnamed>");
+                    anyhow::bail!("{}", fk::exact_edit(name, "ik"));
+                }
+                Ok(bound)
+            })().with_context(|| match &record.name {
+                Some(name) => format!("asset {:?} rig {name:?}", node.name),
+                None => format!("asset {:?} rig[{index}]", node.name),
+            })?;
+            self.rig.push(bound);
+        }
+        // A chain solves after every chain above it, as native chains do in
+        // world order; records sharing a root keep their authored order.
+        let depth = |mut j: usize| {
+            let mut depth = 0;
+            while let Some(p) = self.nodes[j].0 {
+                (j, depth) = (p, depth + 1);
+            }
+            depth
+        };
+        self.rig.sort_by_key(|r| depth(r.joints[0]));
+        Ok(self)
+    }
+    pub(crate) fn bind_rig_inputs(&mut self, plan: &crate::targets::Plan) {
+        let owner = self.owner;
+        self.rig.retain_mut(|r| plan.bind_rig_inputs(owner, r));
+    }
     pub fn attach_plan(&mut self, plan: Arc<Plan>) {
         if let Some(asset) = self.native_asset {
             self.native = Some((plan, asset));
         }
     }
     pub fn animated(&self) -> bool {
-        self.native_asset.is_some() || !self.layers.is_empty()
+        self.native_asset.is_some() || !self.layers.is_empty() || !self.rig.is_empty()
     }
     #[cfg(test)]
     pub fn pose(&self, time: f32) -> Arc<Pose> {
@@ -363,8 +461,8 @@ impl Asset {
         let mut weights: Vec<_> = self.nodes.iter().map(|n| n.2.clone()).collect();
         let mut visibility = self.visibility.clone();
         if let Some((plan, asset)) = plan.zip(self.native_asset) {
-            let mut apply =
-                |target: tracks::AssetTarget, sample: &tracks::Sample, weight, additive| {
+            let apply =
+                |transforms: &mut [vork_scene::Transform], weights: &mut Vec<Vec<f32>>, target: tracks::AssetTarget, sample: &tracks::Sample, weight, additive| {
                     let tracks::Sample::Numeric(sample) = sample else {
                         return;
                     };
@@ -394,8 +492,6 @@ impl Asset {
                         ),
                         Property::MorphTargetWeights => {
                             if let Some(component) = target.component {
-                                let length = weights[node].len().max(component + 1);
-                                weights[node].resize(length, 0.);
                                 tracks::blend(
                                     &mut weights[node][component..component + 1],
                                     sample,
@@ -404,7 +500,6 @@ impl Asset {
                                     Combine::Add,
                                 );
                             } else {
-                                weights[node].resize(sample.len(), 0.);
                                 tracks::blend(
                                     &mut weights[node],
                                     sample,
@@ -417,15 +512,102 @@ impl Asset {
                     }
                 };
             if let Some(samples) = sampled {
-                plan.apply_asset(asset, samples, &mut apply);
+                if self.retargets.is_empty() {
+                    plan.apply_asset(asset, samples, |t,v,w,a| apply(&mut transforms,&mut weights,t,v,w,a));
+                } else {
+                    plan.apply_asset_layers(asset, samples, |layer, inputs, weight, additive| {
+                        if let Some(map) = self.retargets.get(&layer) {
+                            map.apply(inputs, &mut transforms, weight, additive);
+                        } else {
+                            for &(t,v) in inputs { apply(&mut transforms,&mut weights,t,v,weight,additive); }
+                        }
+                    });
+                }
                 plan.apply_asset_visibility(asset, samples, &mut visibility);
             }
         }
         (transforms, weights, visibility)
     }
+    pub(crate) fn scene_pose(
+        &self,
+        samples: &Samples,
+        plan: &Plan,
+        worlds: &[Mat4],
+        owner: &vork_scene::Node,
+    ) -> Arc<Pose> {
+        self.scene_pose_with_rig_misses(samples, plan, worlds, owner, None)
+    }
+
+    pub(crate) fn scene_pose_with_rig_misses(
+        &self,
+        samples: &Samples,
+        plan: &Plan,
+        worlds: &[Mat4],
+        owner: &vork_scene::Node,
+        misses: Option<&mut [Option<f32>]>,
+    ) -> Arc<Pose> {
+        if self.rig.is_empty() {
+            return self.pose_with_plan(samples, plan);
+        }
+        let (locals, weights, visibility) = self.sample_local_inputs(Some(samples), Some(plan));
+        Arc::new(
+            self.solve_pose(locals, weights, visibility, worlds, owner, |i| plan.absent(samples, i), misses)
+                .1,
+        )
+    }
+    pub(crate) fn scene_locals(
+        &self,
+        samples: &Samples,
+        plan: &Plan,
+        worlds: &[Mat4],
+        owner: &vork_scene::Node,
+    ) -> Vec<vork_scene::Transform> {
+        let (locals, weights, visibility) = self.sample_local_inputs(Some(samples), Some(plan));
+        if self.rig.is_empty() {
+            return locals;
+        }
+        self.solve_pose(locals, weights, visibility, worlds, owner, |i| plan.absent(samples, i), None)
+            .0
+    }
+    fn solve_pose(
+        &self,
+        mut locals: Vec<vork_scene::Transform>,
+        weights: Vec<Vec<f32>>,
+        visibility: Vec<vork_scene::Visibility>,
+        worlds: &[Mat4],
+        owner: &vork_scene::Node,
+        absent: impl Fn(usize) -> bool,
+        mut misses: Option<&mut [Option<f32>]>,
+    ) -> (Vec<vork_scene::Transform>, Pose) {
+        let mut pose = self.forward(&locals, weights, &visibility);
+        for rig in &self.rig {
+            let parent = worlds[self.owner]
+                * self.nodes[rig.joints[0]].0.map_or(Mat4::IDENTITY, |p| pose.worlds[p]);
+            let incoming: Vec<_> = rig.joints.iter().map(|&j| locals[j].clone()).collect();
+            let rest: Vec<_> = rig
+                .joints
+                .iter()
+                .map(|&j| glam::Quat::from_array(self.nodes[j].1.resolved_rotation()))
+                .collect();
+            let weight = owner.rig[rig.index].weight;
+            let miss = misses.as_deref_mut().map(|rows| &mut rows[rig.index]);
+            let Some(rotations) = rig.solve(parent, &incoming, &rest, worlds, &absent, weight, miss) else {
+                continue;
+            };
+            for (&j, q) in rig.joints.iter().zip(rotations) {
+                locals[j].rotation = Some(q.to_array());
+            }
+            pose = self.forward(&locals, pose.weights, &visibility);
+        }
+        (locals, pose)
+    }
     fn evaluate_sampled(&self, sampled: Option<&Samples>, plan: Option<&Plan>) -> Pose {
-        let (transforms, weights, visibility) = self.sample_local_inputs(sampled, plan);
-        let mut worlds = vec![Mat4::IDENTITY; self.nodes.len()];
+        let (locals,weights,visibility)=self.sample_local_inputs(sampled,plan);
+        self.forward(&locals,weights,&visibility)
+    }
+    fn forward(&self,transforms:&[vork_scene::Transform],weights:Vec<Vec<f32>>,visibility:&[vork_scene::Visibility]) -> Pose {
+        let parents: Vec<_> = self.nodes.iter().map(|n| n.0).collect();
+        let (worlds, _) = fk::walk(&parents, transforms, |i| self.nodes[i].3);
         let mut masks = vec![constants::RAY_VISIBILITY_ALL; self.nodes.len()];
         let mut collapsed = vec![false; self.nodes.len()];
         let mut visited = vec![false; self.nodes.len()];
@@ -436,16 +618,15 @@ impl Asset {
             let mut next = Some(index);
             while let Some(node) = next.filter(|&node| !visited[node]) {
                 pending.push(node);
-                next = self.nodes[node].0;
+                next = parents[node];
             }
             while let Some(node) = pending.pop() {
-                let parent = self.nodes[node].0;
-                worlds[node] =
-                    parent.map_or(Mat4::IDENTITY, |p| worlds[p]) * transforms[node].matrix();
+                let parent = parents[node];
                 masks[node] = parent.map_or(constants::RAY_VISIBILITY_ALL, |p| masks[p])
                     & crate::lights::object_visibility_mask(&visibility[node]);
-                collapsed[node] =
-                    transforms[node].scale.contains(&0.) || parent.is_some_and(|p| collapsed[p]);
+                collapsed[node] = self.nodes[node].3.map_or(transforms[node].scale.contains(&0.), |m| {
+                    !fk::valid(glam::Mat3::from_mat4(m))
+                }) || parent.is_some_and(|p| collapsed[p]);
                 visited[node] = true;
             }
         }
@@ -455,6 +636,12 @@ impl Asset {
             visibility: masks,
             collapsed,
         }
+    }
+
+    /// Whether a node keeps an exact imported matrix its channels cannot
+    /// express; it takes no edits, so the matrix is its local at every sample.
+    pub(crate) fn exact_local(&self, node: usize) -> Option<Mat4> {
+        self.nodes[node].3
     }
 
     pub fn rest_pose(&self) -> &Pose {
@@ -550,6 +737,7 @@ fn actor_with_source(
     let mut asset = Asset::cached(doc, buffers, &clips, Path::new("."), source_key, cache)?
         .register_native(&mut plan, doc, "actor", 0, &Default::default())?;
     plan.finish_asset_bindings()?;
+    plan.validate_reverse_clips()?;
     let plan = Arc::new(plan);
     asset.attach_plan(Arc::clone(&plan));
     Ok((asset, plan))
@@ -787,6 +975,79 @@ mod unified_pose_tests {
 #[cfg(test)]
 mod clip_layer_binding_tests {
     use super::*;
+
+    #[test]
+    fn reverse_clips_use_the_bound_owner_clock_and_step_switches() -> Result<()> {
+        use crate::ask::evaluation::CpuScene;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let mut source: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/goldens/skinned-box.gltf"))?;
+        for interpolation in ["LINEAR", "STEP"] {
+            source["animations"][0]["samplers"][0]["interpolation"] = json!(interpolation);
+            std::fs::write(dir.path().join("actor.gltf"), serde_json::to_vec(&source)?)?;
+            let clip = |owner_offset: f32, layer_offset: f32| {
+                let scene = vork_scene::v2::from_test_value(json!({
+                    "version": 2,
+                    "nodes": [{"name": "owner", "time": {"offset": owner_offset},
+                        "children": [{"type": "asset", "name": "actor", "file": "actor.gltf",
+                            "animation": [{"speed": -1, "offset": layer_offset,
+                                "clip": {"target": "actor"}}]}]}]
+                }))?;
+                CpuScene::new(Arc::new(scene), dir.path(), Default::default(), None)
+            };
+            let frozen = if interpolation == "STEP" {
+                [(0., 0.5), (2., 2.75)]
+            } else {
+                [(2., 1.), (3., 3.)]
+            };
+            for (owner, offset) in frozen {
+                let error = clip(owner, offset).err().context("frozen reverse clip was accepted")?;
+                let message = format!("{error:#}");
+                assert!(message.contains("clip on \"actor\"") && message.contains("holds a single pose"), "{message}");
+            }
+            for (owner, offset) in [(0., 1.), (2., 3.)] {
+                let cpu = clip(owner, offset)?;
+                let joint = cpu.node("actor/joint")?;
+                let at = |time| Ok::<_, anyhow::Error>(cpu.sample(&vork_time::Request::Numeric(time))?.worlds[joint]);
+                assert_ne!(at(0.)?, at(0.25)?, "{interpolation}, owner offset {owner}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_clips_play_backwards_or_refuse_a_clock_that_holds_the_first_pose() -> Result<()> {
+        let (doc, buffers, _) =
+            gltf::import_slice(include_bytes!("../tests/goldens/skinned-box.gltf"))?;
+        let clip = |settings: serde_json::Value, cache: &mut SourceCache| {
+            let mut layer = settings;
+            layer["clip"] = serde_json::json!({"target":"actor"});
+            actor(&doc, &buffers, serde_json::json!({"animation":[layer]}), cache)
+        };
+        let mut cache = SourceCache::default();
+        for settings in [serde_json::json!({"speed":-1}), serde_json::json!({"speed":-2,"offset":-0.5})] {
+            let error = clip(settings, &mut cache).err().context("frozen reverse clip was accepted")?;
+            assert!(format!("{error:#}").contains("negative speed with offset"), "{error:#}");
+        }
+        let (forward, _) = clip(serde_json::json!({}), &mut cache)?;
+        let end = forward.layers[0].tracks.iter().map(|track| track.curve.duration())
+            .max_by(f32::total_cmp).context("test clip needs keys")?;
+        let (reverse, _) = clip(serde_json::json!({"speed":-1,"offset":end}), &mut cache)?;
+        let (looped, _) = clip(serde_json::json!({"speed":-1,"loop":true}), &mut cache)?;
+        for time in [end * 0.25, end * 0.75] {
+            let expected = forward.pose(end - time);
+            assert_ne!(expected.worlds, forward.pose(0.).worlds);
+            for actual in [reverse.pose(time), looped.pose(time)] {
+                for (actual, expected) in actual.worlds.iter().zip(&expected.worlds) {
+                    assert!(actual.abs_diff_eq(*expected, 1e-6));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn two_clips_keep_their_layer_indices_and_reject_later_bad_joint_shape() -> Result<()> {
         let mut source: serde_json::Value =
@@ -1121,6 +1382,142 @@ mod fbx_file_gate {
                 assert!(worst < 0.00001, "{worst} m");
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rig_transform_tests {
+    use super::*;
+
+    #[test]
+    fn imported_ik_refuses_unresolved_chain_and_limit_selectors() -> Result<()> {
+        let source = serde_json::json!({"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[
+            {"name":"Root","children":[1]}, {"name":"Middle","children":[2],"translation":[0,1,0]},
+            {"name":"Tip","translation":[0,1,0]}]});
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&source)?)?;
+        let (actor, _) = actor(&doc, &buffers, serde_json::json!({}), &mut SourceCache::default())?;
+        let owner = |ik, limits| -> serde_json::Result<vork_scene::Node> {
+            vork_scene::v2::from_test_value(serde_json::json!({
+                "type":"asset","name":"actor","file":"fixture.gltf",
+                "rig":[{"name":"plant","ik":ik,"target":"goal","limits":limits}]
+            }))
+        };
+        let chain = ["Root", "Middle", "Tip"];
+        let empty = || serde_json::json!({});
+        for (owner, selector) in [
+            (owner(["actor/Root", "Middle", "Tip"], empty())?, "actor/Root"),
+            (owner(chain, serde_json::json!({"Missing":{"axis":[1,0,0],"swing":1,"twist":[-1,1]}}))?, "Missing"),
+        ] {
+            let error = actor.clone().bind_rig(&doc, 0, &owner).err().context("unresolved joint was accepted")?;
+            let message = format!("{error:#}");
+            assert!(message.contains("asset \"actor\" rig \"plant\""), "{message}");
+            assert!(message.contains(&format!("IK joint {selector:?}")), "{message}");
+        }
+        let bound = actor.bind_rig(&doc, 0, &owner(chain, empty())?)?;
+        assert_eq!(bound.rig[0].joints, [0, 1, 2]);
+        Ok(())
+    }
+
+    /// Root stretched along X, a matrix-only local with shear, a leaf, and
+    /// an optional clip turning the sheared joint.
+    fn sheared(clip: bool) -> serde_json::Value {
+        let mut doc = serde_json::json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[
+            {"name":"Root","scale":[2,1,1],"children":[1]},
+            {"name":"Shear","matrix":[1,0,0,0, 0.5,1,0,0, 0,0,1,0, 0,1,0,1],"children":[2]},
+            {"name":"Leaf","translation":[0,1,0]}]});
+        if clip {
+            doc["buffers"] = serde_json::json!([{"byteLength":40,"uri":"data:application/octet-stream;base64,AAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAV78M+XoNsPw=="}]);
+            doc["bufferViews"] = serde_json::json!([{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":32}]);
+            doc["accessors"] = serde_json::json!([
+                {"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                {"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"}]);
+            doc["animations"] = serde_json::json!([{"channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}],
+                "samplers":[{"input":0,"output":1}]}]);
+        }
+        doc
+    }
+
+    #[test]
+    fn a_sheared_imported_local_plays_exactly_and_refuses_edits_naming_the_joint() -> Result<()> {
+        // Design import boundary: matrix-only local shear is carried for
+        // geometry exactly; an edit that would rewrite its channels refuses.
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&sheared(false))?)?;
+        let mut cache = SourceCache::default();
+        let (asset, _) = actor(&doc, &buffers, serde_json::json!({}), &mut cache)?;
+        let pose = asset.pose(0.);
+        let shear = Mat4::from_cols_array(&[1., 0., 0., 0., 0.5, 1., 0., 0., 0., 0., 1., 0., 0., 1., 0., 1.]);
+        let expected = Mat4::from_scale(Vec3::new(2., 1., 1.)) * shear;
+        assert_eq!(pose.worlds[1], expected);
+        assert!(pose.worlds[2].abs_diff_eq(expected * Mat4::from_translation(Vec3::Y), 1e-6));
+        assert!(asset.exact_local(1).is_some() && asset.exact_local(0).is_none());
+        // A scene track on the joint.
+        let mut cache = SourceCache::default();
+        let track = serde_json::json!({"animation":[{"tracks":[{"path":["nodes","actor","nodes","Shear","rotation"],
+            "keys":[[0,[0,0,0,1]],[1,[0,0,0.38268343,0.9238795]]]}]}]});
+        let error = actor(&doc, &buffers, track, &mut cache).err().context("a track on a sheared joint was accepted")?;
+        assert!(format!("{error:#}").contains("imported joint \"Shear\""), "{error:#}");
+        // A clip channel on the joint.
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&sheared(true))?)?;
+        let mut cache = SourceCache::default();
+        let clip = serde_json::json!({"animation":[{"clip":{"target":"actor"}}]});
+        let error = actor(&doc, &buffers, clip, &mut cache).err().context("a clip on a sheared joint was accepted")?;
+        assert!(format!("{error:#}").contains("imported joint \"Shear\""), "{error:#}");
+        // IK through the joint refuses the edit and names the joint.
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&sheared(false))?)?;
+        let mut cache = SourceCache::default();
+        let (asset, _) = actor(&doc, &buffers, serde_json::json!({}), &mut cache)?;
+        let owner: vork_scene::Node = vork_scene::v2::from_test_value(serde_json::json!(
+            {"type":"asset","name":"actor","file":"fixture.gltf","rig":[{"ik":["Root","Shear","Leaf"],"target":"actor"}]}))?;
+        let error = asset.bind_rig(&doc, 0, &owner).err().context("IK on a sheared joint was accepted")?;
+        assert!(format!("{error:#}").contains("imported joint \"Shear\""), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_unit_shear_beside_a_large_stretch_keeps_its_matrix_and_refuses_edits() -> Result<()> {
+        // Audit 366-8: columns (100000,0,0), (1,1,0), (0,0,1). A tolerance from
+        // the longest column passed the rebuilt Y column (0,√2,0), dropping the
+        // shear: the leaf moved a unit in X and edits were permitted.
+        let doc = serde_json::json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[
+            {"name":"Wide","matrix":[100000,0,0,0, 1,1,0,0, 0,0,1,0, 0,0,0,1],"children":[1]},
+            {"name":"Leaf","translation":[0,1,0]}]});
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&doc)?)?;
+        let mut cache = SourceCache::default();
+        let (asset, _) = actor(&doc, &buffers, serde_json::json!({}), &mut cache)?;
+        assert!(asset.exact_local(0).is_some());
+        let leaf = asset.pose(0.).worlds[1].w_axis.truncate();
+        assert!(leaf.abs_diff_eq(Vec3::new(1., 1., 0.), 1e-5), "leaf at {leaf}");
+        let track = serde_json::json!({"animation":[{"tracks":[{"path":["nodes","actor","nodes","Wide","rotation"],
+            "keys":[[0,[0,0,0,1]],[1,[0,0,0.38268343,0.9238795]]]}]}]});
+        let error = actor(&doc, &buffers, track, &mut cache).err().context("an edit of the sheared joint was accepted")?;
+        assert!(format!("{error:#}").contains("imported joint \"Wide\""), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn matrix_locals_decode_once_for_binding_playback_and_retarget() -> Result<()> {
+        // A mirrored matrix-only local: canonical channels put the odd sign
+        // on X, and the asset's bind locals, its pose and a retarget skeleton
+        // all read that same decode.
+        let q = Quat::from_rotation_z(0.6);
+        let m = Mat4::from_scale_rotation_translation(Vec3::new(1., -2., 1.), q, Vec3::new(0., 1., 0.));
+        let doc = serde_json::json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[
+            {"name":"Mirror","matrix":m.to_cols_array(),"children":[1]},{"name":"Leaf","translation":[1,0,0]}]});
+        let (doc, buffers, _) = gltf::import_slice(serde_json::to_vec(&doc)?)?;
+        let mut cache = SourceCache::default();
+        let (asset, _) = actor(&doc, &buffers, serde_json::json!({}), &mut cache)?;
+        let local = &asset.nodes[0].1;
+        assert!(local.scale[0] < 0. && local.scale[1] > 0. && local.scale[2] > 0., "{local:?}");
+        assert!(asset.nodes[0].3.is_none());
+        assert_eq!(local, &fk::gltf_local(&doc.nodes().next().unwrap()).local);
+        let pose = asset.pose(0.);
+        assert!(pose.worlds[0].abs_diff_eq(m, 1e-5));
+        let locals: Vec<_> = asset.nodes.iter().map(|n| n.1.clone()).collect();
+        let parents: Vec<_> = asset.nodes.iter().map(|n| n.0).collect();
+        let (worlds, frames) = fk::walk(&parents, &locals, |i| asset.nodes[i].3);
+        assert!(worlds[0].abs_diff_eq(pose.worlds[0], 1e-6));
+        assert!(frames[0].determinant() < 0.);
         Ok(())
     }
 }

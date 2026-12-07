@@ -91,8 +91,8 @@ pub struct VectorFontStore {
     /// ttf url → vendored relative path (MANIFEST.files).
     files: HashMap<String, String>,
     /// instance key (ttf url, plus variable-font coordinates when the face is
-    /// variable) → parsed font (None = parse failed, mirrors `failed`).
-    cache: RefCell<HashMap<String, Option<Rc<StoreEntry>>>>,
+    /// variable) → parsed font or the retained parse diagnostic.
+    cache: RefCell<HashMap<String, Result<Rc<StoreEntry>, VectorFontMiss>>>,
     /// Desktop fork: ttf url → bytes, shared by every instance of a variable
     /// font (named instances and optical sizes are separate cache entries over
     /// one buffer).
@@ -164,6 +164,10 @@ pub enum VectorFontMiss {
     NotVendored { url: String },
     /// Vendored, but the bytes could not be read (missing file / VFS race).
     ReadFailed { url: String },
+    /// An authored collection was read, but its selected face could not be extracted.
+    CollectionExtractionFailed { label: String, index: u32, reason: String },
+    /// The vector parser rejected the extracted face.
+    CollectionParseFailed { label: String, index: u32, reason: String },
     /// Bytes read, but `OtjsFont::parse` rejected them.
     ParseFailed { url: String },
 }
@@ -175,16 +179,22 @@ impl VectorFontMiss {
             VectorFontMiss::NoCatalogTtf => "no-catalog-ttf",
             VectorFontMiss::NotVendored { .. } => "not-vendored",
             VectorFontMiss::ReadFailed { .. } => "read-failed",
-            VectorFontMiss::ParseFailed { .. } => "parse-failed",
+            VectorFontMiss::CollectionExtractionFailed { .. } => "collection-extraction-failed",
+            VectorFontMiss::CollectionParseFailed { .. } | VectorFontMiss::ParseFailed { .. } => "parse-failed",
         }
     }
 
-    /// The class plus a credential-free label for the URL that missed, so a log
-    /// line names WHICH url the manifest lookup was keyed on without leaking the
-    /// signature a raw font URL carries.
+    /// The class plus context for the failed lookup. Vendored URLs are
+    /// stripped of credentials before they reach a diagnostic.
     pub fn detail(&self) -> String {
         match self {
             VectorFontMiss::NoCatalogTtf => self.class().to_string(),
+            VectorFontMiss::CollectionExtractionFailed { label, index, reason } => {
+                format!("font {label}: collection face {index}: {reason}")
+            }
+            VectorFontMiss::CollectionParseFailed { label, index, reason } => {
+                format!("font {label}: collection face {index}: vector parser: {reason}")
+            }
             VectorFontMiss::NotVendored { url }
             | VectorFontMiss::ReadFailed { url }
             | VectorFontMiss::ParseFailed { url } => {
@@ -444,17 +454,18 @@ impl VectorFontStore {
         // from is consulted before std::fs, so the vector store reads the same
         // browser-fetched bytes. Native behavior is unchanged when no overlay
         // is installed (`read_file_bytes` falls through to std::fs).
-        let bytes = match crate::host::read_file_shared(&self.fonts_root.join(rel)) {
-            Ok(b) => b,
-            Err(e) => {
-                if self.lenient_vendor_gaps {
+        let bytes = if let Some(authored) = self.authored_fonts.as_ref().and_then(|fonts| fonts.standalone_bytes(url)) {
+            authored?
+        } else {
+            match crate::host::read_file_shared(&self.fonts_root.join(rel)) {
+                Ok(bytes) => bytes,
+                Err(_) if self.lenient_vendor_gaps => {
                     // Same race rationale as above: a transient read miss (bytes
                     // not yet in the VFS overlay) must not be cached, so the
                     // font resolves once its bytes are installed.
-                    let _ = e;
                     return Err(VectorFontMiss::ReadFailed { url: url.into() });
                 }
-                panic!("[VectorFontStore] read {rel}: {e}")
+                Err(e) => panic!("[VectorFontStore] read {rel}: {e}"),
             }
         };
         let axes = Rc::new(variation_axes(&bytes));
@@ -549,22 +560,27 @@ impl VectorFontStore {
             Cow::Owned(instance_key(url, &coords))
         };
         if let Some(cached) = self.cache.borrow().get(key.as_ref()) {
-            // Only PARSE outcomes are ever cached, so a cached `None` is always
-            // a parse failure.
-            return cached.clone().ok_or_else(|| VectorFontMiss::ParseFailed {
-                url: url.to_string(),
-            });
+            return cached.clone();
         }
-        let parsed = OtjsFont::parse_instance(&bytes, &coords).ok().map(|font| {
-            Rc::new(StoreEntry {
-                font: Rc::new(font),
-                bytes,
-                variations: coords,
-                hb: RefCell::new(None),
-                needs_hb: Cell::new(None),
-                gsub_tags: RefCell::new(None),
+        let parsed = OtjsFont::parse_instance(&bytes, &coords)
+            .map(|font| {
+                Rc::new(StoreEntry {
+                    font: Rc::new(font),
+                    bytes,
+                    variations: coords,
+                    hb: RefCell::new(None),
+                    needs_hb: Cell::new(None),
+                    gsub_tags: RefCell::new(None),
+                })
             })
-        });
+            .map_err(|reason| match self.authored_fonts.as_ref().and_then(|fonts| fonts.collection_source(url)) {
+                Some((label, index)) => VectorFontMiss::CollectionParseFailed {
+                    label: label.to_owned(),
+                    index,
+                    reason,
+                },
+                None => VectorFontMiss::ParseFailed { url: url.to_owned() },
+            });
         let mut cache = self.cache.borrow_mut();
         // E6.3: axis sliders make a new instance per value; keep the instanced
         // entries bounded (the static faces, keyed by bare url, always stay).
@@ -572,10 +588,7 @@ impl VectorFontStore {
             cache.retain(|k, _| !k.contains('#'));
         }
         cache.insert(key.into_owned(), parsed.clone());
-        drop(cache);
-        parsed.ok_or_else(|| VectorFontMiss::ParseFailed {
-            url: url.to_string(),
-        })
+        parsed
     }
 
     /// `VectorFontCache.getFontForVariant` (VectorFontCache.ts:65-67) in a
@@ -606,22 +619,6 @@ impl VectorFontStore {
     ) -> Result<Rc<OtjsFont>, VectorFontMiss> {
         self.load_variant(catalog, family, weight, style, size_px)
             .map(|e| e.font.clone())
-    }
-
-    /// The raw vendored TTF bytes for a variant (the SAME bytes the otjs parse
-    /// and HB faces read) — the PDF text layer embeds these so the invisible
-    /// glyph runs resolve against exactly the font the raster was drawn with.
-    /// `None` mirrors `font_for_variant`'s unresolved/parse-failed cases.
-    pub fn bytes_for_variant(
-        &self,
-        catalog: &Catalog,
-        family: &str,
-        weight: i64,
-        style: &str,
-    ) -> Option<Arc<Vec<u8>>> {
-        self.load_variant(catalog, family, weight, style, None)
-            .ok()
-            .map(|e| e.bytes.clone())
     }
 
     /// Whether a variant's font declares the GSUB feature `tag` (any script).

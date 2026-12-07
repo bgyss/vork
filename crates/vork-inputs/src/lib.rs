@@ -227,7 +227,519 @@ impl Hasher for Stamp {
 }
 
 #[derive(Clone, Default)]
-pub struct Receipt(Arc<Mutex<BTreeMap<Key, Arc<dyn Witness>>>>);
+pub struct Receipt(Arc<Mutex<BTreeMap<Key, Arc<dyn Witness>>>>, Option<ExportBytes>);
+
+/// Per-export inputs, either retained or verified against their admitted digest.
+#[derive(Clone, Default)]
+pub struct ExportBytes(Arc<Mutex<ByteInputs>>);
+
+#[derive(Default)]
+struct ByteInputs {
+    sealed: bool,
+    assets: std::collections::BTreeSet<PathBuf>,
+    canonical: BTreeMap<PathBuf, Option<PathBuf>>,
+    kinds: BTreeMap<PathBuf, Option<bool>>,
+    directories: BTreeMap<PathBuf, Result<Arc<[PathBuf]>, ReadError>>,
+    files: BTreeMap<PathBuf, Result<Retained, ReadError>>,
+    non_regular: std::collections::BTreeSet<PathBuf>,
+    reopen_sizes: BTreeMap<PathBuf, u64>,
+    retained_reopenable: usize,
+    digests: BTreeMap<PathBuf, blake3::Hash>,
+    private: BTreeMap<PathBuf, Arc<PrivateInput>>,
+    decoded_only: std::collections::BTreeSet<PathBuf>,
+    /// Captures of streamed files kept for a later reader of the same export.
+    captures: BTreeMap<(PathBuf, std::any::TypeId), Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>>,
+}
+
+/// A file's bytes kept by an export. A sequence member kept only to be cheap
+/// to reopen is charged to the reopenable budget, and the charge leaves with
+/// the bytes, whatever reader drops them.
+#[derive(Clone)]
+struct Retained {
+    bytes: Arc<[u8]>,
+    reopenable: bool,
+}
+
+impl ByteInputs {
+    /// Drop a file's kept bytes, returning any charge to the reopenable budget.
+    fn release(&mut self, key: &Path) {
+        if let Some(Ok(Retained { bytes, reopenable: true })) = self.files.remove(key) {
+            self.retained_reopenable -= bytes.len();
+        }
+    }
+
+    /// Release a decoder's reopenable backing only if it is still the kept
+    /// one: another reader may have released or replaced it meanwhile.
+    fn release_kept(&mut self, key: &Path, bytes: &Arc<[u8]>) {
+        if matches!(self.files.get(key), Some(Ok(kept)) if kept.reopenable && Arc::ptr_eq(&kept.bytes, bytes)) {
+            self.release(key);
+        }
+    }
+}
+
+/// What a decoder made from one stream of a file, with the digest of the
+/// whole file, which the stream's owner computed or verified.
+#[derive(Debug)]
+pub struct Streamed<T> {
+    pub value: T,
+    pub digest: blake3::Hash,
+}
+
+/// A descriptor-based decoder can open this private name after the author
+/// replaces or removes the input. The directory lives as long as any reader.
+pub struct PrivateInput {
+    _dir: tempfile::TempDir,
+    pub path: PathBuf,
+}
+
+fn copy_hashed(mut input: impl io::Read, mut output: impl io::Write) -> io::Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 { return Ok(hash.finalize()); }
+        output.write_all(&buffer[..count])?;
+        hash.update(&buffer[..count]);
+    }
+}
+
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file; restore a readable regular file or correct its path", path.display()))
+}
+
+/// The pathname check avoids opening special devices. On Unix the descriptor
+/// check and nonblocking open also cover replacement between check and open.
+pub fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    if !path.metadata()?.is_file() { return Err(not_regular(path)); }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() { return Err(not_regular(path)); }
+    Ok(file)
+}
+
+struct HashingReader<R> {
+    source: R,
+    hash: blake3::Hasher,
+}
+
+impl<R: io::Read> io::Read for HashingReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read(bytes)?;
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
+}
+
+fn drain(reader: &mut dyn io::Read, scratch: &mut [u8]) -> io::Result<()> {
+    loop {
+        match reader.read(scratch) {
+            Ok(0) => return Ok(()),
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn reopen_verified<T, E: From<io::Error>>(
+    path: &Path, size: u64, digest: blake3::Hash, scratch: &mut [u8],
+    consume: impl FnOnce(&mut dyn io::Read, u64, &mut [u8]) -> Result<T, E>,
+) -> Result<T, E> {
+    use io::Read;
+    let changed = || io::Error::other(format!("input changed during export: {}", path.display()));
+    let mut file = open_regular_file(path).map_err(|error| io::Error::other(format!("{}: {error}", changed())))?;
+    if file.metadata()?.len() != size {
+        return Err(changed().into());
+    }
+    let mut reader = HashingReader { source: (&mut file).take(size), hash: blake3::Hasher::new() };
+    let result = consume(&mut reader, size, scratch);
+    // The decoder may stop at the end of a selected range. Verify the rest
+    // before releasing its result, and check for growth past the read limit.
+    drain(&mut reader, scratch)?;
+    if reader.source.limit() != 0 || reader.hash.finalize() != digest ||
+        file.read(&mut scratch[..1])? != 0 {
+        return Err(changed().into());
+    }
+    result
+}
+
+impl fmt::Debug for ExportBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inputs = self.0.lock().unwrap();
+        f.debug_struct("ExportBytes").field("sealed", &inputs.sealed)
+            .field("paths", &inputs.digests.len()).finish_non_exhaustive()
+    }
+}
+
+// An identified CLI invocation owns its process. Any worker that enters an
+// authored-file loader without inheriting a receipt still gets this reader.
+static COMMAND_INPUTS: std::sync::OnceLock<Mutex<Option<ExportBytes>>> = std::sync::OnceLock::new();
+
+pub struct ExportCommand { _private: () }
+
+impl ExportCommand {
+    pub fn enter() -> io::Result<Self> {
+        let mut owner = COMMAND_INPUTS.get_or_init(Default::default).lock().unwrap();
+        if owner.is_some() { return Err(io::Error::other("an identified command already owns this process")); }
+        *owner = Some(ExportBytes::default());
+        Ok(Self { _private: () })
+    }
+}
+
+impl Drop for ExportCommand {
+    fn drop(&mut self) { COMMAND_INPUTS.get().unwrap().lock().unwrap().take(); }
+}
+
+thread_local! {
+    static OBSERVED_ASSETS: RefCell<Option<std::collections::BTreeSet<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Observe the byte inputs of one synchronous consumer, including already pinned files.
+pub fn observe_assets<T>(consume: impl FnOnce() -> T) -> (T, std::collections::BTreeSet<PathBuf>) {
+    struct Restore(Option<std::collections::BTreeSet<PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { OBSERVED_ASSETS.with(|paths| paths.replace(self.0.take())); }
+    }
+    let _restore = Restore(OBSERVED_ASSETS.with(|paths| paths.replace(Some(Default::default()))));
+    let value = consume();
+    let paths = OBSERVED_ASSETS.with(|paths| paths.take().unwrap());
+    (value, paths)
+}
+
+fn observe_asset(path: &Path) {
+    OBSERVED_ASSETS.with(|paths| {
+        if let Some(paths) = paths.borrow_mut().as_mut() { paths.insert(path.to_owned()); }
+    });
+}
+
+impl ExportBytes {
+    /// Keep small frames cheap to reopen while bounding the aggregate cost of
+    /// arbitrarily long sequences, even if every frame fits the per-file limit.
+    const RETAIN_PER_FILE: usize = 1024 * 1024;
+    const RETAIN_TOTAL: usize = 16 * Self::RETAIN_PER_FILE;
+
+    pub fn admit_reopenable(&self, path: &Path) -> io::Result<()> {
+        use io::Read;
+        let key = std::path::absolute(path)?;
+        observe_asset(&key);
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.non_regular.contains(&key) { return Err(not_regular(path)); }
+        if let Some(bytes) = inputs.files.get(&key) {
+            bytes.as_ref().map_err(ReadError::error)?;
+        }
+        if inputs.digests.contains_key(&key) && (!inputs.sealed || inputs.assets.contains(&key)) {
+            inputs.assets.insert(key);
+            return Ok(());
+        }
+        if inputs.sealed {
+            return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+        }
+        let mut file = open_regular_file(path)?;
+        let limit = Self::RETAIN_PER_FILE.min(Self::RETAIN_TOTAL - inputs.retained_reopenable) as u64;
+        let mut bytes = Vec::new();
+        let retain = file.metadata()?.len() <= limit;
+        if retain {
+            file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+        }
+        let digest = if retain && bytes.len() as u64 <= limit {
+            inputs.retained_reopenable += bytes.len();
+            inputs.reopen_sizes.insert(key.clone(), bytes.len() as u64);
+            let digest = blake3::hash(&bytes);
+            inputs.files.insert(key.clone(), Ok(Retained { bytes: bytes.into(), reopenable: true }));
+            digest
+        } else {
+            // Hash the prefix already read if the file grew past the limit.
+            let mut hash = blake3::Hasher::new();
+            let size = io::copy(&mut io::Cursor::new(bytes).chain(file), &mut hash)?;
+            inputs.reopen_sizes.insert(key.clone(), size);
+            hash.finalize()
+        };
+        inputs.digests.insert(key.clone(), digest);
+        inputs.assets.insert(key);
+        Ok(())
+    }
+
+    pub fn read(&self, path: &Path) -> io::Result<Arc<[u8]>> {
+        self.read_input(path, false, true)
+    }
+
+    pub fn read_regular(&self, path: &Path) -> io::Result<Arc<[u8]>> {
+        self.read_input(path, true, true)
+    }
+
+    /// The normalized scene and effective settings cover these documents.
+    pub fn parsed_document(&self, path: &Path) -> io::Result<Arc<[u8]>> {
+        self.read_input(path, false, false)
+    }
+
+    fn read_input(&self, path: &Path, regular: bool, raw_identity: bool) -> io::Result<Arc<[u8]>> {
+        let key = std::path::absolute(path)?;
+        let mut inputs = self.0.lock().unwrap();
+        if raw_identity {
+            observe_asset(&key);
+            if inputs.sealed && !inputs.assets.contains(&key) {
+                return Err(io::Error::other(format!("{} was not admitted as a byte input", path.display())));
+            }
+            if !inputs.sealed { inputs.assets.insert(key.clone()); }
+        }
+        if regular && inputs.non_regular.contains(&key) { return Err(not_regular(path)); }
+        if let Some(retained) = inputs.files.get(&key) {
+            return retained.as_ref().map(|retained| retained.bytes.clone()).map_err(ReadError::error);
+        }
+        if let Some(copy) = inputs.private.get(&key) {
+            return std::fs::read(&copy.path).map(Arc::from);
+        }
+        if let Some(&size) = inputs.reopen_sizes.get(&key) {
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            let mut bytes = Vec::new();
+            reopen_verified(&key, size, digest, &mut [0; 8192], |reader, _, _| io::copy(reader, &mut bytes))?;
+            return Ok(bytes.into());
+        }
+        if inputs.sealed {
+            return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+        }
+        let bytes = (|| -> io::Result<Arc<[u8]>> {
+            let file = if regular { open_regular_file(path)? } else { std::fs::File::open(path)? };
+            if !regular && !file.metadata()?.is_file() { inputs.non_regular.insert(key.clone()); }
+            let mut bytes = Vec::new();
+            let digest = copy_hashed(file, &mut bytes)?;
+            inputs.digests.insert(key.clone(), digest);
+            Ok(bytes.into())
+        })().map_err(ReadError::from);
+        inputs.files.insert(key, bytes.clone().map(|bytes| Retained { bytes, reopenable: false }));
+        bytes.map_err(|error| error.error())
+    }
+
+    pub fn private_file(&self, path: &Path) -> io::Result<Arc<PrivateInput>> {
+        self.capture_private_file(path, true)
+    }
+
+    /// Pin shared bytes before either consumer reads them. The decoder
+    /// admits the whole file later, if it actually uses the source.
+    pub fn pin_private_file(&self, path: &Path) -> io::Result<Arc<PrivateInput>> {
+        self.capture_private_file(path, false)
+    }
+
+    fn capture_private_file(&self, path: &Path, whole_asset: bool) -> io::Result<Arc<PrivateInput>> {
+        let key = std::path::absolute(path)?;
+        if whole_asset { observe_asset(&key); }
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.non_regular.contains(&key) { return Err(not_regular(path)); }
+        if let Some(copy) = inputs.private.get(&key).cloned() {
+            if whole_asset {
+                if inputs.sealed && !inputs.assets.contains(&key) {
+                    return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+                }
+                inputs.assets.insert(key);
+            }
+            return Ok(copy);
+        }
+        if inputs.sealed {
+            return Err(io::Error::other(format!("{} has no admitted decoder backing", path.display())));
+        }
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir()?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let backing = directory.path().join(name);
+        let mut output = std::fs::File::create_new(&backing)?;
+        let digest = if let Some(retained) = inputs.files.get(&key) {
+            use io::Write;
+            output.write_all(&retained.as_ref().map_err(ReadError::error)?.bytes)?;
+            inputs.digests[&key]
+        } else if let Some(&size) = inputs.reopen_sizes.get(&key) {
+            let digest = inputs.digests[&key];
+            reopen_verified(&key, size, digest, &mut [0; 8192], |reader, _, _| io::copy(reader, &mut output))?;
+            digest
+        } else {
+            copy_hashed(open_regular_file(path)?, &mut output)?
+        };
+        if whole_asset { inputs.assets.insert(key.clone()); }
+        let copy = Arc::new(PrivateInput { _dir: directory, path: backing });
+        inputs.digests.insert(key.clone(), digest);
+        inputs.private.insert(key.clone(), copy.clone());
+        inputs.release(&key);
+        inputs.reopen_sizes.remove(&key);
+        Ok(copy)
+    }
+
+    pub fn digest(&self, path: &Path) -> io::Result<blake3::Hash> {
+        let key = std::path::absolute(path)?;
+        observe_asset(&key);
+        if let Some(digest) = self.0.lock().unwrap().digests.get(&key) { return Ok(*digest); }
+        self.read_regular(path)?;
+        self.0.lock().unwrap().digests.get(&key).copied()
+            .ok_or_else(|| io::Error::other(format!("no digest for {}", path.display())))
+    }
+
+    /// Run the range/grid decoder on the same bytes as any earlier reader,
+    /// with the digest of the whole file. If this is the first consumer, only
+    /// the decoder's retained values survive, with the size and digest of the
+    /// whole file: every later reader, bytes or stream, reopens it verified
+    /// against them, unless a whole-file reader kept its bytes meanwhile. A
+    /// sequence member shared with the decoder becomes digest-verified on
+    /// reopen, even if its encoded bytes originally fit the sequence budget.
+    pub fn stream<T, E: From<io::Error>>(&self, path: &Path,
+        consume: impl FnOnce(&mut dyn io::Read, u64) -> Result<T, E>) -> Result<Streamed<T>, E> {
+        self.stream_with_buffer(path, &mut [0; 8192], |reader, size, _| consume(reader, size))
+    }
+
+    /// Reuse caller-owned scratch for both selected ranges and the whole-file receipt.
+    pub fn stream_with_buffer<T, E: From<io::Error>>(&self, path: &Path, scratch: &mut [u8],
+        consume: impl FnOnce(&mut dyn io::Read, u64, &mut [u8]) -> Result<T, E>) -> Result<Streamed<T>, E> {
+        if scratch.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty stream buffer").into());
+        }
+        let key = std::path::absolute(path)?;
+        let inputs = self.0.lock().unwrap();
+        if inputs.non_regular.contains(&key) { return Err(not_regular(path).into()); }
+        // The decoder may read the same export, so no backing is consumed
+        // under its lock: each is taken with its digest, then the lock dropped.
+        if let Some(retained) = inputs.files.get(&key) {
+            let retained = retained.as_ref().map_err(ReadError::error)?.clone();
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            let value = consume(&mut retained.bytes.as_ref(), retained.bytes.len() as u64, scratch)?;
+            if retained.reopenable { self.0.lock().unwrap().release_kept(&key, &retained.bytes); }
+            return Ok(Streamed { value, digest });
+        }
+        if let Some(copy) = inputs.private.get(&key).cloned() {
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            let mut file = std::fs::File::open(&copy.path)?;
+            let size = file.metadata()?.len();
+            return Ok(Streamed { value: consume(&mut file, size, scratch)?, digest });
+        }
+        if let Some(&size) = inputs.reopen_sizes.get(&key) {
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            return Ok(Streamed { value: reopen_verified(&key, size, digest, scratch, consume)?, digest });
+        }
+        if inputs.sealed {
+            return Err(io::Error::other(format!("no retained stream for {}", path.display())).into());
+        }
+        drop(inputs);
+        let file = open_regular_file(path)?;
+        let length = file.metadata()?.len();
+        let mut reader = HashingReader { source: file, hash: blake3::Hasher::new() };
+        let value = consume(&mut reader, length, scratch)?;
+        // The digest covers the whole file, past the decoder's last range.
+        drain(&mut reader, scratch)?;
+        let (size, digest) = (reader.hash.count(), reader.hash.finalize());
+        let mut inputs = self.0.lock().unwrap();
+        if size != length || inputs.digests.get(&key).is_some_and(|known| *known != digest) {
+            return Err(io::Error::other(format!("input changed during export: {}", path.display())).into());
+        }
+        // A reader that kept the whole file meanwhile keeps its bytes, and
+        // their charge, if any, stays with them.
+        inputs.digests.insert(key.clone(), digest);
+        inputs.reopen_sizes.insert(key, size);
+        Ok(Streamed { value, digest })
+    }
+
+    /// A capture of `path` made from one [`Self::stream`] of it and kept by the
+    /// export until it is sealed: every reader of the same type shares it,
+    /// even if the file changes afterwards. Concurrent first readers wait for
+    /// the one capture.
+    pub fn capture<T: std::any::Any + Send + Sync, E: From<io::Error>>(&self, path: &Path,
+        consume: impl FnOnce(&mut dyn io::Read, u64) -> Result<T, E>) -> Result<Arc<Streamed<T>>, E> {
+        let slot = self.capture_slot::<T>(path)?;
+        let mut slot = slot.lock().unwrap();
+        if let Some(captured) = slot.as_ref() {
+            return Ok(captured.clone().downcast().expect("captures are keyed by type"));
+        }
+        let captured = Arc::new(self.stream(path, consume)?);
+        if !self.0.lock().unwrap().sealed {
+            *slot = Some(captured.clone());
+        }
+        Ok(captured)
+    }
+
+    /// The capture of `path` a reader of this type already made, if any.
+    pub fn captured<T: std::any::Any + Send + Sync>(&self, path: &Path) -> io::Result<Option<Arc<Streamed<T>>>> {
+        let slot = self.capture_slot::<T>(path)?;
+        let captured = slot.lock().unwrap().clone();
+        Ok(captured.map(|captured| captured.downcast().expect("captures are keyed by type")))
+    }
+
+    fn capture_slot<T: std::any::Any>(&self, path: &Path) -> io::Result<Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>> {
+        let key = (std::path::absolute(path)?, std::any::TypeId::of::<T>());
+        Ok(self.0.lock().unwrap().captures.entry(key).or_default().clone())
+    }
+
+    pub fn admit_asset(&self, path: &Path, decoded_only: bool) -> io::Result<()> {
+        self.digest(path)?;
+        let key = std::path::absolute(path)?;
+        let mut inputs = self.0.lock().unwrap();
+        if decoded_only { inputs.decoded_only.insert(key.clone()); } else { inputs.decoded_only.remove(&key); }
+        inputs.assets.insert(key);
+        Ok(())
+    }
+
+    /// Every successful byte input participates by default, including inputs
+    /// discovered by a decoder that the scene enumerator does not know about.
+    pub fn asset_digests(&self) -> Vec<(PathBuf, blake3::Hash)> {
+        let inputs = self.0.lock().unwrap();
+        inputs.assets.iter().filter_map(|key| inputs.digests.get(key).map(|digest| (key.clone(), *digest))).collect()
+    }
+
+    pub fn uses_whole_asset(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().assets.contains(path)
+    }
+
+    pub fn directory(&self, path: &Path) -> io::Result<Arc<[PathBuf]>> {
+        let key = std::path::absolute(path)?;
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.sealed && !inputs.directories.contains_key(&key) {
+            return Err(io::Error::other(format!("directory {} was not admitted for export", path.display())));
+        }
+        inputs.directories.entry(key.clone()).or_insert_with(|| Directory(key).read().map_err(ReadError::from))
+            .as_ref().cloned().map_err(ReadError::error)
+    }
+
+    pub fn canonical(&self, path: &Path) -> Option<PathBuf> {
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.sealed { return inputs.canonical.get(path).cloned().flatten(); }
+        inputs.canonical.entry(path.to_owned()).or_insert_with(|| path.canonicalize().ok()).clone()
+    }
+
+    /// Slang distinguishes regular files, directories and missing search candidates.
+    pub fn is_file(&self, path: &Path) -> Option<bool> {
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.sealed { return inputs.kinds.get(path).copied().flatten(); }
+        *inputs.kinds.entry(path.to_owned()).or_insert_with(|| {
+            let meta = path.metadata().ok()?;
+            if meta.is_file() { Some(true) } else if meta.is_dir() { Some(false) } else { None }
+        })
+    }
+
+    pub fn seal(&self) {
+        let mut inputs = self.0.lock().unwrap();
+        for key in std::mem::take(&mut inputs.decoded_only) { inputs.release(&key); }
+        inputs.captures.clear();
+        inputs.sealed = true;
+    }
+
+    pub fn current() -> Option<Self> {
+        EXPORT.with(|active| active.borrow().clone())
+            .or_else(|| COMMAND_INPUTS.get()?.lock().unwrap().clone())
+    }
+}
 impl fmt::Debug for Receipt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
@@ -236,15 +748,25 @@ impl fmt::Debug for Receipt {
     }
 }
 
-thread_local! { static ACTIVE: RefCell<Option<Receipt>> = const { RefCell::new(None) }; }
+thread_local! {
+    static ACTIVE: RefCell<Option<Receipt>> = const { RefCell::new(None) };
+    // Suspending ordinary receipt recording must never re-enable authored I/O.
+    static EXPORT: RefCell<Option<ExportBytes>> = const { RefCell::new(None) };
+}
 pub struct Scope {
     previous: Option<Receipt>,
+    previous_export: Option<ExportBytes>,
     // This scope restores a thread-local value and must drop on its entering thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl Scope {
     fn replace(next: Option<Receipt>) -> Self {
+        let previous_export = EXPORT.with(|active| active.borrow().clone());
+        if let Some(snapshot) = next.as_ref().and_then(|receipt| receipt.1.clone()) {
+            EXPORT.with(|active| active.replace(Some(snapshot)));
+        }
         Self {
+            previous_export,
             previous: ACTIVE.with(|active| active.replace(next)),
             _thread: Default::default(),
         }
@@ -253,17 +775,21 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         ACTIVE.with(|active| active.replace(self.previous.take()));
+        EXPORT.with(|active| active.replace(self.previous_export.take()));
     }
 }
 impl Receipt {
+    pub fn for_export(files: ExportBytes) -> Self { Self(Default::default(), Some(files)) }
     pub fn enter(&self) -> Scope {
         Scope::replace(Some(self.clone()))
     }
     pub fn active() -> Self {
-        ACTIVE.with(|active| active.borrow().clone().unwrap_or_default())
+        let mut receipt = ACTIVE.with(|active| active.borrow().clone().unwrap_or_default());
+        receipt.1 = ExportBytes::current();
+        receipt
     }
     pub fn fork(&self) -> Self {
-        Self(Arc::new(Mutex::new(self.0.lock().unwrap().clone())))
+        Self(Arc::new(Mutex::new(self.0.lock().unwrap().clone())), self.1.clone())
     }
     pub fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
@@ -533,6 +1059,48 @@ pub fn tool_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Comma
     { std::process::Command::new(path) }
 }
 
+/// What a tool wrote to its diagnostic pipe, kept to the last
+/// `vork_limits::encode::FFMPEG_STDERR_BYTES`: FFmpeg reports why it stopped at the
+/// end, and a talkative tool must not grow its caller.
+pub struct DiagnosticTail {
+    pub bytes: Vec<u8>,
+    /// Earlier output was read and dropped.
+    pub truncated: bool,
+    /// Reading stopped on this error before the tool closed the pipe.
+    pub error: Option<io::Error>,
+}
+
+impl DiagnosticTail {
+    /// Drain `pipe` to its end, keeping the tail. Run it beside the tool's
+    /// other pipes so the tool never blocks on this one.
+    pub fn read(mut pipe: impl io::Read) -> Self {
+        let mut tail = std::collections::VecDeque::with_capacity(2 * vork_limits::encode::FFMPEG_STDERR_BYTES);
+        let mut chunk = [0; vork_limits::encode::FFMPEG_STDERR_BYTES];
+        let mut truncated = false;
+        let error = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break None,
+                Ok(count) => tail.extend(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break Some(error),
+            }
+            let excess = tail.len().saturating_sub(vork_limits::encode::FFMPEG_STDERR_BYTES);
+            truncated |= excess > 0;
+            tail.drain(..excess);
+        };
+        Self { bytes: tail.into(), truncated, error }
+    }
+
+    /// The tail as text for a message, naming what it leaves out.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        if self.truncated { text.push_str("[earlier output omitted]\n"); }
+        text.push_str(String::from_utf8_lossy(&self.bytes).trim());
+        if let Some(error) = &self.error { text.push_str(&format!("\n[reading further output failed: {error}]")); }
+        text.trim().to_owned()
+    }
+}
+
 fn query_key(value: impl Hash) -> PathBuf {
     let mut key = Stamp(blake3::Hasher::new());
     value.hash(&mut key);
@@ -638,6 +1206,7 @@ impl Query for Bytes {
 }
 /// Read authored bytes. The receipt owns exactly what the caller consumed.
 pub fn bytes(path: impl AsRef<Path>) -> io::Result<Arc<[u8]>> {
+    if let Some(snapshot) = ExportBytes::current() { return snapshot.read(path.as_ref()); }
     read(Bytes(path.as_ref().into()))
 }
 
@@ -677,7 +1246,344 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_talkative_tool_keeps_the_reason_it_stopped_and_drains_its_pipe() {
+        let mut output = b"invalid audio packet\n".repeat(8192);
+        output.extend_from_slice(b"Conversion failed!\n");
+        let mut pipe = output.as_slice();
+        let tail = DiagnosticTail::read(&mut pipe);
+        assert!(pipe.is_empty());
+        assert!(tail.truncated && tail.error.is_none());
+        assert!(tail.bytes.len() < output.len());
+        let text = tail.text();
+        assert!(text.starts_with("[earlier output omitted]"), "{text}");
+        assert!(text.ends_with("Conversion failed!"), "the reason the tool stopped is kept: {text}");
+        assert_eq!(DiagnosticTail::read(&b"bad header"[..]).text(), "bad header");
+    }
+
+    #[test]
+    fn a_diagnostic_read_failure_keeps_what_was_read_and_says_so() {
+        struct Failing(bool);
+        impl io::Read for Failing {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) { return Err(io::Error::other("pipe broke")); }
+                buffer[..8].copy_from_slice(b"bad file");
+                Ok(8)
+            }
+        }
+        let tail = DiagnosticTail::read(Failing(false));
+        assert_eq!(tail.text(), "bad file\n[reading further output failed: pipe broke]");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_sequence_range_capture_has_bounded_peak_rss() -> io::Result<()> {
+        use io::{Read, Seek, Write};
+
+        const CHILD: &str = "VORK_TEST_SHARED_SEQUENCE_RANGE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name, "--nocapture"]).env(CHILD, "1").status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+
+        fn peak_rss_kib() -> io::Result<u64> {
+            let status = std::fs::read_to_string("/proc/self/status")?;
+            Ok(status.lines().find_map(|line| line.strip_prefix("VmHWM:"))
+                .unwrap().split_whitespace().next().unwrap().parse().unwrap())
+        }
+
+        let dir = tempfile::tempdir()?;
+        let frame = dir.path().join("frame0000.png");
+        let mut file = std::fs::File::create(&frame)?;
+        let length = 96 * 1024 * 1024;
+        file.write_all(&17u32.to_le_bytes())?;
+        file.set_len(length)?;
+        let files = ExportBytes::default();
+        files.admit_reopenable(&frame)?;
+        let digest = files.digest(&frame)?;
+        let peak_before = peak_rss_kib()?;
+        let read_view = |reader: &mut dyn Read, size| -> io::Result<_> {
+            assert_eq!(size, length);
+            let mut word = [0; 4];
+            reader.read_exact(&mut word)?;
+            Ok(u32::from_le_bytes(word))
+        };
+        assert_eq!(files.stream(&frame, read_view)?.value, 17);
+        let peak_growth = peak_rss_kib()?.saturating_sub(peak_before);
+        assert!(peak_growth < 32 * 1024, "range capture grew peak RSS by {peak_growth} KiB");
+
+        // A range result is valid only if the bytes outside the view agree too.
+        file.seek(io::SeekFrom::End(-1))?;
+        file.write_all(&[1])?;
+        assert!(files.stream(&frame, read_view).unwrap_err().to_string()
+            .contains("input changed during export"));
+        assert_eq!(files.digest(&frame)?, digest);
+        Ok(())
+    }
+
+    #[test]
+    fn range_capture_releases_a_small_shared_frame() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frame = dir.path().join("frame0000.png");
+        std::fs::write(&frame, 17u32.to_le_bytes())?;
+        let files = ExportBytes::default();
+        files.admit_reopenable(&frame)?;
+        let word = files.stream(&frame, |reader, _| -> io::Result<_> {
+            let mut word = [0; 4];
+            reader.read_exact(&mut word)?;
+            Ok(u32::from_le_bytes(word))
+        })?.value;
+        assert_eq!(word, 17);
+        files.seal();
+        assert_eq!(blake3::hash(&files.read_regular(&frame)?), files.digest(&frame)?);
+        std::fs::write(&frame, 18u32.to_le_bytes())?;
+        assert!(files.read_regular(&frame).unwrap_err().to_string()
+            .contains("input changed during export"));
+        Ok(())
+    }
+
+    /// A capture shared between readers is one stream of the file: a later
+    /// reader gets the first reader's bytes even after the file changes, and
+    /// nothing reads the file again until the export is sealed.
+    #[test]
+    fn a_capture_is_read_once_for_every_reader() -> io::Result<()> {
+        use io::Read;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("operand.bin");
+        std::fs::write(&path, b"original")?;
+        let files = ExportBytes::default();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let capture = |reader: &mut dyn Read, _| -> io::Result<Vec<u8>> {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        assert!(files.captured::<Vec<u8>>(&path)?.is_none());
+        // Concurrent first readers share one capture.
+        std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..4).map(|_| threads.spawn(|| files.capture(&path, capture).map(|bytes| bytes.value.clone()))).collect();
+            for reader in readers { assert_eq!(reader.join().unwrap().unwrap(), b"original"); }
+        });
+        std::fs::write(&path, b"replaced")?;
+        assert_eq!(files.capture(&path, capture)?.value, b"original");
+        assert_eq!(files.captured::<Vec<u8>>(&path)?.map(|bytes| bytes.value.clone()), Some(b"original".to_vec()));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        files.seal();
+        assert!(files.captured::<Vec<u8>>(&path)?.is_none());
+        Ok(())
+    }
+
+    /// A file first read by a range decoder can still be read whole, and
+    /// streamed again, by later readers in either order, verified against
+    /// the bytes the decoder saw.
+    #[test]
+    fn a_streamed_file_serves_later_byte_readers() -> io::Result<()> {
+        use io::Read;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("part.bin");
+        std::fs::write(&path, b"shared bytes")?;
+        let prefix = |reader: &mut dyn Read, _| -> io::Result<Vec<u8>> {
+            let mut bytes = vec![0; 6];
+            reader.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        // A decoder first, then whole-file readers.
+        let files = ExportBytes::default();
+        assert_eq!(files.stream(&path, prefix)?.value, b"shared");
+        assert_eq!(files.read(&path)?.as_ref(), b"shared bytes");
+        assert_eq!(files.stream(&path, prefix)?.value, b"shared");
+        assert_eq!(files.digest(&path)?, blake3::hash(b"shared bytes"));
+        assert!(files.uses_whole_asset(&std::path::absolute(&path)?));
+        // A whole-file reader first, then a decoder.
+        let files = ExportBytes::default();
+        assert_eq!(files.read(&path)?.as_ref(), b"shared bytes");
+        assert_eq!(files.stream(&path, prefix)?.value, b"shared");
+        // A later reader of a changed file is refused, not given new bytes.
+        let files = ExportBytes::default();
+        files.stream(&path, prefix)?;
+        std::fs::write(&path, b"other bytes!")?;
+        assert!(files.read(&path).unwrap_err().to_string().contains("input changed during export"));
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_receipt_checks_the_unselected_suffix_with_caller_scratch() -> io::Result<()> {
+        use io::Read;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.glb");
+        std::fs::write(&path, b"view and unselected bytes")?;
+        let files = ExportBytes::default();
+        let mut scratch = [0; 3];
+        let prefix = |reader: &mut dyn Read, _, scratch: &mut [u8]| -> io::Result<u8> {
+            reader.read_exact(&mut scratch[..1])?;
+            Ok(scratch[0])
+        };
+        let first = files.stream_with_buffer(&path, &mut scratch, prefix)?;
+        assert_eq!(first.value, b'v');
+        assert_eq!(first.digest, blake3::hash(b"view and unselected bytes"));
+        std::fs::write(&path, b"view and unselected BYTEs")?;
+        let error = files.stream_with_buffer(&path, &mut scratch, prefix).err().unwrap();
+        assert!(error.to_string().contains("input changed during export"));
+        Ok(())
+    }
+
+    /// A whole-file read that finishes while the first decoder of the same
+    /// file is still reading keeps its backing, which was never charged to
+    /// the reopenable budget: later decoders read it and charge nothing.
+    #[test]
+    fn a_byte_read_during_a_first_stream_charges_no_reopen_budget() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("part.bin");
+        std::fs::write(&path, b"shared bytes")?;
+        let files = ExportBytes::default();
+        let first = files.stream(&path, |reader, _| -> io::Result<Vec<u8>> {
+            assert_eq!(files.read(&path)?.as_ref(), b"shared bytes");
+            let mut bytes = vec![0; 6];
+            reader.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        assert_eq!((first.value.as_slice(), first.digest), (&b"shared"[..], blake3::hash(b"shared bytes")));
+        for _ in 0..2 {
+            let streamed = files.stream(&path, |reader, _| -> io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?;
+            assert_eq!((streamed.value.as_slice(), streamed.digest), (&b"shared bytes"[..], blake3::hash(b"shared bytes")));
+            assert_eq!(files.0.lock().unwrap().retained_reopenable, 0);
+        }
+        assert_eq!(files.read(&path)?.as_ref(), b"shared bytes");
+        assert_eq!(files.digest(&path)?, blake3::hash(b"shared bytes"));
+        Ok(())
+    }
+
+    /// A decoder may read its own file whole through the same export, whichever
+    /// reader arrived first: no first reader holds the export across a decoder.
+    #[test]
+    fn a_decoder_can_read_its_own_file_whatever_reader_arrived_first() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("part.bin");
+        std::fs::write(&path, b"shared bytes")?;
+        let firsts: [(&str, fn(&ExportBytes, &Path) -> io::Result<()>); 4] = [
+            ("a first stream", |_, _| Ok(())),
+            ("a whole-file read", |files, path| files.read(path).map(drop)),
+            ("a reopenable admission", |files, path| files.admit_reopenable(path)),
+            ("a private copy", |files, path| files.private_file(path).map(drop)),
+        ];
+        for (first, arrive) in firsts {
+            let files = ExportBytes::default();
+            arrive(&files, &path)?;
+            let (done, finished) = std::sync::mpsc::channel();
+            let (nested, at) = (files.clone(), path.clone());
+            std::thread::spawn(move || {
+                let streamed = nested.stream(&at, |reader, _| -> io::Result<Vec<u8>> {
+                    assert_eq!(nested.read(&at)?.as_ref(), b"shared bytes");
+                    let mut bytes = vec![0; 6];
+                    reader.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                });
+                let _ = done.send(streamed.map(|streamed| (streamed.value, streamed.digest)));
+            });
+            let streamed = finished.recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("a decoder reading its own file after {first} never finished"))?;
+            assert_eq!(streamed, (b"shared".to_vec(), blake3::hash(b"shared bytes")), "after {first}");
+            assert_eq!(files.0.lock().unwrap().retained_reopenable, 0, "after {first}");
+            assert_eq!(files.read(&path)?.as_ref(), b"shared bytes", "after {first}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_reopens_large_and_over_budget_frames_against_the_admitted_digest() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files = ExportBytes::default();
+        let small = vec![42; ExportBytes::RETAIN_PER_FILE];
+        let large = dir.path().join("large.exr");
+        let mut encoded = small.clone();
+        encoded.push(1);
+        std::fs::write(&large, &encoded)?;
+        files.admit_reopenable(&large)?;
+        let digest = blake3::hash(&encoded);
+        let retained = dir.path().join("frame-0.exr");
+        let over_budget = dir.path().join("frame-16.exr");
+        for i in 0..=ExportBytes::RETAIN_TOTAL / small.len() {
+            let frame = dir.path().join(format!("frame-{i}.exr"));
+            std::fs::write(&frame, &small)?;
+            files.admit_reopenable(&frame)?;
+        }
+        let replacement = dir.path().join("replacement");
+        files.seal();
+        std::fs::remove_file(&retained)?;
+        assert_eq!(blake3::hash(&files.read_regular(&retained)?), blake3::hash(&small));
+        std::fs::write(&replacement, &encoded)?;
+        std::fs::rename(&replacement, &large)?;
+        assert_eq!(blake3::hash(&files.read_regular(&large)?), digest);
+        let streamed = files.stream(&large, |input, _| -> io::Result<_> {
+            Ok(blake3::Hasher::new().update_reader(input)?.finalize())
+        })?;
+        assert_eq!((streamed.value, streamed.digest), (digest, digest));
+        encoded[0] = 43;
+        std::fs::write(&large, &encoded)?;
+        std::fs::remove_file(&over_budget)?;
+        for frame in [&large, &over_budget] {
+            assert!(files.read_regular(frame).unwrap_err().to_string().contains("input changed during export"));
+        }
+        assert_eq!(files.digest(&large)?, digest);
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_command_worker_reads_the_sealed_revision() -> io::Result<()> {
+        const CHILD: &str = "VORK_TEST_EXPORT_COMMAND_READER";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name]).env(CHILD, "1").status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("asset");
+        std::fs::write(&path, b"original")?;
+        let command = ExportCommand::enter()?;
+        bytes(&path)?;
+        ExportBytes::current().unwrap().seal();
+        std::fs::write(&path, b"replacement")?;
+        std::thread::scope(|threads| threads.spawn(|| {
+            assert_eq!(bytes(&path).unwrap().as_ref(), b"original");
+            assert!(bytes(dir.path().join("late")).is_err());
+        }).join().unwrap());
+        drop(command);
+        assert_eq!(bytes(&path)?.as_ref(), b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_inputs_survive_nested_and_unrecorded_reads() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("source");
+        let parsed = dir.path().join("profile");
+        std::fs::write(&raw, b"original")?;
+        std::fs::write(&parsed, b"{}")?;
+        let files = ExportBytes::default();
+        let _export = Receipt::for_export(files.clone()).enter();
+        let _nested = Receipt::default().enter();
+        Receipt::live(|| bytes(&raw))?;
+        files.parsed_document(&parsed)?;
+        files.seal();
+        std::fs::write(&raw, b"replacement")?;
+        assert_eq!(Receipt::live(|| bytes(&raw))?.as_ref(), b"original");
+        assert!(Receipt::live(|| bytes(dir.path().join("late"))).is_err());
+        assert!(bytes(&parsed).is_err());
+        assert_eq!(files.asset_digests(), vec![(raw, blake3::hash(b"original"))]);
+        Ok(())
+    }
 
     struct Count(Arc<AtomicUsize>);
     impl Query for Count {
@@ -810,7 +1716,7 @@ impl Receipt {
     /// Scoped jobs inherit their installation's reader. A synchronous caller
     /// already has the reader of the request it is admitting.
     pub fn enter_worker(&self) -> Option<Scope> {
-        (!Self::is_recording()).then(|| self.enter())
+        (!Self::is_recording() || (self.1.is_some() && ExportBytes::current().is_none())).then(|| self.enter())
     }
 
     pub fn include(&self, other: &Self) -> io::Result<()> {

@@ -6,10 +6,9 @@ license.workspace = true
 [[bin]]
 name = "vork"
 path = "src/main.rs"
-[features]
-packing-oracle = ["vork-render/packing-oracle"]
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
 vork-time = { path = "../vork-time" }
 vork-take = { path = "../vork-take" }
 vork-slang = { path = "../vork-slang" }
@@ -38,10 +37,15 @@ windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_S
 [dev-dependencies]
 blake3 = "1"
 
+[dev-dependencies.vork-render]
+path = "../vork-render"
+features = ["test-support"]
+
 [dev-dependencies.vork-scene]
 path = "../vork-scene"
 features = ["test-support"]
 
 [build-dependencies]
+serde_json = { package = "vork-json", path = "../vork-json" }
 vork-scene = { path = "../vork-scene" }
 vork-slang = { path = "../vork-slang" }

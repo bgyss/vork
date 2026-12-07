@@ -86,11 +86,113 @@ fn xy(p: Point) -> [f64; 2] {
     [f64::from(p.x), f64::from(p.y)]
 }
 
-fn bounds_meet([a, b]: Edge, [c, d]: Edge) -> bool {
-    a.x.min(b.x) <= c.x.max(d.x)
-        && c.x.min(d.x) <= a.x.max(b.x)
-        && a.y.min(b.y) <= c.y.max(d.y)
-        && c.y.min(d.y) <= a.y.max(b.y)
+#[derive(Clone, Copy)]
+struct EdgeBounds {
+    lo: Point,
+    hi: Point,
+}
+
+impl EdgeBounds {
+    fn new([a, b]: Edge) -> Self {
+        Self {
+            lo: a.min(b),
+            hi: a.max(b),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    fn distance_lower_bound(self, other: Self) -> f64 {
+        let ([ax, ay], [bx, by]) = (xy(self.lo), xy(self.hi));
+        let ([cx, cy], [dx, dy]) = (xy(other.lo), xy(other.hi));
+        let gap = (ax - dx).max(cx - bx).max(ay - dy).max(cy - by);
+        // The largest axis gap bounds every endpoint-to-segment distance.
+        // Leave room for rounding in the gap and in point_segment's residual.
+        let magnitude = ax
+            .abs()
+            .max(bx.abs())
+            .max(cx.abs())
+            .max(dx.abs())
+            .max(ay.abs())
+            .max(by.abs())
+            .max(cy.abs())
+            .max(dy.abs());
+        gap - 16. * f64::EPSILON * magnitude
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.lo.x <= other.hi.x
+            && other.lo.x <= self.hi.x
+            && self.lo.y <= other.hi.y
+            && other.lo.y <= self.hi.y
+    }
+}
+
+/// Spatial map of the authored edges. Leaves retain their ring-order indices so
+/// the search can reject earlier edges and visit each unordered pair at most once.
+struct EdgeTree {
+    bounds: EdgeBounds,
+    last: usize,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl EdgeTree {
+    fn build(edges: &mut [(usize, EdgeBounds)]) -> Self {
+        let bounds = edges
+            .iter()
+            .map(|&(_, bounds)| bounds)
+            .reduce(EdgeBounds::union)
+            .unwrap();
+        let last = edges.iter().map(|&(index, _)| index).max().unwrap();
+        let children = if edges.len() == 1 {
+            None
+        } else {
+            let [x, y] = xy(bounds.hi);
+            let [u, v] = xy(bounds.lo);
+            let axis = usize::from(y - v > x - u);
+            let center = |bounds: EdgeBounds| xy(bounds.lo)[axis] + xy(bounds.hi)[axis];
+            let mid = edges.len() / 2;
+            edges.select_nth_unstable_by(mid, |&(i, a), &(j, b)| {
+                center(a).total_cmp(&center(b)).then(i.cmp(&j))
+            });
+            let (left, right) = edges.split_at_mut(mid);
+            Some(Box::new([Self::build(left), Self::build(right)]))
+        };
+        Self {
+            bounds,
+            last,
+            children,
+        }
+    }
+
+    fn visit(
+        &self,
+        index: usize,
+        bounds: EdgeBounds,
+        separation: &mut f64,
+        inspect: &mut impl FnMut(usize, bool, &mut f64) -> Result<()>,
+    ) -> Result<()> {
+        if self.last <= index {
+            return Ok(());
+        }
+        let overlaps = bounds.overlaps(self.bounds);
+        if !overlaps && bounds.distance_lower_bound(self.bounds) > *separation {
+            return Ok(());
+        }
+        if let Some(children) = &self.children {
+            for child in children.iter() {
+                child.visit(index, bounds, separation, inspect)?;
+            }
+            Ok(())
+        } else {
+            inspect(self.last, overlaps, separation)
+        }
+    }
 }
 
 fn crosses([a, b]: Edge, [c, d]: Edge) -> bool {
@@ -105,7 +207,7 @@ fn on_segment(p: Point, [a, b]: Edge) -> bool {
         && orient(a, b, p) == 0
 }
 
-fn point_segment(p: Point, [a, b]: Edge) -> f64 {
+pub(crate) fn point_segment(p: Point, [a, b]: Edge) -> f64 {
     let ([px, py], [ax, ay], [bx, by]) = (xy(p), xy(a), xy(b));
     let (dx, dy) = (bx - ax, by - ay);
     let length = dx * dx + dy * dy;
@@ -152,6 +254,10 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
 /// Validate simple rings, record point contacts, and insert them on both cap and wall edges.
 /// Return the bevel clearance and the smallest positive edge separation for cap tessellation.
 fn validate(contours: &mut [Vec<Point>]) -> Result<(f64, f64)> {
+    validate_edges(contours, || {})
+}
+
+fn validate_edges(contours: &mut [Vec<Point>], mut count_pair: impl FnMut()) -> Result<(f64, f64)> {
     use std::collections::BTreeMap;
     let segments: Vec<_> = contours
         .iter()
@@ -162,6 +268,13 @@ fn validate(contours: &mut [Vec<Point>]) -> Result<(f64, f64)> {
                 .map(move |(i, edge)| (ring, i, edge))
         })
         .collect();
+    let tree = EdgeTree::build(
+        &mut segments
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, edge))| (i, EdgeBounds::new(edge)))
+            .collect::<Vec<_>>(),
+    );
     let mut splits = vec![Vec::new(); segments.len()];
     let mut contacts = BTreeMap::<_, BTreeMap<usize, Edge>>::new();
     let mut witnesses = BTreeMap::new();
@@ -171,53 +284,63 @@ fn validate(contours: &mut [Vec<Point>]) -> Result<(f64, f64)> {
         let [x, y] = xy(s[0]);
         let [u, v] = xy(s[1]);
         clearance = clearance.min((x - u).hypot(y - v));
-        for (j, &(other, b, t)) in segments.iter().enumerate().skip(i + 1) {
-            let adjacent =
-                ring == other && (b == a + 1 || (a == 0 && b + 1 == contours[ring].len()));
-            let [c, d] = t;
-            if bounds_meet(s, t) && crosses(s, t) {
-                return Err(edge_error("outline and hole rings must not cross", s, t));
-            }
-            let mut touch = None;
-            for p in [s[0], s[1], c, d] {
-                if on_segment(p, s) && on_segment(p, t) {
-                    if touch.is_some_and(|q| p != q) {
-                        return Err(edge_error(
-                            "ring edges must not share a segment or fold back and touch",
-                            s,
-                            t,
-                        ));
+        tree.visit(
+            i,
+            EdgeBounds::new(s),
+            &mut separation,
+            &mut |j, overlaps, separation| {
+                count_pair();
+                let (other, b, t) = segments[j];
+                let adjacent =
+                    ring == other && (b == a + 1 || (a == 0 && b + 1 == contours[ring].len()));
+                let [c, d] = t;
+                let mut touch = None;
+                if overlaps {
+                    if crosses(s, t) {
+                        return Err(edge_error("outline and hole rings must not cross", s, t));
                     }
-                    touch = Some(p);
+                    for p in [s[0], s[1], c, d] {
+                        if on_segment(p, s) && on_segment(p, t) {
+                            if touch.is_some_and(|q| p != q) {
+                                return Err(edge_error(
+                                    "ring edges must not share a segment or fold back and touch",
+                                    s,
+                                    t,
+                                ));
+                            }
+                            touch = Some(p);
+                        }
+                    }
                 }
-            }
-            if adjacent {
-                continue;
-            }
-            if let Some(p) = touch {
-                if ring == other {
-                    return Err(edge_error("a ring must not touch itself", s, t));
+                if adjacent {
+                    return Ok(());
                 }
-                clearance = 0.;
-                splits[i].push(p);
-                splits[j].push(p);
-                let key = p.to_array().map(f32::to_bits);
-                contacts
-                    .entry(key)
-                    .or_default()
-                    .extend([(ring, s), (other, t)]);
-                witnesses.entry((ring, other)).or_insert((s, t));
-            } else {
-                let distance = point_segment(s[0], t)
-                    .min(point_segment(s[1], t))
-                    .min(point_segment(c, s))
-                    .min(point_segment(d, s));
-                clearance = clearance.min(distance);
-                if distance > 0. {
-                    separation = separation.min(distance);
+                if let Some(p) = touch {
+                    if ring == other {
+                        return Err(edge_error("a ring must not touch itself", s, t));
+                    }
+                    clearance = 0.;
+                    splits[i].push(p);
+                    splits[j].push(p);
+                    let key = p.to_array().map(f32::to_bits);
+                    contacts
+                        .entry(key)
+                        .or_default()
+                        .extend([(ring, s), (other, t)]);
+                    witnesses.entry((ring, other)).or_insert((s, t));
+                } else {
+                    let distance = point_segment(s[0], t)
+                        .min(point_segment(s[1], t))
+                        .min(point_segment(c, s))
+                        .min(point_segment(d, s));
+                    clearance = clearance.min(distance);
+                    if distance > 0. {
+                        *separation = separation.min(distance);
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
     }
     for (i, contour) in contours.iter().enumerate() {
         let what = if i == 0 { "outline" } else { "hole" };
@@ -416,7 +539,7 @@ fn triangulate_cap(contours: &[Vec<Point>]) -> Result<VertexBuffers<Point, u32>>
 }
 
 fn obstructs([a, b]: Edge, [c, d]: Edge) -> bool {
-    if !bounds_meet([a, b], [c, d]) {
+    if !EdgeBounds::new([a, b]).overlaps(EdgeBounds::new([c, d])) {
         return false;
     }
     [a, b]
@@ -428,7 +551,7 @@ fn obstructs([a, b]: Edge, [c, d]: Edge) -> bool {
         || crosses([a, b], [c, d])
 }
 
-fn fill_cap(
+pub(crate) fn fill_cap(
     contours: &[Vec<Point>],
     tolerance: f32,
     extent: f64,
@@ -753,6 +876,29 @@ mod tests {
     const SQUARE: [[f32; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
 
     #[test]
+    fn toothed_outline_avoids_all_pairs() {
+        fn visits(teeth: usize) -> usize {
+            let width = (2 * teeth) as f32;
+            let mut ring: Vec<_> = (0..=2 * teeth)
+                .map(|i| point(i as f32, (i % 2) as f32))
+                .collect();
+            ring.extend([point(width, -4.), point(0., -4.)]);
+            let edge_count = ring.len();
+            let mut pairs = 0;
+            let (clearance, separation) = validate_edges(&mut [ring], || pairs += 1).unwrap();
+            assert!((clearance - std::f64::consts::SQRT_2).abs() <= f64::EPSILON);
+            assert!((separation - std::f64::consts::SQRT_2).abs() <= f64::EPSILON);
+            assert!(
+                pairs < 8 * edge_count,
+                "{pairs} pairs for {edge_count} edges"
+            );
+            pairs
+        }
+
+        assert!(visits(4096) < 5 * visits(1024));
+    }
+
+    #[test]
     fn depth_that_rounds_to_zero_when_halved_is_rejected() {
         let result = extrude(json!({"name":"e","outline":SQUARE,"depth":f32::from_bits(1)}));
         let error = match result {
@@ -854,11 +1000,31 @@ mod tests {
     }
 
     #[test]
-    fn svg_curves_extrude_watertight() {
-        let mesh =
-            extrude(json!({"name":"e", "d":"M1 0 A1 1 0 0 1 -1 0 A1 1 0 0 1 1 0Z", "depth":0.3}))
-                .unwrap();
-        watertight(&mesh, "e").unwrap();
+    fn svg_curves_extrude_watertight_without_spurious_closing_edges() {
+        for d in [
+            "M1 0 a1 1 0 0 1 -2 0 a1 1 0 0 1 2 0 Z",
+            "M0 0 A2 1 31 0 1 2 0 A2 1 31 1 1 0 0 Z",
+            "M-3 -3 H3 V3 H-3 Z M1 0 a1 1 0 0 0 -2 0 a1 1 0 0 0 2 0 Z",
+        ] {
+            let mesh = extrude(json!({"name":"e", "d":d, "depth":0.3})).unwrap();
+            watertight(&mesh, "e").unwrap();
+            let p: Vec<[f32; 3]> = data(&mesh, "position");
+            let i: Vec<usize> = data(&mesh, "indices");
+            for triangle in i.chunks_exact(3) {
+                for (a, b) in triangle.iter().zip(triangle.iter().cycle().skip(1)) {
+                    // These outlines have no authored feature below a millimetre.
+                    let edge = glam::Vec3::from(p[*a]) - glam::Vec3::from(p[*b]);
+                    assert!(edge.length() > 0.001, "{d}: {:?} to {:?}", p[*a], p[*b]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn svg_arc_keeps_a_short_authored_line_after_its_endpoint() {
+        let (commands, _) = crate::moda::path_commands("M2 0 A2 1 31 0 1 0 0 v.00000001 H2 Z").unwrap();
+        let contours = moda_engine::solid::outline::flatten(&commands, 0.0001);
+        assert!(contours[0].windows(2).any(|pair| pair == [[0., 0.], [0., 1e-8]]));
     }
 
     #[test]

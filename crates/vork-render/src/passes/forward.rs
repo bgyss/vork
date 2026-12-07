@@ -2,6 +2,14 @@
 use crate::*;
 
 pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState, r: &Renderer) {
+    if f.uses_studio_visibility_controls() {
+        // The studio shadow resolve reads depth from visibility and takes its
+        // receiver normal from the already evaluated surface in Shade.
+        let begin = timing::query("forward");
+        timing::boundary(r, encoder, &f.queries, begin);
+        timing::boundary(r, encoder, &f.queries, begin + 1);
+        return;
+    }
     // Empty/depth-rejected control bundles execute no fragment stage on Apple
     // GPUs. The HAL's render end counter is sampled after fragments, so use
     // real compute markers around the encoder, as for the depth prepass.

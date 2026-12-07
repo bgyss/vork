@@ -17,9 +17,6 @@ pub struct Args {
 }
 impl Args {
     pub fn run(&self) -> Result<()> {
-        self.create()
-    }
-    fn create(&self) -> Result<()> {
         let npm = std::env::var_os("VORK_NPM_CONTEXT").is_some();
         let command = if npm { "npx vork" } else { "vork" };
         let scene = vork_scene::STARTER_SCENE;

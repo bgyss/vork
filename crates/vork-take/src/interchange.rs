@@ -17,6 +17,8 @@ struct Entry {
 }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clocks: BTreeMap<String, Clock>,
     version: u32,
     generation: String,
     outputs: BTreeMap<String, Vec<Entry>>,
@@ -27,6 +29,7 @@ fn executable() -> Result<OsString> {
         return Ok(path);
     }
     let path = std::env::current_exe()?
+        .canonicalize()?
         .with_file_name(format!("vork-take-io{}", std::env::consts::EXE_SUFFIX));
     ensure!(
         path.is_file(),
@@ -83,7 +86,7 @@ impl Entry {
 }
 
 pub fn export(source: &Path, destination: &Path) -> Result<()> {
-    let mut reader = Reader::open_archive(source)?;
+    let reader = Reader::open_archive(source)?;
     ensure!(
         !destination.try_exists()?,
         "take export destination already exists"
@@ -94,6 +97,7 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
         .unwrap_or(Path::new("."));
     let temporary = tempfile::tempdir_in(parent)?;
     let mut manifest = Manifest {
+        clocks: reader.clocks().clone(),
         version: 1,
         generation: reader.generation().into(),
         outputs: Default::default(),
@@ -104,6 +108,8 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
         let times = reader.sample_times(&name)?.collect::<Vec<_>>();
         for time in times {
             let sample = reader.read(&name, &Germ::point(time.exact()))?;
+            ensure!(!matches!(sample.topology, Topology::Instances { .. }),
+                "take output {name} contains rigid instances; use the native .vtake archive");
             let entry = Entry {
                 time,
                 file,
@@ -119,6 +125,8 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
     let index = File::create(temporary.path().join("index.json"))?;
     serde_json::to_writer(&index, &manifest)?;
     index.sync_all()?;
+    // Windows cannot rename the staging directory while its index is open.
+    drop(index);
     std::fs::rename(temporary.path(), destination)?;
     Ok(())
 }
@@ -130,11 +138,15 @@ pub struct Interchange {
 
 impl Interchange {
     pub fn open(base: &Path, generation: &str) -> Result<Self> {
-        let index: Manifest = serde_json::from_reader(File::open(base.join("index.json"))?)?;
+        // Buffered and streamed, so a malformed manifest is refused at its first
+        // bad byte without reading the whole file.
+        let index: Manifest =
+            serde_json::from_reader(std::io::BufReader::new(File::open(base.join("index.json"))?))?;
         ensure!(
             index.version == 1 && !generation.is_empty() && index.generation == generation,
             "invalid take version or generation"
         );
+        check_clocks(&index.clocks, &index.outputs)?;
         for samples in index.outputs.values() {
             ensure!(
                 !samples.is_empty() && samples.windows(2).all(|p| p[0].time < p[1].time),
@@ -154,6 +166,10 @@ impl Interchange {
             .context("unknown take output")?;
         Ok(samples[held_index(samples, time, |s| s.time)].time)
     }
+    pub fn hold(&self, name: &str, at: &Germ) -> Result<Hold> {
+        let samples = self.index.outputs.get(name).context("unknown take output")?;
+        Ok(hold(samples, self.index.clocks.get(name), at, |s| (s.time, &s.topology)))
+    }
     pub fn read(&self, name: &str, time: &Germ) -> Result<Snapshot> {
         let samples = self
             .index
@@ -164,10 +180,18 @@ impl Interchange {
         let bytes = entry.run(&self.base, name, None)?;
         let mut remaining = bytes.as_slice();
         let mut arrays = Vec::new();
-        for array in &entry.arrays {
+        let mut columns = entry.arrays.clone();
+        if matches!(entry.topology, Topology::SparseVolume { .. }) {
+            for array in &mut columns {
+                let (count, rest) = remaining.split_at_checked(8).context("truncated sparse channel header")?;
+                array.count = u64::from_le_bytes(count.try_into()?);
+                remaining = rest;
+            }
+        }
+        for array in columns {
             let size = usize::try_from(array.bytes()?)?;
             ensure!(size <= remaining.len(), "truncated interchange column");
-            arrays.push((array.clone(), remaining[..size].to_vec()));
+            arrays.push((array, remaining[..size].to_vec()));
             remaining = &remaining[size..];
         }
         ensure!(remaining.is_empty(), "unexpected interchange payload");

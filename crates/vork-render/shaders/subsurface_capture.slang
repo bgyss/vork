@@ -1,3 +1,5 @@
+import vork_constants;
+import loop_bound;
 // Packed diffusion receivers shared by shade, filter and numerical tests.
 // Each visible triangle retains its own position and covered substrate energy.
 import decoupled_slots;
@@ -45,7 +47,10 @@ DiffusionTap diffusion_sample(DiffusionReceiver center, DiffusionReceiver other,
 DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint pixel, uint object, DiffusionReceiver center, float r, float proposal, float footprint=0.) {
     var albedo=float3(0.);var coverage=0.;var geometric_coverage=0.;
     var covered=(DiffusionTap)0;var substrate=(DiffusionTap)0;
-    for (var at=layout.first(slots,pixel);at!=0xffffffffu;at=layout.next(slots,pixel,at)) {
+    let pool=layout.pool_size(slots);
+    let limit=REG_VISIBILITY_SLOTS+pool;
+    for(uint at=layout.first(slots,pixel,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,pixel,at,pool),visits++) {
+        if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_DIFFUSION_TAPS)) break;
         if (slots[at]!=object) {continue;}
         let c=load_diffusion(records,layout.diffusion(at));
         if (c.coverage<=0.) {continue;}

@@ -5,7 +5,10 @@ from pathlib import Path
 import re
 
 
-# Complete contract verified by the archived e-raygenreceipts control.
+INVALID_SHADER = -1000012000
+
+
+# Complete contract verified by the archived qualification control.
 ARCHIVED_SETTINGS = {
     "slang": "2026.21",
     "compiler": "aco",
@@ -26,6 +29,11 @@ def contract(root):
     return config["gpu"], config["driver"], dict(config["settings"], slang=slang)
 
 
+def shader_refusal_attempt(stage):
+    results = {"library": INVALID_SHADER} if stage == "library" else {"library": 0, "link": INVALID_SHADER}
+    return {"exit": 1, "results": results}
+
+
 def matching_receipts(rows, sha, settings, gpu, driver):
     matches = {}
     for row in rows:
@@ -38,12 +46,16 @@ def matching_receipts(rows, sha, settings, gpu, driver):
             continue
         outcome = actual.get("outcome")
         if not all(actual.get(key) == value for key, value in settings.items()):
-            # The archived e-raygenreceipts control used the same verified
+            # The archived qualification control used the same verified
             # Dec 2 harness but recorded fewer fields in the index.
             if not archived_crash(row, actual, settings):
                 continue
             outcome = "crashed"
         if outcome == "compiler_failed":
+            attempts = actual.get("vulkan_attempts")
+            if not any(attempts == [attempt, attempt] for attempt in
+                       map(shader_refusal_attempt, ("library", "link"))):
+                continue
             outcome = "crashed"
         rid = row.get("id")
         if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{64}", rid) and isinstance(outcome, str):

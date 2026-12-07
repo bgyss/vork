@@ -1,8 +1,22 @@
 //! Light records, distributions and per-frame light evaluation.
 pub(crate) mod distribution;
 pub(crate) mod tree;
+#[cfg(test)]
+mod spread_tests;
 use super::*;
 pub(crate) mod links;
+
+pub(crate) fn photon_lamp(node: &EvalNode, id: usize, mask: u32, links: &links::Links) -> bool {
+    let events = constants::RAY_DIFFUSE | constants::RAY_SPECULAR | constants::RAY_TRANSMISSION;
+    let supported = match node.node.kind {
+        NodeKind::Light { shape: vork_scene::LightShape::Sun, .. } => true,
+        NodeKind::Light { shape: vork_scene::LightShape::Rectangle, .. } =>
+            node.embedded.and_then(|entry| entry.3).unwrap_or(0.) <= 0.,
+        _ => false,
+    };
+    supported && mask & events == events && links.illuminates(id).all
+        && links.shadowed_by(id).all && crate::rt::traces_shadows(&node.node.kind)
+}
 
 pub(crate) fn sun_powered(energy: Option<f32>, color: Option<[f32; 3]>) -> bool {
     let sun = vork_scene::LightShape::Sun;
@@ -18,11 +32,7 @@ pub(crate) fn needs_receiver_masks(lights: &[Light]) -> bool {
 }
 
 pub(crate) fn has_camera_emitters(lights: &[Light]) -> u32 {
-    u32::from(lights.iter().any(|light| {
-        (light.position[3] == 1. || light.position[3] == 2.) && light.params[1] > 0.
-            && light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] & constants::RAY_CAMERA != 0
-            && light.radiance[..3].iter().any(|&value| value > 0.)
-    }))
+    u32::from(lights.iter().any(|light| light.camera_sphere_radius().is_some()))
 }
 impl InstalledScene {
     /// Diagnose the pose at this request. Planar area emitters have no interior.
@@ -95,13 +105,22 @@ impl InstalledScene {
 pub(super) struct Light {
     pub shadow_offsets: [u32; constants::LIGHT_SHADOW_OFFSET_WORDS],
     pub position: [f32; 4],   // xyz, kind (sun=0, point=1, spot=2, area=3)
-    pub direction: [f32; 4],  // xyz, outer cosine
+    pub direction: [f32; 4],  // xyz, spot outer cosine or area parallelogram area
     pub radiance: [f32; 4],   // rgb, inner cosine
     pub params: [f32; 4],     // score run end, emitter size, inclusive power prefix, run power
     pub emitter_u: [f32; 4],  // area edge + ellipse flag
-    pub emitter_v: [f32; 4],  // area edge
+    pub emitter_v: [f32; 4],  // area edge + spread tangent
     pub emission: [f32; 4], // source rotation quaternion xyz (positive w), profile table address
     pub projection: [f32; 4], // world width/tan(half angle), range, glTF flag, min/max offset
+}
+impl Light {
+    pub(super) fn camera_sphere_radius(&self) -> Option<f32> {
+        (matches!(self.position[3], 1. | 2.)
+            && self.params[1] > 0.
+            && self.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] & constants::RAY_CAMERA != 0
+            && self.radiance[..3].iter().any(|&value| value > 0.))
+        .then_some(self.params[1])
+    }
 }
 #[derive(Clone)]
 pub(super) struct LightPlan {
@@ -183,127 +202,156 @@ impl LightPlan {
         links: &links::Links,
     ) -> Result<Vec<Light>> {
 
-        self.nodes
-            .iter().enumerate()
-            .map(|(slot, &id)| {
-                use vork_scene::LightShape;
-                let NodeKind::Light {
-                    shape,
-                    color,
-                    temperature,
-                    energy: intensity,
-                    angle,
-                    radius,
-                    spot_size,
-                    spot_blend,
-                    size: width,
-                    size_y: height,
-                    ..
-                } = &nodes[id].node.kind
-                else {
-                    unreachable!()
-                };
-                let height = height.as_ref().unwrap_or(width);
-                let intensity = intensity.unwrap_or(shape.default_energy());
-                let mut color = color.unwrap_or(shape.default_color(false));
-                if let Some(kelvin) = temperature {
-                    let table = self.blackbody.as_deref().context("light temperature without an installed blackbody table")?;
-                    let tint = crate::light_temperature::blackbody(table, *kelvin)?;
-                    color = std::array::from_fn(|c| color[c] * tint[c]);
-                }
-                let (size, kind, inner, outer) = match shape {
-                    LightShape::Sun => (angle * 0.5, 0., 0., 0.),
-                    LightShape::Point => (*radius, 1., 0., std::f32::consts::FRAC_PI_4),
-                    LightShape::Spot => (
-                        *radius,
-                        2.,
-                        vork_scene::spot_inner_angle(*spot_size, *spot_blend),
-                        spot_size * 0.5,
-                    ),
-                    LightShape::Rectangle | LightShape::Ellipse => (
-                        0.5 * width.hypot(*height),
-                        3.,
-                        0.,
-                        std::f32::consts::FRAC_PI_4,
-                    ),
-                    LightShape::Environment => unreachable!(),
-                };
-                let frame = values::node_view(id, nodes, worlds)?.inverse();
-                let direction = frame.transform_vector3(Vec3::NEG_Z);
-                let position = worlds[id].transform_point3(Vec3::ZERO);
-                let mut emitter_u = [0.; 4];
-                let mut emitter_v = [0.; 4];
-                if kind == 3. {
-                    let u =
-                        frame.transform_vector3(Vec3::X) * worlds[id].x_axis.truncate().length();
-                    let v =
-                        frame.transform_vector3(Vec3::Y) * worlds[id].y_axis.truncate().length();
-                    emitter_u = (u * *width)
-                        .extend(if matches!(shape, LightShape::Ellipse) {
-                            1.
-                        } else {
-                            0.
-                        })
-                        .to_array();
-                    emitter_v = (v * *height).extend(0.).to_array();
-                }
-                let size = if kind == 3. {
-                    0.5 * (Vec3::from_slice(&emitter_u[..3]).length_squared()
-                        + Vec3::from_slice(&emitter_v[..3]).length_squared())
-                    .sqrt()
-                } else {
-                    size
-                };
-                let mut light = Light {
-                    shadow_offsets: [0; constants::LIGHT_SHADOW_OFFSET_WORDS],
-                    emitter_u,
-                    emitter_v,
-                    emission: [0.;4],
-                    position: position.extend(kind).to_array(),
-                    direction: direction.extend(outer.cos()).to_array(),
-                    radiance: [
-                        color[0] * intensity,
-                        color[1] * intensity,
-                        color[2] * intensity,
-                        inner.cos(),
-                    ],
-                    params: [0., size, 0., 0.],
-                    projection: [
-                        outer.tan(),
-                        nodes[id].embedded.and_then(|e| e.3).unwrap_or(0.),
-                        if nodes[id].embedded.is_some() { 1. } else { 0. },
-                        0.,
-                    ],
-                };
+        let mut lights = (0..self.nodes.len())
+            .map(|slot| self.evaluate_one(slot, nodes, worlds, links))
+            .collect::<Result<Vec<_>>>()?;
+        publish_volume_slots(&mut lights);
+        Ok(lights)
+    }
 
-                // A collapsed area has no emitting surface. Other analytic shapes
-                // ignore node scale, including their authored radius/angle.
-                if kind == 3. && Vec3::from_slice(&emitter_u[..3]).cross(Vec3::from_slice(&emitter_v[..3])).length_squared() == 0. {
-                    light.radiance[..3].fill(0.);
-                }
-                light.shadow_offsets[vork_slang::registry::LIGHT_FIBRE_SLOT_WORD] = slot as u32;
-                light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] =
-                    buffers::node_visibility_mask(nodes, id);
-                let selection = links.illuminates(id);
-                light.shadow_offsets[constants::LIGHT_LINK_WORD] = selection.mask;
-                if selection.all {
-                    light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] |=
-                        constants::LIGHT_LINK_ALL;
-                }
-                if crate::rt::traces_shadows(&nodes[id].node.kind) {
-                    let casters = links.shadowed_by(id);
-                    light.shadow_offsets[constants::LIGHT_RAY_WORD] = constants::LIGHT_RAY_SHADOWED
-                        | if casters.all {
-                            constants::LIGHT_RAY_SHADOWED_BY_ALL
-                        } else {
-                            0
-                        };
-                    light.shadow_offsets[constants::LIGHT_RAY_LINK_WORD] = casters.mask;
-                }
-                Ok(light)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|mut lights| { publish_volume_slots(&mut lights); lights })
+    pub(super) fn evaluate_one(
+        &self,
+        slot: usize,
+        nodes: &(impl std::ops::Index<usize, Output = EvalNode> + ?Sized),
+        worlds: &[Mat4],
+        links: &links::Links,
+    ) -> Result<Light> {
+        let id = self.nodes[slot];
+        use vork_scene::LightShape;
+        let NodeKind::Light {
+            shape,
+            color,
+            temperature,
+            energy: intensity,
+            angle,
+            radius,
+            spot_size,
+            spot_blend,
+            spread,
+            size: width,
+            size_y: height,
+            ..
+        } = &nodes[id].node.kind
+        else {
+            unreachable!()
+        };
+        let height = height.as_ref().unwrap_or(width);
+        let intensity = intensity.unwrap_or(shape.default_energy());
+        let mut color = color.unwrap_or(shape.default_color(false));
+        if let Some(kelvin) = temperature {
+            let table = self.blackbody.as_deref().context("light temperature without an installed blackbody table")?;
+            let tint = crate::light_temperature::blackbody(table, *kelvin)?;
+            color = std::array::from_fn(|c| color[c] * tint[c]);
+        }
+        let (size, kind, inner, outer) = match shape {
+            LightShape::Sun => (angle * 0.5, 0., 0., 0.),
+            LightShape::Point => (*radius, 1., 0., std::f32::consts::FRAC_PI_4),
+            LightShape::Spot => (
+                *radius,
+                2.,
+                vork_scene::spot_inner_angle(*spot_size, *spot_blend),
+                spot_size * 0.5,
+            ),
+            LightShape::Rectangle | LightShape::Ellipse => (
+                0.5 * width.hypot(*height),
+                3.,
+                0.,
+                std::f32::consts::FRAC_PI_4,
+            ),
+            LightShape::Environment => unreachable!(),
+        };
+        let frame = values::node_view(id, nodes, worlds)?.inverse();
+        let direction = frame.transform_vector3(Vec3::NEG_Z);
+        let position = worlds[id].transform_point3(Vec3::ZERO);
+        let mut emitter_u = [0.; 4];
+        let mut emitter_v = [0.; 4];
+        if kind == 3. {
+            let u =
+                frame.transform_vector3(Vec3::X) * worlds[id].x_axis.truncate().length();
+            let v =
+                frame.transform_vector3(Vec3::Y) * worlds[id].y_axis.truncate().length();
+            emitter_u = (u * *width)
+                .extend(if matches!(shape, LightShape::Ellipse) {
+                    1.
+                } else {
+                    0.
+                })
+                .to_array();
+            emitter_v = (v * *height).extend(0.).to_array();
+        }
+        let size = if kind == 3. {
+            0.5 * (Vec3::from_slice(&emitter_u[..3]).length_squared()
+                + Vec3::from_slice(&emitter_v[..3]).length_squared())
+            .sqrt()
+        } else {
+            size
+        };
+        let mut light = Light {
+            shadow_offsets: [0; constants::LIGHT_SHADOW_OFFSET_WORDS],
+            emitter_u,
+            emitter_v,
+            emission: [0.;4],
+            position: position.extend(kind).to_array(),
+            direction: direction.extend(outer.cos()).to_array(),
+            radiance: [
+                color[0] * intensity,
+                color[1] * intensity,
+                color[2] * intensity,
+                inner.cos(),
+            ],
+            params: [0., size, 0., 0.],
+            projection: [
+                outer.tan(),
+                nodes[id].embedded.and_then(|e| e.3).unwrap_or(0.),
+                if nodes[id].embedded.is_some() { 1. } else { 0. },
+                0.,
+            ],
+        };
+
+        if kind == 3. && *spread < std::f32::consts::PI {
+            let half = f64::from(*spread) * 0.5;
+            // Below eight f32 ulps at unit scale, projecting and subtracting
+            // emitter coordinates can consume most of the cone radius.
+            let parallel = half <= 8. * f64::from(f32::EPSILON);
+            let tangent = half.tan();
+            light.emitter_v[3] = if parallel { -1. } else { tangent as f32 };
+            // tan(h) - h loses precision near zero.
+            light.projection[3] = if parallel { std::f32::consts::PI }
+                else if half < 0.001 { (3. / (half * half) - 0.2) as f32 }
+                else { (tangent / (tangent - half)) as f32 };
+        }
+        // A collapsed area has no emitting surface. Other analytic shapes
+        // ignore node scale, including their authored radius/angle.
+        if kind == 3. {
+            let area = Vec3::from_slice(&emitter_u).cross(Vec3::from_slice(&emitter_v)).length();
+            light.direction[3] = area;
+            if area == 0. {
+                light.radiance[..3].fill(0.);
+            }
+        }
+        light.shadow_offsets[vork_slang::registry::LIGHT_FIBRE_SLOT_WORD] = slot as u32;
+        light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] =
+            buffers::node_visibility_mask(nodes, id);
+        let selection = links.illuminates(id);
+        light.shadow_offsets[constants::LIGHT_LINK_WORD] = selection.mask;
+        if selection.all {
+            light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] |=
+                constants::LIGHT_LINK_ALL;
+        }
+        if crate::rt::traces_shadows(&nodes[id].node.kind) {
+            let casters = links.shadowed_by(id);
+            light.shadow_offsets[constants::LIGHT_RAY_WORD] = constants::LIGHT_RAY_SHADOWED
+                | if casters.all {
+                    constants::LIGHT_RAY_SHADOWED_BY_ALL
+                } else {
+                    0
+                };
+            light.shadow_offsets[constants::LIGHT_RAY_LINK_WORD] = casters.mask;
+        }
+        if photon_lamp(&nodes[id], id, light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD], links) {
+            light.shadow_offsets[constants::LIGHT_RAY_WORD] |= vork_slang::registry::LIGHT_RAY_PHOTON;
+        }
+        Ok(light)
     }
 }
 
@@ -401,26 +449,39 @@ pub(super) fn import(
     out: &mut Vec<EvalNode>,
     camera_materials: &mut vork_scene::v2::Table<vork_scene::v2::Material>,
 ) -> Result<()> {
-    let joints: std::collections::HashSet<_> = doc.skins().flat_map(|s| s.joints().map(|n| n.index())).collect();
-    fn visit(
-        node: gltf::Node<'_>,
-        parent: Mat4,
-        root: usize,
-        asset: usize,
-        world: Mat4,
-        names: &[String],
-        targets: &std::collections::HashSet<&str>,
-        joints: &std::collections::HashSet<usize>,
-        animated: bool,
-        overrides: &::vork_scene::v2::Table<::vork_scene::v2::AssetNodeOverrides>,
-        path: &mut Vec<(usize, String)>,
-        out: &mut Vec<EvalNode>,
-        camera_materials: &mut vork_scene::v2::Table<vork_scene::v2::Material>,
-    ) -> Result<()> {
+    let selected = crate::import::SelectedNodes::new(doc)?;
+    import_selected(doc, &selected, root, asset, world, names, targets, overrides, out, camera_materials)
+}
+
+pub(super) fn import_selected(
+    doc: &gltf::Document,
+    selected: &crate::import::SelectedNodes,
+    root: usize,
+    asset: usize,
+    world: Mat4,
+    names: &[String],
+    targets: &std::collections::HashSet<&str>,
+    overrides: &::vork_scene::v2::Table<::vork_scene::v2::AssetNodeOverrides>,
+    out: &mut Vec<EvalNode>,
+    camera_materials: &mut vork_scene::v2::Table<vork_scene::v2::Material>,
+) -> Result<()> {
+    let animated = doc.animations().next().is_some();
+    // Each node's imported visibility mask, ANDed parent first.
+    let mut masks: Vec<u32> = Vec::new();
+    let mut transforms = Vec::new();
+    for (node, depth) in selected.nodes(doc) {
+        masks.truncate(depth);
+        transforms.truncate(depth);
+        let parent = transforms.last().copied().unwrap_or(Mat4::IDENTITY);
         let local = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        path.push((node.index(), node.name().unwrap_or("").to_owned()));
+        let own = buffers::imported_override(overrides, node.index(), node.name().unwrap_or(""))
+            .and_then(|own| own.visibility.as_ref())
+            .map_or(constants::RAY_VISIBILITY_ALL, object_visibility_mask);
+        let mask = masks.last().copied().unwrap_or(constants::RAY_VISIBILITY_ALL) & own;
+        masks.push(mask);
+        transforms.push(local);
         let name = &names[node.index()];
-        if node.camera().is_none() && node.light().is_none() && targets.contains(name.as_str()) && !joints.contains(&node.index()) {
+        if node.camera().is_none() && node.light().is_none() && targets.contains(name.as_str()) {
             out.push(EvalNode {
                 node: serde_json::from_value(serde_json::json!({"name":name}))?,
                 parent: Some(root), world: world * local, dynamic: animated, camera: None,
@@ -434,7 +495,7 @@ pub(super) fn import(
             camera_materials.insert(material.clone(),serde_json::from_value(serde_json::json!({"program":"std/camera","inputs":lens}))?);
             value["material"]=material.into();
             let mut imported: Node = serde_json::from_value(value)?;
-            imported.visibility = visibility_from_mask(buffers::imported_visibility_mask(overrides, path));
+            imported.visibility = visibility_from_mask(mask);
             out.push(EvalNode { camera: None,
                 node: imported, parent: Some(root), world: world * local, dynamic: animated,
                 embedded: Some((asset, node.index(), root, None)),
@@ -478,8 +539,7 @@ pub(super) fn import(
                 fields["spot_blend"] = blend.into();
             }
             let mut imported: Node = serde_json::from_value(fields)?;
-            imported.visibility =
-                visibility_from_mask(buffers::imported_visibility_mask(overrides, path));
+            imported.visibility = visibility_from_mask(mask);
             out.push(EvalNode { camera: None,
                 node: imported,
                 parent: Some(root),
@@ -488,31 +548,6 @@ pub(super) fn import(
                 embedded: Some((asset, node.index(), root, light.range())),
             });
         }
-        for child in node.children() {
-            visit(
-                child, local, root, asset, world, names, targets, joints, animated, overrides, path, out, camera_materials,
-            )?;
-        }
-        path.pop();
-        Ok(())
-    }
-    let scene = doc
-        .default_scene()
-        .or_else(|| doc.scenes().next())
-        .context("glTF has no scene")?;
-    for node in scene.nodes() {
-        visit(
-            node,
-            Mat4::IDENTITY,
-            root,
-            asset,
-            world,
-            names, targets, &joints,
-            doc.animations().next().is_some(),
-            overrides,
-            &mut Vec::new(),
-            out, camera_materials,
-        )?;
     }
     Ok(())
 }
@@ -571,6 +606,24 @@ mod tests {
         light.shadow_offsets[word] = default;
         assert!(!needs_receiver_masks(&[light]));
         assert!(!needs_receiver_masks(&[]));
+    }
+
+    #[test]
+    fn nearly_parallel_area_lights_use_the_zero_spread_record() {
+        for shape in ["rectangle", "ellipse"] {
+            for spread in [0., 1e-6, 1e-20] {
+                let input = serde_json::json!({"type":"light","shape":shape,"spread":spread});
+                let nodes = [EvalNode { camera: None,
+                    node: vork_scene::v2::from_test_value(input).unwrap(), parent: None,
+                    world: Mat4::IDENTITY, dynamic: false, embedded: None,
+                }];
+                let links = links::Links::new(&nodes).unwrap();
+                let plan = LightPlan::logical(&nodes, &wgpu::Limits::default(), false, &Default::default(), None).unwrap();
+                let lights = plan.evaluate(&nodes, &[Mat4::IDENTITY], &links).unwrap();
+                assert_eq!(lights[0].emitter_v[3], -1.);
+                assert_eq!(lights[0].projection[3], std::f32::consts::PI);
+            }
+        }
     }
 
     #[test]
@@ -971,6 +1024,27 @@ mod visibility_tests {
 #[cfg(test)]
 mod imported_camera_tests {
     use super::*;
+    /// Imported cameras and lights inherit visibility overrides parent first:
+    /// a branch's override reaches its own descendants and not a sibling's.
+    #[test]
+    fn imported_cameras_inherit_overrides_along_their_own_branch() -> Result<()> {
+        let document = gltf::Gltf::from_slice(serde_json::to_string(&serde_json::json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"name":"root","children":[1,3]},{"name":"mid","children":[2]},
+                {"name":"leaf","camera":0},{"name":"side","camera":0}],
+            "cameras":[{"type":"perspective","perspective":{"yfov":0.5,"znear":0.1}}]}))?.as_bytes())?.document;
+        let names = crate::import::identity::scene_names(&document, false, "rig")?;
+        let overrides = vork_scene::v2::from_test_value(serde_json::json!({
+            "#0":{"visible_glossy":false},"mid":{"visible_camera":false}}))?;
+        let (mut nodes, mut materials) = (Vec::new(), Default::default());
+        import(&document, 0, 0, Mat4::IDENTITY, &names, &Default::default(), &overrides, &mut nodes, &mut materials)?;
+        let visibility = |name: &str| nodes.iter().find(|n| n.node.name == name).map(|n| n.node.visibility.clone());
+        let leaf = visibility("rig/leaf").context("leaf camera")?;
+        let side = visibility("rig/side").context("side camera")?;
+        assert!(!leaf.camera && !leaf.glossy && leaf.diffuse);
+        assert!(side.camera && !side.glossy && side.diffuse);
+        Ok(())
+    }
     #[test]
     fn gltf_cameras_keep_vertical_framing_clips_and_node_transforms() -> Result<()> {
         let document = gltf::Gltf::from_slice(include_bytes!("../tests/fixtures/imported-camera.gltf"))?.document;

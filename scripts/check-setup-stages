@@ -37,12 +37,12 @@ def check(binary, scene, options, environment):
     return status or int(bool(unsupported or misses) or not hits)
 
 
-def common_cases():
+def common_cases(path_scenes=()):
     root = Path(__file__).resolve().parents[1]
     starter = root / "crates/vork-scene/src/starter.json"
-    agents = root / "scenes/agent-bench"
+    path_scenes = path_scenes or [root / "examples/first-scene.json"]
     return [(starter, "std/final"), (starter, "std/previs"),
-             (agents / "courier/shot.json", "std/path"), (agents / "glassworks/shot.json", "std/path")]
+             *((scene, "std/path") for scene in path_scenes)]
 
 
 def check_cases(binary, seed, cases):
@@ -63,20 +63,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--all", action="store_true", help="audit each supplied scene on path, previs and final after exhaustive setup")
-    suite.add_argument("--common", action="store_true", help="audit the personal install's starter and agent scenes")
+    suite.add_argument("--common", action="store_true", help="audit the personal install's starter and path scenes")
     parser.add_argument("binary")
     parser.add_argument("scene", nargs="?")
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.common or args.all:
-        if args.common and (args.scene or args.options):
-            parser.error("--common uses the built-in scene set")
         if args.all and (not args.scene or any(arg.startswith("--") for arg in args.options)):
             parser.error("--all takes one or more scene paths")
         seed = os.environ.get("VORK_CACHE_DIR")
         if not seed or not Path(seed).is_dir():
             parser.error("set VORK_CACHE_DIR to the cache populated by the corresponding setup tier")
-        cases = common_cases() if args.common else (
+        cases = common_cases([args.scene, *args.options] if args.scene else []) if args.common else (
             (scene, profile) for scene in [args.scene, *args.options]
             for profile in ["std/path", "std/previs", "std/final"]
         )

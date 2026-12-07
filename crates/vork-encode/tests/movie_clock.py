@@ -1,4 +1,4 @@
-"""Exact packet and ISO BMFF extent oracle shared by encoder tests and Greenlight."""
+"""Exact packet and ISO BMFF extent oracle shared by encoder tests and release checks."""
 import argparse
 from fractions import Fraction
 import json

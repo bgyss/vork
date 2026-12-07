@@ -16,8 +16,10 @@ float environment_proposal_pdf(StructuredBuffer<float2> distribution,uint2 size,
 // relative to `base`, exceeds `target`: zero-mass entries are never chosen.
 uint environment_cdf_search(StructuredBuffer<float2> distribution,uint first,uint stride,uint count,float base,float target) {
     var low=0u;var high=count-1u;
-    while (low<high) {
-        let mid=(low+high)/2u;
+    // Each comparison at least halves the remaining interval (rounded up).
+    // A nonempty u32-sized table therefore needs at most 32 comparisons.
+    for(uint comparisons=0u; comparisons<REG_U32_SEARCH_STEPS && low<high; comparisons++) {
+        let mid=low+(high-low)/2u;
         if (distribution[first+mid*stride].x-base<=target) {low=mid+1u;} else {high=mid;}
     }
     return low;

@@ -10,6 +10,7 @@
 //! the composite blend state is consumed from the extraction manifest
 //! (DECISION §1.3 — never hand-coded).
 
+use std::io::Write as _;
 use anyhow::{anyhow, bail, Result};
 
 use crate::seams::{BackdropOp, BackdropSplit, CoverageSource};
@@ -259,7 +260,7 @@ impl BackdropRenderer {
          -> wgpu::RenderPipeline {
             // M5b (docs/productionization.md): env-gated compile stats.
             if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                eprintln!("moda-pipeline-stat: backdrop '{label}' (render)");
+                let _ = writeln!(std::io::stderr(), "moda-pipeline-stat: backdrop '{label}' (render)");
             }
             moda_text_draw::device::create_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -327,7 +328,7 @@ impl BackdropRenderer {
          -> wgpu::ComputePipeline {
             // M5b (docs/productionization.md): env-gated compile stats.
             if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                eprintln!("moda-pipeline-stat: backdrop '{label}' (compute)");
+                let _ = writeln!(std::io::stderr(), "moda-pipeline-stat: backdrop '{label}' (compute)");
             }
             moda_text_draw::device::create_compute_pipeline(device, &wgpu::ComputePipelineDescriptor {
                 label: Some(label),

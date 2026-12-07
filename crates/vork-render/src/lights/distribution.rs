@@ -9,9 +9,23 @@ pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
     // Membership is evaluated on every light upload, including animation and
     // shutter samples. Keep installed identities for shadow links and RNG keys.
     // Test RGB directly: a quantized/underflowed power guide is not proof of zero.
-    let sources: Vec<_> = analytic_sources(lights).into_iter()
+    let mut sources: Vec<_> = analytic_sources(lights).into_iter()
         .filter(|source| lights[source.identity as usize].radiance[..3].iter().any(|&v| v != 0.))
         .collect();
+    // Lamp-hit replay draws one member of a finite score run, so the tree
+    // keeps each such run in one subtree that begins at its first lamp.
+    let mut start = 0;
+    let mut runs = vec![None; lights.len()];
+    while start < lights.len() {
+        let end = (lights[start].params[0] as usize).clamp(start + 1, lights.len());
+        if end - start > 1 && lights[start].position[3] != 0. {
+            runs[start..end].fill(Some(start as u32));
+        }
+        start = end;
+    }
+    for source in &mut sources {
+        source.run = runs[source.identity as usize];
+    }
     let mut tree = Tree::build(&sources)?;
     // Selection scans active lamps in installed order. Map its selected rank
     // directly to the spatial leaf used for the original MIS probability.
@@ -61,7 +75,7 @@ fn same_score_geometry(a: &Light, b: &Light) -> bool {
     if kind == 0. { return a.direction[..3] == b.direction[..3]; }
     a.position == b.position && if kind == 3. {
         a.direction[..3] == b.direction[..3] && a.emitter_u[..3] == b.emitter_u[..3]
-            && a.emitter_v[..3] == b.emitter_v[..3]
+            && a.emitter_v == b.emitter_v
     } else {
         a.params[1] == b.params[1] && (kind != 2. || a.direction == b.direction)
     }
@@ -92,6 +106,60 @@ mod tests {
             let leaf = &tree[tree[rank].source[3] as usize];
             assert_eq!(leaf.links[0], u32::MAX);
             assert_eq!(leaf.source[1], identity);
+        }
+        Ok(())
+    }
+
+    /// Lamp-hit replay (path_stages.slang collect_lamp_hits) enters a finite
+    /// score run at its first lamp, walks up to the node with the run's count
+    /// and skips that subtree. Each run must therefore be exactly one subtree.
+    #[test]
+    fn finite_score_runs_are_whole_subtrees_entered_at_their_first_lamp() -> anyhow::Result<()> {
+        let rect = |x: f32, power: f32| Light {
+            position: [x, 4., 0., 3.], direction: [0., -1., 0., 0.], radiance: [power; 4],
+            emitter_u: [1., 0., 0., 0.], emitter_v: [0., 0., 1., 0.], ..Light::zeroed()
+        };
+        let mut lamps = Vec::new();
+        // Coincident runs of 38, 7, 67 and 9 lamps between lone lamps, a black
+        // gap and suns that share a direction (never grouped); the last run
+        // also coincides with a lone lamp outside it.
+        for (x, size) in [(0., 38), (3., 1), (-2., 7), (9., 1), (1., 67)] {
+            for k in 0..size { lamps.push(rect(x, 0.3 + k as f32 * 0.01)); }
+        }
+        lamps.push(Light::zeroed());
+        lamps.extend((0..3).map(|_| Light { direction: [0., -1., 0., 0.], radiance: [1.; 4], ..Light::zeroed() }));
+        for k in 0..11 { lamps.push(rect(-5. + k as f32 * 0.5, 1.)); }
+        for _ in 0..9 { lamps.push(rect(-5., 2.)); }
+        prepare_score_runs(&mut lamps);
+        let nodes = nodes(&lamps)?;
+        let leaf_of = |identity: usize| nodes.iter().position(|n| n.links[0] == u32::MAX && n.source[1] == identity as u32).unwrap();
+        let mut start = 0;
+        let mut runs = 0;
+        while start < lamps.len() {
+            let end = lamps[start].params[0] as usize;
+            let members = end - start;
+            if members > 1 && lamps[start].position[3] != 0. {
+                runs += 1;
+                let mut root = leaf_of(start);
+                while (nodes[root].links[3] as usize) < members { root = nodes[root].links[2] as usize; }
+                assert_eq!(nodes[root].links[3] as usize, members, "run {start}..{end}");
+                let leaves: Vec<_> = (root..root + 2 * members - 1)
+                    .filter(|&i| nodes[i].links[0] == u32::MAX).map(|i| nodes[i].source[1] as usize).collect();
+                assert_eq!(leaves.first(), Some(&start), "run {start}..{end} begins at its first lamp");
+                let mut sorted = leaves.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (start..end).collect::<Vec<_>>(), "run {start}..{end}");
+                assert!(nodes[root..root + 2 * members - 1].iter().all(|n| n.lower_power[..3] == nodes[root].lower_power[..3]
+                    && n.upper_infinite[..3] == nodes[root].upper_infinite[..3]), "run {start}..{end} shares its bounds");
+            }
+            start = end;
+        }
+        assert_eq!(runs, 4);
+        // Every parent walk stays within the shader's depth bound.
+        for leaf in (0..nodes.len()).filter(|&i| nodes[i].links[0] == u32::MAX) {
+            let (mut node, mut depth) = (leaf, 0);
+            while nodes[node].links[2] != u32::MAX { node = nodes[node].links[2] as usize; depth += 1; }
+            assert!(depth <= vork_slang::registry::LIGHT_TREE_MAX_DEPTH as usize);
         }
         Ok(())
     }
@@ -235,7 +303,7 @@ mod tests {
             let install = |value: &serde_json::Value| -> anyhow::Result<crate::InstalledScene> {
                 let mut scene = crate::test_scene(value.clone(), std::path::Path::new("."))?;
                 let settings = vork_scene::Profile::load(profile)?.resolve(&serde_json::Map::new())?;
-                scene.apply_settings(settings, profile)?;
+                scene.apply_settings(settings)?;
                 scene.render.settings.samples = 8;
                 scene.render.settings.disable_denoiser();
                 r.install(scene, std::path::Path::new("."))
@@ -262,6 +330,99 @@ mod tests {
             assert_eq!(bright, reference.render_frame(&r, &mut slot, 1.)?.linear_rgba.unwrap());
         }
         Ok(())
+    }
+
+    /// A bright red rectangle followed by a weak coincident blue one: in f32
+    /// the run's inclusive power prefix does not move at the blue lamp, so a
+    /// draw by power alone never reaches it. Lamp-hit replay draws a uniform
+    /// rank instead; the blue channel must converge to the blue lamp alone, both
+    /// for direct hits and for indirect hits under std/path's clamp, which
+    /// clips the red lamp and leaves the weak one whole.
+    #[test]
+    #[ignore = "requires a ray-query GPU"]
+    fn weak_coincident_lamp_keeps_lamp_hit_support_under_clamping() -> anyhow::Result<()> {
+        use serde_json::json;
+        let (bright, weak) = (1e10f32, 10f32);
+        let rect = |radiance: [f32; 4]| Light {
+            position: [0., 0., 1.5, 3.], direction: [0., 0., -1., 0.], radiance,
+            emitter_u: [0.5, 0., 0., 0.], emitter_v: [0., 0.5, 0., 0.], ..Light::zeroed()
+        };
+        let mut records = [rect([bright, 0., 0., 0.]), rect([0., 0., weak, 0.])];
+        prepare_score_runs(&mut records);
+        assert_eq!(records[0].params[0], 2., "the two lamps form one run");
+        assert_eq!(records[0].params[2], records[1].params[2], "the weak lamp has no power interval of its own");
+
+        let r = crate::test_renderer()?;
+        let document = json!({
+            "version":2,
+            "render":{"resolution":[24,24],"background":[0,0,0]},
+            "buffers":{
+                "p":{"type":"vec3","data":[[-3,-3,0],[3,-3,0],[3,3,0],[-3,-3,0],[3,3,0],[-3,3,0],
+                    [-1,-3,0],[-1,3,0],[-1,3,3],[-1,-3,0],[-1,3,3],[-1,-3,3]]},
+                "n":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1],[0,0,1],[0,0,1],[0,0,1],
+                    [1,0,0],[1,0,0],[1,0,0],[1,0,0],[1,0,0],[1,0,0]]}
+            },
+            "geometry":{"room":{"attributes":{"POSITION":"p","NORMAL":"n"}}},
+            // A specular receiver: lamp-hit replay is compiled out of wholly diffuse scenes.
+            "materials":{"receiver":{"inputs":{"base_color":[0.8,0.8,0.8],"base_metalness":1,"specular_roughness":0.3}}},
+            "nodes":[
+                {"type":"camera","translation":[3,0,2.5],"target":[-1,0,0.5]},
+                {"type":"mesh","geometry":"room","materials":["receiver"]}
+            ]
+        });
+        let lamp = |energy: f32, color: [u8; 3]| json!({"type":"light","shape":"rectangle","size":1,
+            "translation":[0,0,1.5],"target":[0,0,0],"energy":f64::from(energy),"color":color});
+        let blue_mean = |lamps: Vec<serde_json::Value>| -> anyhow::Result<f64> {
+            let mut source = document.clone();
+            source["nodes"].as_array_mut().unwrap().extend(lamps);
+            let mut scene = crate::test_scene(source, std::path::Path::new("."))?;
+            let settings = vork_scene::Profile::load("std/path")?.resolve(&serde_json::Map::new())?;
+            scene.apply_settings(settings)?;
+            scene.render.settings.samples = 256;
+            scene.render.settings.disable_denoiser();
+            let mut installed = r.install(scene, std::path::Path::new("."))?;
+            let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            let image = installed.render_frame(&r, &mut slot, 0.)?.linear_rgba.unwrap();
+            anyhow::ensure!(image.iter().flatten().all(|x| x.is_finite()));
+            Ok(image.iter().map(|p| f64::from(p[2])).sum::<f64>() / image.len() as f64)
+        };
+        let reference = blue_mean(vec![lamp(weak, [0, 0, 1])])?;
+        assert!(reference > 1e-3, "positive control must be lit: {reference}");
+        for lamps in [vec![lamp(bright, [1, 0, 0]), lamp(weak, [0, 0, 1])],
+                      vec![lamp(weak, [0, 0, 1]), lamp(bright, [1, 0, 0])]] {
+            let blue = blue_mean(lamps)?;
+            assert!((blue / reference - 1.).abs() < 0.03, "weak lamp's blue {blue} vs alone {reference}");
+        }
+        Ok(())
+    }
+
+    /// The member rank collect_lamp_hits (path_stages.slang) draws from one
+    /// 32-bit word, or None when the word is redrawn.
+    fn lamp_run_rank(word: u32, members: u32) -> Option<u32> {
+        (word >= members.wrapping_neg() % members).then_some(word % members)
+    }
+
+    /// Every member of a coincident run up to the supported lamp count keeps
+    /// exactly probability 1/members at lamp hits, counted over all 2^32 words
+    /// without a scene of that size, and eight redraws all fail below 2^-72.
+    #[test]
+    fn lamp_run_rank_is_exactly_uniform_up_to_the_lamp_limit() {
+        let limit = 1u32 << 23;
+        let words = 1u64 << 32;
+        for members in [2, 3, 7, 1000, 1024, (1 << 22) + 1, limit - 1, limit] {
+            let rejected = u64::from(members.wrapping_neg() % members);
+            assert_eq!(lamp_run_rank((rejected as u32).wrapping_sub(1), members).is_none(), rejected > 0);
+            assert_eq!(lamp_run_rank(rejected as u32, members), Some(rejected as u32 % members));
+            assert_eq!(lamp_run_rank(u32::MAX, members), Some(u32::MAX % members));
+            // Accepted words are the contiguous range [rejected, 2^32); count
+            // each rank's words in it.
+            let per_rank = |rank: u64| (words - 1 - rank) / u64::from(members) + 1
+                - if rejected > rank { (rejected - 1 - rank) / u64::from(members) + 1 } else { 0 };
+            let expected = (words - rejected) / u64::from(members);
+            assert!(expected >= 1 << 9, "{members}: {expected} words per rank");
+            for rank in 0..u64::from(members) { assert_eq!(per_rank(rank), expected, "{members} rank {rank}"); }
+            assert!((rejected as f64 / words as f64).powi(vork_slang::registry::LAMP_RUN_RANK_DRAWS as i32) < 2f64.powi(-72));
+        }
     }
 
     /// A 16-bit rotation selects only even ranks in a balanced 2^17-leaf

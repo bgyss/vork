@@ -1,10 +1,10 @@
-// Shared OIDN workspace: three float4 planes (RGB image stride 16).
+// Shared OIDN workspace: three tightly packed RGB float planes.
 import vork_constants;
 struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spectral; uint channel; float input_scale; };
 [[vk::binding(0,0)]] ConstantBuffer<Params> params : register(b0);
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> accumulation : register(u1);
 [[vk::binding(2,0)]] StructuredBuffer<float4> guides : register(t2);
-[[vk::binding(3,0)]] RWStructuredBuffer<float4> shared : register(u3);
+[[vk::binding(3,0)]] RWByteAddressBuffer shared : register(u3);
 [[vk::binding(4,0)]] RWStructuredBuffer<float4> output : register(u4);
 
 [[vk::binding(5,0)]] RWStructuredBuffer<uint> bounds : register(u5);
@@ -42,19 +42,20 @@ void pack(uint3 id : SV_DispatchThreadID) {
     float4 p=accumulation[i]/float(params.samples);
     // The denoiser takes associated colour, as Cycles gives OIDN: radiance with
     // no coverage is denoised like any other, and coverage is not filtered.
-    shared[i]=float4(p.rgb,0.);
+    float3 color=p.rgb;
     float coverage=params.guide_alpha!=0 ? guides[2*i].a : float(params.samples);
-    shared[params.count+i]=float4(coverage>0. ? guides[2*i].rgb/coverage : float3(0.),0.);
+    float3 albedo=coverage>0. ? guides[2*i].rgb/coverage : float3(0.);
     if(params.spectral!=0u) {
-        shared[i].rgb=spectral_color(shared[i].rgb,false);
-        shared[params.count+i].rgb=spectral_color(shared[params.count+i].rgb,false);
-        shared[i].rgb=float3(shared[i][params.channel]);
-        shared[params.count+i].rgb=float3(shared[params.count+i][params.channel]);
+        color=float3(spectral_color(color,false)[params.channel]);
+        albedo=float3(spectral_color(albedo,false)[params.channel]);
     }
-    shared[i].rgb*=params.input_scale;
-    float3 n=coverage>0. ? guides[2*i+1].rgb/coverage : float3(0.);
+    shared.Store3(i*12,asuint(color*params.input_scale));
+    shared.Store3((params.count+i)*12,asuint(albedo));
     // Accumulate unit normals, then retain the anti-aliased average length.
-    if(params.channel==0u) shared[2*params.count+i]=float4(n,0.);
+    if(params.channel==0u) {
+        float3 n=coverage>0. ? guides[2*i+1].rgb/coverage : float3(0.);
+        shared.Store3((2*params.count+i)*12,asuint(n));
+    }
 }
 
 [shader("compute")]
@@ -63,11 +64,12 @@ void unpack(uint3 id : SV_DispatchThreadID) {
     if(id.x>=params.width) return;
     uint i=id.y*params.width+id.x; if(i>=params.count) return;
     float4 p=accumulation[i]/float(params.samples);
+    float3 filtered=asfloat(shared.Load3(i*12));
     if(params.spectral!=0u) {
-        output[i][params.channel]=(shared[i].r+shared[i].g+shared[i].b)/(3.*params.input_scale);
+        output[i][params.channel]=(filtered.r+filtered.g+filtered.b)/(3.*params.input_scale);
         if(params.channel<2u) return;
         if(guides[2*i].a>0.) p.rgb=spectral_color(output[i].rgb,true);
-    } else if(guides[2*i].a>0.) p.rgb=shared[i].rgb/params.input_scale;
+    } else if(guides[2*i].a>0.) p.rgb=filtered/params.input_scale;
     output[i]=p;
     accumulation[i]=p*float(params.samples);
 }

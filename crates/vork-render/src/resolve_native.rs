@@ -8,12 +8,17 @@ pub enum Kind {
     Sampler,
     Texture,
 }
+pub fn single_sample(entry: &str) -> bool {
+    entry.ends_with("_single")
+}
+
 pub fn bindings(entry: &str) -> &'static [u32] {
     match entry {
-        "resolve_color" | "resolve_fused" | "resolve_fused_single"
-        | "post_source" => &[
+        "resolve_color" | "resolve_color_single" | "resolve_fused" | "resolve_fused_single"
+        | "studio_trace" | "studio_trace_single" | "studio_bounds" | "studio_bounds_single"
+        | "post_source" | "post_source_single" => &[
             0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 24, 41,
-            43, 44, 45, 46, 47, 51, 52, 53, 54, 55, 58, 67, 68, 69, 70,
+            43, 44, 45, 46, 47, 51, 52, 53, 54, 55, 58, 67, 68, 69, 70, 71, 72,
         ],
         _ => panic!("unregistered resolve entry {entry}"),
     }
@@ -22,7 +27,7 @@ pub fn kind(binding: u32) -> Kind {
     match binding {
         5 => Kind::Uniform,
         11 | 43 | 44 | 45 | 46 | 67 => Kind::Read,
-        4 | 10 | 47 | 70 => Kind::Write,
+        4 | 10 | 47 | 70 | 71 | 72 => Kind::Write,
         12 => Kind::Sampler,
         _ => Kind::Texture,
     }
@@ -41,7 +46,7 @@ fn slot(kind: Kind, counters: &mut [u32; 3]) -> (char, u32) {
     (class, index)
 }
 #[allow(dead_code)] // Used by build_slang.rs.
-pub fn source(text: &str, entry: &str) -> String {
+pub fn source(text: &str, entry: &str) -> (String, String) {
     let mut bindings = bindings(entry).to_vec();
     bindings.sort_unstable();
     let mut counters = [0; 3];
@@ -50,6 +55,10 @@ pub fn source(text: &str, entry: &str) -> String {
         let (class, index) = slot(kind(binding), &mut counters);
         slots.push((binding, dense as u32, 0, class, index));
     }
+    // Resolve already binds the frame diagnostic arena for radiance errors.
+    // IES lookup in camera controls must report to the same arena.
+    let &(_, binding, _, class, index) = slots.iter().find(|s| s.0 == 70).unwrap();
+    let diagnostics = format!("VORK_LOOP_ERROR_BINDING={binding} VORK_LOOP_ERROR_REGISTER={class}{index}");
     let output = counters[1];
     let mut result = String::new();
     let mut storage_textures = Vec::new();
@@ -104,6 +113,6 @@ pub fn source(text: &str, entry: &str) -> String {
     for (_,declaration) in storage_textures {source.push_str(&declaration);source.push('\n');}
     source.push_str(&result);
     if entry == "resolve_fused" || entry == "resolve_fused_single" {source.insert_str(0,"#define VORK_RESOLVE_FUSED\n");}
-    if entry == "resolve_fused_single" {source.insert_str(0,"#define VORK_RESOLVE_SINGLE\n");}
-    source
+    if single_sample(entry) {source.insert_str(0,"#define VORK_RESOLVE_SINGLE\n");}
+    (source, diagnostics)
 }

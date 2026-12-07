@@ -1,4 +1,5 @@
 //! Linux ICD diagnostics and EGL retry for loaders without direct driver loading.
+use std::io::Write as _;
 #[cfg(not(target_os = "linux"))]
 pub fn report() -> Option<String> {
     None
@@ -20,8 +21,7 @@ pub fn report() -> Option<String> {
             problems.push(format!("Vulkan driver file {}: {problem}", path.display()));
         }
     }
-    eprintln!(
-        "If the GPU is visible (for example in nvidia-smi) but Vulkan sees only a software adapter, check the ICD driver file and its library, not just GPU passthrough. Run `VK_LOADER_DEBUG=error,warn vork setup` for loader diagnostics. See docs/REMOTE-GPU.md#vulkan-driver-discovery."
+    let _ = writeln!(std::io::stderr(), "If the GPU is visible (for example in nvidia-smi) but Vulkan sees only a software adapter, check the ICD driver file and its library, not just GPU passthrough. Run `VK_LOADER_DEBUG=error,warn vork setup` for loader diagnostics. See docs/REMOTE-GPU.md#vulkan-driver-discovery."
     );
     (!problems.is_empty()).then(|| problems.join("\n"))
 }
@@ -98,7 +98,7 @@ fn glx_only_manifests(files: impl Iterator<Item = std::path::PathBuf>) -> Vec<st
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn retry_with_egl() -> anyhow::Result<()> {
+pub(crate) fn retry_with_egl(setup: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::{env, io::Write, os::unix::process::CommandExt, process::Command};
     let Some(journal) = env::var_os(crate::supervise::JOURNAL) else {
@@ -115,7 +115,7 @@ pub(crate) fn retry_with_egl() -> anyhow::Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let Some(default_error) = vork_render::legacy_vulkan_failure() else {
+    let Some(default_error) = vork_render::legacy_vulkan_failure(setup) else {
         return Ok(());
     };
 
@@ -124,8 +124,7 @@ pub(crate) fn retry_with_egl() -> anyhow::Result<()> {
         .map(|file| file.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    eprintln!(
-        "Vulkan: default discovery with NVIDIA GLX ICD ({manifests}) failed: {default_error:#}. The loader lacks VK_LUNARG_direct_driver_loading. Retrying with libEGL_nvidia.so.0 through a temporary ICD manifest."
+    let _ = writeln!(std::io::stderr(), "Vulkan: default discovery with NVIDIA GLX ICD ({manifests}) failed: {default_error:#}. The loader lacks VK_LUNARG_direct_driver_loading. Retrying with libEGL_nvidia.so.0 through a temporary ICD manifest."
     );
     let retry = || -> anyhow::Result<()> {
         // The supervisor removes the journal after the worker exits. Exec keeps

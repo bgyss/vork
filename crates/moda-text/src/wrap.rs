@@ -9,7 +9,7 @@
 
 use crate::hyphenate::{word_breaks, WordBreak, SOFT_HYPHEN};
 use crate::measure::TextMeasurer;
-use crate::paragraph_format::{Hyphenation, ParagraphFormat};
+use crate::paragraph_format::{Hyphenation, ParagraphFormat, WhiteSpace};
 use crate::tab_stops::{resolve_line_tabs, TabFill, TabStops};
 use crate::types::{InlineStyle, Line, LineSegment, Paragraph};
 use std::collections::HashMap;
@@ -133,24 +133,6 @@ fn whitespace_pieces(text: &str, tabs: bool) -> Vec<String> {
     out
 }
 
-/// `breakTextByGrapheme` (measurement.ts): cluster split, then the longest
-/// fitting prefix per fragment; minimum 1 cluster per fragment.
-pub fn break_text_by_grapheme<F: FnMut(&str) -> f64>(
-    text: &str,
-    max_width: f64,
-    mut measure_fn: F,
-) -> Vec<String> {
-    let clusters: Vec<&str> = text.graphemes(true).collect();
-    let mut fragments: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < clusters.len() {
-        let count = fit_grapheme_prefix(&clusters, start, max_width, &mut measure_fn);
-        fragments.push(clusters[start..start + count].concat());
-        start += count;
-    }
-    fragments
-}
-
 /// `fitGraphemePrefix` (measurement.ts): how many of `clusters` from `start`
 /// make the longest prefix within `max_width` (at least one). Doubling, then
 /// bisecting, measures O(k log k) text for a k-cluster fragment however long
@@ -196,6 +178,9 @@ struct WrapState<'a, 'c, M: TextMeasurer> {
     lines: Vec<Line>,
     current: Line,
     current_width: f64,
+    /// Consecutive preserved spaces and tabs at the end of the current line.
+    trailing_spaces: usize,
+    width_before_trailing_spaces: f64,
     pending_space: bool,
     pending_space_style: Option<InlineStyle>,
     pending_space_text: Option<String>,
@@ -243,6 +228,9 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
 
     /// The wrap width of the line being filled: its container's, less the paragraph's indents.
     fn max_width(&self) -> f64 {
+        if self.format.white_space == WhiteSpace::Pre {
+            return f64::INFINITY;
+        }
         let w = (self.widths)(self.lines.len());
         if self.format.has_indents() {
             w - self.inset_now()
@@ -266,6 +254,20 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         }
         self.hyphen_run = if hyphenated { self.hyphen_run + 1 } else { 0 };
         self.current.soft_wrap = soft;
+        if self.trailing_spaces > 0 {
+            // Soft breaks always hang the trailing whitespace. On a forced break or at
+            // the end of the block, keep the portion that fits in the alignment width.
+            let edge = if soft {
+                self.width_before_trailing_spaces
+            } else {
+                self.max_width().max(self.width_before_trailing_spaces)
+            };
+            self.current.hanging_width = (self.current_width - edge).max(0.0);
+            if soft {
+                self.current.hanging_segments = self.trailing_spaces;
+            }
+            self.trailing_spaces = 0;
+        }
         if self.current.line_height_px == 0.0 {
             let s = &self.current.segments[0].style;
             self.current.line_height_px = self.cache.line_box_px(s);
@@ -286,7 +288,24 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         self.current
             .segments
             .push(LineSegment::new(text, style.clone()));
-        if self.tab_stops.is_some() {
+        if self.format.white_space == WhiteSpace::PreWrap {
+            if text.chars().all(|ch| ch == '\t' || ch.is_whitespace() && !ch.is_control()) {
+                if self.trailing_spaces == 0 {
+                    self.width_before_trailing_spaces = self.current_width;
+                }
+                self.trailing_spaces += 1;
+            } else {
+                self.trailing_spaces = 0;
+            }
+        }
+        if let Some(ts) = self.tab_stops.filter(|ts| ts.is_css()) {
+            let width = if crate::tab_stops::is_tab_text(text) {
+                ts.css_advance(self.current_width, |t, s| self.cache.measure(t, s)).unwrap()
+            } else {
+                self.cache.measure(text, style)
+            };
+            self.current_width += width;
+        } else if self.tab_stops.is_some() {
             let segs = std::mem::take(&mut self.current.segments);
             self.current_width = self.extent(&segs);
             self.current.segments = segs;
@@ -398,8 +417,8 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         }
 
         let max_width = self.max_width();
-        // With tab stops the candidate line's width is resolved whole (`flushWordGroup`).
-        let fits_current = if self.tab_stops.is_some() {
+        // Designer tabs can depend on the width of the field that follows them.
+        let fits_current = if self.tab_stops.is_some_and(|ts| !ts.is_css()) {
             let mut candidate = self.current.segments.clone();
             if self.pending_space && !self.current.segments.is_empty() {
                 if let Some(style) = &self.pending_space_style {
@@ -895,7 +914,7 @@ pub(crate) fn compose_paragraph<M: TextMeasurer>(
     word_segmenter: Option<WordSegmenter<'_>>,
 ) -> Option<Vec<Line>> {
     use crate::paragraph_format::Composer;
-    if para.format.composer != Composer::EveryLine || para.tab_stops.is_some() {
+    if para.format.composer != Composer::EveryLine || para.tab_stops.is_some() || para.format.white_space != WhiteSpace::Legacy {
         return None;
     }
     let mut lines: Vec<Line> = Vec::new();
@@ -1274,6 +1293,8 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
         lines: Vec::new(),
         current: Line::new(Vec::new(), 0.0, false),
         current_width: 0.0,
+        trailing_spaces: 0,
+        width_before_trailing_spaces: 0.0,
         pending_space: false,
         pending_space_style: None,
         pending_space_text: None,
@@ -1347,12 +1368,12 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
                     }
                     st.flush_word_group();
                     let space_text: String = chars[i..j].iter().collect();
-                    if !st.current.segments.is_empty() {
+                    if st.format.white_space == WhiteSpace::Legacy && !st.current.segments.is_empty() {
                         st.pending_space = true;
                         st.pending_space_style = Some(run.style.source_slice(chunk_base+i..chunk_base+j));
                         st.pending_space_text = Some(space_text);
                     } else {
-                        // Leading whitespace at line start — preserved
+                        // CSS preserved whitespace stays on this line, even if the following word wraps.
                         st.add_whitespace(&space_text, &run.style.source_slice(chunk_base+i..chunk_base+j));
                     }
                     i = j;

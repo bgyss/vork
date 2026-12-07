@@ -46,6 +46,15 @@
     }
   },
   "defs": {
+    "AssetNodeOverrides": {
+      "properties": {
+        "materials": {
+          "values": {
+            "ref": "NameOr"
+          }
+        }
+      }
+    },
     "Audio": {
       "properties": {
         "file": {
@@ -263,6 +272,9 @@
               "ref": "NameOr3"
             }
           ]
+        },
+        "take": {
+          "file": true
         }
       }
     },
@@ -399,6 +411,13 @@
                   "ref": "Composition"
                 }
               ]
+            },
+            "instances": {
+              "branches": [
+                {
+                  "ref": "Instances"
+                }
+              ]
             }
           }
         },
@@ -484,6 +503,11 @@
             "materials": {
               "values": {
                 "ref": "NameOr"
+              }
+            },
+            "nodes": {
+              "values": {
+                "ref": "AssetNodeOverrides"
               }
             }
           }

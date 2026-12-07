@@ -1,6 +1,6 @@
 //! Output-rate ABI, lazy frame/tick identities, and unbounded arithmetic for
 //! consumed clocks. Ordinary animation evaluates numeric values.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{cmp::Ordering, fmt, str::FromStr};
 
@@ -153,17 +153,32 @@ impl Serialize for Time {
 }
 impl<'de> Deserialize<'de> for Time {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let result = match value {
-            serde_json::Value::Number(n) => n.to_string().parse(),
-            serde_json::Value::String(s) if s.contains('/') => s.parse(),
-            _ => bail_clock(),
-        };
-        result.map_err(serde::de::Error::custom)
+        number_or_rational(deserializer, "clock must be a number or rational string")?.parse().map_err(serde::de::Error::custom)
     }
 }
-fn bail_clock() -> Result<Time> {
-    bail!("clock must be a number or rational string")
+
+/// A JSON number's spelling, or a string holding a rational. A value of any
+/// other shape is refused where it starts, before anything is built from it.
+pub(crate) fn number_or_rational<'de, D: Deserializer<'de>>(deserializer: D, expected: &'static str) -> std::result::Result<String, D::Error> {
+    use serde::de::{self, MapAccess, Visitor};
+    struct Spelling(&'static str);
+    impl<'de> Visitor<'de> for Spelling {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(self.0) }
+        fn visit_str<E: de::Error>(self, text: &str) -> std::result::Result<String, E> {
+            if text.contains('/') { Ok(text.to_owned()) } else { Err(E::custom(self.0)) }
+        }
+        fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<String, E> { Ok(serde_json::Number::from(n).to_string()) }
+        fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<String, E> { Ok(serde_json::Number::from(n).to_string()) }
+        fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<String, E> {
+            serde_json::Number::from_f64(n).map(|n| n.to_string()).ok_or_else(|| E::custom(self.0))
+        }
+        // An arbitrary-precision number arrives as serde_json's one-entry map.
+        fn visit_map<A: MapAccess<'de>>(self, fields: A) -> std::result::Result<String, A::Error> {
+            serde_json::Number::deserialize(de::value::MapAccessDeserializer::new(fields)).map(|n| n.to_string())
+        }
+    }
+    deserializer.deserialize_any(Spelling(expected))
 }
 impl schemars::JsonSchema for Time {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -188,6 +203,13 @@ mod tests {
         let large=format!("1{}", "0".repeat(100));
         assert_eq!(format!("{large}/{large}").parse::<Time>()?,Time::ONE);
         for text in ["1/0","NaN","inf","+","-.","1e100","1e-100"] {assert!(text.parse::<Time>().is_err(),"{text}");}
+        // A large written exponent its own digits cancel is an ordinary rate.
+        let compensated=format!("0.{}24e1002","0".repeat(1000));
+        assert_eq!(serde_json::from_str::<Time>(&compensated)?,Time::new(24,1)?);
+        assert_eq!(format!("2400{}e-1002","0".repeat(1000)).parse::<Time>()?,Time::new(24,1)?);
+        // Digit separators the whole part and exponent have always accepted.
+        assert_eq!("2_4".parse::<Time>()?,Time::new(24,1)?);
+        assert_eq!("24e0_0".parse::<Time>()?,Time::new(24,1)?);
         Ok(())
     }
     #[test]

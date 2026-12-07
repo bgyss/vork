@@ -1,0 +1,118 @@
+{
+  "version": 2,
+  "composition": {"space": "3d", "view": {"program":"std/standard"}},
+  "render": {
+    "resolution": [
+      320,
+      320
+    ],
+    "fps": 12,
+    "duration": 0.5,
+
+    "aovs": [
+      {
+        "name": "heat",
+        "type": "value"
+      },
+      {
+        "name": "tint",
+        "type": "color"
+      }
+    ]
+  },
+  "buffers": {
+    "p": {
+      "type": "vec3",
+      "data": [
+        [
+          -0.9,
+          -0.9,
+          0
+        ],
+        [
+          0.9,
+          -0.9,
+          0
+        ],
+        [
+          0.9,
+          0.9,
+          0
+        ],
+        [
+          -0.9,
+          0.9,
+          0
+        ]
+      ]
+    },
+    "uv": {
+      "type": "vec2",
+      "data": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ]
+    },
+    "idx": {
+      "type": "u32",
+      "data": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    }
+  },
+  "geometry": {
+    "tile": {
+      "attributes": {
+        "POSITION": "p",
+        "TEXCOORD_0": "uv"
+      },
+      "indices": "idx"
+    }
+  },
+  "programs": {
+    "aovs": {
+      "source": "import vork;\nstruct Inputs { Aov heat; Aov tint; };\nClosure surface(ShadingContext ctx, Inputs inputs) { return unlit(float3(0.)); }\nClosure lit(ShadingContext ctx, Inputs inputs, Lighting light) { return unlit(float3(.1)); }\nvoid aov(ShadingContext ctx,Inputs inputs,inout AovOutputs output) {\n    write_aov(output,inputs.heat,ctx.TEXCOORD_0.x);\n    write_aov(output,inputs.tint,float3(ctx.TEXCOORD_0,.25));\n}"
+    }
+  },
+  "materials": {
+    "aovs": {
+      "program": "aovs",
+      "inputs": {
+        "heat": {"aov":"heat"},
+        "tint": {"aov":"tint"}
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "Generated",
+      "geometry": "tile",
+      "materials": [
+        "aovs"
+      ],
+      "translation": [0,0,0]
+    },
+    {"type":"camera","name":"camera","translation":[0,0,10],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2.0,"fit":"vertical"}}}
+  ],
+  "animation": []
+}

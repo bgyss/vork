@@ -1,0 +1,46 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 0
+    endTimeCode = 48
+    timeCodesPerSecond = 24
+)
+def Xform "Parent"
+{
+    token visibility.timeSamples = {0: "inherited", 24: "invisible"}
+    def Xform "Hidden"
+    {
+        uniform token[] xformOpOrder = ["!resetXformStack!"]
+        token visibility.timeSamples = {0: "invisible", 24: "inherited"}
+        def Mesh "Triangle"
+        {
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        }
+        def PointInstancer "Scatter"
+        {
+            rel prototypes = </Parent/Hidden/Triangle>
+            int[] protoIndices = [0]
+            point3f[] positions = [(2, 0, 0)]
+        }
+    }
+    def Xform "Overlap"
+    {
+        uniform token[] xformOpOrder = ["!resetXformStack!"]
+        token visibility.timeSamples = {0: "invisible", 12: "inherited"}
+        def Mesh "Triangle" (
+            prepend references = </Parent/Hidden/Triangle>
+        )
+        {
+        }
+    }
+}
+
+def PointInstancer "Outer"
+{
+    rel prototypes = </Parent>
+    int[] protoIndices = [0]
+    point3f[] positions = [(5, 0, 0)]
+}

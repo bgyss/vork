@@ -53,8 +53,8 @@ with tempfile.TemporaryDirectory() as empty:
     os.environ.pop('VORK_BIN', None)
     os.environ['PATH'] = empty
     scene: Scene = {'version': 2, 'nodes': []}
-    write_scene(scene, str(Path(empty) / 'scene.json'))
-    for call in (lambda: std('rounded_box'), lambda: render('scene.json', 'out.png')):
+    for call in (lambda: write_scene(scene, str(Path(empty) / 'scene.json')),
+                 lambda: std('rounded_box'), lambda: render('scene.json', 'out.png')):
         try:
             call()
         except RuntimeError as error:
@@ -64,5 +64,5 @@ with tempfile.TemporaryDirectory() as empty:
             print(message)
         else:
             raise AssertionError('missing renderer must explain installation')
-print('Installed SDK import, scene writing, metadata and missing-renderer checks passed')
+print('Installed SDK import, metadata and missing-renderer checks passed')
 ''', version], cwd=work, check=True)

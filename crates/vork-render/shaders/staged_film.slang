@@ -1,11 +1,11 @@
 #ifdef VORK_PATH_SAMPLING_CONTEXT
-bool begin_path_sample(bool adaptive,uint2 xy,uint width,uint height,uint index,out PathMoment moment) {
+bool begin_path_sample(bool adaptive,uint2 xy,uint width,uint height,uint index,uint seed,out PathMoment moment) {
     let pixel=xy.y*width+xy.x;
     moment = {};
     if (!adaptive) return true;
     if (index == 0u) return true;
     moment = path_moments[pixel];
-    if (path_admitted(xy, moment.count, moment.required, uint(frame.temporal.y))) return true;
+    if (path_selected(xy, index, moment, uint(frame.temporal.y), seed)) return true;
     // Each skipped exposure plane contributes this pixel's own admitted mean.
     // Monitor values influence future allocation only, never another pixel's film.
     path_output[xy] = moment.mean;
@@ -15,42 +15,32 @@ bool begin_path_sample(bool adaptive,uint2 xy,uint width,uint height,uint index,
     }
     return false;
 }
-void add_walk_count(uint word,uint count) {
-    uint previous;InterlockedAdd(shader_errors[word],count,previous);
-    if(previous>0xffffffffu-count) InterlockedAdd(shader_errors[word+1u],1u);
-}
-float4 finish_path_sample(uint pixel, uint index, float4 value, PathMoment moment) {
+float4 finish_path_sample(uint pixel, uint index, float4 value, PathMoment moment, uint seed) {
     let delta = value - moment.mean;
+    let width = path_image_size().x;
+    let xy = uint2(pixel % width, pixel / width);
+    let weight = path_sample_weight(xy, index, moment, uint(frame.temporal.y), seed);
     moment.count++;
-    moment.mean += delta / float(moment.count);
+    moment.mean += delta * weight;
     path_moments[pixel].count = moment.count;
     let pilot = path_pilot_count(uint(frame.temporal.y));
-    let width = path_image_size().x;
-    if (index < pilot || path_monitor(uint2(pixel % width, pixel / width))) {
-        let variance = moment.variance + delta * (value - moment.mean);
-        path_moments[pixel].variance = variance;
-        if (index + 1u >= pilot) {
-            let white = frame.params.z;
-            let mean = max(moment.mean.xyz, float3(0.));
-            let weighted = variance.xyz * white / (white + mean);
-            let intensity = dot(mean, float3(1.));
-            let rgb_noise = dot(max(weighted, float3(0.)), float3(1.)) /
-                (float(index) * white * max(intensity, white * 1e-4));
-            // A pilot whose squared mean is supported by fewer than four
-            // effective samples cannot establish the rate of its bright paths.
-            let power = dot(mean, mean);
-            let sum_variance = dot(max(variance.xyz, float3(0.)), float3(1.));
-            let unsupported = index + 1u == pilot &&
-                sum_variance > float(pilot) * (float(pilot) / 4. - 1.) * power;
-            path_moments[pixel].rgb_noise = unsupported ? -rgb_noise : rgb_noise;
-            let alpha = max(abs(moment.mean.w), .01);
-            path_moments[pixel].alpha_noise = max(variance.w, 0.) / (float(index) * alpha * alpha);
-        }
+    if (index < pilot || !isinf(moment.tail_fraction)) {
+        let delta_y = dot(delta.xyz, path_luminance);
+        let variance = abs(moment.luminance_variance);
+        // Weighted Welford update for the same observations and weights as the film.
+        let next = max(0., (1. - weight) * variance
+            + weight * delta_y * dot(value.xyz - moment.mean.xyz, path_luminance));
+        let rest = 1. - weight;
+        path_moments[pixel].squared_weights = rest * rest * moment.squared_weights + weight * weight;
+        // Retain a newly discovered fluctuation from an exactly constant pilot
+        // until the checkpoint, so every draw in the current block keeps its weight.
+        let late = index >= pilot && (moment.luminance_variance < 0. || (variance == 0. && delta_y != 0.));
+        path_moments[pixel].luminance_variance = late ? -next : next;
     }
     path_moments[pixel].mean = moment.mean;
     // The exposure already contains index copies of the preceding mean.
-    // Add exactly the change needed to give every admitted sample equal weight.
-    return value + delta * (float(index + 1u - moment.count) / float(moment.count));
+    // Publish the delta that changes the exposure to the new weighted mean.
+    return value + delta * (float(index + 1u) * weight - 1.);
 }
 
 #ifdef VORK_TEST_POISON_PATH_SAMPLE

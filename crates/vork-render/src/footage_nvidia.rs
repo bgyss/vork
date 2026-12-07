@@ -99,25 +99,30 @@ fn open_native(
 
 pub(super) struct DeepReader {
     native: Native,
+    _charge: Option<wgpu::hal::vulkan::ExternalMemoryCharge>,
     next: usize,
     sought: bool,
 }
 
 impl DeepReader {
-    pub(super) fn open(video: &Video, uuid: [u8; 16]) -> Result<Self> {
+    pub(super) fn open(video: &Video, uuid: [u8; 16], gpu: &wgpu::Device) -> Result<Self> {
         crate::footage_device::admit(video)?;
         let [width, height] = video.size;
         let pitch = width.checked_mul(8).context("RGBA16 row too large")?;
+        let bytes = u64::from(pitch) * u64::from(height);
+        let hal = unsafe { gpu.as_hal::<Vulkan>() }.context("NVDEC requires Vulkan")?;
+        let charge = hal.reserve_external("NVDEC RGBA16 conversion", bytes)?;
         let native = open_native(
             video,
             video.loss.clone(),
             uuid,
             None,
-            u64::from(pitch) * u64::from(height),
+            bytes,
             pitch,
         )?;
         Ok(Self {
             native,
+            _charge: charge,
             next: 0,
             sought: false,
         })
@@ -199,6 +204,7 @@ impl Session {
             .memory_type_index(memory_type)
             .push_next(&mut export)
             .push_next(&mut dedicated);
+        let charge = hal.reserve_external("NVDEC converted pixels", requirements.size)?;
         allocation.memory = unsafe { device.allocate_memory(&allocate, None) }?;
         unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) }?;
         let export_api = external_memory_fd::Device::new(instance, device);
@@ -228,6 +234,7 @@ impl Session {
                     allocation.memory,
                     0,
                     requirements.size,
+                    charge,
                 ),
                 &wgpu::BufferDescriptor {
                     label: Some("NVDEC converted pixels"),

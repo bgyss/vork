@@ -187,6 +187,21 @@ fn seal_recording() {
     }
 }
 
+/// Copy `extent.depth_or_array_layers` layers from the origin of `source` to the origin of `destination`, one
+/// layer per copy. A pooled array can return inside the encoder that last used it, with its layers in different
+/// states; wgpu holds the barriers of one texture copy in a fixed array of two and panics
+/// ("ArrayVec: capacity exceeded") when a whole-array copy needs one per layer state. A one-layer copy needs at
+/// most one barrier on each side.
+pub(crate) fn copy_layers(encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, destination: &wgpu::Texture,
+    extent: wgpu::Extent3d) {
+    let layer = wgpu::Extent3d { depth_or_array_layers: 1, ..extent };
+    for z in 0..extent.depth_or_array_layers {
+        let (mut from, mut to) = (source.as_image_copy(), destination.as_image_copy());
+        (from.origin.z, to.origin.z) = (z, z);
+        encoder.copy_texture_to_texture(from, to, layer);
+    }
+}
+
 /// Submit `buffers` to `queue`: held until the outermost holding render on this thread ends while one is open, at
 /// once otherwise.
 pub(crate) fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(queue: &wgpu::Queue, buffers: I) {
@@ -1509,6 +1524,52 @@ mod pool_tests {
         assert_eq!(layout.additional, 260 + 2 * UPLOAD_PAGE_BYTES);
         layout.add(32);
         assert_eq!(layout.additional, 260 + 2 * UPLOAD_PAGE_BYTES + 272);
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn layer_copies_into_an_array_whose_layers_differ_in_state() {
+        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).unwrap();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        // 64 RGBA8 texels make the 256-byte row a buffer copy requires.
+        let (w, h, layers) = (64, 4, 3);
+        let texture = |layers| device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        let (source, destination, plain) = (texture(layers), texture(layers), texture(1));
+        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers };
+        let one = wgpu::Extent3d { depth_or_array_layers: 1, ..extent };
+        fn layer(texture: &wgpu::Texture, z: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y: 0, z }, ..texture.as_image_copy() }
+        }
+        let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) };
+        for z in 0..layers {
+            queue.write_texture(layer(&source, z), &vec![z as u8 + 1; (w * h * 4) as usize], rows, one);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // As a pooled capture array returns inside the recording encoder that last used it: layers read, written
+        // and read again, three tracked states. A single whole-array copy needs a barrier for each of them.
+        encoder.copy_texture_to_texture(layer(&destination, 0), plain.as_image_copy(), one);
+        encoder.copy_texture_to_texture(plain.as_image_copy(), layer(&destination, 1), one);
+        encoder.copy_texture_to_texture(layer(&destination, 2), plain.as_image_copy(), one);
+        copy_layers(&mut encoder, &source, &destination, extent);
+        let size = u64::from(w * h * 4 * layers);
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(destination.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &read, layout: rows }, extent);
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range();
+        for (z, texels) in bytes.chunks((w * h * 4) as usize).enumerate() {
+            assert!(texels.iter().all(|&b| b == z as u8 + 1), "layer {z}");
+        }
     }
 
     #[test]

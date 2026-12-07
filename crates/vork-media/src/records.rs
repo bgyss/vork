@@ -7,8 +7,9 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
+pub(super) use vork_limits::media::PICTURE_INDEX_PAGE_RECORDS as PAGE;
+
 const RECORD: usize = 32;
-pub(super) const PAGE: usize = 4096;
 const BYTES: usize = PAGE * RECORD;
 
 #[derive(Debug, PartialEq, Eq)]

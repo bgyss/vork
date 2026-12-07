@@ -33,8 +33,8 @@ fn capture() -> Result<()> {
     );
     let profile = vork_scene::Profile::load(&std::env::var("MACCI_PROFILE")?)?;
     let settings = profile.resolve(&Default::default())?;
-    let scene = load_with_settings(&path, settings, &profile.name, None)?;
-    let renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, true))?;
+    let scene = load_with_settings(&path, settings, None)?;
+    let renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
     let variants = match std::env::var("MACCI_VARIANT")?.as_str() {
         "setup" => pipelines::VariantCompile::Setup,
         "inline" => pipelines::VariantCompile::Inline,

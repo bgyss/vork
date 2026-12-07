@@ -1,12 +1,93 @@
 //! Camera ray and per-contribution detector stages share ordinary Inputs and effects.
 use super::*;
 
-pub const CAMERA_CALIBRATION_FIELDS: [[&str; 4]; 4] = [
-    ["screen.x", "screen.y", "screen.z", "screen.w"],
-    ["clip_start", "clip_end", "projection", "clip.w"],
-    ["aperture radius", "focus depth", "aperture_blades", "aperture_rotation"],
-    ["aperture_ratio", "shape.y", "shape.z", "shape.w"],
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalibrationLane {
+    ScaleX, ScaleY, ShiftX, ShiftY,
+    NearClip, FarClip, Projection, Enabled,
+    ApertureRadius, FocusDepth, ApertureBlades, ApertureRotation,
+    ApertureRatio, ShapeY, ShapeZ, ShapeW,
+}
+
+// The bridge row, lane identity, diagnostic label and point sizing role.
+use CalibrationLane::*;
+const CALIBRATION_ROWS: [(&str, [(CalibrationLane, &str, bool); 4]); 4] = [
+    ("screen", [
+        (ScaleX, "screen.x", true), (ScaleY, "screen.y", true),
+        (ShiftX, "screen.z", true), (ShiftY, "screen.w", true),
+    ]),
+    ("clip", [
+        (NearClip, "clip_start", true), (FarClip, "clip_end", false),
+        (Projection, "projection", true), (Enabled, "calibration enabled", true),
+    ]),
+    ("aperture", [
+        (ApertureRadius, "aperture radius", true), (FocusDepth, "focus depth", true),
+        (ApertureBlades, "aperture_blades", false), (ApertureRotation, "aperture_rotation", false),
+    ]),
+    ("shape", [
+        (ApertureRatio, "aperture_ratio", false), (ShapeY, "shape.y", false),
+        (ShapeZ, "shape.z", false), (ShapeW, "shape.w", false),
+    ]),
 ];
+
+impl CalibrationLane {
+    fn fields() -> impl Iterator<Item = (Self, (usize, usize), bool)> {
+        CALIBRATION_ROWS.iter().enumerate().flat_map(|(row, (_, fields))| {
+            fields.iter().enumerate().map(move |(col, &(lane, _, point_sizing))| {
+                (lane, (row, col), point_sizing)
+            })
+        })
+    }
+
+    pub(super) fn position(self) -> (usize, usize) {
+        Self::fields().find(|&(lane, ..)| lane == self).unwrap().1
+    }
+
+    pub(super) fn point_sizing_positions() -> impl Iterator<Item = (usize, usize)> {
+        Self::fields().filter_map(|(_, position, point_sizing)| point_sizing.then_some(position))
+    }
+}
+
+pub const CAMERA_CALIBRATION_FIELDS: [[&str; 4]; CALIBRATION_ROWS.len()] = {
+    let mut fields = [[""; 4]; CALIBRATION_ROWS.len()];
+    let mut row = 0;
+    while row < CALIBRATION_ROWS.len() {
+        let mut col = 0;
+        while col < fields[row].len() {
+            fields[row][col] = CALIBRATION_ROWS[row].1[col].1;
+            col += 1;
+        }
+        row += 1;
+    }
+    fields
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalibrationParameter {
+    Aspect,
+    Focus,
+    Time,
+    Base,
+    Certificate,
+    Status,
+    InvalidValue,
+}
+
+impl CalibrationParameter {
+    pub(super) const LAYOUT: [(Self, &str); 7] = [
+        (Self::Aspect, "float aspect"),
+        (Self::Focus, "float focus"),
+        (Self::Time, "float time"),
+        (Self::Base, "uint base"),
+        (Self::Certificate, "out float4 r"),
+        (Self::Status, "out uint status"),
+        (Self::InvalidValue, "out float invalid_value"),
+    ];
+
+    pub(super) fn index(self) -> usize {
+        Self::LAYOUT.iter().position(|&(parameter, _)| parameter == self).unwrap()
+    }
+}
 
 // Matches CameraCalibrationStatus in camera_calibration.slang.
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +169,19 @@ impl Compiler {
                 writeln!(wrapper, "export void vork_sensor_{tag}(SensorContext ctx,uint base,out float4 r[1]) {{ {decode} r[0]=float4(sensor(ctx,inputs),0.); }}")?;
             }
             if declarations.contains("camera_calibration") {
-                writeln!(wrapper, "export void vork_camera_calibration_{tag}(float aspect,float focus,float time,uint base,out float4 r[4],out uint status,out float invalid_value) {{ {decode} let c=camera_calibration(aspect,focus,time,inputs);r[0]=c.screen;r[1]=c.clip;r[2]=c.aperture;r[3]=c.shape;status=uint(c.status);invalid_value=c.invalid_value; }}")?;
+                write!(wrapper, "export void vork_camera_calibration_{tag}(")?;
+                for (index, (parameter, declaration)) in CalibrationParameter::LAYOUT.into_iter().enumerate() {
+                    if index > 0 { wrapper.push(','); }
+                    wrapper.push_str(declaration);
+                    if parameter == CalibrationParameter::Certificate {
+                        write!(wrapper, "[{}]", CALIBRATION_ROWS.len())?;
+                    }
+                }
+                write!(wrapper, ") {{ {decode} let c=camera_calibration(aspect,focus,time,inputs);")?;
+                for (index, (member, _)) in CALIBRATION_ROWS.iter().enumerate() {
+                    write!(wrapper, "r[{index}]=c.{member};")?;
+                }
+                writeln!(wrapper, "status=uint(c.status);invalid_value=c.invalid_value; }}")?;
             }
             Ok(wrapper)
         })?;
@@ -114,6 +207,23 @@ impl CameraProgram {
 
     pub fn uses_time(&self, abi: &Abi) -> Result<bool> {
         effects::camera_uses_time(self.module(abi)?, self.camera_entry.as_deref(), self.sensor_entry.as_deref(), self.calibration_entry.as_deref())
+    }
+
+    /// Whether the clock can affect calibration independently of the ray and sensor stages.
+    pub fn calibration_uses_time(&self, abi: &Abi) -> Result<bool> {
+        let Some(entry) = self.calibration_entry.as_deref() else {
+            return Ok(false);
+        };
+        effects::camera_uses_time(self.module(abi)?, None, None, Some(entry))
+    }
+
+    /// Whether the clock affects the calibration fields used for point sizing.
+    #[doc(hidden)]
+    pub fn point_projection_uses_time(&self, abi: &Abi) -> Result<bool> {
+        let Some(entry) = self.calibration_entry.as_deref() else {
+            return Ok(false);
+        };
+        effects::point_projection_uses_time(self.module(abi)?, entry)
     }
 
     /// Whether calibration can expose an aperture at any clock/input value.
@@ -144,6 +254,51 @@ impl CameraProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn point_projection_clock_follows_calibration_bridge_fields() -> Result<()> {
+        // The enable lane used to be labelled "clip.w". Its clock still
+        // controls certificate availability under the new diagnostic name.
+        let (row, col) = CalibrationLane::Enabled.position();
+        assert_eq!(CAMERA_CALIBRATION_FIELDS[row][col], "calibration enabled");
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+        for (index, (assignment, affects_sizing)) in [
+            ("c.screen.x = time;", true),
+            ("c.screen.w = time;", true),
+            ("c.clip.x = time;", true),
+            ("c.clip.y = time;", false),
+            ("c.clip.z = time;", true),
+            ("c.clip.w = time;", true),
+            ("c.aperture.x = time;", true),
+            ("c.aperture.y = time;", true),
+            ("c.aperture.z = time;", false),
+            ("c.shape.x = time;", false),
+            ("c.status = time > 0. ? CameraCalibrationStatus.Lens : CameraCalibrationStatus.Valid;", true),
+            ("c.invalid_value = time;", false),
+        ].into_iter().enumerate() {
+            let source = format!(r#"
+                struct Inputs {{}}
+                CameraRay camera(CameraContext ctx, Inputs i) {{
+                    CameraRay ray;
+                    ray.origin = ctx.origin;
+                    ray.direction = ctx.forward;
+                    return ray;
+                }}
+                CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {{
+                    CameraCalibration c;
+                    {assignment}
+                    return c;
+                }}"#);
+            let program = compiler.compile_camera(&abi, &source, Path::new("projection-clock.slang"), &format!("projectionclock{index}"))?;
+            assert!(program.uses_time(&abi)?, "{assignment}");
+            assert_eq!(program.point_projection_uses_time(&abi)?, affects_sizing, "{assignment}");
+            assert_eq!(program.aperture_possible(&abi, &[], 1., None)?,
+                assignment == "c.aperture.x = time;", "{assignment}");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires pinned Slang"]
     fn camera_stage_effects() -> Result<()> {

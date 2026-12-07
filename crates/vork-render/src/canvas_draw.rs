@@ -35,11 +35,6 @@ use vork_scene::v2;
 #[path = "canvas_packing.rs"]
 mod packing;
 
-#[cfg(any(test, feature = "packing-oracle"))]
-pub(super) fn packing_enabled() -> bool {
-    std::env::var_os("VORK_TEST_DISABLE_PATH_PACKING").is_none()
-}
-
 /// A canvas node as Moda draws it at one sampled instant.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Node {
@@ -1544,8 +1539,6 @@ fn image_paint(images: &v2::Table<v2::Image>, base: &Path, paint: &v2::ImagePain
 pub(crate) struct Page {
     /// Frequently updated leaves keep individual physical destinations.
     pub keyed: Option<Arc<std::collections::HashSet<usize>>>,
-    #[cfg(any(test, feature = "packing-oracle"))]
-    pub packing: bool,
     pub size: [u32; 2],
     /// Canvas units to output px (per axis) and the offset, from `viewBox` and `preserveAspectRatio`.
     pub scale: [f64; 2],
@@ -3290,7 +3283,7 @@ pub(crate) fn warm_text(renderer: &crate::Renderer, float: bool, effects: bool) 
     let (plain, blurred) = (node(Filter::default()), node(Filter(vec![FilterOp::Blur(1.)])));
     let values = Values { style_revision: 0, transform: v2::Transform::default(), visible: true, opacity: 1., path: None, texts: 2,
         text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None };
-    let page = Page { keyed: Default::default(), #[cfg(any(test, feature = "packing-oracle"))] packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+    let page = Page { keyed: Default::default(), size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
     let nodes = [&plain, &blurred];
     let values = [values.clone(), values];
     let count = if effects { 2 } else { 1 };
@@ -3620,13 +3613,13 @@ impl Engine {
         let ledger = renderer.residency.clone();
         let reclaim_device = renderer.device.clone();
         engine.set_scratch_memory_policy(
-            move || crate::residency::camera_usage_headroom(&device)
+            move || crate::residency::gpu_usage_headroom(&device)
                 // Native allocator device/host block growth and command storage
                 // need the same reserve as optional canvas replicas.
                 .map(|(_, free)| free.saturating_sub(512 * 1024 * 1024)),
             move |bytes| {
                 let target = bytes.saturating_add(512 * 1024 * 1024);
-                while crate::residency::camera_usage_headroom(&reclaim_device).is_some_and(|(_, free)| free < target) {
+                while crate::residency::gpu_usage_headroom(&reclaim_device).is_some_and(|(_, free)| free < target) {
                     if !ledger.reclaim() { break; }
                     // Releasing a slot can merely unpin its backing cache.
                     // Actual native headroom, not an owner's estimated weight,
@@ -3855,7 +3848,7 @@ mod tests {
         let mut clipped = consumer.clone();
         clipped.clip_path = Some(6);
         let nodes = [&group, &ink, &switched, &nested_matte, &consumer, &clipped, &clip];
-        let page = Page { keyed: Default::default(), packing: false, size: [16, 16], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
+        let page = Page { keyed: Default::default(), size: [16, 16], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
         let mut values = vec![Values {
             transform: Default::default(), visible: true, opacity: 1., path: None, texts: 1,
             text_composition: Vec::new(), style_revision: 0, text_revision: 0,
@@ -3872,6 +3865,58 @@ mod tests {
             let (installed, _, _) = doc.load()?;
             let mask = |owner| installed.node(owner).unwrap().str("clipMaskNodeId").unwrap();
             assert_eq!(mask("n4.luminance-group"), mask("n5.luminance-group"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_canvas_paint_starts_at_first_file_and_follows_node_offset() -> Result<()> {
+        // Isolate the process-wide asset store from other renderer tests.
+        const CHILD: &str = "VORK_TEST_NUMBERED_CANVAS_PAINT";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            ensure!(std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name]).env(CHILD, "1").status()?.success(),
+                "numbered canvas paint test failed");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        for (number, rgba) in (101..104).zip(colors).rev() {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba))
+                .save(dir.path().join(format!("plate.{number:04}.png")))?;
+        }
+        let scene: vork_scene::Scene = serde_json::from_value(serde_json::json!({
+            "version": 2, "composition": {"space": "2d"}, "render": {"fps": 10},
+            "images": {
+                "plain": {"file": "plate.%04d.png"},
+                "shifted": {"file": "plate.%04d.png"}
+            },
+            "nodes": [
+                {"name": "plain", "type": "path", "d": "M0 0H1V1Z", "fill": {"image": "plain"}},
+                {"name": "shifted", "type": "path", "d": "M1 0H2V1Z", "fill": {"image": "shifted"},
+                    "time": {"offset": "1/10"}}
+            ]
+        }))?;
+        let mut media = Media::new(&scene, dir.path())?;
+        assert_eq!(media.images.len(), 2);
+        let mut plan = crate::animation::Plan::compile(&scene, dir.path())?;
+        let mut nodes: Vec<_> = scene.nodes.iter().map(|node| crate::install::EvalNode {
+            node: node.without_children(), parent: None, world: glam::Mat4::IDENTITY,
+            dynamic: false, camera: None, embedded: None,
+        }).collect();
+        plan.mark_canvas_nodes(&mut nodes)?;
+        let mut samples = plan.samples();
+        for (tick, expected) in [(0, [0, 1]), (1, [1, 2]), (2, [2, 2]), (3, [2, 2]), (0, [0, 1])] {
+            let request = vork_time::Request::Frame(tick, scene.render.fps);
+            plan.sample_request_into(tick as f32 / 10., &request, &mut samples)?;
+            media.update(&plan, &samples, &request.exact()?, MediaPublication::Frame, |_| true)?;
+            let store = moda_assets::engine_seam::installed().context("published canvas frames")?;
+            for (image, expected) in media.images.iter().zip(expected) {
+                let pixels = store.image(&image.src).context("published sequence frame")?;
+                assert_eq!(pixels.rgba_premul.as_slice(), &colors[expected],
+                    "image {:?} at canvas frame {tick}", image.name);
+            }
         }
         Ok(())
     }
@@ -4020,7 +4065,7 @@ mod tests {
 
     #[test]
     fn page_resize_and_layout_change_recollect_rendered_mask_membership() -> Result<()> {
-        let page = Page { keyed: Default::default(), packing: false, size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
+        let page = Page { keyed: Default::default(), size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
         let text: CanvasTextBuilder = Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
         let mut retained = Retained::new(&page, &[], &[])?;
         let mut scene = moda_scene::Scene::load(&json!({
@@ -4067,7 +4112,7 @@ mod tests {
 
     #[test]
     fn losing_the_materialization_source_collects_and_seeds_the_current_scene() -> Result<()> {
-        let mut page = Page { keyed: Default::default(), packing: false, size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: Some([1., 0., 0., 1.]), working: None };
+        let mut page = Page { keyed: Default::default(), size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: Some([1., 0., 0., 1.]), working: None };
         let text: CanvasTextBuilder = std::rc::Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
         let mut retained = Retained::new(&page, &[], &[])?;
         let mut planned = plan_for_draw(&mut retained, &page, text.clone(), PlanUse::Packet)?;
@@ -4228,31 +4273,43 @@ mod tests {
             path:Some(path.values),texts:0,text_composition:Vec::new(),world:None,text_revision:0,text_paint_revisions:Default::default()};nodes.len()];
         values[0].path=None;
         for (i, value) in values.iter_mut().enumerate().skip(1) { value.transform.translation=[8. + i as f32 * 2.,40.,0.]; }
-        let page=Page { keyed: Default::default(), packing: false,size:[320,180],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
+        let page=Page { keyed: Default::default(), size:[320,180],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
         Ok((nodes, values, page))
     }
 
     #[test]
     fn packed_and_individual_draws_read_the_same_occurrences_after_edits() -> Result<()> {
         use moda_engine::seams::{BodyPaint, DrawItem};
-        let (nodes, mut values, mut page) = grouped_disks()?;
+
+        let (nodes, mut values, individual_page) = grouped_disks()?;
         let nodes: Vec<_> = nodes.iter().collect();
         let text: CanvasTextBuilder = Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
         let wanted = (0..nodes.len()).collect();
-        page.keyed = Some(Default::default());
-        let mut individual = Retained::new(&page, &nodes, &values)?;
-        page.packing = true;
-        let mut packed = Retained::new(&page, &nodes, &values)?;
-        for (item, new) in [(0, 7.45), (17, 35.25), (0, -0.65)] {
+        let packed_page = Page { keyed: Some(Default::default()), ..individual_page.clone() };
+        let mut individual = Retained::new(&individual_page, &nodes, &values)?;
+        let mut packed = Retained::new(&packed_page, &nodes, &values)?;
+        let initial = plan(&mut individual, &individual_page, text.clone())?;
+        let mut previous = individual.measured_boxes(&initial, nodes.len(), &wanted);
+        plan(&mut packed, &packed_page, text.clone())?;
+        for (item, new) in [(0, 7.45), (17, 35.25), (0, -0.65), (1, 12.5)] {
             values[item].transform.translation[0] = new;
-            for renderer in [&mut packed, &mut individual] {
-                assert!(renderer.write(&page, |i| nodes[i], &values, &[(item, change::TRANSLATION)])?);
+            for (renderer, page) in [(&mut packed, &packed_page), (&mut individual, &individual_page)] {
+                assert!(renderer.write(page, |i| nodes[i], &values, &[(item, change::TRANSLATION)])?);
             }
-            let a = plan(&mut individual, &page, text.clone())?;
-            let b = plan(&mut packed, &page, text.clone())?;
-            assert_eq!(b.items.iter().filter(|d| matches!(d, DrawItem::Body {paint: BodyPaint::Instances { .. }, ..})).count(), 1);
-            assert_eq!(a.items.iter().filter(|d| matches!(d, DrawItem::Body {..})).count(), nodes.len()-1);
-            assert_eq!(individual.measured_boxes(&a, nodes.len(), &wanted), packed.measured_boxes(&b, nodes.len(), &wanted));
+            let a = plan(&mut individual, &individual_page, text.clone())?;
+            let b = plan(&mut packed, &packed_page, text.clone())?;
+            let has_instances = |plan: &Plan| plan.items.iter().any(|draw| {
+                matches!(draw, DrawItem::Body { paint: BodyPaint::Instances { .. }, .. })
+            });
+            assert!(has_instances(&b), "packed plan after editing occurrence {item}");
+            assert!(!has_instances(&a) && a.items.iter().any(|draw| {
+                matches!(draw, DrawItem::Body { paint: BodyPaint::Solid, .. })
+            }), "individual plan after editing occurrence {item}");
+            let bounds = individual.measured_boxes(&a, nodes.len(), &wanted);
+            assert!(bounds.iter().all(Option::is_some));
+            assert_ne!(bounds[item], previous[item], "stale bounds after editing occurrence {item}");
+            assert_eq!(bounds, packed.measured_boxes(&b, nodes.len(), &wanted));
+            previous = bounds;
         }
         Ok(())
     }
@@ -4352,7 +4409,7 @@ mod tests {
                 let mut values = vec![Values { style_revision: 0, transform: v2::Transform::default(), visible: true, opacity: 1., path: None, texts: batches, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }; nodes.len()];
                 values[0].transform.scale = parent_scale;
                 values[0].transform.rotation = Some(glam::Quat::from_rotation_z(angle).to_array());
-                let page = Page { keyed: Default::default(), packing: false, size: [256, 128], scale, offset: [23., 45.], background: None, working: None };
+                let page = Page { keyed: Default::default(), size: [256, 128], scale, offset: [23., 45.], background: None, working: None };
                 let doc = document(&page, &nodes.iter().collect::<Vec<_>>(), &values).unwrap();
                 let effect = doc["nodes"].as_array().unwrap().iter()
                     .flat_map(|node| node["effects"].as_array().into_iter().flatten())
@@ -4422,7 +4479,7 @@ mod retained_world_tests {
 
     #[test]
     fn text_node_opacity_stays_outside_glyph_drawing() {
-        let page = Page { keyed: Default::default(), packing: false, size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         for filter in [Filter::default(), parse_filter("drop-shadow(8px 4px 0px red)").unwrap()] {
             let node = Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter,
                 kind: Kind::Text { size: [160., 120.], programmed: false } };
@@ -4457,7 +4514,7 @@ mod retained_world_tests {
     /// into that row, and the canvas is not lowered again.
     #[test]
     fn a_text_filter_that_keeps_its_form_is_written_into_its_group_row() {
-        let page = Page { keyed: Default::default(), packing: false, size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let text = |filter: &str| Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: parse_filter(filter).unwrap(),
             kind: Kind::Text { size: [160., 120.], programmed: false } };
         let mut values = vec![Values { style_revision: 0, transform: Default::default(), visible: true, opacity: 1.,
@@ -4491,7 +4548,7 @@ mod retained_world_tests {
             nodes[1].clip_path=Some(0); nodes[2].clip_path=Some(0);
             let mut values = vec![Values {style_revision:0,transform:Default::default(),visible:true,opacity:1.,
                 path:Some(path.values),texts:0,text_composition:Vec::new(),world:None,text_revision:0,text_paint_revisions:Default::default()};4];
-            let page=Page { keyed: Default::default(), packing: false,size:[64,64],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
+            let page=Page { keyed: Default::default(), size:[64,64],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
             let mut retained=Retained::new(&page,&nodes.iter().collect::<Vec<_>>(),&values).unwrap();
             let copies:Vec<u32>=retained.bindings.list.iter().filter(|b| matches!(b.field,BoundField::Geometry))
                 .map(|b| b.row).collect();
@@ -4538,7 +4595,7 @@ mod retained_world_tests {
 
     #[test]
     fn background_changes_keep_the_installed_page_current() {
-        let mut page = Page { keyed: Default::default(), packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let mut page = Page { keyed: Default::default(), size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let mut retained = Retained::new(&page, &[], &[]).unwrap();
         for background in [Some([1., 0., 0., 0.5]), Some([0., 0., 1., 1.]), None] {
             page.background = background;
@@ -4552,7 +4609,7 @@ mod retained_world_tests {
         let node = Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(),
             kind: Kind::World { bounds: [0., 0., 64., 64.] } };
         let nodes = [&node];
-        let page = Page { keyed: Default::default(), packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let mut values = vec![Values { style_revision: 0, transform: Default::default(), visible: true, opacity: 1.,
             path: None, texts: 0, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }];
         let mut retained = Retained::new(&page, &nodes, &values).unwrap();

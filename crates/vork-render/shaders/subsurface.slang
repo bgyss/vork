@@ -1,3 +1,4 @@
+import loop_bound;
 #ifndef VORK_COMPOSITE
 #define VORK_COMPOSITE 0
 #endif
@@ -43,7 +44,10 @@ void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {
     if (probe_range.x>=end) {return;}
     let layout=SlotLayout(w*h,uint(frame.sampling.w));let pixel=tid.y*w+tid.x;
     var color=float3(0.);var ambient=float3(0.);
-    for (var at=layout.first(slots,pixel);at!=0xffffffffu;at=layout.next(slots,pixel,at)) {
+    let pool=layout.pool_size(slots);
+    let limit=REG_VISIBILITY_SLOTS+pool;
+    for(uint at=layout.first(slots,pixel,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,pixel,at,pool),visits++) {
+        if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_DIFFUSION_RECEIVERS)) break;
         let base=layout.record(at)*REG_SUBSURFACE_ACCUMULATION_WORDS;
         var sum=float3(0.);var ambient_sum=float3(0.);var weights=float3(0.);
         if (probe_range.x!=0u) {

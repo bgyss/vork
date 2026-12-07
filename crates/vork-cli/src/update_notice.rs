@@ -7,11 +7,13 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-const DAY: u64 = 24 * 60 * 60;
-const LIMIT: u64 = 64 * 1024;
+use vork_limits::update_notice::{
+    MAX_REASON_CHARS, MAX_REDIRECTS, MAX_RESPONSE_BYTES, MAX_VERSION_BYTES, REFRESH_SECONDS,
+    REQUEST_TIMEOUT,
+};
 const WORKER: &str = "--internal-update-notice-worker";
 const REGISTRY: &str = "https://registry.npmjs.org/@voyager-so/vork/latest";
 
@@ -74,18 +76,18 @@ fn now() -> u64 {
 }
 fn read(file: &mut File) -> Option<Cache> {
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > LIMIT {
+    file.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
 }
 fn fresh(cache: &Cache, time: u64) -> bool {
-    cache.checked > 0 && time.saturating_sub(cache.checked) < DAY
+    cache.checked > 0 && time.saturating_sub(cache.checked) < REFRESH_SECONDS
 }
 fn notice(cache: &Cache, installed: &str, command: &str) -> Option<String> {
     let release = cache.release.as_ref()?;
-    if release.version.len() > 128 {
+    if release.version.len() > MAX_VERSION_BYTES {
         return None;
     }
     let latest = semver::Version::parse(&release.version).ok()?;
@@ -109,7 +111,7 @@ fn notice(cache: &Cache, installed: &str, command: &str) -> Option<String> {
                 c
             }
         })
-        .take(240)
+        .take(MAX_REASON_CHARS)
         .collect();
     let heading = if release.advice.regression {
         "Upgrade recommended (regression fix)"
@@ -247,26 +249,25 @@ fn fetch() -> std::io::Result<Option<Release>> {
     // No auth, identifiers, scene data or installed-version headers. No redirects
     // or retries; a fixed package metadata request with a fixed user-agent only.
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
+        .timeout_global(Some(REQUEST_TIMEOUT))
         .https_only(true)
-        .max_redirects(0)
+        .max_redirects(MAX_REDIRECTS)
         .user_agent("vork-update-notifier")
         .build()
         .into();
     let mut response = agent.get(REGISTRY).call().map_err(std::io::Error::other)?;
+    read_registry_response(response.body_mut().as_reader()).map(Some)
+}
+fn read_registry_response(reader: impl Read) -> std::io::Result<Release> {
     let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
+    reader.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "update registry response exceeds size limit",
+            format!("update registry response exceeds its size limit of {MAX_RESPONSE_BYTES} bytes"),
         ));
     }
-    parse_release(&bytes).map(Some).ok_or_else(|| {
+    parse_release(&bytes).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid update registry response",
@@ -274,11 +275,8 @@ fn fetch() -> std::io::Result<Option<Release>> {
     })
 }
 fn parse_release(bytes: &[u8]) -> Option<Release> {
-    if bytes.len() as u64 > LIMIT {
-        return None;
-    }
     let mut release: Release = serde_json::from_slice(bytes).ok()?;
-    if release.version.len() > 128 {
+    if release.version.len() > MAX_VERSION_BYTES {
         return None;
     }
     let version = semver::Version::parse(&release.version).ok()?;
@@ -287,7 +285,7 @@ fn parse_release(bytes: &[u8]) -> Option<Release> {
     }
     // Persist only bounded data, so a large registry reason cannot make our own
     // cache unreadable and accidentally defeat the daily attempt timestamp.
-    release.advice.reason = release.advice.reason.chars().take(240).collect();
+    release.advice.reason = release.advice.reason.chars().take(MAX_REASON_CHARS).collect();
     Some(release)
 }
 fn save(file: &mut File, cache: &Cache) -> std::io::Result<()> {
@@ -388,10 +386,10 @@ mod tests {
     fn fetch_failure_is_reported_and_throttled() {
         let path =
             std::env::temp_dir().join(format!("vork-update-fetch-error-{}", std::process::id()));
-        let result = super::refresh(&path, DAY, || Err(std::io::Error::other("offline")));
+        let result = super::refresh(&path, REFRESH_SECONDS, || Err(std::io::Error::other("offline")));
         assert_eq!(refresh_message(&result), "failed: offline");
         assert_eq!(
-            refresh(&path, DAY + 1, || panic!("failed attempts throttled")).unwrap(),
+            refresh(&path, REFRESH_SECONDS + 1, || panic!("failed attempts throttled")).unwrap(),
             Refresh::Fresh
         );
         fs::remove_file(path).unwrap();
@@ -440,7 +438,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vork-update-fork-{}", std::process::id()));
         let mut child = None;
         assert_eq!(
-            refresh(&path, DAY, || {
+            refresh(&path, REFRESH_SECONDS, || {
                 child = Some(Forked::holding_descriptors());
                 parse_release(br#"{"version":"999.0.0"}"#)
             })
@@ -449,7 +447,7 @@ mod tests {
         );
         let mut fetched = 0;
         assert_eq!(
-            refresh(&path, DAY * 2, || {
+            refresh(&path, REFRESH_SECONDS * 2, || {
                 fetched += 1;
                 None
             })
@@ -457,12 +455,12 @@ mod tests {
             Refresh::Refreshed
         );
         assert_eq!(
-            refresh(&path, DAY * 2 + 1, || panic!("fresh cache")).unwrap(),
+            refresh(&path, REFRESH_SECONDS * 2 + 1, || panic!("fresh cache")).unwrap(),
             Refresh::Fresh
         );
         assert_eq!(fetched, 1);
         let cache = read(&mut File::open(&path).unwrap()).unwrap();
-        assert_eq!(cache.checked, DAY * 2);
+        assert_eq!(cache.checked, REFRESH_SECONDS * 2);
         assert!(notice(&cache, "0.5.0", "upgrade").is_none());
         drop(child);
         fs::remove_file(path).unwrap();
@@ -503,8 +501,8 @@ mod tests {
         let fake = || {
             parse_release(br#"{"version":"0.5.2","vorkUpdate":{"reason":"fixes black frames\nWindows\u001b","regression":true}}"#)
         };
-        refresh(&path, DAY, fake).unwrap();
-        refresh(&path, DAY + 1, || {
+        refresh(&path, REFRESH_SECONDS, fake).unwrap();
+        refresh(&path, REFRESH_SECONDS + 1, || {
             panic!("network must not run within a day")
         })
         .unwrap();
@@ -525,8 +523,8 @@ mod tests {
             )
             .is_none()
         );
-        refresh(&path, DAY * 2, || None).unwrap();
-        refresh(&path, DAY * 2 + 1, || panic!("offline attempts throttled")).unwrap();
+        refresh(&path, REFRESH_SECONDS * 2, || None).unwrap();
+        refresh(&path, REFRESH_SECONDS * 2 + 1, || panic!("offline attempts throttled")).unwrap();
         assert!(
             notice(
                 &read(&mut File::open(&path).unwrap()).unwrap(),
@@ -541,7 +539,7 @@ mod tests {
     fn development_builds_follow_semver_precedence() {
         for (version, shows_notice) in [("0.7.0", false), ("0.8.0", true), ("0.8.1", true)] {
             let cache = Cache {
-                checked: DAY,
+                checked: REFRESH_SECONDS,
                 release: Some(Release {
                     version: version.into(),
                     advice: Advice::default(),
@@ -560,7 +558,7 @@ mod tests {
         assert!(!enabled(false, true));
         for version in ["garbage", "0.5.2-beta.1", "0.4.0"] {
             let cache = Cache {
-                checked: DAY,
+                checked: REFRESH_SECONDS,
                 release: Some(Release {
                     version: version.into(),
                     advice: Advice::default(),
@@ -570,14 +568,39 @@ mod tests {
         }
         assert!(fresh(
             &Cache {
-                checked: DAY * 2,
+                checked: REFRESH_SECONDS * 2,
                 release: None
             },
-            DAY
+            REFRESH_SECONDS
         ));
     }
     #[test]
-    fn registry_responses_are_validated_and_bounded() {
+    fn registry_body_read_enforces_size_with_specific_error() {
+        // Use the existing wire limit as an independent boundary witness.
+        let mut body = br#"{"version":"0.5.2"}"#.to_vec();
+        body.resize(64 * 1024, b' ');
+        assert_eq!(
+            read_registry_response(body.as_slice()).unwrap().version,
+            "0.5.2"
+        );
+
+        body.push(b' ');
+        let Err(error) = read_registry_response(body.as_slice()) else {
+            panic!("oversized registry response was accepted");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "update registry response exceeds its size limit of 65536 bytes"
+        );
+
+        let Err(error) = read_registry_response(b"bad".as_slice()) else {
+            panic!("malformed registry response was accepted");
+        };
+        assert_eq!(error.to_string(), "invalid update registry response");
+    }
+    #[test]
+    fn registry_release_fields_are_validated_and_bounded() {
         for bytes in [
             b"bad".as_slice(),
             br#"{"version":"not-semver"}"#,
@@ -601,7 +624,7 @@ mod tests {
         let release: Release = serde_json::from_str(r#"{"version":"0.5.2"}"#).unwrap();
         let line = notice(
             &Cache {
-                checked: DAY,
+                checked: REFRESH_SECONDS,
                 release: Some(release),
             },
             "0.5.0",
@@ -647,7 +670,7 @@ mod tests {
         assert!(
             notice(
                 &Cache {
-                    checked: DAY,
+                    checked: REFRESH_SECONDS,
                     release: Some(release)
                 },
                 "0.5.0",
@@ -659,10 +682,10 @@ mod tests {
     #[test]
     fn malformed_and_oversized_cache_recovers_without_network_in_test() {
         let path = std::env::temp_dir().join(format!("vork-update-bad-{}", std::process::id()));
-        for bytes in [b"bad json".to_vec(), vec![b' '; LIMIT as usize + 1]] {
+        for bytes in [b"bad json".to_vec(), vec![b' '; MAX_RESPONSE_BYTES as usize + 1]] {
             fs::write(&path, bytes).unwrap();
             assert!(read(&mut File::open(&path).unwrap()).is_none());
-            refresh(&path, DAY, || {
+            refresh(&path, REFRESH_SECONDS, || {
                 serde_json::from_str(r#"{"version":"0.5.2"}"#).ok()
             })
             .unwrap();
@@ -683,7 +706,7 @@ mod tests {
         let file = File::create(&path).unwrap();
         file.lock().unwrap();
         let lock = RefreshLock(file);
-        let result = refresh(&path, DAY, || panic!("locked cache must not fetch"));
+        let result = refresh(&path, REFRESH_SECONDS, || panic!("locked cache must not fetch"));
         assert_eq!(result.as_ref().unwrap(), &Refresh::Busy);
         assert_eq!(
             refresh_message(&result),
@@ -694,7 +717,7 @@ mod tests {
         ))))
         .map(|_| Refresh::Refreshed);
         assert_eq!(refresh_message(&result), "failed: lock failure");
-        assert!(refresh(&path.join("impossible"), DAY, || panic!()).is_err());
+        assert!(refresh(&path.join("impossible"), REFRESH_SECONDS, || panic!()).is_err());
         drop(lock);
         fs::remove_file(path).unwrap();
     }

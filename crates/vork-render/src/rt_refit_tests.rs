@@ -409,10 +409,12 @@ fn opaque_material_sides_use_hardware_traversal() -> anyhow::Result<()> {
     let mut slot=installed.create_frame_slot(&r,crate::ReadbackPrecision::Float)?;
     installed.render_frame(&r,&mut slot,0.)?;
     let source=r#"
+import loop_bound;
+import vork_constants;
 [[vk::binding(0,0)]] RaytracingAccelerationStructure scene;
 [[vk::binding(1,0)]] RWStructuredBuffer<uint> result;
 [shader("compute")][numthreads(1,1,1)] void numerical_test() {
-for(uint mode=0u;mode<2u;mode++) {
+for(uint mode=0u;mode<3u;mode++) {
 for(uint i=0u;i<4u;i++) {
     bool front=(i&1u)==0u;
     RayDesc ray;ray.Origin=float3(i<2u ? -2. : 2.,0.,front ? 1. : -1.);
@@ -420,22 +422,32 @@ for(uint i=0u;i<4u;i++) {
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(scene,mode==0u ? RAY_FLAG_NONE : RAY_FLAG_FORCE_NON_OPAQUE,255u,ray);
     uint candidates=0u;
-    while(query.Proceed()) {candidates++;query.CommitNonOpaqueTriangleHit();}
+    let limit=mode==2u ? 0u : REG_RAY_QUERY_CANDIDATE_ALLOWANCE;
+    for(;query.Proceed();candidates++) {
+        if(loop_exhausted(candidates,limit,REG_LOOP_SITE_GEOMETRIC_TRACE)) {query.Abort();break;}
+        query.CommitNonOpaqueTriangleHit();
+    }
     result[8u*mode+2u*i]=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT ? 1u : 0u;
     result[8u*mode+2u*i+1u]=candidates;
 }
 }
 }"#;
     let entries=[layout_entries(0,wgpu::ShaderStages::COMPUTE)[0],pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
-    let pipeline=crate::medium::test_pipeline_defines(&r,source,&Default::default(),&entries,(1,1,1),&[])?;
-    let output=init(&r.device,"hardware side results",bytemuck::cast_slice(&[0u32;16]),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
-    let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:64,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-    let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,slot.rays.as_ref().unwrap().tlas.as_binding()),entry(1,output.as_entire_binding())]});
+    let (pipeline,errors)=crate::medium::test_loop_pipeline(&r,source,&Default::default(),&entries,(1,1,1))?;
+    let output=init(&r.device,"hardware side results",bytemuck::cast_slice(&[0u32;24]),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
+    let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:104,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+    let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,slot.rays.as_ref().unwrap().tlas.as_binding()),entry(1,output.as_entire_binding()),entry(2,errors.as_entire_binding())]});
     let mut encoder=r.device.create_command_encoder(&Default::default());
     {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&group,&[]);pass.dispatch_workgroups(1,1,1);}
-    encoder.copy_buffer_to_buffer(&output,0,&readback,0,64);r.queue.submit([encoder.finish()]);
+    encoder.copy_buffer_to_buffer(&output,0,&readback,0,96);
+    encoder.copy_buffer_to_buffer(&errors,0,&readback,96,4);
+    encoder.copy_buffer_to_buffer(&errors,u64::from(vork_slang::registry::LOOP_SITE_WORD)*4,&readback,100,4);
+    r.queue.submit([encoder.finish()]);
     let (tx,rx)=std::sync::mpsc::channel();readback.map_async(wgpu::MapMode::Read,..,move |value| {tx.send(value).unwrap();});r.wait(None)?;rx.recv()??;
     let data=readback.get_mapped_range(..);
-    assert_eq!(bytemuck::cast_slice::<u8,u32>(&data),[1,0,0,0,1,0,1,0, 1,1,0,0,1,1,1,1],"single front/back and double front/back must preserve facing in both traversal modes; forced nonopaque must yield every accepted triangle");
+    let words=bytemuck::cast_slice::<u8,u32>(&data);
+    assert_eq!(words[..16],[1,0,0,0,1,0,1,0, 1,1,0,0,1,1,1,1],"single front/back and double front/back must preserve facing in both traversal modes; forced nonopaque must yield every accepted triangle");
+    assert_eq!(words[16..24],[0;8],"zero candidate budget must stop before a commit");
+    assert_eq!(words[24..],[vork_slang::registry::LOOP_EXHAUSTED,vork_slang::registry::LOOP_SITE_GEOMETRIC_TRACE]);
     Ok(())
 }

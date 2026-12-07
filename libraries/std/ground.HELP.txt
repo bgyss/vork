@@ -1,0 +1,5 @@
+std/ground adds world-space weathering to terrain tint. Steep faces show
+more mineral breakup and lower roughness. The pattern samples all three
+world coordinates, including height.
+tint reads a linear RGB attribute. For a mesh with vertex colors, use
+"inputs":{"tint":{"attribute":"COLOR_0"}}.

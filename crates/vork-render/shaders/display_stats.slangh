@@ -1,9 +1,9 @@
 // Exposure report: alpha-weighted clipped/near-black counts, luma sum, coverage
-// and processed-pixel count of the final display image, each a 64-bit counter of
-// two 32-bit words (portable atomics). The
+// and counts of processed pixels and pixels below full coverage, each a 64-bit
+// counter of two 32-bit words (portable atomics). The
 // including shader imports vork_constants, declares `counters` and reads its display image.
 
-groupshared uint group_counts[5];
+groupshared uint group_counts[REG_EXPOSURE_SLOTS];
 
 void add_wide(uint word, uint value) {
     uint previous;
@@ -11,22 +11,25 @@ void add_wide(uint word, uint value) {
     if (previous > 0xffffffffu - value) InterlockedAdd(counters[word + 1u], 1u);
 }
 void begin(uint lane) {
-    if (lane < 5u) group_counts[lane] = 0u;
+    if (lane < REG_EXPOSURE_SLOTS) group_counts[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
 }
 void count(float4 rgba) {
-    InterlockedAdd(group_counts[4], 1u);
+    InterlockedAdd(group_counts[REG_EXPOSURE_PROCESSED_SLOT], 1u);
     float3 c = rgba.rgb;
     // RGBA8 coverage: even 64 * 255 * 65535 fits a group-local uint.
     uint weight = uint(round(saturate(rgba.a) * 255.));
-    InterlockedAdd(group_counts[3], weight);
+    InterlockedAdd(group_counts[REG_EXPOSURE_COVERAGE_SLOT], weight);
+    if (weight < 255u) InterlockedAdd(group_counts[REG_EXPOSURE_UNCOVERED_SLOT], 1u);
     // Rec.709 luma of the display-encoded values.
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    if (max(c.r, max(c.g, c.b)) >= REG_EXPOSURE_CLIPPED) InterlockedAdd(group_counts[0], weight);
-    if (luma < REG_EXPOSURE_NEAR_BLACK) InterlockedAdd(group_counts[1], weight);
-    InterlockedAdd(group_counts[2], uint(round(saturate(luma) * REG_EXPOSURE_LUMA_SCALE)) * weight);
+    if (max(c.r, max(c.g, c.b)) >= REG_EXPOSURE_CLIPPED) InterlockedAdd(group_counts[REG_EXPOSURE_CLIPPED_SLOT], weight);
+    if (luma < REG_EXPOSURE_NEAR_BLACK) InterlockedAdd(group_counts[REG_EXPOSURE_NEAR_BLACK_SLOT], weight);
+    InterlockedAdd(group_counts[REG_EXPOSURE_LUMA_SLOT], uint(round(saturate(luma) * REG_EXPOSURE_LUMA_SCALE)) * weight);
 }
 void end(uint lane) {
     GroupMemoryBarrierWithGroupSync();
-    if (lane < 5u && group_counts[lane] != 0u) add_wide(2u * lane, group_counts[lane]);
+    if (lane < REG_EXPOSURE_SLOTS && group_counts[lane] != 0u) {
+        add_wide(REG_EXPOSURE_WORDS_PER_SLOT * lane, group_counts[lane]);
+    }
 }

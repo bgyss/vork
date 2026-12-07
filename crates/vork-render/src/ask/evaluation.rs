@@ -11,7 +11,7 @@ use std::{
 use vork_scene::{Node, NodeKind, Scene, v2};
 
 /// The renderer's CPU inputs, with no material installation or device resources.
-pub(super) struct CpuScene {
+pub(crate) struct CpuScene {
     pub opened: crate::footage::Opened,
     pub scene: Arc<Scene>,
     pub base: PathBuf,
@@ -26,13 +26,20 @@ pub(super) struct CpuScene {
     input_defaults: RefCell<BTreeMap<String, BTreeMap<String, Option<Value>>>>,
 }
 
-pub(super) struct Imported {
-    pub root: usize,
+#[cfg(test)]
+thread_local! {
+    /// CPU inputs this thread decoded.
+    pub(crate) static CPU_SCENES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CPU_POSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct Imported {
     pub document: gltf::Document,
+    pub material_slots: import::bindings::MaterialSlots,
     pub buffers: Vec<gltf::buffer::Data>,
 }
 
-pub(super) struct Pose {
+pub(crate) struct Pose {
     pub nodes: Vec<EvalNode>,
     pub worlds: Vec<Mat4>,
     pub samples: animation::Samples,
@@ -82,16 +89,26 @@ pub(super) fn load(path: &Path) -> Result<Scene> {
 impl CpuScene {
     pub fn new(mut scene: Arc<Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<&Scene>) -> Result<Self> {
         ensure!(!scene.is_canvas(), "ask: answers about a 2D canvas are not built yet");
+        #[cfg(test)]
+        CPU_SCENES.with(|count| count.set(count.get() + 1));
         // Keep authored fields in query answers. Only I/O uses the bound paths.
-        let resources = resources.unwrap_or(&scene);
-        let buffers = buffers::SceneBuffers::decode(resources, base)?;
+        let buffers = buffers::SceneBuffers::decode(resources.unwrap_or(&scene), base)?;
         let mut nodes = Vec::new();
         let mut files = Vec::new();
-        flatten(&scene.nodes, &resources.nodes, None, &mut nodes, &mut files);
-        let mut animation = animation::Plan::compile_in(resources, base, Some(&buffers.data), &opened)?;
+        let mut animation = {
+            // Bind only the enclosing world's nodes and tracks, as render does.
+            let world = scene.has_composition_parts().then(|| scene.without_compositions()).transpose()?;
+            let bound_world = resources.filter(|_| world.is_some())
+                .map(Scene::without_compositions).transpose()?;
+            let source = world.as_deref().unwrap_or(&scene);
+            let bound = bound_world.as_deref().or(resources).unwrap_or(source);
+            flatten(&source.nodes, &bound.nodes, None, &mut nodes, &mut files);
+            animation::seed_morph_weights(source, &mut nodes);
+            animation::Plan::compile_in(bound, base, Some(&buffers.data), &opened)?
+        };
         let mut assets = Vec::new();
         let mut imports = Vec::new();
-        let mut cache = animation::SourceCache::default();
+        let mut cache = animation::SourceCache::new(opened.files.clone());
         for (root, file) in files {
             let NodeKind::Asset { nodes: overrides, .. } = &nodes[root].node.kind else { unreachable!() };
             let path = base.join(&file);
@@ -100,12 +117,21 @@ impl CpuScene {
                 crate::splats::inspect(&path)?;
                 continue;
             }
-            let gltf = import::open(&path)?;
+            let clips: Vec<_> = animation.clips_for_asset(&nodes[root].node.name).collect();
+            let gltf = if import::usd::is_file(&path) {
+                import::open_for_install(&path, Some(&opened.files), clips.iter().any(|(_, clip)| clip.file.is_none()))?
+            } else {
+                import::open(&path)?
+            };
+            let selected = import::SelectedNodes::new(&gltf.document)?;
+            if buffers::subtree_placement(&nodes, root).is_some() {
+                buffers::validate_subtree_asset(&nodes, root, &gltf.document, &selected)?;
+            }
+            let material_slots = import::bindings::MaterialSlots::new(&nodes[root].node.kind, Some(&gltf.document))?;
             let mut resolved = overrides.clone();
             import::identity::bind_node_overrides(&gltf.document, import::fbx::is_file(&path), &mut resolved)?;
             let overrides = &resolved;
             let payload = import::buffers(&gltf.document, path.parent(), gltf.blob)?;
-            let clips: Vec<_> = animation.clips_for_asset(&nodes[root].node.name).collect();
             let asset =
                 animation::Asset::cached(&gltf.document, &payload, &clips, base, &file, &mut cache)?;
             let asset = asset.register_native(
@@ -114,17 +140,14 @@ impl CpuScene {
                 &nodes[root].node.name,
                 assets.len(),
                 overrides,
-            )?;
-            let prefix = if nodes[root].node.name.is_empty() {
-                format!("#{root}")
-            } else {
-                nodes[root].node.name.clone()
-            };
+            )?.bind_rig(&gltf.document,root,&nodes[root].node)?;
+            let prefix = import::identity::scene_prefix(&nodes[root].node.name, root);
             let names = import::identity::scene_names(&gltf.document, import::fbx::is_file(&path), &prefix)?;
             // Share the renderer's imported camera and light conversion, including its names and optics.
             let mut embedded = Vec::new();
-            lights::import(
+            lights::import_selected(
                 &gltf.document,
+                &selected,
                 root,
                 assets.len(),
                 nodes[root].world,
@@ -137,20 +160,16 @@ impl CpuScene {
                 .into_iter()
                 .map(|n| (n.embedded.unwrap().1, n))
                 .collect();
-            let mut mapping = HashMap::new();
-            fn visit(
-                node: gltf::Node<'_>,
-                parent: usize,
-                root: usize,
-                asset: usize,
-                names: &[String],
-                special: &mut HashMap<usize, EvalNode>,
-                mapping: &mut HashMap<usize, usize>,
-                out: &mut Vec<EvalNode>,
-            ) -> Result<()> {
-                let index = out.len();
+            let asset_index = assets.len();
+            // Evaluated indices of the current node's ancestors, one per depth.
+            let mut ancestors: Vec<usize> = Vec::new();
+            for (node, depth) in selected.nodes(&gltf.document) {
+                ancestors.truncate(depth);
+                let parent = ancestors.last().copied().unwrap_or(root);
+                let index = nodes.len();
                 let name = &names[node.index()];
-                let (translation, rotation, scale) = node.transform().decomposed();
+                // The same canonical locals binding and playback read.
+                let local = animation::fk::gltf_local(&node).local;
                 let mut evaluated = if let Some(n) = special.remove(&node.index()) {
                     n
                 } else {
@@ -160,44 +179,19 @@ impl CpuScene {
                         world: Mat4::IDENTITY,
                         dynamic: true,
                         camera: None,
-                        embedded: Some((asset, node.index(), root, None)),
+                        embedded: Some((asset_index, node.index(), root, None)),
                     }
                 };
-                evaluated.node.transform = vork_scene::Transform {
-                    translation,
-                    rotation: Some(rotation),
-                    scale,
-                };
+                evaluated.node.transform = local;
                 evaluated.parent = Some(parent);
                 evaluated.dynamic = true;
-                out.push(evaluated);
-                mapping.insert(node.index(), index);
-                for child in node.children() {
-                    visit(child, index, root, asset, names, special, mapping, out)?;
-                }
-                Ok(())
-            }
-            let selected = gltf
-                .document
-                .default_scene()
-                .or_else(|| gltf.document.scenes().next())
-                .context("glTF has no scene")?;
-            for node in selected.nodes() {
-                visit(
-                    node,
-                    root,
-                    root,
-                    assets.len(),
-                    &names,
-                    &mut special,
-                    &mut mapping,
-                    &mut nodes,
-                )?;
+                nodes.push(evaluated);
+                ancestors.push(index);
             }
             assets.push(asset);
             imports.push(Imported {
-                root,
                 document: gltf.document,
+                material_slots,
                 buffers: payload,
             });
         }
@@ -296,7 +290,9 @@ impl CpuScene {
             )?;
         }
         animation.mark_nodes(&mut nodes, 0)?;
+        buffers::validate_subtree_placement_tracks(&nodes, &animation)?;
         let targets = targets::Plan::compile(&mut nodes)?;
+        for asset in &mut assets {asset.bind_rig_inputs(&targets);}
         Ok(Self {
             opened,
             scene,
@@ -330,18 +326,29 @@ impl CpuScene {
     }
 
     pub fn sample(&self, request: &vork_time::Request) -> Result<Pose> {
+        self.sample_with_rig_misses(request, None)
+    }
+
+    pub fn sample_with_rig_misses(
+        &self,
+        request: &vork_time::Request,
+        misses: Option<&mut animation::ik::Misses>,
+    ) -> Result<Pose> {
+        #[cfg(test)]
+        CPU_POSES.with(|count| count.set(count.get() + 1));
         let mut samples = self.animation.samples();
         let mut values = values::sample_storage(&self.nodes);
         let mut worlds = self.nodes.iter().map(|n| n.world).collect::<Vec<_>>();
-        values::sample_pose_inputs(
+        values::sample_pose_inputs_with_rig_misses(
             &self.nodes,
             &self.assets,
             &self.animation,
             &self.targets,
-            request.clone(),
+            request,
             &mut samples,
             &mut values,
             &mut worlds,
+            misses,
         )?;
         self.animation
             .apply_render(&mut samples, &self.scene.render);
@@ -356,7 +363,7 @@ impl CpuScene {
             .map(|(n, original)| n.unwrap_or_else(|| original.clone()))
             .collect();
         for (asset, source) in self.assets.iter().enumerate() {
-            let transforms = source.local_transforms_with_plan(&samples, &self.animation);
+            let transforms = source.scene_locals(&samples, &self.animation,&worlds,&nodes[source.owner].node);
             for node in &mut nodes {
                 if let Some((owner, local, _, _)) = node.embedded {
                     if owner == asset {
@@ -412,19 +419,22 @@ impl CpuScene {
         })
     }
 
-    pub fn node(&self, name: &str) -> Result<usize> {
-        let found: Vec<_> = self
-            .nodes
+    pub(super) fn node_indices<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.node.name == name)
+            .filter(move |(_, n)| n.node.name == name)
             .map(|(i, _)| i)
-            .collect();
+    }
+
+    pub fn node(&self, name: &str) -> Result<usize> {
+        let mut matches = self.node_indices(name);
+        let first = matches.next();
         ensure!(
-            found.len() == 1,
+            first.is_some() && matches.next().is_none(),
             "ask: node {name:?} must name exactly one node"
         );
-        Ok(found[0])
+        Ok(first.unwrap())
     }
 
     pub fn sample_offset(&self, request: &vork_time::Request, offset: f32) -> Result<Pose> {
@@ -476,3 +486,7 @@ impl CpuScene {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "evaluation_rig_tests.rs"]
+mod rig_tests;

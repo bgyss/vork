@@ -1,4 +1,5 @@
 //! Canvas paint source revisions, frame publications and sampler slots.
+use std::io::Write as _;
 use crate::{
     animation,
     footage::{self, Source},
@@ -227,7 +228,7 @@ impl FrameSource {
         let pixels = match &mut *source {
             Source::Video(video) => {
                 if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
-                    eprintln!("canvas movie deep ordinal={index}");
+                    let _ = writeln!(std::io::stderr(), "canvas movie deep ordinal={index}");
                 }
                 RawPixels::Movie(video.frame_publication(index, limit)?)
             }
@@ -598,8 +599,8 @@ pub(crate) fn pack_levels(mut level: image::Rgba32FImage, mipmapped: bool) -> Ve
     loop {
         for pair in level.as_raw().chunks_exact(2) {
             words.push(
-                u32::from(half::f16::from_f32(pair[0]).to_bits())
-                    | u32::from(half::f16::from_f32(pair[1]).to_bits()) << 16,
+                u32::from(crate::texture_source::media_half(pair[0]).to_bits())
+                    | u32::from(crate::texture_source::media_half(pair[1]).to_bits()) << 16,
             );
         }
         let (width, height) = level.dimensions();
@@ -614,19 +615,29 @@ pub(crate) fn pack_levels(mut level: image::Rgba32FImage, mipmapped: bool) -> Ve
             };
             let (left, right) = footprint(x, width, w);
             let (top, bottom) = footprint(y, height, h);
-            let mut sum = [0.; 4];
+            let mut sums = [(0.0_f64, 0.0_f64); 4];
             for sy in top.floor() as u32..(bottom.ceil() as u32).min(height) {
                 for sx in left.floor() as u32..(right.ceil() as u32).min(width) {
-                    let area = ((f64::from(sx + 1).min(right) - f64::from(sx).max(left))
-                        * (f64::from(sy + 1).min(bottom) - f64::from(sy).max(top)))
-                        as f32;
-                    for (s, v) in sum.iter_mut().zip(level.get_pixel(sx, sy).0) {
-                        *s += v * area;
+                    let area = (f64::from(sx + 1).min(right) - f64::from(sx).max(left))
+                        * (f64::from(sy + 1).min(bottom) - f64::from(sy).max(top));
+                    for ((sum, correction), v) in sums.iter_mut().zip(level.get_pixel(sx, sy).0) {
+                        let term = f64::from(v) * area;
+                        let next = *sum + term;
+                        // An infinite sum already has its IEEE result. Its residual
+                        // would subtract infinities and turn a signed infinity into NaN.
+                        if next.is_finite() {
+                            *correction += if sum.abs() >= term.abs() {
+                                (*sum - next) + term
+                            } else {
+                                (term - next) + *sum
+                            };
+                        }
+                        *sum = next;
                     }
                 }
             }
-            let area = ((right - left) * (bottom - top)) as f32;
-            image::Rgba(sum.map(|v| v / area))
+            let area = (right - left) * (bottom - top);
+            image::Rgba(sums.map(|(sum, correction)| ((sum + correction) / area) as f32))
         });
     }
 }
@@ -634,6 +645,19 @@ pub(crate) fn pack_levels(mut level: image::Rgba32FImage, mipmapped: bool) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_paint_texels_saturate_at_half_range() {
+        let level = image::Rgba32FImage::from_pixel(2, 1, image::Rgba([100_000., -80_000., 4., 1.]));
+        let words = pack_levels(level, true);
+        assert_eq!(words.len(), 6);
+        for pixel in words.chunks_exact(2) {
+            assert_eq!(half::f16::from_bits(pixel[0] as u16), half::f16::MAX);
+            assert_eq!(half::f16::from_bits((pixel[0] >> 16) as u16), half::f16::MIN);
+            assert_eq!(half::f16::from_bits(pixel[1] as u16).to_f32(), 4.);
+            assert_eq!(half::f16::from_bits((pixel[1] >> 16) as u16).to_f32(), 1.);
+        }
+    }
 
     #[test]
     fn pinned_sources_share_frames_across_readers_and_replacement_gets_new_pixels() -> Result<()> {
@@ -663,4 +687,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn nonfinite_hdr_mip_matches_uncompensated_mean() {
+        for (a, b) in [
+            (f32::INFINITY, 1.),
+            (f32::NEG_INFINITY, 2.),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (f32::NAN, 3.),
+            (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        ] {
+            for samples in [[a, b], [b, a]] {
+                let level = image::Rgba32FImage::from_fn(2, 1, |x, _| {
+                    image::Rgba([samples[x as usize], 0., 0., 1.])
+                });
+                let mip = pack_levels(level, true)[4];
+                let actual = half::f16::from_bits(mip as u16).to_f32();
+                let expected = (samples[0] + samples[1]) / 2.;
+                assert!(
+                    actual == expected || (actual.is_nan() && expected.is_nan()),
+                    "{samples:?} produced {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_hdr_mip_keeps_small_channels_after_cancellation() {
+        let large = 2_f32.powi(60);
+        for order in [[0, 1, 2], [2, 1, 0], [0, 2, 1], [1, 0, 2]] {
+            let red = [large, 3., -large];
+            let green = [-f32::MAX, -12., f32::MAX];
+            let level = image::Rgba32FImage::from_fn(1, 3, |_, y| {
+                let i = order[y as usize];
+                image::Rgba([red[i], green[i], 0., 1.])
+            });
+            let mip = pack_levels(level, true)[6];
+            let mean = [mip as u16, (mip >> 16) as u16]
+                .map(|bits| half::f16::from_bits(bits).to_f32());
+            assert_eq!(mean, [1., -4.], "sample order {order:?}");
+        }
+    }
+
+    #[test]
+    fn signed_hdr_footprint_retains_its_mean() {
+        // A 3:1 reduction has a representable mean even though summing
+        // the first two channels at source precision would overflow.
+        let reds = [f32::MAX, f32::MAX, -f32::MAX];
+        let greens = [-f32::MAX, -f32::MAX, f32::MAX];
+        let level = image::Rgba32FImage::from_fn(3, 2, |x, y| {
+            let sign = if y == 0 { 1. } else { -1. };
+            image::Rgba([sign * reds[x as usize], sign * greens[x as usize], 2., 1.])
+        });
+        let words = pack_levels(level, true);
+        let mip = &words[12..];
+        assert_eq!(mip.len(), 2);
+        assert_eq!(half::f16::from_bits(mip[0] as u16).to_f32(), 0.);
+        assert_eq!(half::f16::from_bits((mip[0] >> 16) as u16).to_f32(), 0.);
+        assert_eq!(half::f16::from_bits(mip[1] as u16).to_f32(), 2.);
+    }
 }

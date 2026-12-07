@@ -98,7 +98,8 @@ def run(binary, out):
                 errors = [line for line in stderr.splitlines() if line.startswith('Error:')]
                 assert len(errors) == 1, stderr
                 if kind in ('mp4', 'mov'):
-                    assert errors[0].endswith(f'{kind.upper()} cannot represent fps {rate}; use fps "1113587715/197197819"'), errors
+                    assert f'{kind.upper()} cannot represent fps {rate} (numerator limit 2147483647, denominator limit ' in errors[0], errors
+                    assert errors[0].endswith('; use fps "1113587715/197197819"'), errors
                 else:
                     assert 'unrecognized extension' in errors[0], errors
                 for path in preserved:

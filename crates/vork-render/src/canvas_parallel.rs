@@ -1,4 +1,5 @@
 //! Memory admission for optional canvas replicas.
+use std::io::Write as _;
 use std::sync::Arc;
 
 /// A qualification-only total-memory ceiling. Native budgets remain authoritative;
@@ -7,7 +8,7 @@ fn ceiling() -> Option<u64> {
     std::env::var("VORK_CANVAS_MEMORY_BUDGET").ok()?.parse().ok()
 }
 pub(crate) fn headroom(device: &wgpu::Device) -> Option<(u64, u64)> {
-    let (used, mut free) = crate::residency::camera_usage_headroom(device)?;
+    let (used, mut free) = crate::residency::gpu_usage_headroom(device)?;
     if let Some(cap) = ceiling() { free = free.min(cap.saturating_sub(used)); }
     #[cfg(target_os = "macos")]
     { free = free.min(vork_slang::host_memory::unified_free()?); }
@@ -139,7 +140,7 @@ impl Schedule {
         if let Some((baseline, predicted_gain)) = self.trial.take() {
             // A marginal change within five percent of the prior accepted-frame
             // period does not justify retaining another renderer and its memory.
-            if diagnostics { eprintln!("canvas concurrency: {lanes}-lane trial {wall:.3} ms/frame; previous {baseline:.3}"); }
+            if diagnostics { let _ = writeln!(std::io::stderr(), "canvas concurrency: {lanes}-lane trial {wall:.3} ms/frame; previous {baseline:.3}"); }
             if wall >= baseline * 0.95 {
                 self.rejected = Some((lanes, predicted_gain));
                 return Resize::Retire;
@@ -156,7 +157,7 @@ impl Schedule {
             && !self.rejected.is_some_and(|(count, prior)| count == lanes + 1 && gain <= prior * 2.) {
             self.growing += 1;
             if self.growing >= CANVAS_PARALLEL_PROBE_WINDOWS {
-                if diagnostics { eprintln!("canvas concurrency: trial from {lanes} lanes; plan={:.3} draw={:.3} output={:.3} ms/frame, predicted gain={gain:.3}", work.plan_ms, work.draw_ms, work.output_ms); }
+                if diagnostics { let _ = writeln!(std::io::stderr(), "canvas concurrency: trial from {lanes} lanes; plan={:.3} draw={:.3} output={:.3} ms/frame, predicted gain={gain:.3}", work.plan_ms, work.draw_ms, work.output_ms); }
                 self.trial = Some((wall, gain));
                 return Resize::Grow;
             }

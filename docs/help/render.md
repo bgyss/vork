@@ -5,13 +5,22 @@ vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] 
 --set KEY=VALUE accepts resolution, fps, seed, samples, denoise, camera.
 <!-- generated-call-keys:end -->
 Use WxH for resolution, a name for camera, and JSON for other values. --set applies to every
-destination. --at takes seconds (number or rational string); --frame-start and
+destination. A camera override also takes precedence over animated render.camera cuts
+for that render. --at takes seconds (number or rational string); --frame-start and
 --frame-end take inclusive absolute frame indices. See vork help outputs.
 --gpu cpu or VORK_GPU=cpu selects software Vulkan (see vork help limits).
 --gpu N or VORK_GPU=N selects hardware GPU N in PCI bus order; check multi-GPU
 NVIDIA Linux indices with nvidia-smi.
+--gpu-memory-mib MIB on render or session sets the GPU memory vork plans within.
+Use a positive whole number of MiB. The default uses device headroom. The allowance
+covers the worker across session edits and worker replacement. Driver-internal and
+third-party scratch memory can exceed this budget.
+In 0.9.0 the limit does not cover static geometry page uploads.
+If the geometry exceeds available GPU memory, vork can run out of memory instead of
+refusing the scene up front.
 
-For view and colour settings, kept sessions, movies and sound, use vork help render --all.
+For view and colour settings, kept sessions and movies, use vork help render --all.
+For sound sources, gain, mute and WAV export, see vork help sound.
 
 <!-- all -->
 VIEW
@@ -33,7 +42,8 @@ point until output; otherwise it uses 8-bit. RGB backgrounds affect camera
 escapes and opacity passthrough; light the scene with an environment.
 
 SESSION
-CLI session framing is private. Use SDK Session to retain the GPU, pipelines and scene (vork help sdk).
+vork session retains the GPU, pipelines and scene; SDK Session wraps it (vork help sdk).
+Its JSON-lines protocol is a versioned public contract: vork help session.
 A reported GPU loss or GPU timeout ends the session, so quit and restart vork before trying again because repeated attempts can leave a Mac GPU unresponsive.
 Restart the session after changing the compiler, its runtime or helpers, or the media decoder installation.
 Edits through a shared writable mapping become visible to a kept session when the OS updates the file timestamps, which can happen on sync or unmap.
@@ -41,6 +51,14 @@ open accepts a scene path or document; base resolves document-relative files.
 Before the first successful render, open validates and publishes the scene. The first render
 installs its requested profile and delivery. If installation fails, render reports the error
 and the revision stays current. Later opens prepare edits using the last successful delivery.
+Open prepares under the edited scene's default camera selection when it can.
+If the edited scene needs a selection, open prepares under the last render's
+selected camera if it still exists. Otherwise, open publishes the revision and
+defers preparation to the next render.
+Select a camera for that render with "set":{"camera":"NAME"} (Python: set={"camera":"NAME"}).
+The selection applies only to that render and overrides any camera cuts. Omit it
+to use the scene’s render.camera or cuts.
+A render can instead bring its own camera, "view" (vork help session --all, VIEW).
 Reopen the whole edit; omitted fields reset to defaults, failed opens keep the
 previous revision. After a refused edit, render replies report the revision drawn
 and include a session_edit_refused warning until an open succeeds. Open replies
@@ -62,20 +80,8 @@ times clamp to zero before layer retiming.
 EXPOSURE
 The stdout summary measures display RGB weighted by alpha; fully transparent means
 undefined, opaque black counts. It reports clipping (any display channel >=99%),
-near-black share and mean luma.
+near-black share (display Rec.709 luma <2.5%) and mean display luma.
 A canvas with no world, view or compositor shows authored colours and skips the
 clipped share; linear canvases and P3 shown as sRGB pass their view and report it.
-
-SOUND
-Supported node paints and material bindings play the first movie audio stream
-on the picture clock, including image.time. It must be decodable mono or stereo.
-Frame sequences, movies without audio, and compositor-only movies are silent.
-Remove redundant audio.file to avoid doubling.
-audio.gain is keyable linear gain over node and children; 0 mutes the subtree.
-Clock speed changes pitch; held clocks are silent.
---no-audio omits the MP4/MOV audio track but keeps audio-driven animation and WAV.
-MP4 carries AAC; MOV carries PCM. --out sound.wav writes 48 kHz stereo float PCM
-without a GPU; use --frame-start/--frame-end for a range. Render WAV and picture
-separately. Read sound with vork help ask.
 
 Setup: vork help limits. Progress and interruption: vork help diagnostics.

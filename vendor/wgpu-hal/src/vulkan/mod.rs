@@ -27,7 +27,10 @@ Otherwise, we manage a pool of `VkFence` objects behind each `hal::Fence`.
 mod adapter;
 mod command;
 pub mod conv;
+mod allocation_budget;
 mod device;
+mod pipeline_cache;
+pub use pipeline_cache::{PipelineCacheLookup, PipelineCacheSegment, with_pipeline_cache_recipe};
 mod drm;
 pub mod fault;
 mod instance;
@@ -430,6 +433,12 @@ bitflags::bitflags!(
         /// As such, we need to make sure all calls to vkCmdFillBuffer are aligned to 16 bytes
         /// if they cover a range of 4096 bytes or more.
         const FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16 = 0x4;
+        /// AMD's PAL/AMDVLK driver implements `vkCmdCopyQueryPoolResults` on the
+        /// compute stage rather than the fixed-function transfer stage, so a
+        /// `TRANSFER_WRITE -> TRANSFER_READ` barrier alone does not order a
+        /// following copy against the query resolve. Emit a `COMPUTE_SHADER |
+        /// TRANSFER -> TRANSFER` buffer barrier after `vkCmdCopyQueryPoolResults`.
+        const QUERY_COPY_COMPUTE_BARRIER = 0x8;
     }
 );
 
@@ -479,6 +488,7 @@ struct DeviceShared {
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
     pipeline_creation_feedback: bool,
+    pipeline_creation_cache_control: bool,
     enabled_extensions: Vec<&'static CStr>,
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,
@@ -523,12 +533,51 @@ impl Drop for DeviceShared {
     }
 }
 
+/// Charge for Vulkan memory outside the suballocator. The native resource
+/// retains this until destruction, including after transfer into wgpu.
+#[derive(Debug)]
+pub struct ExternalMemoryCharge {
+    counter: Arc<core::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+impl Drop for ExternalMemoryCharge {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, core::sync::atomic::Ordering::Relaxed);
+        *WORKER_RESERVED.lock() -= self.bytes;
+    }
+}
+
+// Different devices can briefly coexist during a retained session edit.
+static WORKER_RESERVED: Mutex<u64> = Mutex::new(0);
+
+#[derive(Default)]
+struct BudgetBlocks {
+    references: FastHashMap<vk::DeviceMemory, usize>,
+    capacity: u64,
+}
+impl BudgetBlocks {
+    fn refresh(&mut self, allocator: &gpu_allocator::vulkan::Allocator, total: &mut u64) {
+        let capacity = allocator.capacity();
+        *total = *total - self.capacity + capacity;
+        self.capacity = capacity;
+    }
+}
+impl Drop for BudgetBlocks {
+    fn drop(&mut self) {
+        if self.capacity != 0 { *WORKER_RESERVED.lock() -= self.capacity; }
+    }
+}
+
 pub struct Device {
+    software_adapter: bool,
+    external_bytes: Arc<core::sync::atomic::AtomicU64>,
     mem_allocator: Mutex<gpu_allocator::vulkan::Allocator>,
+    budget_blocks: Mutex<BudgetBlocks>,
     desc_allocator:
         Mutex<gpu_descriptor::DescriptorAllocator<vk::DescriptorPool, vk::DescriptorSet>>,
     valid_ash_memory_types: u32,
     max_shared_memory_block_size: u64,
+    allocation_budget_threshold: Option<u8>,
     naga_options: naga::back::spv::Options<'static>,
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
@@ -645,6 +694,7 @@ impl Drop for Queue {
 enum BufferMemoryBacking {
     Managed(gpu_allocator::vulkan::Allocation),
     VulkanMemory {
+        _charge: Option<ExternalMemoryCharge>,
         memory: vk::DeviceMemory,
         offset: u64,
         size: u64,
@@ -704,10 +754,12 @@ impl Buffer {
         memory: vk::DeviceMemory,
         offset: u64,
         size: u64,
+        charge: Option<ExternalMemoryCharge>,
     ) -> Self {
         Self {
             raw: vk_buffer,
             allocation: Some(Mutex::new(BufferMemoryBacking::VulkanMemory {
+                _charge: charge,
                 memory,
                 offset,
                 size,
@@ -734,7 +786,7 @@ pub enum TextureMemory {
     Allocation(gpu_allocator::vulkan::Allocation),
 
     // dedicated memory (owned by wgpu-hal)
-    Dedicated(vk::DeviceMemory),
+    Dedicated(vk::DeviceMemory, Option<ExternalMemoryCharge>),
 
     // memory not owned by wgpu
     External,
@@ -1120,6 +1172,7 @@ impl crate::DynComputePipeline for ComputePipeline {}
 #[derive(Debug)]
 pub struct PipelineCache {
     raw: vk::PipelineCache,
+    incremental: RwLock<Option<pipeline_cache::IncrementalCache>>,
 }
 
 impl PipelineCache {
@@ -1548,7 +1601,7 @@ fn map_host_oom_and_ioca_err(err: vk::Result) -> crate::DeviceError {
 /// - VK_PIPELINE_COMPILE_REQUIRED_EXT
 /// - VK_ERROR_INVALID_SHADER_NV
 fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
-    // We don't use VK_EXT_pipeline_creation_cache_control
+    // Pipeline cache control misses are handled before this conversion.
     // VK_PIPELINE_COMPILE_REQUIRED_EXT
     // We don't use VK_NV_glsl_shader
     // VK_ERROR_INVALID_SHADER_NV

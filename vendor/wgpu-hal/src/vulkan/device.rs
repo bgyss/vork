@@ -542,6 +542,16 @@ impl super::Device {
         }
         let mut req = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
 
+        // NVIDIA L4 drivers can reject every fragment against a cleared depth
+        // or depth-stencil attachment bound below 64 KiB alignment, even when
+        // Vulkan reports 1 KiB. This has been observed with D32 on drivers
+        // 595 and 620 and with D24S8 on 620.
+        if self.shared.vendor_id == crate::auxil::db::nvidia::VENDOR
+            && vk_info.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            req.alignment = req.alignment.max(64 * 1024);
+        }
+
         if desc.usage.contains(wgt::TextureUses::TRANSIENT) {
             let mem_type_index = self.find_memory_type_index(
                 req.memory_type_bits,
@@ -609,6 +619,7 @@ impl super::Device {
             .allocation_size(image.requirements.size)
             .memory_type_index(mem_type_index as _)
             .push_next(&mut import_memory_info);
+        let charge = self.reserve_external("D3D11 shared texture", image.requirements.size).inspect_err(|_| unsafe { self.shared.raw.destroy_image(image.raw, None) })?;
         let memory = unsafe { self.shared.raw.allocate_memory(&memory_allocate_info, None) }
             .map_err(super::map_host_device_oom_err)?;
 
@@ -620,7 +631,7 @@ impl super::Device {
                 image.raw,
                 desc,
                 None,
-                super::TextureMemory::Dedicated(memory),
+                super::TextureMemory::Dedicated(memory, charge),
             )
         })
     }
@@ -783,8 +794,25 @@ impl super::Device {
         &self.shared.raw
     }
 
+    pub fn variable_descriptor_count_enabled(&self) -> bool {
+        self.shared.private_caps.variable_descriptor_count
+    }
+
+    /// Canonical driver query inputs, including the native flags and slots
+    /// produced by this build's descriptor mapping. All pointers are excluded.
+    pub fn variable_descriptor_query_inputs(variable: bool, desc: &crate::BindGroupLayoutDescriptor) -> Vec<u32> {
+        let native = NativeLayoutBindings::new(variable, desc);
+        native.words()
+    }
+
+    pub fn resolved_descriptor_inputs(variable: bool, desc: &crate::BindGroupLayoutDescriptor, supported: bool) -> Vec<u32> {
+        let mut native = NativeLayoutBindings::new(variable, desc);
+        native.resolve(supported);
+        native.words()
+    }
+
     pub fn supports_variable_descriptor_count(&self, desc: &crate::BindGroupLayoutDescriptor) -> bool {
-        NativeLayoutBindings::new(self, desc).supports_variable_count(self)
+        NativeLayoutBindings::new(self.variable_descriptor_count_enabled(), desc).supports_variable_count(self)
     }
 
     pub fn raw_physical_device(&self) -> vk::PhysicalDevice {
@@ -807,14 +835,13 @@ impl super::Device {
         &self.shared.instance
     }
 
-    /// Returns the usable types and the largest remaining budget among compatible
-    /// heaps. Non-mappable device memory and host-visible staging can use different
-    /// heaps; in particular, a small PCIe BAR must not rule out a host allocation.
+    /// Non-mappable device memory and host-visible staging can use different
+    /// heaps. A small PCIe BAR must not rule out a host allocation.
     fn allocation_budget(
         &self,
         desc: &gpu_allocator::vulkan::AllocationCreateDesc<'_>,
         threshold: u8,
-    ) -> Option<(u32, u64)> {
+    ) -> Option<super::allocation_budget::Admission> {
         use gpu_allocator::MemoryLocation;
         let required = match desc.location {
             MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -835,8 +862,7 @@ impl super::Device {
         }
         let memory = memory.memory_properties;
         let mut compatible = false;
-        let mut types = 0;
-        let mut available = 0;
+        let mut remaining_by_type = [0; vk::MAX_MEMORY_TYPES];
         for (i, ty) in memory.memory_types[..memory.memory_type_count as usize].iter().enumerate() {
             let bit = 1 << i;
             if desc.requirements.memory_type_bits & bit == 0 || !ty.property_flags.contains(required) {
@@ -844,14 +870,82 @@ impl super::Device {
             }
             compatible = true;
             let heap = ty.heap_index as usize;
-            let remaining = (budget.heap_budget[heap] * u64::from(threshold) / 100)
+            remaining_by_type[i] = (budget.heap_budget[heap] * u64::from(threshold) / 100)
                 .saturating_sub(budget.heap_usage[heap]);
-            available = available.max(remaining);
-            if desc.requirements.size <= remaining {
-                types |= bit;
-            }
         }
-        compatible.then_some((types, available))
+        compatible.then(|| super::allocation_budget::Admission::new(&self.shared.raw, remaining_by_type))
+    }
+
+    /// Reserve bytes owned by an interop API or a raw Vulkan allocation. The
+    /// worker mutex serializes this charge with ordinary block admission.
+    pub fn reserve_external(&self, name: &str, bytes: u64) -> Result<Option<super::ExternalMemoryCharge>, crate::DeviceError> {
+        let Some(limit) = crate::worker_memory::limit() else { return Ok(None); };
+        let mut total = super::WORKER_RESERVED.lock();
+        self.check_worker_memory(*total, limit, name, bytes, u64::MAX)?;
+        *total += bytes;
+        self.external_bytes.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+        Ok(Some(super::ExternalMemoryCharge { counter: self.external_bytes.clone(), bytes }))
+    }
+
+    fn check_worker_memory(&self, reserved: u64, limit: u64,
+        name: &str, bytes: u64, native_free: u64) -> Result<u64, crate::DeviceError> {
+        let (_, worker_free) = self.budgeted_headroom(limit, reserved);
+        let free = worker_free.min(native_free);
+        if bytes > free {
+            return Err(crate::DeviceError::AllocationOutOfMemory(alloc::format!(
+                "{name:?} needs {bytes} bytes, {free} bytes available within GPU memory budget of {limit} bytes")));
+        }
+        Ok(free)
+    }
+
+    fn budgeted_headroom(&self, limit: u64, reserved: u64) -> (u64, u64) {
+        let (native_used, native_free) = self.worker_heap_snapshot().unwrap_or_else(|| {
+            let memory = unsafe { self.shared.instance.raw_instance()
+                .get_physical_device_memory_properties(self.shared.physical_device) };
+            let capacity = memory.memory_heaps_as_slice().iter()
+                .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|heap| heap.size).max().unwrap_or(u64::MAX);
+            (reserved, capacity.saturating_sub(reserved))
+        });
+        // Software Vulkan can report system-wide host usage, even before the
+        // first allocation. It constrains native free space only.
+        let used = if self.software_adapter { reserved } else { native_used.max(reserved) };
+        (used, crate::worker_memory::headroom(limit, used, native_free))
+    }
+
+    /// Only one local heap gives an unambiguous device-wide budget.
+    pub fn worker_heap_snapshot(&self) -> Option<(u64, u64)> {
+        if !self.enabled_device_extensions().contains(&ext::memory_budget::NAME) { return None; }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.shared.instance.raw_instance().get_physical_device_memory_properties2(self.shared.physical_device, &mut memory); }
+        let mut local = memory.memory_properties.memory_heaps_as_slice().iter().enumerate()
+            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+        let (index, _) = local.next()?;
+        local.next().is_none().then(|| (budget.heap_usage[index], budget.heap_budget[index].saturating_sub(budget.heap_usage[index])))
+    }
+
+    fn worker_block_admission(&self, limit: u64, reserved: u64) -> super::allocation_budget::Admission {
+        let (_, worker_free) = self.budgeted_headroom(limit, reserved);
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        let remaining_by_type = if self.enabled_device_extensions().contains(&ext::memory_budget::NAME) {
+            unsafe {
+                self.shared.instance.raw_instance().get_physical_device_memory_properties2(
+                    self.shared.physical_device, &mut memory,
+                );
+            }
+            let types = memory.memory_properties.memory_types_as_slice();
+            core::array::from_fn(|i| {
+                types.get(i).map_or(0, |ty| {
+                    let heap = ty.heap_index as usize;
+                    worker_free.min(budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap]))
+                })
+            })
+        } else {
+            [worker_free; vk::MAX_MEMORY_TYPES]
+        };
+        super::allocation_budget::Admission::new(&self.shared.raw, remaining_by_type)
     }
 
     fn allocate_resource(
@@ -860,6 +954,8 @@ impl super::Device {
         mut requirements: vk::MemoryRequirements,
         location: gpu_allocator::MemoryLocation,
         linear: bool,
+        dedicated: gpu_allocator::vulkan::AllocationScheme,
+        prefer_dedicated: bool,
     ) -> Result<gpu_allocator::vulkan::Allocation, crate::DeviceError> {
         requirements.memory_type_bits &= self.valid_ash_memory_types;
         let mut desc = gpu_allocator::vulkan::AllocationCreateDesc {
@@ -867,10 +963,14 @@ impl super::Device {
             requirements,
             location,
             linear,
-            allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: if prefer_dedicated {
+                dedicated
+            } else {
+                gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+            },
         };
-        let threshold = self.shared.instance.memory_budget_thresholds.for_resource_creation;
         let mut allocator = self.mem_allocator.lock();
+        let worker = crate::worker_memory::limit().map(|limit| (limit, super::WORKER_RESERVED.lock()));
         let oom = |available| {
             let budget = match available {
                 Some(bytes) => alloc::format!("{bytes} bytes available in a compatible Vulkan memory heap"),
@@ -882,25 +982,111 @@ impl super::Device {
             ))
         };
 
-        // A request larger than any shared allocator block needs a fresh VkDeviceMemory
-        // allocation. Smaller requests may fit in memory already charged to the budget.
-        if requirements.size > self.max_shared_memory_block_size {
-            if let Some((types, available)) =
-                threshold.and_then(|threshold| self.allocation_budget(&desc, threshold))
-            {
-                if requirements.size > available {
-                    return Err(oom(Some(available)));
+        // Preserve the native threshold's scope while charging only actual
+        // block growth. A preferred dedicated image may fit in a shared block.
+        let block_admission = if let Some((limit, total)) = &worker {
+            Some(self.worker_block_admission(*limit, **total))
+        } else if prefer_dedicated || requirements.size > self.max_shared_memory_block_size {
+            self.allocation_budget_threshold.and_then(|threshold| self.allocation_budget(&desc, threshold))
+        } else {
+            None
+        };
+        // Threshold-enabled devices use the admission dispatch even for
+        // requests outside the threshold's scope.
+        let dispatch = block_admission.or_else(|| self.allocation_budget_threshold.map(|_| {
+            super::allocation_budget::Admission::new(&self.shared.raw, [u64::MAX; vk::MAX_MEMORY_TYPES])
+        }));
+        let mut allocate = |desc: &gpu_allocator::vulkan::AllocationCreateDesc<'_>| {
+            if let Some(dispatch) = dispatch {
+                dispatch.run(&mut allocator, desc)
+            } else {
+                (allocator.allocate(desc), None)
+            }
+        };
+        let original_types = desc.requirements.memory_type_bits;
+        let (mut result, mut recorded_refusal) = super::allocation_budget::try_preferred(&mut desc, &mut allocate);
+        if let Some(block_admission) = block_admission {
+            let mut last_refusal = None;
+            let mut shared_growth_refused = false;
+            while matches!(result, Err(gpu_allocator::AllocationError::OutOfMemory)) {
+                let Some(refusal) = recorded_refusal else { break; };
+                last_refusal = Some(refusal);
+                shared_growth_refused |= refusal.size > requirements.size;
+                // Another compatible heap can have reusable blocks or room to grow.
+                desc.requirements.memory_type_bits &= !refusal.memory_types;
+                if desc.requirements.memory_type_bits == 0 {
+                    break;
                 }
-                desc.requirements.memory_type_bits = types;
+                (result, recorded_refusal) = allocate(&desc);
+            }
+
+            // Try an allocation of just the resource if the shared pool could not grow.
+            if shared_growth_refused && matches!(
+                result,
+                Err(gpu_allocator::AllocationError::OutOfMemory |
+                    gpu_allocator::AllocationError::NoCompatibleMemoryTypeFound)
+            ) {
+                let fitting_types = block_admission.remaining_by_type.iter().enumerate().fold(
+                    0, |mask, (index, &available)| {
+                        mask | (u32::from(requirements.size <= available) << index)
+                    },
+                );
+                desc.requirements.memory_type_bits = original_types & fitting_types;
+                desc.allocation_scheme = dedicated;
+                let (dedicated_result, refusal) = allocate(&desc);
+                result = dedicated_result;
+                last_refusal = refusal.or(last_refusal);
+            }
+
+            if let (Err(gpu_allocator::AllocationError::OutOfMemory |
+                gpu_allocator::AllocationError::NoCompatibleMemoryTypeFound), Some(refusal)) =
+                (&result, last_refusal)
+            {
+                let Some((limit, _)) = &worker else {
+                    return Err(oom(block_admission.remaining_by_type.into_iter().max()));
+                };
+                let (bytes, free) = (refusal.size, refusal.available);
+                return Err(crate::DeviceError::AllocationOutOfMemory(alloc::format!(
+                    "{name:?} needs {bytes} bytes, {free} bytes available within GPU memory budget of {limit} bytes"
+                )));
             }
         }
-
-        allocator.allocate(&desc).map_err(|error| match error {
+        let allocation = result.map_err(|error| match error {
             gpu_allocator::AllocationError::OutOfMemory => {
-                oom(self.allocation_budget(&desc, 100).map(|(_, available)| available))
+                oom(self.allocation_budget(&desc, 100)
+                    .and_then(|budget| budget.remaining_by_type.into_iter().max()))
             }
             error => error.into(),
-        })
+        })?;
+        if let Some((_, mut total)) = worker {
+            let mut blocks = self.budget_blocks.lock();
+            let references = blocks.references.entry(unsafe { allocation.memory() }).or_default();
+            *references += 1;
+            if *references == 1 { blocks.refresh(&allocator, &mut total); }
+        }
+        Ok(allocation)
+    }
+
+    fn free_resource(&self, allocation: gpu_allocator::vulkan::Allocation) -> Result<(), gpu_allocator::AllocationError> {
+        let mut allocator = self.mem_allocator.lock();
+        let memory = unsafe { allocation.memory() };
+        allocator.free(allocation)?;
+        if crate::worker_memory::limit().is_some() {
+            let mut total = super::WORKER_RESERVED.lock();
+            let mut blocks = self.budget_blocks.lock();
+            let count = blocks.references.get_mut(&memory).expect("admitted Vulkan allocation");
+            *count -= 1;
+            if *count == 0 {
+                blocks.references.remove(&memory);
+                blocks.refresh(&allocator, &mut total);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sample the same process usage and remaining allowance that admit allocations.
+    pub fn worker_usage_headroom(&self, limit: u64) -> (u64, u64) {
+        self.budgeted_headroom(limit, *super::WORKER_RESERVED.lock())
     }
 }
 
@@ -912,7 +1098,7 @@ struct NativeLayoutBindings {
 }
 
 impl NativeLayoutBindings {
-    fn new(device: &super::Device, desc: &crate::BindGroupLayoutDescriptor) -> Self {
+    fn new(variable_descriptor_count: bool, desc: &crate::BindGroupLayoutDescriptor) -> Self {
         let mut vk_bindings = Vec::new();
         let mut binding_flags = Vec::new();
         let mut contains_binding_arrays = false;
@@ -929,7 +1115,7 @@ impl NativeLayoutBindings {
             if partially_bound && entry.count.is_some() {
                 flags |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
                 if desc.flags.contains(crate::BindGroupLayoutFlags::VARIABLE_TEXTURE_COUNT)
-                    && device.shared.private_caps.variable_descriptor_count
+                    && variable_descriptor_count
                     && matches!(entry.ty, wgt::BindingType::Texture { .. })
                     && desc.entries.last().is_some_and(|last| last.binding == entry.binding)
                 {
@@ -950,6 +1136,22 @@ impl NativeLayoutBindings {
             binding_flags.push(flags);
         }
         Self { bindings: vk_bindings, binding_flags, contains_binding_arrays, variable_sampled_images }
+    }
+
+    fn words(&self) -> Vec<u32> {
+        let mut words = vec![self.info().flags.as_raw(), self.variable_sampled_images.map_or(0, |n| n.get())];
+        for (binding, flags) in self.bindings.iter().zip(self.binding_flags.iter()) {
+            words.extend([binding.binding, binding.descriptor_type.as_raw() as u32,
+                binding.descriptor_count, binding.stage_flags.as_raw(), flags.as_raw()]);
+        }
+        words
+    }
+
+    fn resolve(&mut self, supported: bool) {
+        if self.variable_sampled_images.is_some() && !supported {
+            *self.binding_flags.last_mut().unwrap() &= !vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT;
+            self.variable_sampled_images = None;
+        }
     }
 
     fn info(&self) -> vk::DescriptorSetLayoutCreateInfo<'_> {
@@ -1023,7 +1225,7 @@ impl crate::Device for super::Device {
         }
 
         let allocation = self
-            .allocate_resource(name, requirements, location, true)
+            .allocate_resource(name, requirements, location, true, gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw), false)
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;
@@ -1058,7 +1260,7 @@ impl crate::Device for super::Device {
             self.counters.buffer_memory.sub(allocation.size() as isize);
             match allocation {
                 super::BufferMemoryBacking::Managed(allocation) => {
-                    let result = self.mem_allocator.lock().free(allocation);
+                    let result = self.free_resource(allocation);
                     if let Err(err) = result {
                         log::warn!("Failed to free buffer allocation: {err}");
                     }
@@ -1161,8 +1363,12 @@ impl crate::Device for super::Device {
         let image = self.create_image_without_memory(desc, None)?;
 
         let name = desc.label.unwrap_or("Unlabeled texture");
+        let prefer_dedicated = desc.memory_flags.contains(crate::MemoryFlags::PREFER_DEDICATED)
+            && image.requirements.size > self.max_shared_memory_block_size / 2
+            && image.requirements.size < self.max_shared_memory_block_size;
         let allocation = self
-            .allocate_resource(name, image.requirements, gpu_allocator::MemoryLocation::GpuOnly, false)
+            .allocate_resource(name, image.requirements, gpu_allocator::MemoryLocation::GpuOnly, false,
+                gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image.raw), prefer_dedicated)
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_image(image.raw, None) };
             })?;
@@ -1197,12 +1403,12 @@ impl crate::Device for super::Device {
         match texture.memory {
             super::TextureMemory::Allocation(allocation) => {
                 self.counters.texture_memory.sub(allocation.size() as isize);
-                let result = self.mem_allocator.lock().free(allocation);
+                let result = self.free_resource(allocation);
                 if let Err(err) = result {
                     log::warn!("Failed to free texture allocation: {err}");
                 }
             }
-            super::TextureMemory::Dedicated(memory) => unsafe {
+            super::TextureMemory::Dedicated(memory, _charge) => unsafe {
                 self.shared.raw.free_memory(memory, None);
             },
             super::TextureMemory::External => {}
@@ -1369,11 +1575,8 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BindGroupLayoutDescriptor,
     ) -> Result<super::BindGroupLayout, crate::DeviceError> {
-        let mut native = NativeLayoutBindings::new(self, desc);
-        if native.variable_sampled_images.is_some() && !native.supports_variable_count(self) {
-            *native.binding_flags.last_mut().unwrap() &= !vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT;
-            native.variable_sampled_images = None;
-        }
+        let mut native = NativeLayoutBindings::new(self.variable_descriptor_count_enabled(), desc);
+        native.resolve(native.supports_variable_count(self));
         let mut binding_map = Vec::new();
         let mut desc_count = gpu_descriptor::DescriptorTotalCount::default();
         for (index, entry) in desc.entries.iter().enumerate() {
@@ -2086,23 +2289,14 @@ impl crate::Device for super::Device {
         if feedback_requested {
             info = info.push_next(&mut feedback_info);
         }
-        let vk_infos = [info];
-
-        let pipeline_cache = desc
-            .cache
-            .map(|it| it.raw)
-            .unwrap_or(vk::PipelineCache::null());
-
         let created = {
             profiling::scope!("vkCreateGraphicsPipelines");
             unsafe {
-                self.shared
-                    .raw
-                    .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }
+                self.create_cached_pipeline(desc.cache, super::PipelineCacheLookup::Probe, |cache, flags| {
+                    self.shared.raw.create_graphics_pipelines(cache, &[info.flags(info.flags | flags)], None)
+                })
+            }.map_err(|(_, error)| super::map_pipeline_err(error))
         };
-
 
         if let Some(CompiledStage {
             temp_raw_module: Some(raw_module),
@@ -2185,23 +2379,14 @@ impl crate::Device for super::Device {
         if feedback_requested {
             info = info.push_next(&mut feedback_info);
         }
-        let vk_infos = [info];
-
-        let pipeline_cache = desc
-            .cache
-            .map(|it| it.raw)
-            .unwrap_or(vk::PipelineCache::null());
-
         let created = {
             profiling::scope!("vkCreateComputePipelines");
             unsafe {
-                self.shared
-                    .raw
-                    .create_compute_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }
+                self.create_cached_pipeline(desc.cache, super::PipelineCacheLookup::Probe, |cache, flags| {
+                    self.shared.raw.create_compute_pipelines(cache, &[info.flags(info.flags | flags)], None)
+                })
+            }.map_err(|(_, error)| super::map_pipeline_err(error))
         };
-
 
         if let Some(raw_module) = compiled.temp_raw_module {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
@@ -2240,12 +2425,13 @@ impl crate::Device for super::Device {
         let raw = unsafe { self.shared.raw.create_pipeline_cache(&info, None) }
             .map_err(super::map_host_device_oom_err)?;
 
-        Ok(super::PipelineCache { raw })
+        Ok(super::PipelineCache { raw, incremental: Default::default() })
     }
     fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
         Some(self.shared.pipeline_cache_validation_key)
     }
-    unsafe fn destroy_pipeline_cache(&self, cache: super::PipelineCache) {
+    unsafe fn destroy_pipeline_cache(&self, mut cache: super::PipelineCache) {
+        self.destroy_pipeline_cache_segments(&mut cache);
         unsafe { self.shared.raw.destroy_pipeline_cache(cache.raw, None) }
     }
     unsafe fn create_query_set(
@@ -2384,8 +2570,10 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
-        let data = unsafe { self.raw_device().get_pipeline_cache_data(cache.raw) };
-        data.ok()
+        // Keep the cache size stable across the driver's size query and fill.
+        // Creations take a read guard and merges take a write guard on this lock.
+        let _exclusive = cache.incremental.write();
+        unsafe { self.raw_device().get_pipeline_cache_data(cache.raw) }.ok()
     }
 
     unsafe fn get_acceleration_structure_build_sizes<'a>(
@@ -2590,7 +2778,7 @@ impl crate::Device for super::Device {
 
             let name = desc.label.unwrap_or("Unlabeled acceleration structure buffer");
             let allocation = self
-                .allocate_resource(name, requirements, gpu_allocator::MemoryLocation::GpuOnly, true)
+                .allocate_resource(name, requirements, gpu_allocator::MemoryLocation::GpuOnly, true, gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw_buffer), false)
                 .inspect_err(|_| {
                     self.shared.raw.destroy_buffer(raw_buffer, None);
                 })?;
@@ -2680,10 +2868,7 @@ impl crate::Device for super::Device {
             self.shared
                 .raw
                 .destroy_buffer(acceleration_structure.buffer, None);
-            let result = self
-                .mem_allocator
-                .lock()
-                .free(acceleration_structure.allocation);
+            let result = self.free_resource(acceleration_structure.allocation);
             if let Err(err) = result {
                 log::warn!("Failed to free buffer acceleration structure: {err}");
             }
@@ -2730,7 +2915,7 @@ impl crate::Device for super::Device {
             allocations,
             blocks,
             total_allocated_bytes,
-            total_reserved_bytes: total_capacity_bytes,
+            total_reserved_bytes: total_capacity_bytes.saturating_add(self.external_bytes.load(core::sync::atomic::Ordering::Relaxed)),
         })
     }
 

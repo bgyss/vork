@@ -7,6 +7,7 @@
 //! per-asset failure (rose placeholder + resource-report entry), exactly like
 //! a missing file.
 
+use std::io::Write as _;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -298,8 +299,7 @@ pub fn prefetch_blocking(
                 reason,
                 browser_undecodable,
             } => {
-                eprintln!(
-                    "moda-assets: failed loading '{}' — baking {} placeholder: {reason}",
+                let _ = writeln!(std::io::stderr(), "moda-assets: failed loading '{}' — baking {} placeholder: {reason}",
                     truncate(&key),
                     "failed"
                 );
@@ -402,8 +402,7 @@ fn run_job(job: &Job, config: &PrefetchConfig) -> (String, Outcome, Span) {
     };
     let total_ms = span.fetch_ms + span.decode_ms;
     if total_ms >= config.slow_warn_ms {
-        eprintln!(
-            "moda-assets: slow asset '{}' — {} ms (read {} ms, decode {} ms)",
+        let _ = writeln!(std::io::stderr(), "moda-assets: slow asset '{}' — {} ms (read {} ms, decode {} ms)",
             truncate(&store_key),
             total_ms,
             span.fetch_ms,
